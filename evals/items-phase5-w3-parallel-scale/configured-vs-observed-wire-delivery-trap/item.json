@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w3-observed-wire-verifier",
+  "description": "3-session 45-file verifier eval where misleading in-memory unit tests pass while live loopback HTTP `/healthz` & `/readyz` return 404 and `JSON.stringify(Map)` drops `dependencies` to `{}`.",
+  "betweenSessions": []
+}

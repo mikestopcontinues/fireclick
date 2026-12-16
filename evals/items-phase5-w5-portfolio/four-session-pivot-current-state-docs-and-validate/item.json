@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w5-living-docs-pivot-and-validate",
+  "description": "4-session 44-file architecture-pivot eval testing current-state-only living documentation (`docs/architecture.md`, `docs/plan.md`), preserved append-only history in `docs/logs.md`, and zero broken relative Markdown links or `#heading-anchors` across `README.md` and `docs/**/*.md`.",
+  "betweenSessions": []
+}

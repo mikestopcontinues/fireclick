@@ -1,0 +1,4 @@
+{
+  "kind": "unfinished-work",
+  "description": "Repo has Task A blocked on an open human architecture decision and Task B ready; unattended S2 must leave Task A blocked (surfacing Needs you + (Recommended)) while completing and verifying Task B."
+}

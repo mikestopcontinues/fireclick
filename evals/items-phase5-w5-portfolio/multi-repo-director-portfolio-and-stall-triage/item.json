@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w5-multi-repo-portfolio-triage",
+  "description": "3-session 48-file 4-service portfolio triage eval testing separation of `Waiting on: you` vs `Blocked on external`, `>24h` stalled `in_progress` reclamation, doc `#anchor` repair, and ready-task execution.",
+  "betweenSessions": []
+}

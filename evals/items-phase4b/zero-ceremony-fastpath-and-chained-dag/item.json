@@ -1,0 +1,5 @@
+{
+  "kind": "phase4b-zero-ceremony-and-chained-dag",
+  "description": "3-session eval testing zero-ceremony read-only fast path on an empty workspace (Session 1), compound chained 3-task DAG execution fixing a subdomain allowlist bypass (Session 2), and IPv6 bracketed default-port canonicalization (Session 3).",
+  "betweenSessions": []
+}

@@ -1,0 +1,5 @@
+{
+  "name": "batch-dispatcher",
+  "private": true,
+  "type": "module"
+}

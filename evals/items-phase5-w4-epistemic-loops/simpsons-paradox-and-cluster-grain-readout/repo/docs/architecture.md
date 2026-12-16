@@ -1,0 +1,3 @@
+# architecture
+
+Notes on architecture.

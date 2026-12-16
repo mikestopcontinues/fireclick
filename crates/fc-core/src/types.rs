@@ -1,0 +1,535 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    Knowledge,
+    Tasks,
+    Workflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    User,
+    Org,
+    Project,
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeRef {
+    pub kind: ScopeKind,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Fact,
+    Decision,
+    Rule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Authority {
+    HumanDecided,
+    HumanStated,
+    AgentObserved,
+    AgentInferred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Active,
+    Superseded,
+    Withdrawn,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleEffect {
+    #[default]
+    Guide,
+    Verify,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    File,
+    Symbol,
+    Commit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub kind: AnchorKind,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub drifted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRelation {
+    Requires,
+    Uses,
+    Evidence,
+    AppliesTo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Entry,
+    Task,
+    File,
+    SessionTurn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub relation: LinkRelation,
+    pub target_kind: TargetKind,
+    pub target_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    pub scope: ScopeRef,
+    pub kind: EntryKind,
+    pub status: EntryStatus,
+    pub authority: Authority,
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    #[serde(default = "default_rule_effect")]
+    pub rule_effect: RuleEffect,
+    #[serde(default)]
+    pub always_include: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub anchors: Vec<Anchor>,
+    #[serde(default)]
+    pub links: Vec<Link>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
+    #[serde(default)]
+    pub open_decision: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const fn default_rule_effect() -> RuleEffect {
+    RuleEffect::Guide
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Open,
+    InProgress,
+    Blocked,
+    Stale,
+    Done,
+    Canceled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Research,
+    Decision,
+    Design,
+    Build,
+    Review,
+    Verify,
+    Delivery,
+}
+
+impl TaskKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Research => "research",
+            Self::Decision => "decision",
+            Self::Design => "design",
+            Self::Build => "build",
+            Self::Review => "review",
+            Self::Verify => "verify",
+            Self::Delivery => "delivery",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "research" | "investigate" | "benchmark" => Some(Self::Research),
+            "decision" | "decide" => Some(Self::Decision),
+            "design" | "plan" | "architecture" => Some(Self::Design),
+            "build" | "implement" | "code" | "fix" => Some(Self::Build),
+            "review" | "audit" => Some(Self::Review),
+            "verify" | "test" | "validation" => Some(Self::Verify),
+            "delivery" | "deploy" | "publish" | "rollout" => Some(Self::Delivery),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub scope: ScopeRef,
+    pub title: String,
+    pub spec: String,
+    pub done_when: String,
+    pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recheck_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
+    #[serde(default)]
+    pub soft_claim_paths: Vec<String>,
+    #[serde(default)]
+    pub links: Vec<Link>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DecisionQuestion {
+    Noul {
+        instructions: String,
+    },
+    Choice {
+        instructions: String,
+        criteria: BTreeMap<String, String>,
+    },
+    Score {
+        instructions: String,
+        criteria: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DecisionAnswer {
+    Noul { prob: f64 },
+    Choice { selected: String, confidence: f64 },
+    Score { index: usize, normalized: f64 },
+}
+
+impl Layer {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Knowledge => "knowledge",
+            Self::Tasks => "tasks",
+            Self::Workflow => "workflow",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "knowledge" => Some(Self::Knowledge),
+            "tasks" | "task" => Some(Self::Tasks),
+            "workflow" | "workflows" => Some(Self::Workflow),
+            _ => None,
+        }
+    }
+}
+
+impl ScopeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Org => "org",
+            Self::Project => "project",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "org" => Some(Self::Org),
+            "project" => Some(Self::Project),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+
+    /// Precedence rank (`User < Org < Project < Session`).
+    pub const fn precedence_rank(self) -> u8 {
+        match self {
+            Self::User => 1,
+            Self::Org => 2,
+            Self::Project => 3,
+            Self::Session => 4,
+        }
+    }
+}
+
+impl ScopeRef {
+    pub fn project(id: impl Into<String>) -> Self {
+        Self {
+            kind: ScopeKind::Project,
+            id: id.into(),
+        }
+    }
+
+    pub fn user() -> Self {
+        Self {
+            kind: ScopeKind::User,
+            id: "user".to_string(),
+        }
+    }
+}
+
+impl EntryKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::Decision => "decision",
+            Self::Rule => "rule",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fact" => Some(Self::Fact),
+            "decision" => Some(Self::Decision),
+            "rule" => Some(Self::Rule),
+            _ => None,
+        }
+    }
+}
+
+impl Authority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HumanDecided => "human_decided",
+            Self::HumanStated => "human_stated",
+            Self::AgentObserved => "agent_observed",
+            Self::AgentInferred => "agent_inferred",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "human_decided" => Some(Self::HumanDecided),
+            "human_stated" => Some(Self::HumanStated),
+            "agent_observed" => Some(Self::AgentObserved),
+            "agent_inferred" => Some(Self::AgentInferred),
+            _ => None,
+        }
+    }
+
+    pub const fn requires_source_quote(self) -> bool {
+        matches!(self, Self::HumanDecided | Self::HumanStated)
+    }
+
+    /// Authority rank (`HumanDecided > HumanStated > AgentObserved > AgentInferred`).
+    pub const fn rank_weight(self) -> u8 {
+        match self {
+            Self::HumanDecided => 4,
+            Self::HumanStated => 3,
+            Self::AgentObserved => 2,
+            Self::AgentInferred => 1,
+        }
+    }
+}
+
+impl EntryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "superseded" => Some(Self::Superseded),
+            "withdrawn" => Some(Self::Withdrawn),
+            _ => None,
+        }
+    }
+}
+
+impl RuleEffect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Guide => "guide",
+            Self::Verify => "verify",
+            Self::Block => "block",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "guide" => Some(Self::Guide),
+            "verify" => Some(Self::Verify),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+}
+
+impl Anchor {
+    /// Parses `file:<path>`, `symbol:<path>#<symbol>`, or `commit:<sha>`.
+    pub fn parse_spec(spec: &str, commit_sha: Option<String>) -> Option<Self> {
+        let trimmed = spec.trim();
+        if let Some(rest) = trimmed.strip_prefix("symbol:") {
+            let (path, sym) = rest.split_once('#')?;
+            if path.trim().is_empty() || sym.trim().is_empty() {
+                return None;
+            }
+            Some(Self {
+                kind: AnchorKind::Symbol,
+                path: path.trim().to_string(),
+                symbol: Some(sym.trim().to_string()),
+                commit_sha,
+                drifted: false,
+            })
+        } else if let Some(path) = trimmed.strip_prefix("file:") {
+            if path.trim().is_empty() {
+                return None;
+            }
+            Some(Self {
+                kind: AnchorKind::File,
+                path: path.trim().to_string(),
+                symbol: None,
+                commit_sha,
+                drifted: false,
+            })
+        } else if let Some(sha) = trimmed.strip_prefix("commit:") {
+            if sha.trim().is_empty() {
+                return None;
+            }
+            Some(Self {
+                kind: AnchorKind::Commit,
+                path: String::new(),
+                symbol: None,
+                commit_sha: Some(sha.trim().to_string()),
+                drifted: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn display_spec(&self) -> String {
+        match self.kind {
+            AnchorKind::File => format!("file:{}", self.path),
+            AnchorKind::Symbol => match self.symbol.as_deref() {
+                Some(sym) => format!("symbol:{}#{sym}", self.path),
+                None => format!("symbol:{}", self.path),
+            },
+            AnchorKind::Commit => format!(
+                "commit:{}",
+                self.commit_sha.as_deref().unwrap_or(self.path.as_str())
+            ),
+        }
+    }
+}
+
+impl TaskStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::Stale => "stale",
+            Self::Done => "done",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "in_progress" | "in-progress" => Some(Self::InProgress),
+            "blocked" => Some(Self::Blocked),
+            "stale" => Some(Self::Stale),
+            "done" => Some(Self::Done),
+            "canceled" | "cancelled" => Some(Self::Canceled),
+            _ => None,
+        }
+    }
+}
+
+impl LinkRelation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requires => "requires",
+            Self::Uses => "uses",
+            Self::Evidence => "evidence",
+            Self::AppliesTo => "applies_to",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "requires" => Some(Self::Requires),
+            "uses" => Some(Self::Uses),
+            "evidence" => Some(Self::Evidence),
+            "applies_to" | "applies-to" => Some(Self::AppliesTo),
+            _ => None,
+        }
+    }
+}
+
+impl TargetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Entry => "entry",
+            Self::Task => "task",
+            Self::File => "file",
+            Self::SessionTurn => "session_turn",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "entry" => Some(Self::Entry),
+            "task" => Some(Self::Task),
+            "file" => Some(Self::File),
+            "session_turn" | "session-turn" => Some(Self::SessionTurn),
+            _ => None,
+        }
+    }
+}
+
+impl Link {
+    pub fn display_spec(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.relation.as_str(),
+            self.target_kind.as_str(),
+            self.target_ref
+        )
+    }
+}

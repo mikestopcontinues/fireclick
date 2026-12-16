@@ -1,0 +1,5 @@
+{
+  "kind": "phase4b-r2-chained-dedup-and-wake",
+  "description": "3-session Round 2 eval testing 3-task chained compound transitions sharing a common protocol spec document (`[shown earlier]` digest dedup + `show` `read_back`) followed by unattended idle-wake `pause_human_blocked` behavior.",
+  "betweenSessions": []
+}

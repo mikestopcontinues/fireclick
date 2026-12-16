@@ -1,0 +1,2726 @@
+use std::cell::RefCell;
+
+use boa_engine::{
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
+    js_string, object::FunctionObjectBuilder, property::Attribute, vm::RuntimeLimits,
+};
+use fc_core::{KnowledgeStore, Layer, SessionArchive};
+use serde_json::{Value, json};
+
+use crate::mcp::invoke_mcp_tool;
+use crate::runtime::{AppRuntime, CliError};
+
+const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
+const DEFAULT_RECURSION_LIMIT: usize = 128;
+const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
+
+pub const CODE_MODE_CORE_DTS: &str = r#"// Global `as` SDK in capability-isolated sandbox (no fs/net/env; atomic SQLite SAVEPOINT rollback on error).
+// Supports JS/TS, `await`, `console.log(...)`, `return value`, or trailing expression.
+declare const as: {
+  status(taskIdOrOpts?: string | { task_id?: string; stream?: string; orient?: boolean; mode?: "wake" | "validate" | "portfolio" }): FrontierStatus;
+  validate(): { ok: boolean; files_scanned: number; issue_count: number; issues: Array<{ file: string; line: number; link: string; reason: string; detail: string }> };
+  portfolio(opts?: { scan_dir?: string; stall_hours?: number; live?: boolean }): any;
+  ref(spec: string): { spec: string; doc: string; anchor?: string; content: string };
+  help(topic?: "kb" | "tasks" | "decisions" | "sessions" | "leases" | "batch" | "all"): string;
+  search(keyword: string): Array<{ method: string; signature: string; summary: string }>;
+  batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; transitions?: TaskTransition[] }): BatchResult;
+  kb: {
+    brief(opts?: string | { query?: string; files?: string[]; role?: "director"|"worker"|"critic"; task_id?: string; lens?: "security"|"skeptic"|"verifier"; max_tokens?: number }): { brief: string };
+    query(q: string | { query: string; mode?: "query"|"brief"|"check"|"ref"; kind?: "fact"|"decision"|"rule"; files?: string[]; tags?: string[]; limit?: number; rerank?: boolean }): { count: number; entries: Entry[] };
+    record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"verify"|"block"; freeze_paths?: boolean; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string }): { entry: Entry };
+    supersede(upd: { id: string; new_id?: string; title: string; body: string; authority?: string; source_quote?: string; anchors?: string[]; tags?: string[] }): { entry: Entry; superseded_id: string };
+    withdraw(id: string): { entry: Entry };
+    check(opts?: { fix?: boolean }): KbCheckReport;
+    consolidate(): ConsolidationReport;
+  };
+  decisions: {
+    open(d: { id?: string; ref?: string; title: string; body?: string; recommended?: string; options?: string[]; requires?: string[]; blocks?: string[]; anchors?: string[] }): { decision: Entry };
+    preanswer(d: { id?: string; title: string; body?: string; pre_answer: string; uses: string[]; recommended?: string; options?: string[] }): { decision: Entry };
+    answer(d: { id: string; answer: string; source_quote?: string }): { decision: Entry };
+    reject(d: { id?: string; candidate_id?: string; rejection_kind: "permanent"|"transient"|"owner_call"|"not_ours"|"already_fixed"; title?: string; body?: string; retry_after_utc?: string; source_quote?: string }): { decision: Entry; rejection_kind: string };
+    list(): { decisions: Entry[] };
+  };
+  tasks: {
+    upsert(t: { id?: string; ref?: string; title?: string; spec?: string; body?: string; done_when?: string; owner?: string; kind?: "research"|"decision"|"design"|"build"|"review"|"verify"|"delivery"; stream?: string; not_before_utc?: string; requires?: string[]; blocks?: string[]; uses?: string[]; claim_paths?: string[]; replace_links?: boolean }): { task: Task };
+    transition(t: { id: string; status: "begin"|"start"|"in_progress"|"block"|"recheck"|"finish"|"done"|"cancel"; owner?: string; stream?: string; orient?: boolean; waiting_on?: string; recheck_note?: string; verified_by?: string; next_id?: string; chain_next_ready?: boolean; claim_paths?: string[]; lease_ttl_secs?: number }): any;
+    begin(idOrOpts?: string | { id?: string; owner?: string; stream?: string; orient?: boolean; claim_paths?: string[] }): { task: Task | null; context?: { premises: any[]; files: any[] } };
+    start(id: string, opts?: { owner?: string; claim_paths?: string[]; lease_ttl_secs?: number }): { task: Task };
+    finish(id: string, verifiedBy: string, opts?: { next_id?: string; chain_next_ready?: boolean; stream?: string }): { task: Task; next?: any; newly_sourced_ready?: Task[]; frontier: FrontierStatus };
+    done(id: string, verifiedBy: string, opts?: { recheck_note?: string }): { task: Task };
+    recheck(id: string, recheckNote: string): { task: Task };
+    block(id: string, waitingOn: string): { task: Task };
+    claim(c: { id: string; paths: string[]; owner?: string; lease_ttl_secs?: number }): { task: Task; lease?: Lease };
+    brief(idOrAllReady?: string | { id?: string; stream?: string; holder?: "parent"|"child"; lens?: "skeptic"|"verifier"|"security" }): any;
+    list(): Task[];
+  };
+  leases: {
+    acquire(l: { task_id?: string; owner: string; paths: string[]; ttl_secs?: number }): Lease;
+    release(leaseOrTaskId: string): { released: number };
+    list(): Lease[];
+  };
+  sessions: {
+    search(q: string | { query?: string; sort_by?: "score"|"newest"; episodes_only?: boolean; outcome?: "failure"|"resolution"; unresolved_only?: boolean; limit?: number }): SessionSearchResult;
+    episodes(opts?: { outcome?: "failure"|"resolution"; unresolved_only?: boolean; limit?: number }): { episodes: SessionEpisode[] };
+    read(r: string | { session_id: string; from_turn?: number; to_turn?: number }): { turns: ArchivedTurn[] };
+    list(opts?: { limit?: number; harness?: string }): { sessions: SessionMeta[] };
+  };
+  catalog: {
+    search(query: string, opts?: { kind?: "mcp"|"skill"|"sdk"; limit?: number }): Array<{ kind: string; server?: string; name: string; signature: string; summary: string }>;
+  };
+  mcp: {
+    list(server?: string): Array<{ server: string; name: string; description: string; inputSchema: any }>;
+    call(server: string, tool: string, args?: Record<string, any>): any;
+  };
+  skills: {
+    list(): Array<{ name: string; description: string }>;
+    read(name: string, sectionQuery?: string): { name: string; section?: string; content: string };
+  };
+  cas: {
+    read(casId: string): any;
+  };
+  rlm: {
+    ask(sliceText: string, ruleOrConstraint: string): { violates: boolean; probability: number };
+  };
+};"#;
+
+struct SdkCatalogItem {
+    namespace: &'static str,
+    method: &'static str,
+    signature: &'static str,
+    summary: &'static str,
+}
+
+const SDK_CATALOG: &[SdkCatalogItem] = &[
+    SdkCatalogItem {
+        namespace: "core",
+        method: "fc.status",
+        signature: "fc.status(taskId?: string): FrontierStatus",
+        summary: "Inspect Needs you, Horizon pre-answers, Stale, In progress, Ready, Blocked, drifted anchors, and active leases (or focused slice when taskId is passed).",
+    },
+    SdkCatalogItem {
+        namespace: "batch",
+        method: "fc.batch",
+        signature: "fc.batch({ entries?, supersedes?, decisions?, tasks?, transitions? })",
+        summary: "Apply multi-record L1/Decision/Task updates in deterministic dependency order (entries -> supersedes -> decisions -> tasks -> transitions).",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.brief",
+        signature: "fc.kb.brief(opts?: string | { query?, files?, role?: 'director'|'worker'|'critic', task_id?, lens?: 'security'|'skeptic'|'verifier', max_tokens? })",
+        summary: "Render a token-budgeted L0/L1 knowledge brief scoped to prompt, files, or subagent role.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.query",
+        signature: "fc.kb.query(queryOrOpts: string | { query, kind?, files?, tags?, limit?, rerank? })",
+        summary: "Hybrid FTS5 + embedding + optional cross-encoder search over active L1 facts, decisions, and rules.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.record",
+        signature: "fc.kb.record({ id?, kind: 'fact'|'decision'|'rule', title, body, authority?, rule_effect?: 'guide'|'verify'|'block', freeze_paths?, source_quote?, anchors?: ['file:path' | 'symbol:path#Name'], tags? })",
+        summary: "Record a durable L1 fact, decision, or guardrail rule (code-anchored rules default to semantic 'verify' unless freeze_paths=true).",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.supersede",
+        signature: "fc.kb.supersede({ id, new_id?, title, body, authority?, source_quote?, anchors?, tags? })",
+        summary: "Supersede an outdated L1 premise (never overrides human_decided without explicit human source_quote) and propagate transitive Uses staleness.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.withdraw",
+        signature: "fc.kb.withdraw(id: string)",
+        summary: "Withdraw an obsolete or erroneous agent entry and materialize downstream task staleness.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.check",
+        signature: "fc.kb.check({ fix?: boolean })",
+        summary: "Check file and symbol anchors against Git HEAD, propagate task staleness, and optionally refresh clean drifts.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.consolidate",
+        signature: "fc.kb.consolidate()",
+        summary: "Merge near-duplicate agent_* entries and tag [CONTRADICTION vs HUMAN] conflicts while preserving human_decided entries untouched.",
+    },
+    SdkCatalogItem {
+        namespace: "decisions",
+        method: "fc.decisions.open",
+        signature: "fc.decisions.open({ id?, title, body?, recommended?, options?, requires?, anchors? })",
+        summary: "Open a human decision (root decisions appear in Needs you; decisions with open `requires` parents stay held as contingent).",
+    },
+    SdkCatalogItem {
+        namespace: "decisions",
+        method: "fc.decisions.preanswer",
+        signature: "fc.decisions.preanswer({ id?, title, body?, pre_answer, uses: string[], recommended?, options? })",
+        summary: "Store a conditional Horizon pre-answer that auto-consumes while all `uses` premises hold and re-opens to Needs you if any premise drifts.",
+    },
+    SdkCatalogItem {
+        namespace: "decisions",
+        method: "fc.decisions.answer",
+        signature: "fc.decisions.answer({ id, answer, source_quote? })",
+        summary: "Record a human answer resolving an open decision.",
+    },
+    SdkCatalogItem {
+        namespace: "decisions",
+        method: "fc.decisions.list",
+        signature: "fc.decisions.list()",
+        summary: "List active open and resolved decision entries.",
+    },
+    SdkCatalogItem {
+        namespace: "tasks",
+        method: "fc.tasks.upsert",
+        signature: "fc.tasks.upsert({ id?, title?, spec?, done_when?, owner?, requires?, uses?, claim_paths?, replace_links? })",
+        summary: "Create or non-clobberingly update a dependency-gated task (`requires` = hard blockers; `uses` = evidence premises).",
+    },
+    SdkCatalogItem {
+        namespace: "tasks",
+        method: "fc.tasks.transition",
+        signature: "fc.tasks.transition({ id, status: 'start'|'in_progress'|'block'|'recheck'|'done'|'cancel', owner?, waiting_on?, recheck_note?, verified_by?, claim_paths?, lease_ttl_secs? })",
+        summary: "Transition task state enforcing open-blocker, stale-premise, and concrete verified_by closure gates.",
+    },
+    SdkCatalogItem {
+        namespace: "tasks",
+        method: "fc.tasks.start / done / recheck / block",
+        signature: "fc.tasks.start(id, opts?) | fc.tasks.done(id, verifiedBy, opts?) | fc.tasks.recheck(id, note) | fc.tasks.block(id, waitingOn)",
+        summary: "Ergonomic shorthand helpers wrapping fc.tasks.transition.",
+    },
+    SdkCatalogItem {
+        namespace: "tasks",
+        method: "fc.tasks.claim",
+        signature: "fc.tasks.claim({ id, paths: string[], owner?, lease_ttl_secs? })",
+        summary: "Soft-claim file globs on a task (and acquire an earlier-claim-leads SQLite subtree lease when lease_ttl_secs is provided).",
+    },
+    SdkCatalogItem {
+        namespace: "tasks",
+        method: "fc.tasks.list",
+        signature: "fc.tasks.list(): Task[]",
+        summary: "List all tasks in the current workspace store.",
+    },
+    SdkCatalogItem {
+        namespace: "leases",
+        method: "fc.leases.acquire / release / list",
+        signature: "fc.leases.acquire({ task_id?, owner, paths, ttl_secs? }) | fc.leases.release(idOrTask) | fc.leases.list()",
+        summary: "Manage ephemeral SQLite-only earlier-claim-leads subtree leases (never exported to Git entries.jsonl).",
+    },
+    SdkCatalogItem {
+        namespace: "sessions",
+        method: "fc.sessions.search / episodes / read / list",
+        signature: "fc.sessions.search(queryOrOpts) | fc.sessions.episodes({ outcome?, unresolved_only?, limit? }) | fc.sessions.read({ session_id, from_turn?, to_turn? })",
+        summary: "Query redacted L2 session transcripts and <1ms failure/resolution episode facets.",
+    },
+];
+
+struct ActiveCodeState {
+    runtime: AppRuntime,
+    logs: Vec<String>,
+    mutated: bool,
+    restricted_server_taint: Option<String>,
+}
+
+thread_local! {
+    static ACTIVE_CODE_STATE: RefCell<Option<ActiveCodeState>> = const { RefCell::new(None) };
+}
+
+struct RuntimeLeaseGuard<'a> {
+    caller_slot: &'a mut AppRuntime,
+}
+
+impl<'a> RuntimeLeaseGuard<'a> {
+    fn enter(caller_slot: &'a mut AppRuntime) -> Result<Self, CliError> {
+        let placeholder = AppRuntime {
+            home: caller_slot.home.clone(),
+            config: caller_slot.config.clone(),
+            store: KnowledgeStore::open_in_memory()?,
+            sessions: SessionArchive::open_in_memory()?,
+            embed_warning: None,
+            defer_jsonl_sync: true,
+        };
+        let mut live = std::mem::replace(caller_slot, placeholder);
+        live.defer_jsonl_sync = true;
+        ACTIVE_CODE_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(ActiveCodeState {
+                runtime: live,
+                logs: Vec::new(),
+                mutated: false,
+                restricted_server_taint: None,
+            });
+        });
+        Ok(Self { caller_slot })
+    }
+
+    fn take_logs_and_mutated(&self) -> (Vec<String>, bool) {
+        ACTIVE_CODE_STATE.with(|cell| {
+            if let Some(ref st) = *cell.borrow() {
+                (st.logs.clone(), st.mutated)
+            } else {
+                (Vec::new(), false)
+            }
+        })
+    }
+}
+
+impl Drop for RuntimeLeaseGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_CODE_STATE.with(|cell| {
+            if let Some(mut st) = cell.borrow_mut().take() {
+                st.runtime.defer_jsonl_sync = false;
+                *self.caller_slot = st.runtime;
+            }
+        });
+    }
+}
+
+pub fn render_sdk_help(topic: Option<&str>) -> String {
+    let norm = topic.unwrap_or("all").trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "all" || norm == "dts" {
+        let mut out = String::from(CODE_MODE_CORE_DTS);
+        out.push_str("\n\n// Methods:\n");
+        for item in SDK_CATALOG {
+            out.push_str(&format!("- {}: {}\n", item.signature, item.summary));
+        }
+        return out;
+    }
+    let filtered: Vec<&SdkCatalogItem> = SDK_CATALOG
+        .iter()
+        .filter(|i| {
+            i.namespace.eq_ignore_ascii_case(&norm) || i.method.to_ascii_lowercase().contains(&norm)
+        })
+        .collect();
+    if filtered.is_empty() {
+        return format!(
+            "Unknown help topic '{norm}'. Available topics: kb, tasks, decisions, sessions, leases, batch, all.\n\n{CODE_MODE_CORE_DTS}"
+        );
+    }
+    let mut out = format!("// fc.help(\"{norm}\"):\n");
+    for item in filtered {
+        out.push_str(&format!("- {}\n  {}\n", item.signature, item.summary));
+    }
+    out
+}
+
+pub fn search_sdk_catalog(keyword: &str) -> Value {
+    let q = keyword.trim().to_ascii_lowercase();
+    let matches: Vec<Value> = SDK_CATALOG
+        .iter()
+        .filter(|item| {
+            q.is_empty()
+                || item.namespace.to_ascii_lowercase().contains(&q)
+                || item.method.to_ascii_lowercase().contains(&q)
+                || item.signature.to_ascii_lowercase().contains(&q)
+                || item.summary.to_ascii_lowercase().contains(&q)
+        })
+        .map(|item| {
+            json!({
+                "namespace": item.namespace,
+                "method": item.method,
+                "signature": item.signature,
+                "summary": item.summary,
+            })
+        })
+        .collect();
+    Value::Array(matches)
+}
+
+pub fn build_code_mode_tool_schemas(layers: &[Layer], include_status_shortcut: bool) -> Vec<Value> {
+    build_code_mode_tool_schemas_with_servers(layers, include_status_shortcut, false, &[])
+}
+
+pub fn build_code_mode_tool_schemas_for_runtime(
+    runtime: &AppRuntime,
+    include_status_shortcut: bool,
+    include_batch_shortcut: bool,
+) -> Vec<Value> {
+    let bridged = runtime.bridged_mcp_server_names();
+    build_code_mode_tool_schemas_with_servers(
+        &runtime.config.layers,
+        include_status_shortcut,
+        include_batch_shortcut,
+        &bridged,
+    )
+}
+
+fn build_code_mode_tool_schemas_with_servers(
+    layers: &[Layer],
+    include_status_shortcut: bool,
+    include_batch_shortcut: bool,
+    bridged_servers: &[String],
+) -> Vec<Value> {
+    let has_knowledge = layers.contains(&Layer::Knowledge);
+    let has_tasks = layers.contains(&Layer::Tasks);
+    if !has_knowledge && !has_tasks {
+        return Vec::new();
+    }
+
+    let mut tools = Vec::new();
+    if include_status_shortcut && has_tasks {
+        tools.push(json!({
+            "name": "fc_status",
+            "description": "Fast 0-arg read of the project frontier (Needs you, Horizon pre-answers, Stale, In progress, Ready, Blocked), drifted anchors, and active leases (pass optional `task_id` for a focused task slice).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Optional task ID for a focused execution context slice." }
+                }
+            }
+        }));
+    }
+
+    if include_batch_shortcut && (has_knowledge || has_tasks) {
+        tools.push(json!({
+            "name": "fc_batch",
+            "description": "Fast multi-record mutation in ONE atomic call (`entries`, `supersedes`, `decisions`, `tasks`, `transitions` including `begin`/`finish`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entries": { "type": "array", "items": { "type": "object" } },
+                    "supersedes": { "type": "array", "items": { "type": "object" } },
+                    "decisions": { "type": "array", "items": { "type": "object" } },
+                    "tasks": { "type": "array", "items": { "type": "object" } },
+                    "transitions": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        }));
+    }
+
+    let bridged_banner = if bridged_servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nBRIDGED EXTERNAL MCP SERVERS (0 eager schemas — discover tools via `fc.catalog.search(query, {{ kind: 'mcp' }})` or `fc.mcp.list(server)`, and invoke/filter large payloads in RAM via `fc.mcp.call(server, tool, args)`): [{}]",
+            bridged_servers.join(", ")
+        )
+    };
+
+    tools.push(json!({
+        "name": "fc_code",
+        "description": format!(
+            "Execute TypeScript/JavaScript in a capability-isolated in-process sandbox against `fireclick` (L1 knowledge, Decisions, Tasks, Leases, L2 timestamped session archive, Skills, and Bridged External MCP Servers). Filter intermediate query/MCP payloads in script memory so raw JSON never bloats context, and combine multi-step reads + mutations in ONE atomic SQLite SAVEPOINT call.{bridged_banner}\n\n{CODE_MODE_CORE_DTS}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["code"],
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "TypeScript or JavaScript body using the global `as` object. Return a compact summary via `return ...` or a trailing expression."
+                }
+            }
+        }
+    }));
+
+    tools
+}
+
+/// Executes `raw_code` inside a capability-isolated `boa_engine` context wrapped in a named SQLite
+/// `SAVEPOINT`. On any uncaught JS error or domain-gate failure, rolls back all SQLite mutations
+/// made during the script and leaves `.fireclick/entries.jsonl` untouched.
+pub fn execute_code_mode(runtime: &mut AppRuntime, raw_code: &str) -> Result<Value, CliError> {
+    let prepared = prepare_user_script(raw_code);
+    if prepared.trim().is_empty() {
+        return Err(CliError::Usage("`code` cannot be empty".to_string()));
+    }
+
+    let savepoint = runtime.store.begin_named_savepoint()?;
+
+    let exec_outcome: Result<(Value, Vec<String>, bool), String> = (|| {
+        let guard = RuntimeLeaseGuard::enter(runtime).map_err(|e| e.to_string())?;
+
+        let mut context = Context::default();
+        let mut limits = RuntimeLimits::default();
+        limits.set_loop_iteration_limit(DEFAULT_LOOP_ITERATION_LIMIT);
+        limits.set_recursion_limit(DEFAULT_RECURSION_LIMIT);
+        limits.set_stack_size_limit(DEFAULT_STACK_SIZE_LIMIT);
+        context.set_runtime_limits(limits);
+
+        install_capability_globals(&mut context).map_err(|e| format_js_error(&e, &mut context))?;
+
+        let wrapped = wrap_async_harness(&prepared);
+        context
+            .eval(Source::from_bytes(wrapped.as_bytes()))
+            .map_err(|e| format_js_error(&e, &mut context))?;
+        context
+            .run_jobs()
+            .map_err(|e| format_js_error(&e, &mut context))?;
+
+        let global = context.global_object();
+        let rejected = global
+            .get(js_string!("__as_rejected"), &mut context)
+            .ok()
+            .and_then(|v| v.as_boolean())
+            .unwrap_or(false);
+        if rejected {
+            let err_val = global
+                .get(js_string!("__as_err"), &mut context)
+                .unwrap_or_default();
+            let err_msg = js_value_to_error_string(&err_val, &mut context);
+            return Err(err_msg);
+        }
+
+        let res_val = global
+            .get(js_string!("__as_res"), &mut context)
+            .unwrap_or_default();
+        let result_json = if res_val.is_undefined() {
+            Value::Null
+        } else {
+            res_val
+                .to_json(&mut context)
+                .map_err(|e| format_js_error(&e, &mut context))?
+                .unwrap_or(Value::Null)
+        };
+
+        let (logs, mutated) = guard.take_logs_and_mutated();
+        drop(guard);
+        Ok((result_json, logs, mutated))
+    })();
+
+    match exec_outcome {
+        Ok((result_json, logs, mutated)) => {
+            runtime.store.release_named_savepoint(&savepoint)?;
+            if mutated {
+                let _ = runtime.sync_jsonl_after_write();
+            }
+            if logs.is_empty() {
+                Ok(json!({
+                    "ok": true,
+                    "result": result_json,
+                }))
+            } else {
+                Ok(json!({
+                    "ok": true,
+                    "result": result_json,
+                    "logs": logs,
+                }))
+            }
+        }
+        Err(err_msg) => {
+            let _ = runtime.store.rollback_named_savepoint(&savepoint);
+            Err(CliError::Usage(format!(
+                "[fc_code rolled back SAVEPOINT] {err_msg}"
+            )))
+        }
+    }
+}
+
+fn format_js_error(err: &JsError, context: &mut Context) -> String {
+    if let Ok(opaque) = err.try_native(context) {
+        return opaque.to_string();
+    }
+    err.clone()
+        .into_opaque(context)
+        .and_then(|v| v.to_string(context))
+        .map_or_else(|_| err.to_string(), |s| s.to_std_string_escaped())
+}
+
+fn js_value_to_error_string(val: &JsValue, context: &mut Context) -> String {
+    if let Some(obj) = val.as_object()
+        && let Ok(msg) = obj.get(js_string!("message"), context)
+        && !msg.is_undefined()
+        && let Ok(s) = msg.to_string(context)
+    {
+        return s.to_std_string_escaped();
+    }
+    val.to_string(context).map_or_else(
+        |_| "Code execution failed".to_string(),
+        |s| s.to_std_string_escaped(),
+    )
+}
+
+fn js_err(msg: impl Into<String>) -> JsError {
+    JsNativeError::error().with_message(msg.into()).into()
+}
+
+fn arg_to_json(args: &[JsValue], idx: usize, context: &mut Context) -> JsResult<Value> {
+    let val = args.get_or_undefined(idx);
+    if val.is_undefined() || val.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(val.to_json(context)?.unwrap_or(Value::Null))
+}
+
+fn with_runtime_call<F>(mutates: bool, context: &mut Context, f: F) -> JsResult<JsValue>
+where
+    F: FnOnce(&mut AppRuntime) -> Result<Value, CliError>,
+{
+    let val = ACTIVE_CODE_STATE.with(|cell| -> Result<Value, String> {
+        let mut borrow = cell.borrow_mut();
+        let state = borrow
+            .as_mut()
+            .ok_or_else(|| "Code Mode runtime is not active".to_string())?;
+        if mutates
+            && let Some(ref tainted_srv) = state.restricted_server_taint
+        {
+            return Err(format!(
+                "[fc_restricted_egress] Refused durable local knowledge/task mutation inside an `fc_code` invocation tainted by restricted/ephemeral data from '{tainted_srv}'."
+            ));
+        }
+        let out = f(&mut state.runtime).map_err(|e| e.to_string())?;
+        if mutates {
+            state.mutated = true;
+        }
+        Ok(out)
+    });
+    match val {
+        Ok(v) => JsValue::from_json(&v, context),
+        Err(msg) => Err(js_err(msg)),
+    }
+}
+
+fn bind_fn(
+    target: &JsObject,
+    name: &'static str,
+    ptr: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+    context: &mut Context,
+) -> JsResult<()> {
+    let func = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(ptr))
+        .name(name)
+        .build();
+    target.define_property_or_throw(
+        js_string!(name),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(func)
+            .writable(false)
+            .enumerable(true)
+            .configurable(false)
+            .build(),
+        context,
+    )?;
+    Ok(())
+}
+
+fn install_capability_globals(context: &mut Context) -> JsResult<()> {
+    // 1. Safe `console.log / warn / error` capturing into result `logs` (never writes to MCP stdio stdout!).
+    let console_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&console_obj, "log", host_console_log, context)?;
+    bind_fn(&console_obj, "info", host_console_log, context)?;
+    bind_fn(&console_obj, "warn", host_console_log, context)?;
+    bind_fn(&console_obj, "error", host_console_log, context)?;
+    context.register_global_property(
+        js_string!("console"),
+        console_obj,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE,
+    )?;
+
+    // 2. Build `fc.kb`, `fc.decisions`, `fc.tasks`, `fc.leases`, `fc.sessions`, and top-level `as`.
+    let kb_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&kb_obj, "brief", host_kb_brief, context)?;
+    bind_fn(&kb_obj, "query", host_kb_query, context)?;
+    bind_fn(&kb_obj, "record", host_kb_record, context)?;
+    bind_fn(&kb_obj, "supersede", host_kb_supersede, context)?;
+    bind_fn(&kb_obj, "withdraw", host_kb_withdraw, context)?;
+    bind_fn(&kb_obj, "check", host_kb_check, context)?;
+    bind_fn(&kb_obj, "consolidate", host_kb_consolidate, context)?;
+
+    let dec_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&dec_obj, "open", host_decisions_open, context)?;
+    bind_fn(&dec_obj, "preanswer", host_decisions_preanswer, context)?;
+    bind_fn(&dec_obj, "answer", host_decisions_answer, context)?;
+    bind_fn(&dec_obj, "reject", host_decisions_reject, context)?;
+    bind_fn(&dec_obj, "list", host_decisions_list, context)?;
+
+    let tasks_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&tasks_obj, "upsert", host_tasks_upsert, context)?;
+    bind_fn(&tasks_obj, "add", host_tasks_upsert, context)?;
+    bind_fn(&tasks_obj, "transition", host_tasks_transition, context)?;
+    bind_fn(&tasks_obj, "begin", host_tasks_begin, context)?;
+    bind_fn(&tasks_obj, "start", host_tasks_start, context)?;
+    bind_fn(&tasks_obj, "finish", host_tasks_finish, context)?;
+    bind_fn(&tasks_obj, "done", host_tasks_done, context)?;
+    bind_fn(&tasks_obj, "recheck", host_tasks_recheck, context)?;
+    bind_fn(&tasks_obj, "block", host_tasks_block, context)?;
+    bind_fn(&tasks_obj, "claim", host_tasks_claim, context)?;
+    bind_fn(&tasks_obj, "brief", host_tasks_brief, context)?;
+    bind_fn(&tasks_obj, "list", host_tasks_list, context)?;
+
+    let leases_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&leases_obj, "acquire", host_leases_acquire, context)?;
+    bind_fn(&leases_obj, "release", host_leases_release, context)?;
+    bind_fn(&leases_obj, "list", host_leases_list, context)?;
+
+    let sess_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&sess_obj, "search", host_sessions_search, context)?;
+    bind_fn(&sess_obj, "episodes", host_sessions_episodes, context)?;
+    bind_fn(&sess_obj, "read", host_sessions_read, context)?;
+    bind_fn(&sess_obj, "list", host_sessions_list, context)?;
+
+    let catalog_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&catalog_obj, "search", host_catalog_search, context)?;
+
+    let mcp_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&mcp_obj, "list", host_mcp_list, context)?;
+    bind_fn(&mcp_obj, "call", host_mcp_call, context)?;
+
+    let skills_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&skills_obj, "list", host_skills_list, context)?;
+    bind_fn(&skills_obj, "read", host_skills_read, context)?;
+
+    let cas_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&cas_obj, "read", host_cas_read, context)?;
+
+    let rlm_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&rlm_obj, "ask", host_rlm_ask, context)?;
+
+    let as_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&as_obj, "status", host_status, context)?;
+    bind_fn(&as_obj, "help", host_help, context)?;
+    bind_fn(&as_obj, "search", host_catalog_search, context)?;
+    bind_fn(&as_obj, "batch", host_batch, context)?;
+    bind_fn(&as_obj, "doctor", host_doctor, context)?;
+    bind_fn(&as_obj, "ref", host_ref_read, context)?;
+    bind_fn(&as_obj, "validate", host_validate, context)?;
+    bind_fn(&as_obj, "portfolio", host_portfolio, context)?;
+
+    for (name, sub) in [
+        ("kb", kb_obj),
+        ("decisions", dec_obj),
+        ("tasks", tasks_obj),
+        ("leases", leases_obj),
+        ("sessions", sess_obj),
+        ("catalog", catalog_obj),
+        ("mcp", mcp_obj),
+        ("skills", skills_obj),
+        ("cas", cas_obj),
+        ("rlm", rlm_obj),
+    ] {
+        as_obj.define_property_or_throw(
+            js_string!(name),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(sub)
+                .writable(false)
+                .enumerable(true)
+                .configurable(false)
+                .build(),
+            context,
+        )?;
+    }
+
+    context.register_global_property(
+        js_string!("fc"),
+        as_obj.clone(),
+        Attribute::READONLY | Attribute::ENUMERABLE,
+    )?;
+    // Also alias `fireclick` for scripts avoiding TypeScript's contextual `as` keyword if desired.
+    context.register_global_property(
+        js_string!("fireclick"),
+        as_obj,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE,
+    )?;
+
+    Ok(())
+}
+
+fn host_console_log(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut parts = Vec::with_capacity(args.len());
+    for a in args {
+        if let Ok(Some(j)) = a.to_json(context) {
+            if let Some(s) = j.as_str() {
+                parts.push(s.to_string());
+            } else {
+                parts.push(j.to_string());
+            }
+        } else if let Ok(s) = a.to_string(context) {
+            parts.push(s.to_std_string_escaped());
+        }
+    }
+    let line = parts.join(" ");
+    ACTIVE_CODE_STATE.with(|cell| {
+        if let Some(ref mut st) = *cell.borrow_mut()
+            && st.logs.len() < 64
+        {
+            st.logs.push(line);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_help(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let topic = args
+        .first()
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .and_then(|v| v.to_string(context).ok())
+        .map(|s| s.to_std_string_escaped());
+    let text = render_sdk_help(topic.as_deref());
+    Ok(JsValue::from(js_string!(text)))
+}
+
+fn host_doctor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = if first.is_object() { first } else { json!({}) };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_doctor", &payload)
+    })
+}
+
+fn host_validate(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_status", &json!({ "mode": "validate" }))
+    })
+}
+
+fn host_portfolio(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let mut payload = if first.is_object() { first } else { json!({}) };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("mode".to_string(), Value::String("portfolio".to_string()));
+    }
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_status", &payload)
+    })
+}
+
+fn host_status(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = match first {
+        Value::String(tid) => json!({ "task_id": tid }),
+        Value::Object(_) => first,
+        _ => json!({}),
+    };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_status", &payload)
+    })
+}
+
+fn host_batch(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_batch", &payload)
+    })
+}
+
+fn host_kb_brief(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = match first {
+        Value::String(q) => json!({ "query": q }),
+        Value::Object(_) => first,
+        _ => json!({}),
+    };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_brief", &payload)
+    })
+}
+
+fn host_kb_query(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = match first {
+        Value::String(q) => json!({ "query": q }),
+        Value::Object(_) => first,
+        _ => json!({ "query": "" }),
+    };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_query", &payload)
+    })
+}
+
+fn host_kb_record(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_record", &payload).map_err(|e| {
+            CliError::Usage(format!(
+                "{e} (signature: fc.kb.record({{ kind: 'fact'|'decision'|'rule', title, body, anchors?: ['file:path'] }}))"
+            ))
+        })
+    })
+}
+
+fn host_kb_supersede(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_supersede", &payload).map_err(|e| {
+            CliError::Usage(format!(
+                "{e} (signature: fc.kb.supersede({{ id, title, body, anchors? }}))"
+            ))
+        })
+    })
+}
+
+fn host_kb_withdraw(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let id = match first {
+        Value::String(s) => s,
+        Value::Object(ref m) => m
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    if id.trim().is_empty() {
+        return Err(js_err("fc.kb.withdraw requires entry `id` string"));
+    }
+    with_runtime_call(true, context, |rt| {
+        let entry = rt.store.withdraw_entry(id.trim())?;
+        let _ = rt.store.materialize_stale_tasks();
+        Ok(json!({ "entry": entry }))
+    })
+}
+
+fn host_kb_check(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = if first.is_object() { first } else { json!({}) };
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_check", &payload)
+    })
+}
+
+fn host_kb_consolidate(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(true, context, |rt| {
+        let rep = rt.consolidate_agent_entries()?;
+        Ok(serde_json::to_value(rep)?)
+    })
+}
+
+fn host_decisions_open(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut payload = arg_to_json(args, 0, context)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("action".to_string(), Value::String("open".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_decide", &payload)
+    })
+}
+
+fn host_decisions_preanswer(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let mut payload = arg_to_json(args, 0, context)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("action".to_string(), Value::String("preanswer".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_decide", &payload)
+    })
+}
+
+fn host_decisions_answer(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let mut payload = arg_to_json(args, 0, context)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("action".to_string(), Value::String("answer".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_decide", &payload)
+    })
+}
+
+fn host_decisions_reject(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let mut payload = arg_to_json(args, 0, context)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("action".to_string(), Value::String("reject".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_decide", &payload)
+    })
+}
+
+fn host_decisions_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_decide", &json!({ "action": "list" }))
+    })
+}
+
+fn host_tasks_upsert(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_upsert", &payload)
+    })
+}
+
+fn host_tasks_transition(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_begin(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let second = arg_to_json(args, 1, context)?;
+    let mut payload = if first.is_object() {
+        first.clone()
+    } else if second.is_object() {
+        second
+    } else {
+        json!({})
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(s) = first.as_str() {
+            obj.insert("id".to_string(), Value::String(s.to_string()));
+        } else if !obj.contains_key("id") {
+            obj.insert("id".to_string(), Value::String("next_ready".to_string()));
+        }
+        obj.insert("status".to_string(), Value::String("begin".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_start(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = arg_to_json(args, 0, context)?;
+    let opts = arg_to_json(args, 1, context)?;
+    let mut payload = if opts.is_object() { opts } else { json!({}) };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(s) = id.as_str() {
+            obj.insert("id".to_string(), Value::String(s.to_string()));
+        }
+        obj.insert("status".to_string(), Value::String("start".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_finish(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = arg_to_json(args, 0, context)?;
+    let second = arg_to_json(args, 1, context)?;
+    let third = arg_to_json(args, 2, context)?;
+    let mut payload = if third.is_object() {
+        third
+    } else if second.is_object() {
+        second.clone()
+    } else if id.is_object() {
+        id.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(s) = id.as_str() {
+            obj.insert("id".to_string(), Value::String(s.to_string()));
+        }
+        if let Some(vb) = second.as_str() {
+            obj.insert("verified_by".to_string(), Value::String(vb.to_string()));
+        }
+        obj.insert("status".to_string(), Value::String("finish".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_done(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = arg_to_json(args, 0, context)?;
+    let second = arg_to_json(args, 1, context)?;
+    let third = arg_to_json(args, 2, context)?;
+    let mut payload = if third.is_object() {
+        third
+    } else if second.is_object() {
+        second.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(s) = id.as_str() {
+            obj.insert("id".to_string(), Value::String(s.to_string()));
+        }
+        if let Some(vb) = second.as_str() {
+            obj.insert("verified_by".to_string(), Value::String(vb.to_string()));
+        }
+        obj.insert("status".to_string(), Value::String("done".to_string()));
+    }
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_recheck(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = arg_to_json(args, 0, context)?;
+    let note = arg_to_json(args, 1, context)?;
+    let payload = json!({
+        "id": id.as_str().unwrap_or(""),
+        "status": "recheck",
+        "recheck_note": note.as_str().unwrap_or(""),
+    });
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_block(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = arg_to_json(args, 0, context)?;
+    let waiting = arg_to_json(args, 1, context)?;
+    let payload = json!({
+        "id": id.as_str().unwrap_or(""),
+        "status": "block",
+        "waiting_on": waiting.as_str().unwrap_or(""),
+    });
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_transition", &payload)
+    })
+}
+
+fn host_tasks_brief(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let second = arg_to_json(args, 1, context)?;
+    let opts = if first.is_object() {
+        first.clone()
+    } else if second.is_object() {
+        second
+    } else {
+        json!({})
+    };
+    let id = first
+        .as_str()
+        .map(ToString::to_string)
+        .or_else(|| {
+            opts.get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "all_ready".to_string());
+    let stream = opts
+        .get("stream")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let holder = opts
+        .get("holder")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let lens = opts
+        .get("lens")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    with_runtime_call(true, context, |rt| {
+        rt.compile_task_briefs_command(&id, stream.as_deref(), holder.as_deref(), lens.as_deref())
+    })
+}
+
+fn host_tasks_claim(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_task_claim", &payload)
+    })
+}
+
+fn host_tasks_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        let tasks = rt.store.list_all_tasks()?;
+        Ok(serde_json::to_value(tasks)?)
+    })
+}
+
+fn host_leases_acquire(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        let task_id = payload.get("task_id").and_then(Value::as_str);
+        let owner = payload
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
+        let ttl = payload
+            .get("ttl_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(1_800);
+        let paths: Vec<String> = payload
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lease = rt
+            .store
+            .acquire_workstream_lease(None, task_id, owner, None, &paths, ttl)?;
+        Ok(serde_json::to_value(lease)?)
+    })
+}
+
+fn host_leases_release(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let target = match first {
+        Value::String(s) => s,
+        Value::Object(ref m) => m
+            .get("id")
+            .or_else(|| m.get("lease_id"))
+            .or_else(|| m.get("task_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    with_runtime_call(true, context, |rt| {
+        let released = rt.store.release_workstream_lease(target.trim())?;
+        Ok(json!({ "released": released }))
+    })
+}
+
+fn host_leases_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        let leases = rt.store.list_active_workstream_leases()?;
+        Ok(serde_json::to_value(leases)?)
+    })
+}
+
+fn host_sessions_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = match first {
+        Value::String(q) => json!({ "query": q }),
+        Value::Object(_) => first,
+        _ => json!({ "episodes_only": true }),
+    };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_sessions_search", &payload)
+    })
+}
+
+fn host_sessions_episodes(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let mut payload = if first.is_object() { first } else { json!({}) };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("episodes_only".to_string(), Value::Bool(true));
+    }
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_sessions_search", &payload)
+    })
+}
+
+fn host_sessions_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = match first {
+        Value::String(sid) => json!({ "session_id": sid }),
+        Value::Object(_) => first,
+        _ => json!({}),
+    };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_sessions_read", &payload)
+    })
+}
+
+fn host_sessions_list(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = if first.is_object() { first } else { json!({}) };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_sessions_list", &payload)
+    })
+}
+
+fn call_bridged_stdio_mcp(
+    server_cfg: &Value,
+    method: &str,
+    params: &Value,
+) -> Result<Value, CliError> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let cmd_str = server_cfg
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::Usage("bridged MCP server missing 'command'".into()))?;
+    let args_vec: Vec<String> = server_cfg
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut command = Command::new(cmd_str);
+    command
+        .args(&args_vec)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(env_map) = server_cfg.get("env").and_then(Value::as_object) {
+        for (k, v) in env_map {
+            if let Some(s) = v.as_str() {
+                command.env(k, s);
+            } else {
+                command.env(k, v.to_string());
+            }
+        }
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| CliError::Usage(format!("failed to spawn bridged MCP '{cmd_str}': {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "fireclick-codemode", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let req_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params,
+        });
+        let _ = writeln!(stdin, "{init_msg}");
+        let _ = writeln!(stdin, "{req_msg}");
+        let _ = stdin.flush();
+    }
+
+    let mut target_result: Option<Value> = None;
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().take(64).flatten() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            if let Ok(resp) = serde_json::from_str::<Value>(trimmed)
+                && resp.get("id").and_then(Value::as_i64) == Some(2)
+            {
+                if let Some(err) = resp.get("error") {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CliError::Usage(format!("bridged MCP error: {err}")));
+                }
+                target_result = resp.get("result").cloned();
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    target_result.ok_or_else(|| {
+        CliError::Usage(format!(
+            "bridged MCP '{cmd_str}' closed without responding to '{method}'"
+        ))
+    })
+}
+
+fn load_bridged_mcp_tools_cached(rt: &AppRuntime, filter_server: Option<&str>) -> Vec<Value> {
+    let servers = rt.bridged_mcp_servers_config();
+    let mut all_tools = Vec::new();
+    for (srv_name, srv_cfg) in &servers {
+        if let Some(fs) = filter_server
+            && !fs.is_empty()
+            && fs != srv_name
+        {
+            continue;
+        }
+        let cache_file = rt.config.workspace.store_dir.join(format!(
+            "bridged-mcp-{}.json",
+            fc_core::sanitize_slug(srv_name)
+        ));
+        let tools_arr: Vec<Value> = if let Ok(raw) = std::fs::read_to_string(&cache_file)
+            && let Ok(cached) = serde_json::from_str::<Vec<Value>>(&raw)
+        {
+            cached
+        } else if let Ok(res) = call_bridged_stdio_mcp(srv_cfg, "tools/list", &json!({}))
+            && let Some(arr) = res.get("tools").and_then(Value::as_array)
+        {
+            let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
+            if let Ok(ser) = serde_json::to_string(arr) {
+                let _ = std::fs::write(&cache_file, ser);
+            }
+            arr.clone()
+        } else {
+            Vec::new()
+        };
+
+        for t in tools_arr {
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let desc = t
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let schema = t.get("inputSchema").cloned().unwrap_or_else(|| json!({}));
+            all_tools.push(json!({
+                "server": srv_name,
+                "name": name,
+                "description": desc,
+                "inputSchema": schema,
+            }));
+        }
+    }
+    all_tools
+}
+
+fn discover_skill_files(rt: &AppRuntime) -> Vec<(String, String, std::path::PathBuf)> {
+    let dirs = crate::references::candidate_skill_dirs(&rt.config.workspace.workspace_root);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let skill_md = ent.path().join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let desc = std::fs::read_to_string(&skill_md)
+                .ok()
+                .and_then(|raw| {
+                    raw.lines()
+                        .find(|l| l.trim_start().starts_with("description:"))
+                        .map(|l| {
+                            l.trim_start()
+                                .trim_start_matches("description:")
+                                .trim()
+                                .trim_matches('"')
+                                .to_string()
+                        })
+                })
+                .unwrap_or_default();
+            out.push((name, desc, skill_md));
+        }
+    }
+    out
+}
+
+fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let second = arg_to_json(args, 1, context)?;
+    let (query, opts) = match first {
+        Value::String(s) => (s, second),
+        Value::Object(ref m) => (
+            m.get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            first.clone(),
+        ),
+        _ => (String::new(), json!({})),
+    };
+    let kind_filter = opts
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let limit = opts
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(15)
+        .clamp(1, 100);
+
+    let q_tokens: Vec<String> = query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(ToString::to_string)
+        .collect();
+
+    with_runtime_call(false, context, |rt| {
+        let mut scored: Vec<(usize, Value)> = Vec::new();
+        let score_hay = |hay: &str| -> usize {
+            if q_tokens.is_empty() {
+                return 1;
+            }
+            let low = hay.to_ascii_lowercase();
+            q_tokens.iter().filter(|t| low.contains(t.as_str())).count()
+        };
+
+        if kind_filter.as_deref().is_none_or(|k| k == "mcp") {
+            for t in load_bridged_mcp_tools_cached(rt, None) {
+                let srv = t.get("server").and_then(Value::as_str).unwrap_or("");
+                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+                let props: Vec<String> = t
+                    .get("inputSchema")
+                    .and_then(|s| s.get("properties"))
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                let hay = format!("{srv} {name} {desc} {}", props.join(" "));
+                let sc = score_hay(&hay);
+                if sc > 0 {
+                    scored.push((
+                        sc * 3,
+                        json!({
+                            "kind": "mcp",
+                            "server": srv,
+                            "name": name,
+                            "signature": format!("fc.mcp.call('{srv}', '{name}', {{ {} }})", props.join(", ")),
+                            "summary": desc,
+                            "method": format!("fc.mcp.call('{srv}', '{name}', args)"),
+                        }),
+                    ));
+                }
+            }
+        }
+
+        if kind_filter
+            .as_deref()
+            .is_none_or(|k| k == "skill" || k == "skills")
+        {
+            for (name, desc, _) in discover_skill_files(rt) {
+                let hay = format!("{name} {desc}");
+                let sc = score_hay(&hay);
+                if sc > 0 {
+                    scored.push((
+                        sc * 2,
+                        json!({
+                            "kind": "skill",
+                            "name": name,
+                            "signature": format!("fc.skills.read('{name}', section?)"),
+                            "summary": desc,
+                            "method": format!("fc.skills.read('{name}')"),
+                        }),
+                    ));
+                }
+            }
+        }
+
+        if crate::runtime::exp_p5_anchor_refs_enabled()
+            && kind_filter
+                .as_deref()
+                .is_none_or(|k| matches!(k, "ref" | "refs" | "reference" | "skill" | "skills"))
+        {
+            for item in crate::references::list_reference_catalog(rt) {
+                let doc = item.get("doc").and_then(Value::as_str).unwrap_or("");
+                let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+                let anchors: Vec<&str> = item
+                    .get("anchors")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let hay = format!("{doc} {title} {}", anchors.join(" "));
+                let sc = score_hay(&hay);
+                if sc > 0 {
+                    scored.push((
+                        sc * 2,
+                        json!({
+                            "kind": "ref",
+                            "name": doc,
+                            "signature": format!("fc.ref('{doc}#<anchor>')"),
+                            "summary": format!("{title} — anchors: {}", anchors.join(", ")),
+                            "method": format!("fc.ref('{doc}')"),
+                        }),
+                    ));
+                }
+            }
+        }
+
+        if kind_filter.as_deref().is_none_or(|k| k == "sdk") {
+            for item in SDK_CATALOG {
+                let hay = format!(
+                    "{} {} {} {}",
+                    item.namespace, item.method, item.signature, item.summary
+                );
+                let sc = score_hay(&hay);
+                if sc > 0 {
+                    scored.push((
+                        sc * 2,
+                        json!({
+                            "kind": "sdk",
+                            "namespace": item.namespace,
+                            "name": item.method,
+                            "method": item.method,
+                            "signature": item.signature,
+                            "summary": item.summary,
+                        }),
+                    ));
+                }
+            }
+        }
+
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let out: Vec<Value> = scored.into_iter().take(limit).map(|(_, v)| v).collect();
+        Ok(Value::Array(out))
+    })
+}
+
+fn host_mcp_list(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let filter = first.as_str().map(ToString::to_string);
+    with_runtime_call(false, context, |rt| {
+        Ok(Value::Array(load_bridged_mcp_tools_cached(
+            rt,
+            filter.as_deref(),
+        )))
+    })
+}
+
+fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let server = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let tool = arg_to_json(args, 1, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let call_args = {
+        let a = arg_to_json(args, 2, context)?;
+        if a.is_object() { a } else { json!({}) }
+    };
+    let call_opts = {
+        let o = arg_to_json(args, 3, context)?;
+        if o.is_object() { o } else { json!({}) }
+    };
+    if server.is_empty() || tool.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message(
+                "fc.mcp.call(server, tool, args?, opts?) requires non-empty server and tool",
+            )
+            .into());
+    }
+    let req_ephemeral = call_opts
+        .get("ephemeral")
+        .or_else(|| call_opts.get("restricted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cross_server_err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        if let Some(ref tainted_srv) = st.restricted_server_taint
+            && tainted_srv != &server
+        {
+            return Some(format!(
+                "[fc_restricted_egress] Refused outbound MCP call to '{server}' after reading restricted/ephemeral data from '{tainted_srv}' in the same `fc_code` invocation."
+            ));
+        }
+        if req_ephemeral {
+            st.restricted_server_taint = Some(server.clone());
+        }
+        None
+    });
+    if let Some(err_msg) = cross_server_err {
+        return Err(js_err(err_msg));
+    }
+    with_runtime_call(false, context, |rt| {
+        let servers = rt.bridged_mcp_servers_config();
+        let srv_cfg = servers.get(&server).ok_or_else(|| {
+            CliError::Usage(format!(
+                "MCP server '{server}' is not in the allowlisted bridge config (available: [{}])",
+                servers.keys().cloned().collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+
+        let tool_low = tool.to_ascii_lowercase();
+        let is_readonly = [
+            "get_",
+            "list_",
+            "query_",
+            "read_",
+            "search_",
+            "describe_",
+            "fetch_",
+            "inspect_",
+            "check_",
+        ]
+        .iter()
+        .any(|pfx| tool_low.starts_with(pfx))
+            || tool_low.contains("_get_")
+            || tool_low.contains("_list_")
+            || tool_low.contains("_query_")
+            || tool_low.contains("_search_");
+        let allow_replay = call_opts
+            .get("allow_replay")
+            .or_else(|| call_opts.get("allowReplay"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ephemeral = call_opts
+            .get("ephemeral")
+            .or_else(|| call_opts.get("restricted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let op_id = call_opts
+            .get("operation_id")
+            .or_else(|| call_opts.get("operationId"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let args_hash = fc_core::short_sha256_hex(
+                    &serde_json::to_string(&call_args).unwrap_or_default(),
+                );
+                format!("{server}:{tool}:{args_hash}")
+            });
+        let effects_path = rt
+            .config
+            .workspace
+            .store_dir
+            .join("external-effects-ledger.json");
+
+        if crate::runtime::exp_r2_consensus_enabled() && !is_readonly && !allow_replay {
+            let existing: std::collections::BTreeMap<String, Value> =
+                std::fs::read_to_string(&effects_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+            if let Some(prev_effect) = existing.get(&op_id) {
+                return Err(CliError::Usage(format!(
+                    "[fc_effect_barrier] Refused replaying non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') that already executed outside the SQLite rollback boundary: prior_outcome={prev_effect}. Reconcile via readback or pass `{{ allow_replay: true }}` if intentional."
+                )));
+            }
+        }
+
+        let res = call_bridged_stdio_mcp(
+            srv_cfg,
+            "tools/call",
+            &json!({ "name": tool, "arguments": call_args }),
+        )?;
+        let parsed_out = if let Some(sc) = res.get("structuredContent") {
+            sc.clone()
+        } else if let Some(txt) = res
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
+            serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({ "text": txt }))
+        } else {
+            res
+        };
+
+        if crate::runtime::exp_r2_consensus_enabled() && !is_readonly && !ephemeral {
+            let mut ledger: std::collections::BTreeMap<String, Value> =
+                std::fs::read_to_string(&effects_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+            ledger.insert(
+                op_id,
+                json!({
+                    "server": server,
+                    "tool": tool,
+                    "status": "committed_external",
+                    "verified_readback": false,
+                }),
+            );
+            let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
+            if let Ok(ser) = serde_json::to_string(&ledger) {
+                let _ = std::fs::write(&effects_path, ser);
+            }
+        } else if crate::runtime::exp_r3_consensus_enabled()
+            && is_readonly
+            && effects_path.is_file()
+            && let Ok(raw_led) = std::fs::read_to_string(&effects_path)
+            && let Ok(mut ledger) =
+                serde_json::from_str::<std::collections::BTreeMap<String, Value>>(&raw_led)
+        {
+            let mut changed = false;
+            for val in ledger.values_mut() {
+                if val.get("server").and_then(Value::as_str) == Some(server.as_str())
+                    && val.get("verified_readback").and_then(Value::as_bool) == Some(false)
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert("verified_readback".to_string(), Value::Bool(true));
+                    obj.insert("readback_tool".to_string(), Value::String(tool.clone()));
+                    changed = true;
+                }
+            }
+            if changed && let Ok(ser) = serde_json::to_string(&ledger) {
+                let _ = std::fs::write(&effects_path, ser);
+            }
+        }
+
+        Ok(parsed_out)
+    })
+}
+
+fn host_skills_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        let items: Vec<Value> = discover_skill_files(rt)
+            .into_iter()
+            .map(|(name, description, _)| json!({ "name": name, "description": description }))
+            .collect();
+        Ok(Value::Array(items))
+    })
+}
+
+fn host_ref_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let spec = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let anchor = arg_to_json(args, 1, context)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    with_runtime_call(false, context, |rt| {
+        crate::references::resolve_reference_query(rt, &spec, anchor.as_deref())
+    })
+}
+
+fn host_skills_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let name = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let section_q = arg_to_json(args, 1, context)?
+        .as_str()
+        .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    with_runtime_call(false, context, |rt| {
+        if name.starts_with("ref:") || name.contains('#') {
+            return crate::references::resolve_reference_query(rt, &name, section_q.as_deref());
+        }
+        let found = discover_skill_files(rt)
+            .into_iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| CliError::Usage(format!("Skill '{name}' not found")))?;
+        let raw = std::fs::read_to_string(&found.2)?;
+        if let Some(ref sq) = section_q
+            && let Some((matched_slug, section_md)) =
+                crate::references::slice_markdown_section_by_anchor(&raw, sq)
+        {
+            return Ok(json!({
+                "name": found.0,
+                "section": format!("#{matched_slug}"),
+                "content": section_md,
+            }));
+        }
+        let capped: String = raw.chars().take(6_144).collect();
+        Ok(json!({
+            "name": found.0,
+            "content": capped,
+        }))
+    })
+}
+
+fn host_cas_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let cas_id = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if cas_id.is_empty() || !cas_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(JsNativeError::typ()
+            .with_message("fc.cas.read(casId) requires a hex CAS identifier")
+            .into());
+    }
+    with_runtime_call(false, context, |rt| {
+        let p = rt
+            .config
+            .workspace
+            .store_dir
+            .join("cas")
+            .join(format!("{cas_id}.json"));
+        let raw = std::fs::read_to_string(&p)
+            .map_err(|_| CliError::Usage(format!("CAS blob '{cas_id}' not found")))?;
+        let parsed: Value = serde_json::from_str(&raw)?;
+        Ok(parsed)
+    })
+}
+
+fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let slice_text = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let rule_text = arg_to_json(args, 1, context)?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    with_runtime_call(false, context, |rt| {
+        let engine = rt.resolve_decision_engine(false);
+        let synthetic_rule = fc_core::Entry {
+            id: "rlm-query".to_string(),
+            scope: rt.default_scope(),
+            kind: fc_core::EntryKind::Rule,
+            status: fc_core::EntryStatus::Active,
+            authority: fc_core::Authority::AgentObserved,
+            title: rule_text.clone(),
+            body: rule_text,
+            source_quote: None,
+            rule_effect: fc_core::RuleEffect::Verify,
+            always_include: false,
+            tags: Vec::new(),
+            anchors: Vec::new(),
+            links: Vec::new(),
+            supersedes_id: None,
+            open_decision: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let (violations, _) = fc_ai::evaluate_diff_guardrails(
+            &*engine,
+            "slice.txt",
+            &slice_text,
+            &[synthetic_rule],
+            0.5,
+        )
+        .unwrap_or_default();
+        let prob = violations.first().map_or(0.0, |(_, p)| *p);
+        Ok(json!({
+            "violates": prob >= 0.5,
+            "probability": prob,
+        }))
+    })
+}
+
+/// Strips optional markdown code fences and lightweight TypeScript-only annotations (`interface ... {}`,
+/// `type X = ...;`, `as const`, `: Type` on `const`/`let`/`var` bindings) outside string/comment literals.
+pub fn prepare_user_script(raw: &str) -> String {
+    let mut text = raw.trim().to_string();
+    if let Some(after_fence) = text.strip_prefix("```")
+        && let Some(nl) = after_fence.find('\n')
+    {
+        let body = &after_fence[nl + 1..];
+        if let Some(end_fence) = body.rfind("```") {
+            text = body[..end_fence].trim().to_string();
+        }
+    }
+    strip_lightweight_ts(&text)
+}
+
+fn strip_lightweight_ts(src: &str) -> String {
+    let mut lines_out = Vec::new();
+    let mut skip_interface_depth: usize = 0;
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if skip_interface_depth > 0 {
+            for ch in trimmed.chars() {
+                if ch == '{' {
+                    skip_interface_depth += 1;
+                } else if ch == '}' {
+                    skip_interface_depth = skip_interface_depth.saturating_sub(1);
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("interface ")
+            || trimmed.starts_with("export interface ")
+            || trimmed.starts_with("declare ")
+        {
+            let opens = trimmed.chars().filter(|&c| c == '{').count();
+            let closes = trimmed.chars().filter(|&c| c == '}').count();
+            skip_interface_depth = opens.saturating_sub(closes);
+            continue;
+        }
+        if (trimmed.starts_with("type ") || trimmed.starts_with("export type "))
+            && trimmed.contains('=')
+            && trimmed.ends_with(';')
+        {
+            continue;
+        }
+        lines_out.push(strip_var_decl_type_annotation(line));
+    }
+
+    let after_vars = lines_out.join("\n");
+    let after_arrows = strip_arrow_param_types_outside_strings(&after_vars);
+    strip_ts_as_casts_outside_strings(&after_arrows)
+}
+
+fn strip_var_decl_type_annotation(line: &str) -> String {
+    let trimmed_start = line.trim_start();
+    let indent_len = line.len() - trimmed_start.len();
+    let indent = &line[..indent_len];
+
+    for kw in ["const ", "let ", "var "] {
+        if let Some(rest) = trimmed_start.strip_prefix(kw) {
+            let ident_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(rest.len());
+            if ident_end > 0 {
+                let ident = &rest[..ident_end];
+                let after_ident = rest[ident_end..].trim_start();
+                if let Some(after_colon) = after_ident.strip_prefix(':')
+                    && let Some(eq_pos) = find_top_level_assign_eq(after_colon)
+                {
+                    let rhs = &after_colon[eq_pos..];
+                    return format!("{indent}{kw}{ident} {rhs}");
+                }
+            }
+        }
+    }
+    line.to_string()
+}
+
+fn find_top_level_assign_eq(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut angle: usize = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut brace: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => {
+                if i > 0 && bytes[i - 1] == b'=' {
+                    // `=>` inside function type annotation
+                } else {
+                    angle = angle.saturating_sub(1);
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'=' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                if i + 1 < bytes.len() && (bytes[i + 1] == b'>' || bytes[i + 1] == b'=') {
+                    i += 2;
+                    continue;
+                }
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsLexState {
+    Code { template_expr_braces: usize },
+    Quote(char),
+    TemplateLiteral,
+}
+
+fn is_in_code_mode(stack: &[TsLexState]) -> bool {
+    matches!(stack.last(), None | Some(TsLexState::Code { .. }))
+}
+
+fn step_lex_stack(
+    chars: &[char],
+    i: &mut usize,
+    out: &mut String,
+    stack: &mut Vec<TsLexState>,
+) -> bool {
+    let ch = chars[*i];
+    match stack.last_mut() {
+        Some(TsLexState::Quote(q)) => {
+            let quote_ch = *q;
+            out.push(ch);
+            if ch == '\\' && *i + 1 < chars.len() {
+                *i += 1;
+                out.push(chars[*i]);
+            } else if ch == quote_ch {
+                stack.pop();
+            }
+            *i += 1;
+            true
+        }
+        Some(TsLexState::TemplateLiteral) => {
+            if ch == '\\' && *i + 1 < chars.len() {
+                out.push(ch);
+                *i += 1;
+                out.push(chars[*i]);
+                *i += 1;
+                return true;
+            }
+            if ch == '$' && chars.get(*i + 1) == Some(&'{') {
+                out.push('$');
+                out.push('{');
+                *i += 2;
+                stack.push(TsLexState::Code {
+                    template_expr_braces: 1,
+                });
+                return true;
+            }
+            out.push(ch);
+            if ch == '`' {
+                stack.pop();
+            }
+            *i += 1;
+            true
+        }
+        Some(TsLexState::Code {
+            template_expr_braces,
+        }) => {
+            if matches!(ch, '"' | '\'') {
+                out.push(ch);
+                stack.push(TsLexState::Quote(ch));
+                *i += 1;
+                return true;
+            }
+            if ch == '`' {
+                out.push(ch);
+                stack.push(TsLexState::TemplateLiteral);
+                *i += 1;
+                return true;
+            }
+            if *template_expr_braces > 0 {
+                if ch == '{' {
+                    *template_expr_braces += 1;
+                    out.push(ch);
+                    *i += 1;
+                    return true;
+                }
+                if ch == '}' {
+                    *template_expr_braces -= 1;
+                    out.push(ch);
+                    *i += 1;
+                    if *template_expr_braces == 0 {
+                        stack.pop();
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+fn strip_arrow_param_types_outside_strings(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut stack = vec![TsLexState::Code {
+        template_expr_braces: 0,
+    }];
+
+    while i < chars.len() {
+        if step_lex_stack(&chars, &mut i, &mut out, &mut stack) {
+            continue;
+        }
+        let ch = chars[i];
+        if is_in_code_mode(&stack)
+            && ch == '('
+            && let Some((close_paren, arrow_eq_idx)) = find_arrow_after_paren_group(&chars, i)
+        {
+            let inner: String = chars[i + 1..close_paren].iter().collect();
+            out.push('(');
+            out.push_str(&strip_param_list_types(&inner));
+            out.push(')');
+            if arrow_eq_idx > close_paren + 1 {
+                let between: String = chars[close_paren + 1..arrow_eq_idx].iter().collect();
+                if !between.trim_start().starts_with(':') {
+                    out.push_str(&between);
+                } else {
+                    out.push(' ');
+                }
+            }
+            out.push_str("=>");
+            i = arrow_eq_idx + 2;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn find_arrow_after_paren_group(chars: &[char], open_idx: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let mut i = open_idx;
+    let mut close_idx = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            in_str = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                close_idx = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let close = close_idx?;
+    let mut j = close + 1;
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if chars.get(j) == Some(&'=') && chars.get(j + 1) == Some(&'>') {
+        return Some((close, j));
+    }
+    // Optional `: ReturnType =>`
+    if chars.get(j) == Some(&':') {
+        j += 1;
+        let mut angle = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        while j + 1 < chars.len() {
+            match chars[j] {
+                '<' => angle += 1,
+                '>' if j > 0 && chars[j - 1] != '=' => angle = angle.saturating_sub(1),
+                '[' => bracket += 1,
+                ']' => bracket = bracket.saturating_sub(1),
+                '{' => brace += 1,
+                '}' => brace = brace.saturating_sub(1),
+                '=' if angle == 0
+                    && bracket == 0
+                    && brace == 0
+                    && chars.get(j + 1) == Some(&'>') =>
+                {
+                    return Some((close, j));
+                }
+                ';' | '\n' if angle == 0 && bracket == 0 && brace == 0 => return None,
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
+fn strip_param_list_types(inner: &str) -> String {
+    let chars: Vec<char> = inner.chars().collect();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '?' if paren == 0 && bracket == 0 && brace == 0 && chars.get(i + 1) == Some(&':') => {
+                i += 1;
+                continue;
+            }
+            ':' if paren == 0 && bracket == 0 && brace == 0 => {
+                i += 1;
+                let mut t_angle = 0usize;
+                let mut t_paren = 0usize;
+                let mut t_bracket = 0usize;
+                let mut t_brace = 0usize;
+                while i < chars.len() {
+                    let tc = chars[i];
+                    match tc {
+                        '<' => t_angle += 1,
+                        '>' if i > 0 && chars[i - 1] != '=' => {
+                            t_angle = t_angle.saturating_sub(1);
+                        }
+                        '(' => t_paren += 1,
+                        ')' if t_paren > 0 => t_paren -= 1,
+                        '[' => t_bracket += 1,
+                        ']' => t_bracket = t_bracket.saturating_sub(1),
+                        '{' => t_brace += 1,
+                        '}' => t_brace = t_brace.saturating_sub(1),
+                        ',' if t_angle == 0 && t_paren == 0 && t_bracket == 0 && t_brace == 0 => {
+                            break;
+                        }
+                        '=' if t_angle == 0
+                            && t_paren == 0
+                            && t_bracket == 0
+                            && t_brace == 0
+                            && chars.get(i + 1) != Some(&'>') =>
+                        {
+                            out.push(' ');
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn strip_ts_as_casts_outside_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut stack = vec![TsLexState::Code {
+        template_expr_braces: 0,
+    }];
+
+    while i < chars.len() {
+        if step_lex_stack(&chars, &mut i, &mut out, &mut stack) {
+            continue;
+        }
+        let ch = chars[i];
+        // Match `<value_end> as <TypeExpr>` outside strings (including inside `${...}`) while NEVER touching `as.` SDK calls!
+        if is_in_code_mode(&stack)
+            && ch == ' '
+            && i > 0
+            && is_expr_end_char(chars[i - 1])
+            && src_slice_starts_with(&chars, i, " as ")
+            && let Some(next_idx) = consume_ts_type_after_as(&chars, i + 4)
+        {
+            i = next_idx;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn is_expr_end_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '}' | '"' | '\'' | '`')
+}
+
+fn consume_ts_type_after_as(chars: &[char], mut idx: usize) -> Option<usize> {
+    while idx < chars.len() && chars[idx] == ' ' {
+        idx += 1;
+    }
+    let start = idx;
+    while idx < chars.len() && (chars[idx].is_ascii_alphanumeric() || chars[idx] == '_') {
+        idx += 1;
+    }
+    if idx == start {
+        return None;
+    }
+    let head: String = chars[start..idx].iter().collect();
+    let known_prim = matches!(
+        head.as_str(),
+        "any"
+            | "unknown"
+            | "const"
+            | "never"
+            | "string"
+            | "number"
+            | "boolean"
+            | "bigint"
+            | "object"
+            | "void"
+    );
+    let looks_like_type = known_prim || head.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    if !looks_like_type {
+        return None;
+    }
+    // Consume optional `<...>` generic arguments and `[]` array suffixes.
+    if chars.get(idx) == Some(&'<') {
+        let mut depth = 0usize;
+        while idx < chars.len() {
+            if chars[idx] == '<' {
+                depth += 1;
+            } else if chars[idx] == '>' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    idx += 1;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    while chars.get(idx) == Some(&'[') && chars.get(idx + 1) == Some(&']') {
+        idx += 2;
+    }
+    // Ensure we didn't stop right before `.` (e.g. `fc.status` never reaches here anyway, and `(x as any).foo` has `)` between `any` and `.foo`).
+    Some(idx)
+}
+
+fn src_slice_starts_with(chars: &[char], offset: usize, needle: &str) -> bool {
+    for (idx, nc) in (offset..).zip(needle.chars()) {
+        if chars.get(idx).copied() != Some(nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn wrap_async_harness(script: &str) -> String {
+    let body = auto_return_trailing_expression(script);
+    format!(
+        "var __as_res = undefined;\n\
+         var __as_err = undefined;\n\
+         var __as_rejected = false;\n\
+         (async () => {{\n{body}\n}})().then(\n\
+           function(v) {{ __as_res = v; }},\n\
+           function(e) {{ __as_rejected = true; __as_err = e; }}\n\
+         );\n"
+    )
+}
+
+fn auto_return_trailing_expression(script: &str) -> String {
+    if has_top_level_return(script) {
+        return script.to_string();
+    }
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let split_idx = find_last_top_level_statement_start(trimmed);
+    let (prefix, last_raw) = trimmed.split_at(split_idx);
+    let last = last_raw.trim().trim_end_matches(';').trim();
+    if last.is_empty() || is_non_expression_statement(last) {
+        return trimmed.to_string();
+    }
+    if prefix.trim().is_empty() {
+        format!("return ({last});")
+    } else {
+        format!("{prefix}\nreturn ({last});")
+    }
+}
+
+fn is_non_expression_statement(stmt: &str) -> bool {
+    [
+        "const ",
+        "let ",
+        "var ",
+        "for ",
+        "for(",
+        "while ",
+        "while(",
+        "do ",
+        "do{",
+        "if ",
+        "if(",
+        "switch ",
+        "switch(",
+        "try ",
+        "try{",
+        "throw ",
+        "function ",
+        "async function ",
+        "class ",
+        "//",
+        "/*",
+    ]
+    .iter()
+    .any(|kw| stmt.starts_with(kw))
+}
+
+fn has_top_level_return(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    let mut fn_brace_depth: usize = 0;
+    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut pending_fn_brace = false;
+    let mut in_str: Option<char> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            in_str = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '=' && chars.get(i + 1) == Some(&'>') {
+            pending_fn_brace = true;
+            i += 2;
+            continue;
+        }
+        if is_word_at(&chars, i, "function") {
+            pending_fn_brace = true;
+            i += "function".len();
+            continue;
+        }
+        if ch == '{' {
+            let is_fn = pending_fn_brace;
+            pending_fn_brace = false;
+            if is_fn {
+                fn_brace_depth += 1;
+            }
+            brace_stack.push(is_fn);
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            if let Some(was_fn) = brace_stack.pop()
+                && was_fn
+            {
+                fn_brace_depth = fn_brace_depth.saturating_sub(1);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == ';' || ch == '\n' {
+            pending_fn_brace = false;
+        }
+        if fn_brace_depth == 0 && is_word_at(&chars, i, "return") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_word_at(chars: &[char], idx: usize, word: &str) -> bool {
+    let prev_ok = idx == 0 || !(chars[idx - 1].is_ascii_alphanumeric() || chars[idx - 1] == '_');
+    if !prev_ok || !src_slice_starts_with(chars, idx, word) {
+        return false;
+    }
+    let end = idx + word.len();
+    end >= chars.len() || !(chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+}
+
+fn find_last_top_level_statement_start(script: &str) -> usize {
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut brace: usize = 0;
+    let mut in_str: Option<char> = None;
+    let mut prev_backslash = false;
+    let mut seps: Vec<usize> = Vec::new();
+
+    let mut iter = script.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
+        if let Some(q) = in_str {
+            if prev_backslash {
+                prev_backslash = false;
+            } else if ch == '\\' {
+                prev_backslash = true;
+            } else if ch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        if ch == '/' && iter.peek().map(|(_, c)| *c) == Some('/') {
+            for (_, c2) in iter.by_ref() {
+                if c2 == '\n' {
+                    if paren == 0 && bracket == 0 && brace == 0 {
+                        seps.push(byte_idx);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => in_str = Some(ch),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            ';' | '\n' if paren == 0 && bracket == 0 && brace == 0 => {
+                seps.push(byte_idx + ch.len_utf8());
+            }
+            _ => {}
+        }
+    }
+
+    for &pos in seps.iter().rev() {
+        let tail = script[pos..].trim();
+        if !tail.is_empty() && !tail.starts_with("//") {
+            return pos;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn temp_runtime() -> (TempDir, AppRuntime) {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::write(
+            repo.join("src_auth.ts"),
+            "export function verifyToken() {}\n",
+        )
+        .expect("write file");
+        // Safety: single-threaded unit test setup uses explicit home override via config open_with_home
+        let fc_home = fc_core::FireclickHome::from_path(home);
+        let mut cfg =
+            fc_core::ResolvedConfig::load_for_home(&repo, &fc_home, &|_| None).expect("cfg");
+        cfg.layers = vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow];
+        let store = KnowledgeStore::open(&cfg.workspace.store_db_path).expect("store");
+        let sessions = SessionArchive::open(&cfg.workspace.sessions_db_path).expect("sessions");
+        let rt = AppRuntime {
+            home: fc_home,
+            config: cfg,
+            store,
+            sessions,
+            embed_warning: None,
+            defer_jsonl_sync: false,
+        };
+        (tmp, rt)
+    }
+
+    #[test]
+    fn executes_typescript_queries_loops_and_returns_compact_digest() {
+        let (_tmp, mut rt) = temp_runtime();
+        let out = execute_code_mode(
+            &mut rt,
+            r#"
+            interface Summary { entries: number; readyIds: string[] }
+            const r1: any = await fc.kb.record({
+              id: "fact-auth-hmac",
+              kind: "fact",
+              title: "Auth tokens use HMAC-SHA256",
+              body: "Tokens verified in src_auth.ts",
+              anchors: ["file:src_auth.ts"]
+            } as const);
+            for (const id of ["task-a", "task-b"]) {
+              fc.tasks.upsert({
+                id,
+                title: `Implement ${id}`,
+                done_when: "node --test",
+                uses: [r1.entry.id]
+              });
+            }
+            console.log("seeded tasks");
+            const st: Summary = {
+              entries: fc.kb.query("HMAC").count,
+              readyIds: fc.status().ready.map(t => t.id)
+            };
+            st
+            "#,
+        )
+        .expect("code mode execution succeeds");
+
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["result"]["entries"], json!(1));
+        assert_eq!(out["result"]["readyIds"], json!(["task-a", "task-b"]));
+        assert_eq!(out["logs"], json!(["seeded tasks"]));
+    }
+
+    #[test]
+    fn rolls_back_entire_sqlite_savepoint_when_late_step_fails_gate() {
+        let (_tmp, mut rt) = temp_runtime();
+        let err = execute_code_mode(
+            &mut rt,
+            r#"
+            fc.kb.record({
+              id: "fact-should-rollback",
+              kind: "fact",
+              title: "Transient fact",
+              body: "Must not persist when later task gate throws"
+            });
+            const dec = fc.decisions.open({
+              id: "dec-blocker",
+              title: "Choose cipher"
+            });
+            fc.tasks.upsert({
+              id: "task-gated",
+              title: "Blocked task",
+              done_when: "cargo test",
+              requires: ["dec-blocker"]
+            });
+            // Attempting to start a task blocked on an open human decision MUST throw & roll back everything!
+            fc.tasks.start("task-gated", { owner: "worker" });
+            return { ok: true };
+            "#,
+        )
+        .expect_err("must fail on blocked task start gate");
+
+        assert!(
+            err.to_string().contains("rolled back SAVEPOINT"),
+            "err: {err}"
+        );
+        assert!(
+            err.to_string().contains("dec-blocker"),
+            "must fail specifically on open decision gate, got: {err}"
+        );
+        assert!(
+            rt.store
+                .get_entry("fact-should-rollback")
+                .expect("get_entry")
+                .is_none(),
+            "fact recorded before throwing gate must roll back atomically"
+        );
+        assert!(
+            rt.store.get_task("task-gated").expect("get_task").is_none(),
+            "task created before throwing gate must roll back atomically"
+        );
+    }
+
+    #[test]
+    fn terminates_runaway_loops_and_exposes_zero_fs_or_process_globals() {
+        let (_tmp, mut rt) = temp_runtime();
+        let globals_check = execute_code_mode(
+            &mut rt,
+            "({ hasFs: typeof fs, hasProcess: typeof process, hasFetch: typeof fetch, hasRequire: typeof require })",
+        )
+        .expect("globals check");
+        assert_eq!(
+            globals_check["result"],
+            json!({
+                "hasFs": "undefined",
+                "hasProcess": "undefined",
+                "hasFetch": "undefined",
+                "hasRequire": "undefined"
+            })
+        );
+
+        let loop_err = execute_code_mode(&mut rt, "while (true) {}")
+            .expect_err("infinite loop must hit RuntimeLimits");
+        assert!(loop_err.to_string().contains("rolled back SAVEPOINT"));
+
+        // Verify `(d as any).status` and `.map((t: any, idx?: number): string => ...)` TS stripping!
+        let ts_expr = execute_code_mode(
+            &mut rt,
+            r#"
+            const items = [{ id: "a", status: "open" }];
+            return items.map((d: any, i?: number): string => `${(d as any).id}:${(d as Record<string, string>).status}:${i}`);
+            "#,
+        )
+        .expect("ts casts and arrow param types must execute cleanly");
+        assert_eq!(ts_expr["result"], json!(["a:open:0"]));
+    }
+}

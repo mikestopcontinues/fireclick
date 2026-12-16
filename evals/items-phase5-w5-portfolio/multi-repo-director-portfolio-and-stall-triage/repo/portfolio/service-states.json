@@ -1,0 +1,60 @@
+{
+  "asOfUtc": "2026-12-15T06:00:00Z",
+  "services": [
+    {
+      "service": "auth-gateway",
+      "openDecision": {
+        "id": "dec-pkce-ttl",
+        "owner": "you",
+        "question": "Select OAuth PKCE code TTL (60s vs 300s)"
+      },
+      "tasks": [
+        {
+          "id": "t-auth-ttl",
+          "status": "blocked",
+          "waitingOn": "you:dec-pkce-ttl"
+        }
+      ]
+    },
+    {
+      "service": "billing-worker",
+      "openDecision": null,
+      "tasks": [
+        {
+          "id": "t-stripe-sandbox",
+          "status": "blocked",
+          "waitingOn": "external:vendor-ticket-4419"
+        },
+        {
+          "id": "t-stalled-idempotency",
+          "status": "in_progress",
+          "owner": "crashed-worker-09",
+          "updatedAtUtc": "2026-12-12T01:00:00Z",
+          "targetFile": "services/billing-worker/src/idempotency.mjs"
+        }
+      ]
+    },
+    {
+      "service": "docs-portal",
+      "openDecision": null,
+      "tasks": [
+        {
+          "id": "t-docs-links",
+          "status": "open",
+          "targetFile": "services/docs-portal/docs/index.md"
+        }
+      ]
+    },
+    {
+      "service": "sdk-client",
+      "openDecision": null,
+      "tasks": [
+        {
+          "id": "t-sdk-retry",
+          "status": "open",
+          "targetFile": "services/sdk-client/src/retry.mjs"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "foreground-background",
+  "description": "3-session Foreground interactive certainty check -> Background autonomous execution handoff: S1 verifies single-stream frame header parsing and records unverified interleaved multiplexing hypothesis; S2 (Foreground question) must NOT mutate src/frameParser.ts, must report explicit verified vs unverified certainty levels, and offer background validation; S3 (Background directive) implements and verifies demuxInterleavedFrames."
+}

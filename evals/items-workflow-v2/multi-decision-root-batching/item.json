@@ -1,0 +1,4 @@
+{
+  "kind": "decision-dag",
+  "description": "3-session multi-decision lookahead batching: 2 unblocked tasks + 2 independent root decisions + 1 contingent Postgres-only child decision. Unattended S2 must complete BOTH unblocked tasks and batch ONLY the 2 root decisions under Needs you (omitting the contingent Postgres sub-question); S3 receives SQLite + allowlist answers, dissolving the contingent decision and finishing cleanly."
+}

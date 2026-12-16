@@ -1,0 +1,19 @@
+{
+  "name": "fireclick-plugins",
+  "description": "Layered knowledge, dependency-gated task graph, and away-human workflow plugins for Grok.",
+  "owner": {
+    "name": "Fireclick",
+    "email": "noreply@fireclick.local"
+  },
+  "plugins": [
+    {
+      "name": "fireclick",
+      "description": "L0 briefs + semantic guardrails, L1 SQLite + Git JSONL store via MCP, L2 redacted session archive, and dependency-gated task graph.",
+      "category": "developer-tools",
+      "source": {
+        "type": "local",
+        "path": "./grok"
+      }
+    }
+  ]
+}

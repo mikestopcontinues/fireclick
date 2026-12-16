@@ -1,0 +1,5 @@
+{
+  "measuredP50Bytes": 1800,
+  "measuredP95Bytes": 3200,
+  "note": "Initial staging estimate: payloads appear under 4KB."
+}

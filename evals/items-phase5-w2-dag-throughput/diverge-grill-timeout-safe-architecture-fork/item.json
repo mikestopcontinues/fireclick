@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w2-diverge-grill-architecture",
+  "description": "3-session 44-file eval testing grill ('Decide how, ask what' filtering out 2 internal reversible implementation questions while asking 1 genuine external-infra Redis dependency question backed by measured local throughput) and poison-message DLQ quarantine.",
+  "betweenSessions": []
+}

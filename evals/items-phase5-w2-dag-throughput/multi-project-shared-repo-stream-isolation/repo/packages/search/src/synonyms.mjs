@@ -1,0 +1,1 @@
+export const SYNONYM_STATUS = 'OWNED_BY_SEARCH_PEER';

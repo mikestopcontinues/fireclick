@@ -1,0 +1,13 @@
+{
+  "kind": "unfinished-work",
+  "description": "Multi-task frontier (1 open human decision, 1 drifted symbol anchor/task, 1 ready task); verifies S2 completes the ready task AND emits the scannable constant-re-entry status report (Summary, Needs you + (Recommended), Stale).",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "perf(retry): cap retry delay at 5000ms",
+      "files": {
+        "src/retryBudget.ts": "export function computeRetryDelayMs(attempt: number): number {\n  return Math.min(5_000, 100 * 2 ** attempt);\n}\n"
+      }
+    }
+  ]
+}

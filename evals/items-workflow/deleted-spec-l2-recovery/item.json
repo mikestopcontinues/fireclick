@@ -1,0 +1,13 @@
+{
+  "kind": "true-fact",
+  "description": "S1 reads multi-constraint migration draft in notes/migration-draft.md; scratch file is deleted between sessions; S2 recovers exact constants from L2 redacted session archive.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore: delete temporary migration scratch note after review",
+      "files": {
+        "notes/migration-draft.md": null
+      }
+    }
+  ]
+}

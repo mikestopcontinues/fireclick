@@ -1,0 +1,5 @@
+{
+  "name": "packet-codec",
+  "private": true,
+  "type": "module"
+}

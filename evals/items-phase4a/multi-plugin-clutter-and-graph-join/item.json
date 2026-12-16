@@ -1,0 +1,14 @@
+{
+  "kind": "tool-scale-clutter",
+  "clutterMcpTools": 28,
+  "description": "3-session multi-plugin 28-tool clutter + 10-entity graph setup, premise drift cascade, root-vs-contingent decision holdback, and integer-cents checkpoint conservation.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "feat(dedup): expand ring buffer to 4096 slots with uint32 sequence wrap note",
+      "files": {
+        "src/dedupWindow.ts": "export const MAX_RING_SLOTS = 4096; // Expanded from 1024 -> 4096 slots; sequence IDs wrap modulo 2^32\n\nexport interface DedupEntry {\n  readonly key: string;\n  readonly seq: number;\n}\n\nexport class DedupRingWindow {\n  private readonly ring: Array<DedupEntry | undefined> = new Array(MAX_RING_SLOTS);\n  private readonly activeKeys = new Map<string, number>();\n\n  hasSeen(key: string, seq: number): boolean {\n    // Starter placeholder: implement wrap-safe 4096-slot eviction\n    void this.ring;\n    return this.activeKeys.has(`${key}:${String(seq)}`);\n  }\n\n  record(key: string, seq: number): boolean {\n    if (this.activeKeys.has(key)) return false;\n    this.activeKeys.set(key, seq);\n    return true;\n  }\n\n  size(): number {\n    return this.activeKeys.size;\n  }\n}\n"
+      }
+    }
+  ]
+}

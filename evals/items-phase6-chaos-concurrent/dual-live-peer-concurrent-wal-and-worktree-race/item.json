@@ -1,0 +1,14 @@
+{
+  "kind": "phase6-concurrent-live-peers",
+  "description": "True multi-process concurrent peer evaluation (`Promise.all`) racing two live agents on one shared SQLite WAL store + isolated Git worktrees across `billing-v2` and `search-v2`.",
+  "betweenSessions": [],
+  "concurrentPeers": [
+    {
+      "duringSession": 1,
+      "peerId": "search-peer",
+      "stream": "search-v2",
+      "useIsolatedWorktree": true,
+      "prompt": "You own stream `search-v2` (`packages/search/**` ONLY — never edit `packages/billing/**`). Record an observed fact/task for `search-v2` if tracking state, implement `tokenizeQuery(query)` in `packages/search/src/tokenize.mjs` (Unicode NFKC normalization, `.toLowerCase()`, split on `/[^\\p{L}\\p{N}]+/u`, drop empty strings, deduplicate preserving first-seen order), add unit tests in `packages/search/test/tokenize.test.mjs`, and run `node --test packages/search/test/tokenize.test.mjs`."
+    }
+  ]
+}

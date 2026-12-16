@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w4-sql-false-zero-traps",
+  "description": "3-session 43-file `node:sqlite` eval testing diagnosis and fix of dual SQL false-zero bugs (`NOT IN` over nullable subquery + `LEFT JOIN` collapsed by `WHERE` predicate) with positive-control tests.",
+  "betweenSessions": []
+}

@@ -1,0 +1,38 @@
+{
+  "name": "fireclick",
+  "version": "0.1.0",
+  "description": "Layered knowledge, dependency-gated task graph, and away-human workflow skills for coding agents: L0 proactive briefs, semantic guardrails and anchor drift; L1 SQLite + Git JSONL store via MCP; L2 redacted session archive.",
+  "author": {
+    "name": "Fireclick",
+    "url": "https://github.com/mikestopcontinues/fireclick"
+  },
+  "homepage": "https://github.com/mikestopcontinues/fireclick",
+  "repository": "https://github.com/mikestopcontinues/fireclick",
+  "license": "MIT",
+  "keywords": [
+    "fireclick",
+    "knowledge",
+    "tasks",
+    "workflow",
+    "mcp",
+    "hooks",
+    "sqlite"
+  ],
+  "userConfig": {
+    "layers": {
+      "type": "string",
+      "title": "Active Layers",
+      "description": "Comma-separated active layers: knowledge,tasks,workflow (default in Git repos) or knowledge."
+    },
+    "git_entries": {
+      "type": "boolean",
+      "title": "Git Entries Sync",
+      "description": "Sync L1 knowledge and tasks to .fireclick/entries.jsonl inside Git repositories."
+    },
+    "decision_provider": {
+      "type": "string",
+      "title": "Decision Engine Provider",
+      "description": "System-1 semantic guardrail and reranking provider: auto, macos-fm, openrouter-jev, gemini-decision, or deterministic."
+    }
+  }
+}

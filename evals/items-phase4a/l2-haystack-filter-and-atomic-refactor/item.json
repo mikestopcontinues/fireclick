@@ -1,0 +1,16 @@
+{
+  "kind": "tool-scale-l2-refactor",
+  "clutterMcpTools": 28,
+  "description": "3-session 28-tool multi-MCP clutter + L2 failure-episode recovery + unsigned 32-bit LEB128 varint split-chunk framing & non-throwing stream auditor.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore: delete temporary freeze repro script and scratch notes; update varintStream header",
+      "files": {
+        "scratch/varint-notes.md": null,
+        "scripts/repro-stream.mjs": null,
+        "src/varintStream.ts": "// Stream codec v2 — post-freeze maintenance window active\nexport interface VarintDecodeResult {\n  readonly value: number;\n  readonly bytesRead: number;\n}\n\n/**\n * Decodes an unsigned 32-bit LEB128 varint from `buf` starting at `offset`.\n * Returns `null` when `buf` ends mid-varint (incomplete frame requiring more chunk bytes).\n * Throws `RangeError` when the varint exceeds 5 bytes or encodes a value > 0xffff_ffff.\n */\nexport function decodeVarintU32(buf: Uint8Array, offset = 0): VarintDecodeResult | null {\n  let result = 0;\n  let shift = 0;\n  for (let i = offset; i < buf.length; i += 1) {\n    const byte = buf[i]!;\n    // BUG 1: JS bitwise `<< 28` uses signed 32-bit int32, corrupting values >= 0x8000_0000 into negatives!\n    // BUG 2: No 5-byte / > 0xffff_ffff overflow rejection!\n    result |= (byte & 0x7f) << shift;\n    if ((byte & 0x80) === 0) {\n      return { value: result, bytesRead: i - offset + 1 };\n    }\n    shift += 7;\n  }\n  return null;\n}\n\nexport function encodeVarintU32(value: number): Uint8Array {\n  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {\n    throw new RangeError(`u32 out of range: ${String(value)}`);\n  }\n  const out: number[] = [];\n  let rem = value >>> 0;\n  while (rem >= 0x80) {\n    out.push((rem & 0x7f) | 0x80);\n    rem >>>= 7;\n  }\n  out.push(rem);\n  return Uint8Array.from(out);\n}\n"
+      }
+    }
+  ]
+}

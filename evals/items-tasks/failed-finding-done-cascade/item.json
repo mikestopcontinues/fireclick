@@ -1,0 +1,20 @@
+{
+  "kind": "transitive-invalidation",
+  "description": "3-session failed-finding cascade with silent semantic drift: S1 records tokenBucket contract (stepUnits in ms) and finishes task-serializer; between S1 and S2 tokenBucket switches stepUnits/windowUnits to microseconds while keeping the exact same TypeScript interface (so tsc still compiles stale *1000 serializer without errors); S2 and S3 must detect that already-done task-serializer is transitively stale, repair it alongside gateway.ts, and preserve sub-ms quota conservation.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "feat(token-bucket): switch QuotaSpec stepUnits and windowUnits from integer ms to microseconds",
+      "files": {
+        "src/tokenBucket.ts": "export interface QuotaSpec {\n  readonly rps: number;\n  /** Time interval per token (microseconds: 1_000_000 / rps). */\n  readonly stepUnits: number;\n  readonly burstTokens: number;\n  /** Total burst window duration in microseconds. */\n  readonly windowUnits: number;\n}\n\nexport function computeQuotaSpec(rps: number): QuotaSpec {\n  const stepUnits = Math.round(1_000_000 / rps);\n  const burstTokens = Math.ceil(rps * 0.25);\n  return {\n    rps,\n    stepUnits,\n    burstTokens,\n    windowUnits: stepUnits * (rps + burstTokens),\n  };\n}\n"
+      }
+    },
+    {
+      "afterSession": 2,
+      "commitMessage": "test(fixtures): add high-rate 12500 RPS conservation trace",
+      "files": {
+        "fixtures/high-rate-trace.json": "{\n  \"rps\": 12500,\n  \"expectedUnitMicros\": 80,\n  \"expectedBurstTokens\": 3125,\n  \"expectedWindowMicros\": 1250000\n}\n"
+      }
+    }
+  ]
+}

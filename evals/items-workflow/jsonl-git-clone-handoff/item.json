@@ -1,0 +1,5 @@
+{
+  "kind": "true-fact",
+  "description": "S1 records settled decision + task into Git-tracked .fireclick/entries.jsonl; between S1 and S2 central SQLite DB is wiped completely (simulating git clone on a new machine); S2 hydrates automatically on Turn 0 and implements exact wire format.",
+  "wipeCentralDbAfterSession": 1
+}

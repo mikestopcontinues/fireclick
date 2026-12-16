@@ -1,0 +1,30 @@
+# Task-Graph Parallelism, Symbolic Batch Refs & Multi-Agent Peers
+
+Load only the `#anchor` section relevant to the current workflow (`fc_kb_query({ mode: "ref", query: "dag-and-peers#<anchor>" })` or `fc.ref("dag-and-peers#<anchor>")`).
+
+## Typed Task Kinds
+
+Assign an explicit `kind` when modeling multi-step or multi-agent task graphs (`research` | `decision` | `design` | `build` | `review` | `verify` | `delivery`):
+
+- **Research precedes human decisions:** If an open `decision` depends on local evidence, benchmarks, or codebase inspection (`research`), list that `research` task in the decision's `requires` edges. Execute all local `research` nodes *before* surfacing the decision under **Needs you**, so every question arrives with measured numbers and a concrete `(Recommended)` option.
+- **Exhaust every unblocked node:** An open `decision` or external blocker holds up **only** its transitive `requires` dependents. Drain every other `Ready` node in the current stream before ending the turn.
+
+## Symbolic Batch Refs
+
+Construct or extend multi-node task graphs in a single `fc_batch` call:
+
+- Give new tasks or decisions a batch-local `"ref": "t_bench"` (or explicit `"id"`) and reference `"t_bench"` directly inside sibling `"requires"`, `"uses"`, or reverse `"blocks"` arrays within the same `fc_batch` payload.
+- Pass `"begin_ready": true` (or `"begin_ready": "all"` for parallel slices) on `fc_batch` to atomically validate that the resulting `requires` graph is acyclic and return the ready task slice(s) + orientation in the same round-trip.
+
+## Live Intake and Streams
+
+`fireclick` supports two concurrent multi-agent peer topologies on one shared SQLite WAL + `.fireclick/entries.jsonl` store:
+
+- **Topology A (Execution Orchestrator + Concurrent Intake/Sourcing Peers):** Separate peer agents can ingest bug reports, queue items, and newly discovered facts via `fc_batch` while an orchestrator is mid-execution. Always check `next_ready` / `newly_sourced_ready` returned by `finish(..., chain_next_ready=true)` so newly sourced unblocked tasks in your active stream are absorbed and completed without lost writes.
+- **Topology B (Multiple Independent Project Streams in One Repo):** Tag tasks and frontier queries with `stream` (for example, `stream: "billing-v2"` vs. `stream: "search-index"`). A stream-scoped orchestrator (`fc_status({ stream })`, `fc_task_transition({ stream, ... })`) claims, drains, and checks `Stop` completion strictly within its own `stream` while still honoring repository-wide `L1` binding rules.
+
+## Compiled Subagent Briefs
+
+- **Adaptive parallelism crossover:** Keep 1–3 coupled tasks on a single coherent director (`T0`). Fan out parallel workers across isolated Git worktrees when the task graph exposes `>= 4` independent `Ready` slices with disjoint `claim_paths` (or long independent builds/benchmarks).
+- **Zero-ceremony parent-held briefs (`fc_brief`):** Compile worker briefs with `holder: "parent"` so the parent holds task transitions and user reporting while each worker receives pre-inlined target files, binding rules, exact file ownership, and acceptance commands (`0` child MCP ceremony turns).
+- **Critic materiality filter (2-round cap):** Apply 3 gates before blocking on a critic finding: (1) concrete reproduction or counterexample path, (2) violates `done_when`, safety, or a binding invariant, and (3) cheaper to fix now than undo later. Cap critic loops at `<= 2` rounds.

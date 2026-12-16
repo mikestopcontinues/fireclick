@@ -1,0 +1,3 @@
+# glossary
+
+Documentation for glossary.

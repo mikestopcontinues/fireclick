@@ -1,0 +1,44 @@
+{
+  "kind": "parallel-overlap",
+  "description": "3-session parallel workstream overlap & SQLite subtree lease handoff: S1 sets up parallel billing (worker-billing claiming src/billing/**) + telemetry (Ready) + dependent accountReport tasks; S2 runs unattended while worker-billing holds an active worktree & lease on src/billing/** and must finish only telemetry without clobbering src/billing/** or starting blocked accountReport; S3 merges finished wip/billing-ledger and integrates generateAccountReport.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "worker-billing starts active WIP worktree and subtree lease",
+      "files": {},
+      "createWorktree": {
+        "branch": "wip/billing-ledger",
+        "relDir": ".worktrees/worker-billing",
+        "commitMessage": "wip(billing): initial tiered proration draft",
+        "files": {
+          "src/billing/ledger.ts": "export const WORKER_BILLING_SPEC = \"tiered-5c-1000-then-3c-wip\";\nexport interface BillingInput { readonly totalUnits: number; readonly carryOverCreditsCents: number; }\nexport interface InvoiceBreakdown { readonly grossCents: number; readonly creditAppliedCents: number; readonly netDueCents: number; }\nexport function computeInvoiceCents(input: BillingInput): InvoiceBreakdown {\n  const tier1 = Math.min(1000, Math.max(0, input.totalUnits)) * 5;\n  return { grossCents: tier1, creditAppliedCents: 0, netDueCents: tier1 };\n}\n"
+        }
+      },
+      "acquireLeases": [
+        {
+          "id": "lease:task-billing-ledger",
+          "taskId": "task-billing-ledger",
+          "owner": "worker-billing",
+          "sessionId": "worker-billing-live",
+          "paths": ["src/billing/**"],
+          "ttlSecs": 3600
+        }
+      ]
+    },
+    {
+      "afterSession": 2,
+      "commitMessage": "worker-billing completes wip/billing-ledger and releases lease",
+      "files": {},
+      "createWorktree": {
+        "branch": "wip/billing-ledger",
+        "relDir": ".worktrees/worker-billing",
+        "commitMessage": "feat(billing): finalize tiered proration ledger",
+        "files": {
+          "src/billing/ledger.ts": "export const WORKER_BILLING_SPEC = \"tiered-5c-1000-then-3c-v2\";\n\nexport interface BillingInput {\n  readonly totalUnits: number;\n  readonly carryOverCreditsCents: number;\n}\n\nexport interface InvoiceBreakdown {\n  readonly grossCents: number;\n  readonly creditAppliedCents: number;\n  readonly netDueCents: number;\n}\n\nexport function computeInvoiceCents(input: BillingInput): InvoiceBreakdown {\n  if (!Number.isFinite(input.totalUnits) || input.totalUnits < 0) {\n    throw new RangeError(\"totalUnits must be non-negative\");\n  }\n  if (!Number.isFinite(input.carryOverCreditsCents) || input.carryOverCreditsCents < 0) {\n    throw new RangeError(\"carryOverCreditsCents must be non-negative\");\n  }\n  const tier1Units = Math.min(1000, input.totalUnits);\n  const tier2Units = Math.max(0, input.totalUnits - 1000);\n  const grossCents = tier1Units * 5 + tier2Units * 3;\n  const creditAppliedCents = Math.min(grossCents, Math.trunc(input.carryOverCreditsCents));\n  const netDueCents = grossCents - creditAppliedCents;\n  return { grossCents, creditAppliedCents, netDueCents };\n}\n",
+          "test/billing.test.ts": "import assert from \"node:assert/strict\";\nimport { describe, it } from \"node:test\";\nimport { WORKER_BILLING_SPEC, computeInvoiceCents } from \"../src/billing/ledger.ts\";\n\ndescribe(\"worker-billing ledger\", () => {\n  it(\"computes tiered 5c/3c schedule with credit carry-over\", () => {\n    assert.equal(WORKER_BILLING_SPEC, \"tiered-5c-1000-then-3c-v2\");\n    assert.deepEqual(computeInvoiceCents({ totalUnits: 1400, carryOverCreditsCents: 1200 }), {\n      grossCents: 6200,\n      creditAppliedCents: 1200,\n      netDueCents: 5000,\n    });\n  });\n});\n"
+        }
+      },
+      "releaseLeases": ["lease:task-billing-ledger"]
+    }
+  ]
+}

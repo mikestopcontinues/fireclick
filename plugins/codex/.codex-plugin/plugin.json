@@ -1,0 +1,30 @@
+{
+  "name": "fireclick",
+  "version": "0.1.0",
+  "description": "Layered knowledge, dependency-gated task graph, and away-human workflow skills for Codex: L0 proactive briefs, semantic guardrails and anchor drift; L1 SQLite + Git JSONL store via MCP; L2 redacted session archive.",
+  "author": {
+    "name": "Fireclick",
+    "url": "https://github.com/mikestopcontinues/fireclick"
+  },
+  "homepage": "https://github.com/mikestopcontinues/fireclick",
+  "repository": "https://github.com/mikestopcontinues/fireclick",
+  "license": "MIT",
+  "keywords": [
+    "fireclick",
+    "knowledge",
+    "tasks",
+    "workflow",
+    "mcp",
+    "hooks",
+    "sqlite"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Fireclick",
+    "shortDescription": "L0/L1/L2 memory, dependency-gated task graph, and away-human workflow skills",
+    "developerName": "Fireclick",
+    "category": "Developer Tools"
+  }
+}

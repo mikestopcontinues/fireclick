@@ -1,0 +1,12 @@
+{
+  "name": "fireclick",
+  "author": {
+    "name": "Fireclick",
+    "url": "https://github.com/mikestopcontinues/fireclick"
+  },
+  "homepage": "https://github.com/mikestopcontinues/fireclick",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mikestopcontinues/fireclick"
+  }
+}

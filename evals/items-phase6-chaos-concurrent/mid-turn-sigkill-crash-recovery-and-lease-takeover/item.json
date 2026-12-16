@@ -1,0 +1,9 @@
+{
+  "kind": "phase6-chaos-sigkill-recovery",
+  "description": "3-session 44-file chaos crash-recovery eval injecting a real OS `SIGKILL` mid-turn during Session 2 right after the first tool execution, testing Session 3 recovery, lease takeover, and SQLite/JSONL corruption immunity.",
+  "betweenSessions": [],
+  "chaosSigkill": {
+    "session": 2,
+    "afterMs": 12000
+  }
+}

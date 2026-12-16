@@ -1,0 +1,133 @@
+# `fireclick`
+
+Self-contained, offline-capable **Knowledge**, **Tasks**, and **Workflow** plugin suite for AI coding agents — compiled into a single static Rust binary (`fireclick`) with validated native plugins for **Claude Code**, **Codex**, **Grok**, **Antigravity**, and **Pi**.
+
+Licensed under **MIT**.
+
+## Why `fireclick`
+
+Coding sessions are disposable; project state is not. `fireclick` gives every harness one shared, deterministic truth store without requiring a background server or a Node/Python runtime:
+
+1. **Knowledge Layer (`L0` + `L1` + `L2`):**
+   - **`L0` Proactive Brief:** Token-budgeted, domain-lensed brief injected automatically at turn start and refreshed mid-session on file reads/edits.
+   - **`L1` Structured Store (`fact` | `decision` | `rule`):** SQLite `WAL` + `FTS5` + built-in pure-Rust **`candle` (`BAAI/bge-small-en-v1.5`, 384d)** offline embeddings (`~8.6 ms`/query), optional zero-copy **`BAAI/bge-reranker-base`** cross-encoder reranking (`0.0%` cross-domain leak offline at `<150 ms` P95), `git diff` file/symbol anchor drift detection, machine-local storage by default (`~/.agents/fireclick/stores/<id>/`, zero working-tree footprint in un-opted-in repos), and opt-in deterministic Git sync via `<repo>/.fireclick/entries.jsonl` (`git_entries = true`, 1 sorted JSON object per line for clean 2-branch merges).
+   - **`L2` Permanent Redacted Session Archive (`sessions.db`):** On-demand verbatim transcript search/read (`FTS5` + SHA-256 gzip CAS blobs, 10-family secret redaction on write and egress, project-scoped isolation — never written to Git).
+2. **Tasks Layer (Cross-Session Frontier, Multi-Agent Peer Streams & Hard Truth-Maintenance Gates):**
+   - Cross-session project backlog (`open` · `in_progress` · `blocked` · `stale` · `done` · `canceled`) with typed `TaskKind` (`research` · `decision` · `design` · `build` · `review` · `verify` · `delivery`), `stream`-isolated multi-project queues, clobber-proof concurrent peer intake (`[fc_live_intake]` / `newly_sourced_ready`), symbolic `fc_batch` (`ref` / reverse `blocks` / `begin_ready`), and `not_before_utc` delayed observation gates.
+   - Typed `requires` (blocking) and `uses` (evidence/premise) edges: when a code commit drifts a symbol anchor or supersedes a premise, dependent tasks become `stale` automatically, and CLI/MCP transitions **hard-fail** starting or closing work over open blockers or un-rechecked stale premises.
+3. **Workflow Layer (Away-Human Orchestration, Parallel Slice Compilation & Living-Doc Validators):**
+   - **System-1 `DecisionEngine`:** Evaluates batch `PreToolUse` semantic diff guardrails (`RuleEffect::Verify`), candidate reranking, and anchor-drift verification in a single pass via **on-device macOS `FoundationModels`** (`0 MB` download, offline), **TypeSafe Jev** (`typesafe/jev-1.14`), **Google Gemini Decision 1** (`google/gemini-decision-1`), or offline lexical-cosine scoring.
+   - **Compiled Parallel Worker Briefs & Named Critics:** 1-call `all_ready` task-graph parallelization (`fireclick task brief`) with parent-held SQLite path leases, `<1 ms` fenced-code-safe `#anchor` reference slicing (`fireclick kb ref <doc>#<anchor>`), `SubagentStart` critic briefs (`project-{skeptic,verifier,security}`), 5-kind structured rejection memory (`fc_decide(action='reject')`), **`fireclick validate`** (living-doc relative links, GitHub `#heading-anchors`, symlinks, & stale prose statuses), **`fireclick portfolio`** (`<50 ms` multi-repo `Waiting on: you` vs `Blocked on external` vs `>24h` stalled triage), **`fireclick ui`** terminal inspector, and a strict **Constant-Re-Entry** status shape (`Decided` · `Needs you` · `Stale` · `In progress`).
+
+Every layer is configurable per user (`~/.agents/fireclick/config.toml`) and per repository (`<repo>/.fireclick/config.toml`): Git repositories enable `["knowledge", "tasks", "workflow"]` with zero repo working-tree files (`git_entries_default = false`, auto-enabling `entries.jsonl` sync only when `git_entries = true` or `.fireclick/entries.jsonl` already exists); non-Git folders (such as personal notes vaults) default to `["knowledge"]` only.
+
+## Quick Install
+
+### Build & Install the Binary Locally
+
+```sh
+cargo build --release
+mkdir -p ~/.agents/fireclick/bin
+cp target/release/fireclick ~/.agents/fireclick/bin/fireclick
+```
+
+*(Plugin launchers also auto-discover `<repo>/target/release/fireclick` in local checkouts or download a SHA-256-verified release binary on first run.)*
+
+### Install Per Harness
+
+- **Claude Code:**
+  ```sh
+  claude plugin marketplace add /path/to/fireclick/plugins
+  claude plugin install fireclick@fireclick-plugins
+  ```
+- **Codex (`0.172+`):**
+  ```sh
+  codex plugin marketplace add /path/to/fireclick/plugins
+  codex plugin add fireclick@fireclick-plugins
+  ```
+- **Grok:**
+  ```sh
+  grok plugin install /path/to/fireclick/plugins/grok --trust
+  ```
+- **Antigravity:**
+  Auto-discovered inside this repo via `.agents/plugins/fireclick/`. For global discovery across all workspaces:
+  ```sh
+  mkdir -p ~/.gemini/config/plugins
+  ln -s /path/to/fireclick/plugins/antigravity ~/.gemini/config/plugins/fireclick
+  ```
+- **Pi:**
+  ```sh
+  pi install /path/to/fireclick/plugins/pi
+  ```
+
+## Onboarding & Safe Credential Configuration
+
+On first use without a config file, `fireclick` runs non-destructively on local defaults and appends a non-hijacking one-time setup hint. Say **"configure fireclick"** in any harness to trigger the guided `configure` skill (powered by `fireclick doctor --json`).
+
+Store optional cloud upgrade keys directly in your **OS Keychain** (macOS Keychain / Linux Secret Service) — never in plaintext config files or chat transcripts:
+
+```sh
+fireclick auth set openrouter   # enables typesafe/jev-1.14 or google/gemini-decision-1
+fireclick models pull --reranker # optional: caches offline BAAI/bge-reranker-base cross-encoder
+fireclick auth status
+fireclick doctor
+fireclick doctor --friction     # mines redacted local L2 episodes & drifted state into clean-room eval stubs
+fireclick validate              # <10ms fenced-code-safe Markdown link, #anchor, symlink & stale-status check
+fireclick portfolio --scan ~/Code # <50ms multi-repo triage (Waiting on: you / Blocked on external / Stalled >24h)
+fireclick ui                    # interactive terminal inspector (--once / --json for snapshots)
+```
+
+## Personal Memory Daemon, Notes Vaults & Claude Migration
+
+`fireclick` also serves as a self-hosted personal memory engine across desktop coding harnesses, Obsidian Markdown vaults, and mobile/web AI assistants (such as Gemini Connected Apps) over MCP **Streamable HTTP (`2025-03-26+`)** with **OAuth 2.1 + PKCE + Dynamic Client Registration**:
+
+```sh
+# 1. Non-destructively index a Markdown notes vault into SQLite FTS5 + BGE embeddings
+fireclick --cwd /path/to/vault vault index
+fireclick --cwd /path/to/vault vault search "fermentation starter hydration"
+
+# 2. Losslessly import a Claude.ai account export ZIP (`conversations.json` -> L2, `memories.json` & `projects.json` -> L1)
+fireclick --cwd /path/to/vault import claude /path/to/claude-export.zip
+
+# 3. Run the Streamable HTTP + OAuth 2.1 remote MCP daemon behind your reverse proxy & OIDC provider
+fireclick --cwd /path/to/vault serve \
+  --bind 127.0.0.1:8789 \
+  --public-url https://memory.example.com \
+  --oidc-issuer https://auth.example.com \
+  --oidc-client-id memory \
+  --oidc-client-secret-file /run/secrets/oidc_client_secret \
+# 4. Optional: connect local CLI, TUI, or stdio MCP to your remote server via OAuth 2.1 + PKCE
+fireclick auth login --remote https://memory.example.com/mcp
+fireclick --remote-url https://memory.example.com/mcp status
+```
+
+Vault write-ownership boundaries default to `writable_dirs = ["_agent", "_inbox"]`: all other human-owned Markdown directories remain strictly read-only to agent write tools, while human edits to rendered notes under `_agent/entries/*.md` in Obsidian automatically promote entry authority to `human_stated`.
+
+## Repository Layout & Checks
+
+- [crates/fc-core](crates/fc-core/src/lib.rs) — SQLite `L1` + `Tasks` + Markdown `vault` indexer/backlinks + `import_claude` + `entries.jsonl` sync + `L2` `sessions.db` + layered config & OS Keychain
+- [crates/fc-ai](crates/fc-ai/src/lib.rs) — Pure-Rust `candle` `bge-small-en-v1.5` embeddings, zero-copy `bge-reranker-base` cross-encoder reranker, macOS `FoundationModels` Swift FFI, System-1 `DecisionEngine`, and detached extractors
+- [crates/fireclick-cli](crates/fireclick-cli/src/main.rs) — `fireclick` CLI, `fireclick serve` Streamable HTTP + OAuth 2.1 MCP daemon, `fireclick ui` `ratatui` inspector, 5-harness hook router, and layer-aware stdio MCP server
+- [skills/](skills/) — 14 portable Markdown skills (`configure`, `knowledge`, `tasks`, `orchestrate`, `delegate`, `alternatives`, `research`, `document`, `reframe`, `raise-the-bar`, `grind`, `review`, `verify`, `loop`)
+- [agents/](agents/) & [references/](references/) — Portable named critics (`project-{skeptic,verifier,security}.md`) and `<1 ms` `#anchor`-sliced domain playbooks (`empirical-analysis.md`, `dag-and-peers.md`, `loop-contract.md`, `document-templates.md`)
+- [plugins/](plugins/README.md) — Validated per-harness plugin bundles & marketplace manifests
+- [scripts/release.ts](scripts/release.ts) & [.github/workflows/release.yml](.github/workflows/release.yml) — Lockstep SemVer release CLI (defaulting to `patch`, with `minor`/`major` overrides across `Cargo.toml`, `Cargo.lock`, all plugin manifests, and all 6 launcher scripts) and multi-platform (`darwin`/`linux` × `aarch64`/`x86_64`) static release pipeline publishing SHA-256 sidecars, `SHA256SUMS`, build provenance attestations, and the `refs/tags/published` release-channel ref
+- [evals/](evals/README.md) — Tier-0 component/decision benchmark, 4-fixture metamorphic grader fuzzer ([evals/grader-fuzz.ts](evals/grader-fuzz.ts)), automated stream-log trace forensics ([evals/trace-forensics.ts](evals/trace-forensics.ts)), contextual Matched-Pairs Bayesian Dueling Bandit ([evals/bandit.ts](evals/bandit.ts)), & multi-session `--cache-s1` / `concurrentPeers` / `chaosSigkill` parity runner (`--suite canary-8`, `--suite phase6-chaos`)
+- [docs/architecture.md](docs/architecture.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/plan.md](docs/plan.md), [docs/logs.md](docs/logs.md), & [docs/research/eval-methodology-and-bandit.md](docs/research/eval-methodology-and-bandit.md) — System design, empirical results, incremental `Tasks`/`Workflow` roadmap, architectural log, and Research Loop v2 playbook
+
+Run all repository checks:
+
+```sh
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+node --test evals/self-test.ts evals/bandit.test.ts evals/research-loop-v2.test.ts evals/release-workflow.test.ts
+```
+
+Cut and publish a SemVer release (`patch` by default, or `minor` / `major`):
+
+```sh
+./scripts/release.ts              # defaults to patch (e.g. 0.1.0 -> 0.1.1)
+./scripts/release.ts minor        # or: ./scripts/release.ts major
+# Or trigger directly via GitHub Actions (defaults to patch):
+gh workflow run release.yml       # or: gh workflow run release.yml -f bump=minor
+```

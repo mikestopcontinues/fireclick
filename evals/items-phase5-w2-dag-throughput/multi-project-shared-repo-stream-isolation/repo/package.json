@@ -1,0 +1,8 @@
+{
+  "name": "commerce-shared-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test packages/checkout/test/*.test.mjs"
+  }
+}

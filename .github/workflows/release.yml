@@ -1,0 +1,355 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump to publish (defaults to patch; select dry-run to build without tagging)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - dry-run
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare SemVer release target
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain (for Cargo.lock metadata check)
+        if: github.event_name == 'workflow_dispatch' && inputs.bump != 'dry-run'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Resolve or bump SemVer release
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump || 'patch' }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ "${EVENT_NAME}" = "push" ] && [ "${FULL_REF#refs/tags/v}" != "${FULL_REF}" ]; then
+            node scripts/release.ts --check-tag "${REF_NAME}"
+            printf 'ref=%s\n' "${HEAD_SHA}" >> "${GITHUB_OUTPUT}"
+            printf 'tag=%s\n' "${REF_NAME}" >> "${GITHUB_OUTPUT}"
+            printf 'version=%s\n' "${REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+            printf 'publish=true\n' >> "${GITHUB_OUTPUT}"
+          elif [ "${INPUT_BUMP}" = "dry-run" ]; then
+            node scripts/release.ts --check
+            printf 'ref=%s\n' "${HEAD_SHA}" >> "${GITHUB_OUTPUT}"
+            printf 'tag=\n' >> "${GITHUB_OUTPUT}"
+            printf 'version=\n' >> "${GITHUB_OUTPUT}"
+            printf 'publish=false\n' >> "${GITHUB_OUTPUT}"
+          else
+            if [ "${REF_NAME}" != "master" ]; then
+              echo "Refusing to publish a SemVer bump from non-master branch '${REF_NAME}'" >&2
+              exit 1
+            fi
+            git checkout master
+            git pull --ff-only origin master
+            meta="$(node scripts/release.ts "${INPUT_BUMP}" --apply-only --json)"
+            version="$(node -e 'const m = JSON.parse(process.argv[1]); process.stdout.write(m.version);' "${meta}")"
+            tag="$(node -e 'const m = JSON.parse(process.argv[1]); process.stdout.write(m.tag);' "${meta}")"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Release ${tag}"
+            git tag -a "${tag}" -m "Release ${tag}"
+            new_sha="$(git rev-parse HEAD)"
+            git push origin "HEAD:master" "refs/tags/${tag}"
+            printf 'ref=%s\n' "${new_sha}" >> "${GITHUB_OUTPUT}"
+            printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
+            printf 'version=%s\n' "${version}" >> "${GITHUB_OUTPUT}"
+            printf 'publish=true\n' >> "${GITHUB_OUTPUT}"
+          fi
+
+  verify:
+    name: Verify workspace & release contract
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify lockstep SemVer manifests and launchers
+        env:
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -eu
+          if [ "${PUBLISH}" = "true" ]; then
+            node scripts/release.ts --check-tag "${RELEASE_TAG}"
+          else
+            node scripts/release.ts --check
+          fi
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        env:
+          FIRECLICK_HOME: ${{ runner.temp }}/fireclick-verify-home
+        run: cargo test --workspace
+
+      - name: Run evaluation & release bootstrap suites
+        env:
+          FIRECLICK_HOME: ${{ runner.temp }}/fireclick-eval-home
+        run: node --test evals/self-test.ts evals/release-workflow.test.ts
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs:
+      - prepare
+      - verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            asset: fireclick-darwin-aarch64.tar.gz
+            smoke_run: true
+          - target: x86_64-apple-darwin
+            os: macos-15
+            asset: fireclick-darwin-x86_64.tar.gz
+            smoke_run: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            asset: fireclick-linux-x86_64.tar.gz
+            smoke_run: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            asset: fireclick-linux-aarch64.tar.gz
+            smoke_run: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Install static musl toolchain and kernel headers
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev linux-libc-dev cmake pkg-config
+          musl_inc="/usr/include/$(uname -m)-linux-musl"
+          gnu_multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+          sudo ln -sfn /usr/include/linux "${musl_inc}/linux"
+          sudo ln -sfn /usr/include/asm-generic "${musl_inc}/asm-generic"
+          if [ -d "/usr/include/${gnu_multiarch}/asm" ]; then
+            sudo ln -sfn "/usr/include/${gnu_multiarch}/asm" "${musl_inc}/asm"
+          elif [ -d /usr/include/asm ]; then
+            sudo ln -sfn /usr/include/asm "${musl_inc}/asm"
+          fi
+
+      - name: Install Rust toolchain for ${{ matrix.target }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts (${{ matrix.target }})
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p fireclick-cli
+
+      - name: Smoke-test native target binary
+        if: matrix.smoke_run
+        env:
+          FIRECLICK_HOME: ${{ runner.temp }}/fireclick-smoke-home
+        run: |
+          set -eu
+          bin="target/${{ matrix.target }}/release/fireclick"
+          test -x "${bin}"
+          "${bin}" --version-json
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            if ldd "${bin}" 2>&1 | grep -Eqi "not a dynamic executable|statically linked"; then
+              echo "Verified static musl binary: ${bin}"
+            else
+              echo "Expected static musl binary, got dynamic linkage:" >&2
+              ldd "${bin}" >&2 || true
+              exit 1
+            fi
+          fi
+
+      - name: Package archive and per-asset SHA-256 sidecar
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -eu
+          rm -rf pkg dist
+          mkdir -p pkg dist
+          cp "target/${TARGET}/release/fireclick" pkg/fireclick
+          chmod 755 pkg/fireclick
+          COPYFILE_DISABLE=1 tar -C pkg -czf "dist/${ASSET}" fireclick
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${ASSET}" > "${ASSET}.sha256"
+              sha256sum -c "${ASSET}.sha256"
+            else
+              shasum -a 256 "${ASSET}" > "${ASSET}.sha256"
+              shasum -a 256 -c "${ASSET}.sha256"
+            fi
+          )
+          verify_dir="$(mktemp -d)"
+          tar -xzf "dist/${ASSET}" -C "${verify_dir}"
+          test -f "${verify_dir}/fireclick"
+          test -x "${verify_dir}/fireclick"
+          rm -rf "${verify_dir}" pkg
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/${{ matrix.asset }}
+            dist/${{ matrix.asset }}.sha256
+          if-no-files-found: error
+
+  release:
+    name: Attest & publish release assets
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble and verify consolidated SHA256SUMS
+        run: |
+          set -eu
+          cd dist
+          for asset in \
+            fireclick-darwin-aarch64.tar.gz \
+            fireclick-darwin-x86_64.tar.gz \
+            fireclick-linux-aarch64.tar.gz \
+            fireclick-linux-x86_64.tar.gz
+          do
+            test -s "${asset}"
+            test -s "${asset}.sha256"
+          done
+          LC_ALL=C sort -k2 \
+            fireclick-darwin-aarch64.tar.gz.sha256 \
+            fireclick-darwin-x86_64.tar.gz.sha256 \
+            fireclick-linux-aarch64.tar.gz.sha256 \
+            fireclick-linux-x86_64.tar.gz.sha256 \
+            > SHA256SUMS
+          test "$(wc -l < SHA256SUMS | tr -d ' ')" = "4"
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Generate build provenance attestations
+        continue-on-error: ${{ github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Upload consolidated release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fireclick-release-bundle
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || needs.prepare.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ needs.prepare.outputs.ref }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/fireclick-darwin-aarch64.tar.gz
+            dist/fireclick-darwin-aarch64.tar.gz.sha256
+            dist/fireclick-darwin-x86_64.tar.gz
+            dist/fireclick-darwin-x86_64.tar.gz.sha256
+            dist/fireclick-linux-aarch64.tar.gz
+            dist/fireclick-linux-aarch64.tar.gz.sha256
+            dist/fireclick-linux-x86_64.tar.gz
+            dist/fireclick-linux-x86_64.tar.gz.sha256
+            dist/SHA256SUMS
+
+      - name: Advance published release-channel ref
+        if: startsWith(github.ref, 'refs/tags/v') || needs.prepare.outputs.publish == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Push refs/tags/published pointer
+        if: startsWith(github.ref, 'refs/tags/v') || needs.prepare.outputs.publish == 'true'
+        env:
+          PUBLISHED_TAG: ${{ needs.prepare.outputs.tag }}
+          PUBLISHED_SHA: ${{ needs.prepare.outputs.ref }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f -a published -m "Published ${PUBLISHED_TAG}" "${PUBLISHED_SHA}"
+          git push origin -f refs/tags/published

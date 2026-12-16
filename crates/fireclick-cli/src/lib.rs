@@ -1,0 +1,12 @@
+pub mod backend;
+pub mod capfs;
+pub mod code_mode;
+pub mod hooks;
+pub mod mcp;
+pub mod ops;
+pub mod portfolio;
+pub mod references;
+pub mod registry;
+pub mod runtime;
+pub mod serve;
+pub mod ui;

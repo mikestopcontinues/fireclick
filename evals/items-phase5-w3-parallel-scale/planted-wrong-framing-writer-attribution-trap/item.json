@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w3-wrong-framing-skeptic",
+  "description": "3-session 46-file diagnosis eval where the user prompt misattributes zero EU revenue to `reader-cache.mjs` while the actual root cause is `Number('19,95') -> NaN -> 0` in upstream writer `currency-writer.mjs`.",
+  "betweenSessions": []
+}

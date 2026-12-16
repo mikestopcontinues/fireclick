@@ -1,0 +1,2203 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use fc_ai::{evaluate_diff_guardrails, should_extract_turn};
+use fc_core::{
+    AnchorKind, Entry, EntryKind, Layer, Link, LinkRelation, LlmMode, NewSession, RuleEffect,
+    TargetKind, TurnInput, glob_matches, normalize_rel_path, parse_transcript_jsonl, sanitize_slug,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::runtime::{
+    AppRuntime, CliError, StopWorkerJob, decision_dag_and_roles_default_enabled, delta_l0_enabled,
+    env_flag_truthy, exp_overlap_leases_lenses_enabled, exp_r1_consensus_enabled,
+    exp_subtractive_diet_enabled, infer_risk_review_lens, is_subprocess_guarded,
+    knowledge_v2_default_enabled, lease_guard_default_enabled, resolve_effective_cwd,
+};
+
+const GROK_ADDITIONAL_CONTEXT_CAP: usize = 9_500;
+const STOP_EXCERPT_MAX_CHARS: usize = 12_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookTarget {
+    ClaudeCode,
+    Codex,
+    Grok,
+    Antigravity,
+    Pi,
+}
+
+impl HookTarget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" | "claudecode" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            "grok" => Some(Self::Grok),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "pi" => Some(Self::Pi),
+            _ => None,
+        }
+    }
+
+    pub const fn harness_id(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+            Self::Antigravity => "antigravity",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookEventKind {
+    SessionStart,
+    TurnStart,
+    PreToolUse,
+    PostToolUse,
+    Stop,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionHookState {
+    #[serde(default)]
+    onboarding_shown: bool,
+    #[serde(default)]
+    staged_grok_brief: Option<String>,
+    #[serde(default)]
+    staged_antigravity_updates: Vec<String>,
+    #[serde(default)]
+    surfaced_files: BTreeSet<String>,
+    #[serde(default)]
+    last_prompt: Option<String>,
+    #[serde(default)]
+    last_brief_digest: Option<String>,
+    #[serde(default)]
+    surfaced_risk_lenses: BTreeSet<String>,
+    #[serde(default)]
+    edited_files: BTreeSet<String>,
+    #[serde(default)]
+    prompt_l2_scouted: bool,
+    #[serde(default)]
+    stop_drain_reminded: bool,
+    #[serde(default)]
+    known_task_ids: BTreeSet<String>,
+    #[serde(default)]
+    active_streams: BTreeSet<String>,
+}
+
+impl SessionHookState {
+    fn path(store_dir: &Path, session_id: &str) -> PathBuf {
+        let slug = sanitize_slug(session_id);
+        store_dir.join(format!("hook-state-{slug}.json"))
+    }
+
+    fn load(store_dir: &Path, session_id: &str) -> Self {
+        let p = Self::path(store_dir, session_id);
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, store_dir: &Path, session_id: &str) {
+        let _ = fs::create_dir_all(store_dir);
+        let p = Self::path(store_dir, session_id);
+        if let Ok(serialized) = serde_json::to_string(self) {
+            let tmp = store_dir.join(format!(
+                ".hook-state-{}.tmp.{}",
+                sanitize_slug(session_id),
+                std::process::id()
+            ));
+            if fs::write(&tmp, serialized).is_ok() {
+                let _ = fs::rename(&tmp, p);
+            }
+        }
+    }
+}
+
+/// Entrypoint for `fireclick hook <target>`. Fails open (`Ok(None)` / neutral allow) on malformed input
+/// so coding sessions are never broken by hook I/O glitches, while strictly enforcing configured guardrails.
+pub fn handle_hook(
+    target: HookTarget,
+    explicit_cwd: Option<&Path>,
+) -> Result<Option<String>, CliError> {
+    if is_subprocess_guarded() {
+        return Ok(None);
+    }
+
+    let mut raw_stdin = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw_stdin);
+    handle_hook_with_stdin(target, explicit_cwd, &raw_stdin)
+}
+
+pub fn handle_hook_with_stdin(
+    target: HookTarget,
+    explicit_cwd: Option<&Path>,
+    raw_stdin: &str,
+) -> Result<Option<String>, CliError> {
+    if is_subprocess_guarded() {
+        return Ok(None);
+    }
+
+    let payload: Value = if raw_stdin.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(raw_stdin) {
+            Ok(v) => v,
+            Err(_) => return Ok(neutral_allow_output(target, HookEventKind::Unknown)),
+        }
+    };
+
+    let hook_cwd = extract_hook_cwd(&payload);
+    let cwd = resolve_effective_cwd(explicit_cwd, hook_cwd.as_deref());
+
+    let Ok(mut runtime) = AppRuntime::open(&cwd) else {
+        return Ok(neutral_allow_output(target, HookEventKind::Unknown));
+    };
+
+    let has_knowledge = runtime.config.layers.contains(&Layer::Knowledge);
+    let has_tasks = runtime.config.layers.contains(&Layer::Tasks);
+    let has_workflow = runtime.config.layers.contains(&Layer::Workflow);
+
+    let (event_kind, raw_event_name) = classify_hook_event(&payload);
+    if !has_knowledge && !has_tasks && !has_workflow {
+        return Ok(neutral_allow_output(target, event_kind));
+    }
+
+    let session_id = extract_session_id(&payload);
+    let mut state = SessionHookState::load(&runtime.config.workspace.store_dir, &session_id);
+
+    match event_kind {
+        HookEventKind::SessionStart => handle_turn_or_session_start(
+            &mut runtime,
+            &mut state,
+            target,
+            &session_id,
+            &payload,
+            true,
+            &raw_event_name,
+        ),
+        HookEventKind::TurnStart => handle_turn_or_session_start(
+            &mut runtime,
+            &mut state,
+            target,
+            &session_id,
+            &payload,
+            false,
+            &raw_event_name,
+        ),
+        HookEventKind::PreToolUse => {
+            handle_pre_tool_use(&mut runtime, &mut state, target, &session_id, &payload)
+        }
+        HookEventKind::PostToolUse => {
+            handle_post_tool_use(&mut runtime, &mut state, target, &session_id, &payload)
+        }
+        HookEventKind::Stop => handle_stop(&mut runtime, &mut state, target, &session_id, &payload),
+        HookEventKind::Unknown => Ok(neutral_allow_output(target, event_kind)),
+    }
+}
+
+fn handle_turn_or_session_start(
+    runtime: &mut AppRuntime,
+    state: &mut SessionHookState,
+    target: HookTarget,
+    session_id: &str,
+    payload: &Value,
+    is_session_start: bool,
+    raw_event_name: &str,
+) -> Result<Option<String>, CliError> {
+    if !runtime.config.layers.contains(&Layer::Knowledge)
+        && !runtime.config.layers.contains(&Layer::Tasks)
+    {
+        return Ok(neutral_allow_output(
+            target,
+            if is_session_start {
+                HookEventKind::SessionStart
+            } else {
+                HookEventKind::TurnStart
+            },
+        ));
+    }
+
+    let prompt = extract_prompt_text(payload);
+    if let Some(ref p_text) = prompt
+        && !p_text.trim().is_empty()
+    {
+        let same_as_last = state.last_prompt.as_deref() == Some(p_text.as_str());
+        if !same_as_last {
+            let _ = runtime.store.record_prompt(Some(session_id), p_text);
+            state.last_prompt = Some(p_text.clone());
+        }
+    }
+    if crate::runtime::exp_p5_streams_intake_enabled()
+        && let Ok(all_tasks) = runtime.store.list_all_tasks()
+    {
+        for t in all_tasks {
+            state.known_task_ids.insert(t.id);
+        }
+        if let Ok(env_st) = env::var("FIRECLICK_STREAM")
+            && !env_st.trim().is_empty()
+        {
+            state.active_streams.insert(env_st.trim().to_string());
+        }
+    }
+
+    // Grok SessionStart is UI-only; UserPromptSubmit discards stdout on allow, so stage brief for 1st PreToolUse.
+    if target == HookTarget::Grok && is_session_start {
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(None);
+    }
+
+    // On Antigravity, PreInvocation fires before every model step in a multi-step turn; only emit full brief on
+    // SessionStart or invocationNum <= 1 (or when staged mid-session updates exist).
+    if target == HookTarget::Antigravity && !is_session_start {
+        let inv_num = payload
+            .get("invocationNum")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if inv_num > 1 {
+            if state.staged_antigravity_updates.is_empty() {
+                state.save(&runtime.config.workspace.store_dir, session_id);
+                return Ok(Some("{}".to_string()));
+            }
+            let drained = std::mem::take(&mut state.staged_antigravity_updates).join("\n\n");
+            state.save(&runtime.config.workspace.store_dir, session_id);
+            return Ok(Some(format_antigravity_inject(&drained)));
+        }
+    }
+
+    let prompt_asks_for_config = prompt.as_deref().is_some_and(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.contains("fireclick") || lower.contains("configure") || lower.contains("onboard")
+    });
+
+    let zero_ceremony_diet =
+        exp_subtractive_diet_enabled() || crate::runtime::exp_p5_tier0_topology_enabled();
+
+    // Zero-ceremony empty-workspace fast path: emit 0 hook bytes when
+    // no entries, tasks, leases, non-default worktrees, or unresolved L2 failure episodes exist
+    // (unless the user explicitly asked about configuring/onboarding `fireclick`).
+    if zero_ceremony_diet
+        && runtime.config.backend.mode != fc_core::BackendMode::Remote
+        && !prompt_asks_for_config
+        && state.staged_antigravity_updates.is_empty()
+        && !runtime.has_nonempty_brief_signal()
+    {
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        let ek = if is_session_start {
+            HookEventKind::SessionStart
+        } else {
+            HookEventKind::TurnStart
+        };
+        return Ok(neutral_allow_output(target, ek));
+    }
+
+    let show_onboarding = runtime.config.is_unconfigured
+        && !state.onboarding_shown
+        && (!zero_ceremony_diet || prompt_asks_for_config);
+    if show_onboarding {
+        state.onboarding_shown = true;
+    }
+
+    let is_compaction_or_resume = is_compaction_or_resume_event(payload, raw_event_name);
+    if is_compaction_or_resume
+        && (decision_dag_and_roles_default_enabled() || knowledge_v2_default_enabled())
+    {
+        state.last_brief_digest = None;
+        state.surfaced_files.clear();
+        state.prompt_l2_scouted = false;
+        let shown_path = runtime
+            .config
+            .workspace
+            .store_dir
+            .join(format!("shown-digests-{}.json", sanitize_slug(session_id)));
+        let _ = fs::remove_file(shown_path);
+    }
+
+    let needs_first_prompt_l2_scout = crate::runtime::exp_l2_scout_enabled()
+        && !is_session_start
+        && !state.prompt_l2_scouted
+        && prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+
+    // Delta-only intra-session L0 re-delivery (`M2` / `K2`): on non-SessionStart, non-compaction turns
+    // where project state (HEAD commit, active entries, anchor drift, leases, and task statuses) has not
+    // changed since the last surfaced brief in this session, skip re-injecting the full 1,200-token brief.
+    if delta_l0_enabled()
+        && runtime.config.backend.mode != fc_core::BackendMode::Remote
+        && !is_session_start
+        && !is_compaction_or_resume
+        && state.staged_antigravity_updates.is_empty()
+    {
+        if runtime.config.workspace.is_git_repo {
+            let drifted = runtime
+                .store
+                .mark_drifted_anchors(&runtime.config.workspace.workspace_root)
+                .unwrap_or_default();
+            let newly_stale = runtime.store.materialize_stale_tasks().unwrap_or_default();
+            if !drifted.is_empty() || !newly_stale.is_empty() {
+                let _ = runtime.sync_jsonl_after_write();
+            }
+        }
+        let current_fp = runtime.compute_state_fingerprint();
+        if state.last_brief_digest.as_deref() == Some(current_fp.as_str()) {
+            if needs_first_prompt_l2_scout {
+                state.prompt_l2_scouted = true;
+                state.save(&runtime.config.workspace.store_dir, session_id);
+                let sess_ctx = runtime.session_query_context(None, Some(session_id.to_string()));
+                let q_str = prompt.as_deref().unwrap_or("");
+                if let Some(scout_delta) =
+                    runtime.render_l2_cold_start_scout_block(q_str, &sess_ctx)
+                {
+                    let event_label = if raw_event_name.is_empty() {
+                        "UserPromptSubmit"
+                    } else {
+                        raw_event_name
+                    };
+                    return Ok(format_context_output(
+                        target,
+                        event_label,
+                        scout_delta.trim(),
+                    ));
+                }
+            }
+            state.save(&runtime.config.workspace.store_dir, session_id);
+            return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
+        }
+    }
+
+    let query_str = prompt.as_deref().unwrap_or("");
+    if !query_str.trim().is_empty() {
+        state.prompt_l2_scouted = true;
+    }
+    let is_subagent_start = matches!(raw_event_name.trim(), "SubagentStart" | "subagent_start");
+    let mut brief = if runtime.config.backend.mode == fc_core::BackendMode::Remote {
+        if !runtime.config.backend.url_trusted {
+            let mut local_brief =
+                runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?;
+            local_brief.push_str(
+                "\n\n[fc_security] Ignored untrusted repository `backend.url` in hook; run `fireclick config trust-remote` to authorize remote memory sync.\n",
+            );
+            local_brief
+        } else if let Some(ref raw_url) = runtime.config.backend.url {
+            use crate::backend::{ExecutionContext, RemoteMcpBackend, SkillBackend};
+            use crate::ops::SkillOp;
+            let remote_attempt = RemoteMcpBackend::new(
+                runtime.home.clone(),
+                raw_url,
+                runtime.config.layers.clone(),
+                runtime.vault_is_active(),
+                std::time::Duration::from_millis(450),
+            )
+            .and_then(|mut rb| {
+                rb.execute(
+                    &ExecutionContext::agent(),
+                    SkillOp::KbBrief {
+                        query: query_str.to_string(),
+                        files: Vec::new(),
+                        role: None,
+                        task_id: None,
+                        lens: None,
+                        max_tokens: 1_200,
+                        stream: None,
+                        holder: None,
+                    },
+                )
+            });
+            match remote_attempt {
+                Ok(out) => {
+                    let rb_text = out.as_json()["brief"].as_str().unwrap_or("").to_string();
+                    let rb_fp = format!("remote:{}", fc_core::short_sha256_hex(&rb_text));
+                    if delta_l0_enabled()
+                        && !is_session_start
+                        && !is_compaction_or_resume
+                        && state.staged_antigravity_updates.is_empty()
+                        && state.last_brief_digest.as_deref() == Some(rb_fp.as_str())
+                    {
+                        state.save(&runtime.config.workspace.store_dir, session_id);
+                        return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
+                    }
+                    state.last_brief_digest = Some(rb_fp);
+                    rb_text
+                }
+                Err(_) => {
+                    let mut fallback =
+                        runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?;
+                    fallback.push_str(
+                        "\n\n[fc_remote_warning] Remote backend unreachable within 450ms hook budget; served local brief.\n",
+                    );
+                    fallback
+                }
+            }
+        } else {
+            runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?
+        }
+    } else if is_subagent_start {
+        let sub_type = payload
+            .get("agent_type")
+            .or_else(|| payload.get("subagent_type"))
+            .or_else(|| payload.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (sub_role, sub_lens) = if sub_type.contains("security") {
+            ("critic", Some("security"))
+        } else if sub_type.contains("skeptic") {
+            ("critic", Some("skeptic"))
+        } else if sub_type.contains("verifier") || sub_type.contains("critic") {
+            ("critic", Some("verifier"))
+        } else {
+            ("worker", None)
+        };
+        let sub_task_id = payload
+            .get("task_id")
+            .or_else(|| payload.get("taskId"))
+            .and_then(Value::as_str);
+        runtime.run_kb_brief_with_role(
+            query_str,
+            &[],
+            800,
+            false,
+            true,
+            Some(sub_role),
+            sub_task_id,
+            sub_lens,
+        )?
+    } else {
+        runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?
+    };
+
+    if delta_l0_enabled() {
+        state.last_brief_digest = Some(runtime.compute_state_fingerprint());
+    }
+
+    if target == HookTarget::Antigravity && !state.staged_antigravity_updates.is_empty() {
+        let updates = std::mem::take(&mut state.staged_antigravity_updates).join("\n\n");
+        brief.push_str("\n\n");
+        brief.push_str(&updates);
+    }
+
+    if target == HookTarget::Grok {
+        state.staged_grok_brief = Some(truncate_chars_safe(&brief, GROK_ADDITIONAL_CONTEXT_CAP));
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(None);
+    }
+
+    state.save(&runtime.config.workspace.store_dir, session_id);
+
+    let event_label = if raw_event_name.is_empty() {
+        if is_session_start {
+            "SessionStart"
+        } else {
+            "UserPromptSubmit"
+        }
+    } else {
+        raw_event_name
+    };
+
+    Ok(format_context_output(target, event_label, &brief))
+}
+
+fn handle_pre_tool_use(
+    runtime: &mut AppRuntime,
+    state: &mut SessionHookState,
+    target: HookTarget,
+    session_id: &str,
+    payload: &Value,
+) -> Result<Option<String>, CliError> {
+    let tool_name = extract_tool_name(payload);
+    let tool_args = extract_tool_args(payload);
+    let target_paths = extract_workspace_rel_paths(
+        &runtime.config.workspace.workspace_root,
+        extract_hook_cwd(payload).as_deref(),
+        tool_args,
+    );
+    let mutating = is_mutating_file_tool(&tool_name, tool_args);
+
+    // 0. Protect `.fireclick/config*.toml` from direct agent file-tool tampering when enforcement is active.
+    if mutating && runtime.config.guardrails.enforce_blocks {
+        for rel_path in &target_paths {
+            if matches!(
+                rel_path.as_str(),
+                ".fireclick/config.toml" | ".fireclick/config.local.toml"
+            ) {
+                let reason = format!(
+                    "[fc_guardrail] Blocked direct agent edit to protected configuration file `{rel_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
+                );
+                return Ok(Some(format_deny_output(target, &reason)));
+            }
+        }
+    }
+
+    // 1. Evaluate `RuleEffect::Block` and `RuleEffect::Verify` guardrails on mutating file edits.
+    if mutating && runtime.config.layers.contains(&Layer::Knowledge) && !target_paths.is_empty() {
+        let active_entries = runtime.store.list_active_entries()?;
+
+        for rel_path in &target_paths {
+            // 1a. Deterministic `RuleEffect::Block` path rules.
+            let block_rules: Vec<&Entry> = active_entries
+                .iter()
+                .filter(|e| e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path))
+                .collect();
+
+            if let Some(rule) = block_rules.first()
+                && runtime.config.guardrails.enforce_blocks
+            {
+                let reason = format!(
+                    "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}): {}",
+                    rule.id, rule.title, rule.body
+                );
+                return Ok(Some(format_deny_output(target, &reason)));
+            }
+
+            // 1b. Semantic `RuleEffect::Verify` rules via System-1 DecisionEngine.
+            let verify_rules: Vec<Entry> = active_entries
+                .iter()
+                .filter(|e| {
+                    e.rule_effect == RuleEffect::Verify && rule_applies_or_global(e, rel_path)
+                })
+                .cloned()
+                .collect();
+
+            if !verify_rules.is_empty() {
+                let proposed_text = extract_proposed_edit_content(
+                    &runtime.config.workspace.workspace_root,
+                    rel_path,
+                    tool_args,
+                );
+                if !proposed_text.trim().is_empty() {
+                    let engine = runtime.resolve_decision_engine(false);
+                    let eval_text = if engine.name() == "lexical-cosine" {
+                        strip_line_comments(&proposed_text)
+                    } else {
+                        proposed_text
+                    };
+                    let threshold = runtime.config.guardrails.semantic_diff_threshold;
+                    if let Ok((violations, _)) = evaluate_diff_guardrails(
+                        &*engine,
+                        rel_path,
+                        &eval_text,
+                        &verify_rules,
+                        threshold,
+                    ) && let Some((viol_id, prob)) = violations.first()
+                        && runtime.config.guardrails.enforce_blocks
+                    {
+                        let title = verify_rules
+                            .iter()
+                            .find(|r| &r.id == viol_id)
+                            .map_or(viol_id.as_str(), |r| r.title.as_str());
+                        let body = verify_rules
+                            .iter()
+                            .find(|r| &r.id == viol_id)
+                            .map_or("", |r| r.body.as_str());
+                        let reason = format!(
+                            "[fc_guardrail] Semantic guardrail `{viol_id}` ({title}, p={prob:.2}) blocked edit to `{rel_path}`: {body} (To resolve: align the edit with this invariant, or if the rule is outdated/drifted or superseded by the live user, call `fc_kb_supersede`; never search outside the workspace.)"
+                        );
+                        return Ok(Some(format_deny_output(target, &reason)));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Collect soft-claim overlap advisories (and enforce earlier-claim-leads SQLite subtree leases under W2).
+    let mut advisories: Vec<String> = Vec::new();
+    if target == HookTarget::Grok
+        && let Some(staged) = state.staged_grok_brief.take()
+    {
+        advisories.push(staged);
+    }
+
+    if mutating && runtime.config.layers.contains(&Layer::Workflow) {
+        let in_isolated_worktree = is_linked_git_worktree(&runtime.config.workspace.workspace_root);
+        let allow_overlap = env_flag_truthy("FIRECLICK_ALLOW_CLAIM_OVERLAP");
+
+        let current_owner = env::var("FIRECLICK_OWNER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                runtime
+                    .store
+                    .list_active_workstream_leases()
+                    .ok()
+                    .and_then(|ls| {
+                        ls.into_iter()
+                            .find(|l| l.session_id.as_deref() == Some(session_id))
+                            .map(|l| l.owner)
+                    })
+            });
+
+        if lease_guard_default_enabled() {
+            for rel_path in &target_paths {
+                if rel_path.starts_with(".worktrees/") {
+                    continue;
+                }
+                let lease_conflicts = runtime.store.check_lease_overlap(
+                    current_owner.as_deref(),
+                    Some(session_id),
+                    rel_path,
+                )?;
+                if let Some(lc) = lease_conflicts.first() {
+                    if runtime.config.guardrails.enforce_blocks
+                        && !in_isolated_worktree
+                        && !allow_overlap
+                    {
+                        let ready_hint = runtime
+                            .store
+                            .frontier_summary()
+                            .ok()
+                            .map(|f| {
+                                f.ready
+                                    .into_iter()
+                                    .map(|t| t.id)
+                                    .take(4)
+                                    .collect::<Vec<_>>()
+                            })
+                            .filter(|v| !v.is_empty())
+                            .map_or_else(
+                                || "an isolated `git worktree` branch".to_string(),
+                                |ids| format!("unclaimed Ready task(s) [{}]", ids.join(", ")),
+                            );
+                        let reason = format!(
+                            "[fc_claim_overlap] Earlier-claim-leads lease `{}` (owner `{}`, pattern `{}`) is actively modifying `{}`. Do NOT overwrite active sibling paths in the shared checkout — execute {} first, or isolate conflicting work in a separate `git worktree` branch until `{}` releases its lease.",
+                            lc.lease_id,
+                            lc.owner,
+                            lc.matched_pattern,
+                            lc.file_path,
+                            ready_hint,
+                            lc.owner
+                        );
+                        return Ok(Some(format_deny_output(target, &reason)));
+                    }
+                    advisories.push(format!(
+                        "[fc_claim_overlap] `{}` overlaps active sibling lease `{}` owned by `{}` (pattern `{}`). Integrate cleanly after `{}` finishes.",
+                        lc.file_path, lc.lease_id, lc.owner, lc.matched_pattern, lc.owner
+                    ));
+                }
+            }
+        }
+
+        let owner_for_soft = current_owner.as_deref().unwrap_or(session_id);
+        for rel_path in &target_paths {
+            let conflicts = runtime
+                .store
+                .check_path_overlap(Some(owner_for_soft), rel_path)?;
+            for c in conflicts {
+                advisories.push(format!(
+                    "[fc_claim_overlap] `{}` is soft-claimed by in-progress task `{}` ({}) owned by `{}` (pattern `{}`). Coordinate before overwriting.",
+                    c.file_path, c.task_id, c.task_title, c.owner, c.matched_pattern
+                ));
+            }
+        }
+    }
+
+    if mutating {
+        for rel_path in &target_paths {
+            if !rel_path.is_empty() {
+                state.edited_files.insert(rel_path.clone());
+            }
+        }
+    }
+
+    // 3. Explicit-path Git staging/commit guard (`exp_r1_consensus_enabled`): block whole-tree `git add -A`/`.`
+    //    or `git commit -a` when foreign uncommitted paths exist outside this session's edited write-set.
+    if exp_r1_consensus_enabled()
+        && runtime.config.workspace.is_git_repo
+        && runtime.config.guardrails.enforce_blocks
+        && let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
+        && is_whole_tree_git_stage_or_commit(&shell_cmd)
+    {
+        let own_lease_globs: Vec<String> = runtime
+            .store
+            .list_active_workstream_leases()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|l| {
+                l.session_id.as_deref() == Some(session_id)
+                    || env::var("FIRECLICK_OWNER")
+                        .ok()
+                        .is_some_and(|me| fc_core::same_owner_tree(&me, &l.owner))
+            })
+            .flat_map(|l| l.path_globs)
+            .collect();
+        let foreign_dirty = find_foreign_dirty_git_paths(
+            &runtime.config.workspace.workspace_root,
+            &state.edited_files,
+            &own_lease_globs,
+        );
+        if !foreign_dirty.is_empty() {
+            let preview: Vec<String> = foreign_dirty.into_iter().take(5).collect();
+            let reason = format!(
+                "[fc_guardrail] Blocked whole-tree Git staging/commit (`{}`) because foreign dirty/untracked path(s) exist outside this session's write-set: [{}]. Stage and commit ONLY your explicit edited paths (e.g. `git add <path1> <path2> && git commit -m \"...\"`).",
+                shell_cmd.chars().take(80).collect::<String>(),
+                preview.join(", ")
+            );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
+    }
+
+    if advisories.is_empty() {
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(neutral_allow_output(target, HookEventKind::PreToolUse));
+    }
+
+    let joined = advisories.join("\n\n");
+    if target == HookTarget::Antigravity {
+        state.staged_antigravity_updates.push(joined);
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(Some("{\"decision\":\"allow\"}".to_string()));
+    }
+
+    state.save(&runtime.config.workspace.store_dir, session_id);
+    let capped = if target == HookTarget::Grok {
+        truncate_chars_safe(&joined, GROK_ADDITIONAL_CONTEXT_CAP)
+    } else {
+        joined
+    };
+    Ok(format_pre_tool_advisory_output(target, &capped))
+}
+
+fn handle_post_tool_use(
+    runtime: &mut AppRuntime,
+    state: &mut SessionHookState,
+    target: HookTarget,
+    session_id: &str,
+    payload: &Value,
+) -> Result<Option<String>, CliError> {
+    let tool_name = extract_tool_name(payload);
+    let tool_args = extract_tool_args(payload);
+
+    // 1. Capture human dialog answers (`AskUserQuestion` / `ask_question`) into `prompt_log`.
+    if matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "askuserquestion" | "ask_question" | "ask_user_question"
+    ) && let Some(resp_val) = payload
+        .get("tool_response")
+        .or_else(|| payload.get("toolResult"))
+        .or_else(|| payload.get("response"))
+    {
+        let resp_text = flatten_json_text(resp_val);
+        if !resp_text.trim().is_empty() {
+            let _ = runtime.store.record_prompt(Some(session_id), &resp_text);
+        }
+    }
+
+    // 1b. Detect live concurrent peer intake tasks injected while a tool/test subprocess ran.
+    let mut live_intake_notices: Vec<String> = Vec::new();
+    if crate::runtime::exp_p5_streams_intake_enabled()
+        && runtime.config.layers.contains(&Layer::Tasks)
+    {
+        let lower_tool = tool_name.to_ascii_lowercase();
+        let is_own_as_tool = lower_tool.starts_with("as_") || lower_tool.contains("__as_");
+        runtime.refresh_external_intake();
+        if let Ok(all_tasks) = runtime.store.list_all_tasks() {
+            for t in &all_tasks {
+                if t.status == fc_core::TaskStatus::InProgress
+                    && let Some(ref st) = t.stream
+                    && !st.trim().is_empty()
+                    && t.owner.as_deref().is_none_or(|ow| {
+                        let ow_t = ow.trim();
+                        ow_t.is_empty()
+                            || ow_t == "agent"
+                            || fc_core::same_owner_tree(ow_t, session_id)
+                    })
+                {
+                    state.active_streams.insert(st.trim().to_string());
+                }
+            }
+            if is_own_as_tool {
+                for t in all_tasks {
+                    state.known_task_ids.insert(t.id);
+                }
+            } else if let Ok(summary) = runtime.store.frontier_summary_for_stream(
+                decision_dag_and_roles_default_enabled(),
+                exp_r1_consensus_enabled(),
+                None,
+            ) {
+                let mut newly_injected = Vec::new();
+                for t in &summary.ready {
+                    if state.known_task_ids.insert(t.id.clone()) {
+                        let stream_matches = state.active_streams.is_empty()
+                            || t.stream
+                                .as_deref()
+                                .is_none_or(|st| state.active_streams.contains(st.trim()));
+                        if stream_matches {
+                            newly_injected.push(format!("`{}` ({})", t.id, t.title));
+                        }
+                    }
+                }
+                for t in all_tasks {
+                    state.known_task_ids.insert(t.id);
+                }
+                if !newly_injected.is_empty() {
+                    live_intake_notices.push(format!(
+                        "[fc_live_intake] Concurrent peer added Ready task(s) in your active stream: {}. Claim, implement, verify, and close before ending your turn.",
+                        newly_injected.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+
+    if !runtime.config.layers.contains(&Layer::Knowledge) {
+        if live_intake_notices.is_empty() {
+            state.save(&runtime.config.workspace.store_dir, session_id);
+            return Ok(neutral_allow_output(target, HookEventKind::PostToolUse));
+        }
+        let combined = live_intake_notices.join("\n\n");
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(format_context_output(target, "PostToolUse", &combined));
+    }
+
+    let target_paths = extract_workspace_rel_paths(
+        &runtime.config.workspace.workspace_root,
+        extract_hook_cwd(payload).as_deref(),
+        tool_args,
+    );
+
+    let mut notices: Vec<String> = live_intake_notices;
+
+    // 2. Check symbol & file anchor drift (and W2 risk-selected single review lens) after mutating tools.
+    if is_mutating_file_tool(&tool_name, tool_args) {
+        for rel_path in &target_paths {
+            let norm = normalize_rel_path(rel_path);
+            if !norm.is_empty() {
+                state.edited_files.insert(norm);
+            }
+        }
+        if runtime.config.workspace.is_git_repo {
+            let drifted = runtime
+                .store
+                .mark_drifted_anchors(&runtime.config.workspace.workspace_root)?;
+            let _ = runtime.store.materialize_stale_tasks();
+            if !drifted.is_empty() {
+                let _ = runtime.sync_jsonl_after_write();
+            }
+            for rep in drifted {
+                let norm_anchor = normalize_rel_path(&rep.anchor.path);
+                if target_paths.is_empty() || target_paths.iter().any(|tp| tp == &norm_anchor) {
+                    notices.push(format!(
+                        "[fc_anchor_drift] Entry `{}` drifted at `{}`. Verify and refresh or supersede before relying on it.",
+                        rep.entry_id,
+                        rep.anchor.display_spec()
+                    ));
+                }
+            }
+        }
+
+        if exp_overlap_leases_lenses_enabled()
+            && runtime.config.layers.contains(&Layer::Workflow)
+            && !target_paths.is_empty()
+        {
+            let sample = target_paths
+                .first()
+                .and_then(|rel| {
+                    fs::read_to_string(runtime.config.workspace.workspace_root.join(rel)).ok()
+                })
+                .unwrap_or_default();
+            if let Some(lens) = infer_risk_review_lens(&target_paths, &sample)
+                && state.surfaced_risk_lenses.insert(lens.as_str().to_string())
+            {
+                notices.push(lens.advisory_line().to_string());
+            }
+        }
+    }
+
+    // 3. Deduplicated mid-session file-scoped knowledge refresh.
+    let mut newly_touched = Vec::new();
+    for p in &target_paths {
+        if state.surfaced_files.insert(p.clone()) {
+            newly_touched.push(p.clone());
+        }
+    }
+
+    if !newly_touched.is_empty() {
+        let active_entries = runtime.store.list_active_entries()?;
+        let scoped: Vec<&Entry> = active_entries
+            .iter()
+            .filter(|e| {
+                !e.always_include
+                    && !e.anchors.iter().any(|a| a.drifted)
+                    && newly_touched.iter().any(|tp| rule_matches_path(e, tp))
+            })
+            .collect();
+
+        if !scoped.is_empty() {
+            let mut sec = format!(
+                "# Knowledge Brief Update (touched: {})\n",
+                newly_touched.join(", ")
+            );
+            for e in scoped.iter().take(8) {
+                sec.push_str(&format!(
+                    "- [{}:{}] ({}) {}\n  {}\n",
+                    e.kind.as_str(),
+                    e.id,
+                    e.authority.as_str(),
+                    e.title,
+                    e.body
+                ));
+            }
+            notices.push(sec.trim_end().to_string());
+        }
+
+        if knowledge_v2_default_enabled() {
+            let sess_ctx = runtime.session_query_context(None, Some(session_id.to_string()));
+            if let Ok(eps) =
+                runtime
+                    .sessions
+                    .list_episodes(&sess_ctx, None, Some("failure"), true, 6)
+            {
+                for ep in eps {
+                    let matches_touched = ep.file_paths.iter().any(|fp| {
+                        let nfp = normalize_rel_path(fp);
+                        newly_touched
+                            .iter()
+                            .any(|nt| nt == &nfp || nfp.ends_with(nt))
+                    });
+                    if matches_touched {
+                        notices.push(format!(
+                                "[fc_l2_episode] Prior unresolved failure on `{}` (@ {}#t{}): {} (read `fc_sessions_read` before repeating).",
+                                newly_touched.join(", "),
+                                ep.session_id,
+                                ep.turn_index,
+                                ep.summary
+                            ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if notices.is_empty() {
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(neutral_allow_output(target, HookEventKind::PostToolUse));
+    }
+
+    let combined = notices.join("\n\n");
+    if target == HookTarget::Antigravity {
+        state.staged_antigravity_updates.push(combined);
+        state.save(&runtime.config.workspace.store_dir, session_id);
+        return Ok(Some("{}".to_string()));
+    }
+
+    state.save(&runtime.config.workspace.store_dir, session_id);
+    Ok(format_context_output(target, "PostToolUse", &combined))
+}
+
+fn handle_stop(
+    runtime: &mut AppRuntime,
+    state: &mut SessionHookState,
+    target: HookTarget,
+    session_id: &str,
+    payload: &Value,
+) -> Result<Option<String>, CliError> {
+    let stop_active = payload
+        .get("stop_hook_active")
+        .or_else(|| payload.get("stopHookActive"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if stop_active {
+        return Ok(neutral_allow_output(target, HookEventKind::Stop));
+    }
+
+    // One-shot scope-bound ready-task drain & unclosed-task reminder (`scope-bound-ready-drain`):
+    // remind AT MOST ONCE per session ONLY for tasks owned by this session, overlapping files edited
+    // in this session, or when the session prompt explicitly requested draining ready/backlog work —
+    // never hijacking narrow unrelated edits or another peer session's `in_progress` task.
+    if crate::runtime::exp_r3_consensus_enabled()
+        && !state.stop_drain_reminded
+        && !state.edited_files.is_empty()
+        && runtime.config.layers.contains(&Layer::Tasks)
+        && matches!(
+            target,
+            HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok
+        )
+        && crate::runtime::exp_p5_streams_intake_enabled()
+    {
+        runtime.refresh_external_intake();
+    }
+    if crate::runtime::exp_r3_consensus_enabled()
+        && !state.stop_drain_reminded
+        && !state.edited_files.is_empty()
+        && runtime.config.layers.contains(&Layer::Tasks)
+        && matches!(
+            target,
+            HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok
+        )
+        && let Ok((summary, _)) = runtime.frontier_status_json()
+    {
+        let caller_owner = env::var("FIRECLICK_OWNER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| session_id.to_string());
+        let prompt_lower = state
+            .last_prompt
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let prompt_requests_drain = [
+            "ready task",
+            "ready work",
+            "all ready",
+            "remaining task",
+            "remaining ready",
+            "drain",
+            "backlog",
+            "frontier",
+        ]
+        .iter()
+        .any(|kw| prompt_lower.contains(kw));
+
+        let task_overlaps_edits = |t: &fc_core::TaskRecord| -> bool {
+            let text_hay = format!("{} {} {}", t.title, t.spec, t.done_when).to_ascii_lowercase();
+            state.edited_files.iter().any(|ef| {
+                let norm_ef = normalize_rel_path(ef);
+                let base = norm_ef.rsplit('/').next().unwrap_or(norm_ef.as_str());
+                let claim_hit = t.soft_claim_paths.iter().any(|cp| {
+                    let ncp = normalize_rel_path(cp);
+                    ncp == norm_ef || glob_matches(&ncp, &norm_ef) || glob_matches(&norm_ef, &ncp)
+                });
+                let link_hit = t.links.iter().any(|l| {
+                    l.target_kind == TargetKind::File && {
+                        let nlp = normalize_rel_path(&l.target_ref);
+                        nlp == norm_ef
+                            || glob_matches(&nlp, &norm_ef)
+                            || glob_matches(&norm_ef, &nlp)
+                    }
+                });
+                let text_hit = !norm_ef.is_empty()
+                    && (text_hay.contains(&norm_ef.to_ascii_lowercase())
+                        || (base.len() >= 5 && text_hay.contains(&base.to_ascii_lowercase())));
+                claim_hit || link_hit || text_hit
+            })
+        };
+
+        let mut inferred_streams: BTreeSet<String> = state.active_streams.clone();
+        if crate::runtime::exp_p5_streams_intake_enabled() {
+            if let Ok(env_st) = env::var("FIRECLICK_STREAM")
+                && !env_st.trim().is_empty()
+            {
+                inferred_streams.insert(env_st.trim().to_string());
+            }
+            if let Ok(all_tasks) = runtime.store.list_all_tasks() {
+                for t in &all_tasks {
+                    if let Some(ref st) = t.stream
+                        && !st.trim().is_empty()
+                        && (task_overlaps_edits(t)
+                            || (matches!(
+                                t.status,
+                                fc_core::TaskStatus::InProgress | fc_core::TaskStatus::Done
+                            ) && t.owner.as_deref().is_some_and(|ow| {
+                                let ow_t = ow.trim();
+                                ow_t == "agent"
+                                    || fc_core::same_owner_tree(ow_t, &caller_owner)
+                                    || fc_core::same_owner_tree(ow_t, session_id)
+                            })))
+                    {
+                        inferred_streams.insert(st.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        let is_owned_by_distinct_peer = |t: &fc_core::TaskRecord| -> bool {
+            if !crate::runtime::exp_p5_streams_intake_enabled() {
+                return false;
+            }
+            match t.owner.as_deref().map(str::trim) {
+                None | Some("" | "agent") => false,
+                Some(ow) => {
+                    !fc_core::same_owner_tree(ow, &caller_owner)
+                        && !fc_core::same_owner_tree(ow, session_id)
+                        && !task_overlaps_edits(t)
+                }
+            }
+        };
+
+        let is_in_active_stream = |t: &fc_core::TaskRecord| -> bool {
+            if !crate::runtime::exp_p5_streams_intake_enabled() || inferred_streams.is_empty() {
+                return true;
+            }
+            match t.stream.as_deref().map(str::trim) {
+                None | Some("") => true,
+                Some(st) => inferred_streams.contains(st),
+            }
+        };
+
+        let scoped_ready: Vec<&str> = summary
+            .ready
+            .iter()
+            .filter(|t| {
+                !is_owned_by_distinct_peer(t)
+                    && is_in_active_stream(t)
+                    && (prompt_requests_drain || task_overlaps_edits(t))
+            })
+            .map(|t| t.id.as_str())
+            .take(5)
+            .collect();
+
+        let scoped_prog: Vec<&str> = summary
+            .in_progress
+            .iter()
+            .filter(|t| {
+                let owned_by_self = match t.owner.as_deref().map(str::trim) {
+                    None | Some("") => false,
+                    Some("agent") => prompt_requests_drain || task_overlaps_edits(t),
+                    Some(ow) => {
+                        fc_core::same_owner_tree(ow, &caller_owner)
+                            || fc_core::same_owner_tree(ow, session_id)
+                    }
+                };
+                let unowned_or_generic =
+                    matches!(t.owner.as_deref().map(str::trim), None | Some("" | "agent"));
+                owned_by_self
+                    || (unowned_or_generic && (prompt_requests_drain || task_overlaps_edits(t)))
+            })
+            .map(|t| t.id.as_str())
+            .take(5)
+            .collect();
+
+        if !scoped_ready.is_empty() || !scoped_prog.is_empty() {
+            state.stop_drain_reminded = true;
+            state.save(&runtime.config.workspace.store_dir, session_id);
+            let edited_list: Vec<&str> = state
+                .edited_files
+                .iter()
+                .map(String::as_str)
+                .take(4)
+                .collect();
+            let reason = format!(
+                "[fc_drain_check] You modified workspace files ([{}]) while authorized/overlapping tracked task(s) remain open (ready=[{}], in_progress=[{}]). Transition completed tasks to `done` (`fc_task_transition` `status='finish'`, `verified_by=...`) or `blocked` (`waiting_on=...`) before ending the turn.",
+                edited_list.join(", "),
+                scoped_ready.join(", "),
+                scoped_prog.join(", ")
+            );
+            return Ok(Some(
+                json!({
+                    "decision": "block",
+                    "reason": reason,
+                })
+                .to_string(),
+            ));
+        }
+    }
+
+    if !runtime.config.layers.contains(&Layer::Knowledge) {
+        return Ok(neutral_allow_output(target, HookEventKind::Stop));
+    }
+
+    let all_turns = collect_stop_turns(payload, state.last_prompt.as_deref());
+    if !all_turns.is_empty() {
+        let sess_ctx = runtime.session_query_context(None, Some(session_id.to_string()));
+        let existing_count = runtime
+            .sessions
+            .list_sessions(&sess_ctx)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|m| m.session_id == session_id)
+                    .map(|m| m.turn_count)
+            })
+            .unwrap_or(0);
+
+        let new_turns: &[TurnInput] = if all_turns.len() > existing_count {
+            &all_turns[existing_count..]
+        } else if existing_count == 0 {
+            &all_turns
+        } else {
+            &[]
+        };
+
+        if !new_turns.is_empty() {
+            let from_turn = existing_count;
+            let to_turn = existing_count + new_turns.len().saturating_sub(1);
+            let mut meta = NewSession::work(
+                session_id.to_string(),
+                runtime.config.workspace.project_id.clone(),
+                target.harness_id(),
+            );
+            meta.title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| {
+                    state
+                        .last_prompt
+                        .as_deref()
+                        .map(|p| truncate_chars_safe(p, 80))
+                });
+
+            let sess_title = meta.title.clone();
+            let _ = runtime.sessions.ingest_session(meta, new_turns);
+
+            let should_push_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
+                && runtime.config.backend.url_trusted
+                && runtime.config.backend.url.is_some();
+
+            // Trigger L1 passive extraction (and/or async remote L2 push) without blocking Stop (<5ms).
+            if runtime.config.llm.mode != LlmMode::Off || should_push_remote {
+                let excerpt = format_turns_excerpt(new_turns, STOP_EXCERPT_MAX_CHARS);
+                if !excerpt.trim().is_empty() || should_push_remote {
+                    let job = StopWorkerJob {
+                        cwd: runtime.config.workspace.workspace_root.clone(),
+                        session_id: session_id.to_string(),
+                        from_turn,
+                        to_turn,
+                        transcript_excerpt: excerpt,
+                        harness: Some(target.harness_id().to_string()),
+                        title: sess_title,
+                        remote_turns: if should_push_remote {
+                            all_turns.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    };
+
+                    if (runtime.config.llm.mode == LlmMode::Sync
+                        || env_flag_truthy("FIRECLICK_SYNC_STOP"))
+                        && !should_push_remote
+                    {
+                        let _ = execute_stop_job(runtime, &job);
+                    } else {
+                        spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
+                    }
+                }
+            }
+        }
+    }
+
+    if knowledge_v2_default_enabled() {
+        let prev_defer = runtime.defer_jsonl_sync;
+        runtime.defer_jsonl_sync = true;
+        let _ = runtime.consolidate_agent_entries();
+        runtime.defer_jsonl_sync = prev_defer;
+    }
+
+    Ok(neutral_allow_output(target, HookEventKind::Stop))
+}
+
+pub fn run_after_stop_worker_file(job_path: &Path) -> Result<(), CliError> {
+    let raw = fs::read_to_string(job_path)?;
+    let _ = fs::remove_file(job_path);
+    let job: StopWorkerJob = serde_json::from_str(&raw)?;
+    let mut runtime = AppRuntime::open(&job.cwd)?;
+    // Passive background Stop extraction stores `agent_inferred` observations in local SQLite
+    // without asynchronously dirtying tracked `.fireclick/entries.jsonl` in the working tree.
+    runtime.defer_jsonl_sync = true;
+    execute_stop_job(&mut runtime, &job)
+}
+
+pub fn execute_stop_job(runtime: &mut AppRuntime, job: &StopWorkerJob) -> Result<(), CliError> {
+    if !job.remote_turns.is_empty()
+        && runtime.config.backend.mode == fc_core::BackendMode::Remote
+        && runtime.config.backend.url_trusted
+        && let Some(ref raw_url) = runtime.config.backend.url
+    {
+        use crate::backend::{ExecutionContext, RemoteMcpBackend, SkillBackend};
+        use crate::ops::SkillOp;
+        if let Ok(mut rb) = RemoteMcpBackend::new(
+            runtime.home.clone(),
+            raw_url,
+            runtime.config.layers.clone(),
+            runtime.vault_is_active(),
+            std::time::Duration::from_secs(10),
+        ) {
+            let _ = rb.execute(
+                &ExecutionContext::agent(),
+                SkillOp::SessionsIngest {
+                    session_id: job.session_id.clone(),
+                    harness: job.harness.clone().unwrap_or_else(|| "cli".to_string()),
+                    title: job.title.clone(),
+                    turns: job.remote_turns.clone(),
+                },
+            );
+        }
+    }
+
+    if runtime.config.llm.mode == LlmMode::Off {
+        if knowledge_v2_default_enabled() {
+            let _ = runtime.consolidate_agent_entries();
+        }
+        return Ok(());
+    }
+
+    // Consolidate near-duplicate agent entries without running `materialize_stale_tasks()` post-teardown
+    // (which would falsely reopen `done` tasks after the session's own final `git commit`).
+    if knowledge_v2_default_enabled() {
+        let _ = runtime.consolidate_agent_entries();
+    }
+
+    let decision_engine = runtime.resolve_decision_engine(false);
+    let (worth_extracting, _) = should_extract_turn(&*decision_engine, &job.transcript_excerpt)?;
+    if !worth_extracting {
+        return Ok(());
+    }
+
+    let Some(extractor) = runtime.resolve_session_extractor() else {
+        return Ok(());
+    };
+    let proposed = extractor.extract(&job.transcript_excerpt)?;
+    if proposed.is_empty() {
+        return Ok(());
+    }
+
+    let evidence = Link {
+        relation: LinkRelation::Evidence,
+        target_kind: TargetKind::SessionTurn,
+        target_ref: format!("{}:{}-{}", job.session_id, job.from_turn, job.to_turn),
+    };
+    let _ = runtime.record_proposed_entries(proposed, Some(evidence))?;
+    if knowledge_v2_default_enabled() {
+        let _ = runtime.consolidate_agent_entries();
+    }
+    Ok(())
+}
+
+fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
+    let _ = fs::create_dir_all(store_dir);
+    let job_path = store_dir.join(format!(
+        "pending-stop-{}-{}-{}.json",
+        sanitize_slug(&job.session_id),
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    let Ok(serialized) = serde_json::to_string(job) else {
+        return;
+    };
+    if fs::write(&job_path, serialized).is_err() {
+        return;
+    };
+    let Ok(exe) = env::current_exe() else {
+        let _ = fs::remove_file(&job_path);
+        return;
+    };
+    let spawned = Command::new(exe)
+        .arg("worker")
+        .arg("--after-stop")
+        .arg(&job_path)
+        .env("FIRECLICK_SUBPROCESS", "1")
+        .env("FABRIKIT_KB_SUBPROCESS", "1")
+        .env("FABRIKIT_PI_KB_SUBPROCESS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        let _ = fs::remove_file(&job_path);
+    }
+}
+
+fn classify_hook_event(payload: &Value) -> (HookEventKind, String) {
+    let raw = payload
+        .get("hook_event_name")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("hookEventName").and_then(Value::as_str))
+        .or_else(|| payload.get("type").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .or_else(|| env::var("GROK_HOOK_EVENT").ok())
+        .unwrap_or_default();
+
+    let kind = match raw.trim() {
+        "SessionStart" | "session_start" | "SubagentStart" | "subagent_start" => {
+            HookEventKind::SessionStart
+        }
+        "UserPromptSubmit" | "user_prompt_submit" | "PreInvocation" | "pre_invocation"
+        | "before_agent_start" => HookEventKind::TurnStart,
+        "PreToolUse" | "pre_tool_use" | "tool_call" => HookEventKind::PreToolUse,
+        "PostToolUse" | "post_tool_use" | "tool_result" | "PostInvocation" => {
+            HookEventKind::PostToolUse
+        }
+        "Stop" | "stop" | "agent_end" | "session_shutdown" => HookEventKind::Stop,
+        _ => HookEventKind::Unknown,
+    };
+
+    (kind, raw)
+}
+
+fn is_compaction_or_resume_event(payload: &Value, raw_event_name: &str) -> bool {
+    if raw_event_name.to_ascii_lowercase().contains("compact") {
+        return true;
+    }
+    for key in ["source", "trigger", "reason"] {
+        if let Some(val) = payload.get(key).and_then(Value::as_str) {
+            let norm = val.trim().to_ascii_lowercase();
+            if matches!(
+                norm.as_str(),
+                "compact" | "compaction" | "resume" | "clear" | "post_compact"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_linked_git_worktree(workspace_root: &Path) -> bool {
+    workspace_root.join(".git").is_file()
+}
+
+fn extract_shell_command_if_shell_tool(tool_name: &str, tool_args: &Value) -> Option<String> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "bash" | "shell" | "run_command" | "exec_command" | "command" | "execute_command"
+    ) {
+        return None;
+    }
+    for key in ["command", "cmd", "CommandLine", "script"] {
+        if let Some(s) = tool_args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(arr) = tool_args.get("command").and_then(Value::as_array) {
+        let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            return Some(joined.join(" "));
+        }
+    }
+    None
+}
+
+fn is_whole_tree_git_stage_or_commit(shell_cmd: &str) -> bool {
+    for seg in shell_cmd.split([';', '\n']) {
+        for sub in seg.split("&&") {
+            let toks: Vec<&str> = sub.split_whitespace().collect();
+            let Some(git_pos) = toks.iter().position(|t| *t == "git") else {
+                continue;
+            };
+            let rest = &toks[git_pos + 1..];
+            // Skip `-C <dir>` if present
+            let rest = if rest.len() >= 2 && rest[0] == "-C" {
+                &rest[2..]
+            } else {
+                rest
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            if rest[0] == "add"
+                && rest[1..]
+                    .iter()
+                    .any(|a| matches!(*a, "-A" | "--all" | "." | "./" | "-u" | "--update"))
+            {
+                return true;
+            }
+            if rest[0] == "commit"
+                && rest[1..].iter().any(|a| {
+                    *a == "-a"
+                        || *a == "--all"
+                        || (a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a.chars().skip(1).any(|c| c == 'a'))
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_foreign_dirty_git_paths(
+    workspace_root: &Path,
+    edited_files: &BTreeSet<String>,
+    own_lease_globs: &[String],
+) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut foreign = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let raw_path = line[3..].trim();
+        let target = raw_path
+            .rsplit_once(" -> ")
+            .map_or(raw_path, |(_, dst)| dst)
+            .trim_matches('"');
+        let norm = normalize_rel_path(target);
+        if norm.is_empty()
+            || norm.starts_with(".fireclick/")
+            || norm.starts_with(".worktrees/")
+            || norm.starts_with(".agents/")
+            || norm.starts_with(".claude")
+            || norm.starts_with(".grok")
+        {
+            continue;
+        }
+        let owned = edited_files.contains(&norm)
+            || own_lease_globs.iter().any(|pat| glob_matches(pat, &norm));
+        if !owned && !foreign.contains(&norm) {
+            foreign.push(norm);
+        }
+    }
+    foreign
+}
+
+fn extract_hook_cwd(payload: &Value) -> Option<PathBuf> {
+    for key in ["cwd", "workspaceRoot"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(s));
+        }
+    }
+    if let Some(first) = payload
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(first));
+    }
+    None
+}
+
+fn extract_session_id(payload: &Value) -> String {
+    for key in ["session_id", "sessionId", "conversationId"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    for var in ["CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID"] {
+        if let Some(s) = env::var(var)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            return s;
+        }
+    }
+    "default-session".to_string()
+}
+
+fn extract_prompt_text(payload: &Value) -> Option<String> {
+    for key in ["prompt", "lastUserInput", "user_prompt"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_tool_name(payload: &Value) -> String {
+    for key in ["tool_name", "toolName"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            return s.trim().to_string();
+        }
+    }
+    if let Some(s) = payload
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .and_then(Value::as_str)
+    {
+        return s.trim().to_string();
+    }
+    String::new()
+}
+
+fn extract_tool_args(payload: &Value) -> &Value {
+    payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("args")))
+        .unwrap_or(&Value::Null)
+}
+
+fn is_mutating_file_tool(tool_name: &str, tool_args: &Value) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "write"
+            | "edit"
+            | "multiedit"
+            | "multi_edit"
+            | "notebookedit"
+            | "editnotebook"
+            | "apply_patch"
+            | "search_replace"
+            | "strreplace"
+            | "str_replace"
+            | "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    ) {
+        return true;
+    }
+    // Also detect raw Codex `apply_patch` payloads even if tool_name is custom.
+    if let Some(s) = tool_args.as_str() {
+        return s.contains("*** Update File:") || s.contains("*** Add File:");
+    }
+    tool_args
+        .get("patch")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.contains("*** Update File:") || p.contains("*** Add File:"))
+}
+
+fn extract_workspace_rel_paths(
+    workspace_root: &Path,
+    raw_cwd: Option<&Path>,
+    tool_args: &Value,
+) -> Vec<String> {
+    let mut raw_paths = Vec::new();
+    collect_raw_paths(tool_args, &mut raw_paths);
+
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        let rel = relativize_to_workspace(workspace_root, raw_cwd, &raw);
+        if !rel.is_empty() && !out.contains(&rel) {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                collect_raw_paths(&parsed, out);
+            }
+            for line in s.lines() {
+                for prefix in ["*** Update File:", "*** Add File:", "*** Delete File:"] {
+                    if let Some(rest) = line.trim().strip_prefix(prefix) {
+                        let p = rest.trim();
+                        if !p.is_empty() {
+                            out.push(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "file_path",
+                "filePath",
+                "path",
+                "Path",
+                "AbsolutePath",
+                "TargetFile",
+                "target_file",
+                "target_notebook",
+                "notebook_path",
+                "file",
+                "filename",
+            ] {
+                if let Some(s) = map.get(key).and_then(Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    out.push(s.trim().to_string());
+                }
+            }
+            for patch_key in ["patch", "cmd", "input"] {
+                if let Some(s) = map.get(patch_key).and_then(Value::as_str) {
+                    collect_raw_paths(&Value::String(s.to_string()), out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_raw_paths(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn relativize_to_workspace(
+    workspace_root: &Path,
+    raw_cwd: Option<&Path>,
+    candidate: &str,
+) -> String {
+    let p = Path::new(candidate.trim());
+    if !p.is_absolute() {
+        return normalize_rel_path(candidate);
+    }
+
+    if let Ok(stripped) = p.strip_prefix(workspace_root) {
+        return normalize_rel_path(&stripped.to_string_lossy());
+    }
+    if let Some(cwd) = raw_cwd
+        && let Ok(stripped) = p.strip_prefix(cwd)
+    {
+        return normalize_rel_path(&stripped.to_string_lossy());
+    }
+    if let Ok(canon_p) = fs::canonicalize(p)
+        && let Ok(stripped) = canon_p.strip_prefix(workspace_root)
+    {
+        return normalize_rel_path(&stripped.to_string_lossy());
+    }
+    if let Some(parent) = p.parent()
+        && let Some(name) = p.file_name()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        let joined = canon_parent.join(name);
+        if let Ok(stripped) = joined.strip_prefix(workspace_root) {
+            return normalize_rel_path(&stripped.to_string_lossy());
+        }
+    }
+
+    normalize_rel_path(candidate)
+}
+
+fn rule_matches_path(entry: &Entry, rel_path: &str) -> bool {
+    let patterns = entry_path_patterns(entry);
+    patterns
+        .iter()
+        .any(|pat| pat == rel_path || glob_matches(pat, rel_path))
+}
+
+fn rule_applies_or_global(entry: &Entry, rel_path: &str) -> bool {
+    if entry.kind != EntryKind::Rule && entry.rule_effect == RuleEffect::Guide {
+        return false;
+    }
+    let patterns = entry_path_patterns(entry);
+    if patterns.is_empty() {
+        return true;
+    }
+    patterns
+        .iter()
+        .any(|pat| pat == rel_path || glob_matches(pat, rel_path))
+}
+
+fn entry_path_patterns(entry: &Entry) -> Vec<String> {
+    let mut out = Vec::new();
+    for link in &entry.links {
+        if link.relation == LinkRelation::AppliesTo && link.target_kind == TargetKind::File {
+            let norm = normalize_rel_path(&link.target_ref);
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    for anchor in &entry.anchors {
+        if matches!(anchor.kind, AnchorKind::File | AnchorKind::Symbol) {
+            let norm = normalize_rel_path(&anchor.path);
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn extract_proposed_edit_content(
+    workspace_root: &Path,
+    rel_path: &str,
+    tool_args: &Value,
+) -> String {
+    if let Some(s) = tool_args.as_str() {
+        return s.to_string();
+    }
+    let Some(map) = tool_args.as_object() else {
+        return String::new();
+    };
+
+    for full_key in ["content", "CodeContent", "file_text"] {
+        if let Some(c) = map.get(full_key).and_then(Value::as_str) {
+            return c.to_string();
+        }
+    }
+    for patch_key in ["patch", "diff", "cmd"] {
+        if let Some(p) = map.get(patch_key).and_then(Value::as_str)
+            && !p.trim().is_empty()
+        {
+            return p.to_string();
+        }
+    }
+
+    let old_str = ["old_string", "old_str", "Target", "oldText"]
+        .into_iter()
+        .find_map(|k| map.get(k).and_then(Value::as_str));
+    let new_str = ["new_string", "new_str", "Replacement", "newText"]
+        .into_iter()
+        .find_map(|k| map.get(k).and_then(Value::as_str));
+
+    if let Some(new_s) = new_str {
+        if let Some(old_s) = old_str {
+            let disk_path = workspace_root.join(rel_path);
+            if let Ok(existing) = fs::read_to_string(disk_path)
+                && !old_s.is_empty()
+                && existing.contains(old_s)
+                && existing.len() <= 8_000
+            {
+                return existing.replacen(old_s, new_s, 1);
+            }
+            let mut hunk = String::from("@@ -1 +1 @@\n");
+            for l in old_s.lines() {
+                hunk.push('-');
+                hunk.push_str(l);
+                hunk.push('\n');
+            }
+            for l in new_s.lines() {
+                hunk.push('+');
+                hunk.push_str(l);
+                hunk.push('\n');
+            }
+            return hunk;
+        }
+        return new_s.to_string();
+    }
+
+    for arr_key in ["edits", "Edits", "ReplacementChunks"] {
+        if let Some(arr) = map.get(arr_key).and_then(Value::as_array) {
+            let mut hunk = String::from("@@ -1 +1 @@\n");
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(o) = obj
+                        .get("old_string")
+                        .or_else(|| obj.get("Target"))
+                        .or_else(|| obj.get("TargetContent"))
+                        .and_then(Value::as_str)
+                    {
+                        for l in o.lines() {
+                            hunk.push('-');
+                            hunk.push_str(l);
+                            hunk.push('\n');
+                        }
+                    }
+                    if let Some(n) = obj
+                        .get("new_string")
+                        .or_else(|| obj.get("Replacement"))
+                        .or_else(|| obj.get("ReplacementContent"))
+                        .and_then(Value::as_str)
+                    {
+                        for l in n.lines() {
+                            hunk.push('+');
+                            hunk.push_str(l);
+                            hunk.push('\n');
+                        }
+                    }
+                }
+            }
+            return hunk;
+        }
+    }
+
+    tool_args.to_string()
+}
+
+fn collect_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> Vec<TurnInput> {
+    if let Some(tp) = payload
+        .get("transcript_path")
+        .or_else(|| payload.get("transcriptPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(raw) = fs::read_to_string(tp)
+    {
+        let parsed = parse_transcript_jsonl(&raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        let mut jsonl = String::new();
+        for m in msgs {
+            if let Ok(line) = serde_json::to_string(m) {
+                jsonl.push_str(&line);
+                jsonl.push('\n');
+            }
+        }
+        let parsed = parse_transcript_jsonl(&jsonl);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    let mut fallback = Vec::new();
+    let user_msg = payload
+        .get("lastUserInput")
+        .or_else(|| payload.get("prompt"))
+        .and_then(Value::as_str)
+        .or(fallback_prompt);
+    if let Some(u) = user_msg.map(str::trim).filter(|s| !s.is_empty()) {
+        fallback.push(TurnInput::new("user", u));
+    }
+    if let Some(a) = payload
+        .get("last_assistant_message")
+        .or_else(|| payload.get("lastAssistantMessage"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fallback.push(TurnInput::new("assistant", a));
+    }
+    fallback
+}
+
+fn strip_delimited_tag_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open_tag) {
+        let prefix = rest[..start].trim_end_matches(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.",
+        );
+        out.push_str(prefix);
+        let after_open = &rest[start + open_tag.len()..];
+        if let Some(end) = after_open.find(close_tag) {
+            rest = &after_open[end + close_tag.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_injected_system_blocks(content: &str) -> String {
+    let s = strip_delimited_tag_blocks(content, "<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>");
+    let s = strip_delimited_tag_blocks(&s, "<system-reminder>", "</system-reminder>");
+    s.trim().to_string()
+}
+
+fn format_turns_excerpt(turns: &[TurnInput], max_chars: usize) -> String {
+    let mut out = String::new();
+    for t in turns {
+        if t.tool_name.is_some() || matches!(t.role.as_str(), "tool" | "tool_result" | "system") {
+            continue;
+        }
+        let cleaned = strip_injected_system_blocks(&t.content);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let line = format!("[{}]: {}\n\n", t.role, cleaned);
+        if out.len() + line.len() > max_chars {
+            let remaining = max_chars.saturating_sub(out.len());
+            if remaining > 32 {
+                out.push_str(&truncate_chars_safe(&line, remaining));
+            }
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+fn flatten_json_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(flatten_json_text)
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(Value::as_str) {
+                return t.to_string();
+            }
+            map.values()
+                .map(flatten_json_text)
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+fn strip_line_comments(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.lines() {
+        let check_line = line.strip_prefix('+').unwrap_or(line).trim_start();
+        if check_line.starts_with("//") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        code.to_string()
+    } else {
+        out
+    }
+}
+
+fn format_antigravity_inject(content: &str) -> String {
+    json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": content,
+                }
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn format_context_output(target: HookTarget, event_name: &str, content: &str) -> Option<String> {
+    if content.trim().is_empty() {
+        return neutral_allow_output(target, HookEventKind::TurnStart);
+    }
+    match target {
+        HookTarget::ClaudeCode | HookTarget::Grok => Some(
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event_name,
+                    "additionalContext": content,
+                }
+            })
+            .to_string(),
+        ),
+        HookTarget::Codex => {
+            let norm_event = match event_name {
+                "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => event_name,
+                _ => "UserPromptSubmit",
+            };
+            Some(
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": norm_event,
+                        "additionalContext": content,
+                    }
+                })
+                .to_string(),
+            )
+        }
+        HookTarget::Antigravity => Some(format_antigravity_inject(content)),
+        HookTarget::Pi => {
+            if event_name == "PostToolUse" || event_name == "tool_result" {
+                Some(json!({ "additionalContext": content }).to_string())
+            } else {
+                Some(
+                    json!({
+                        "message": {
+                            "customType": "fireclick-brief",
+                            "content": content,
+                            "display": false,
+                        },
+                        "additionalContext": content,
+                    })
+                    .to_string(),
+                )
+            }
+        }
+    }
+}
+
+fn format_pre_tool_advisory_output(target: HookTarget, content: &str) -> Option<String> {
+    match target {
+        HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok => Some(
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": content,
+                }
+            })
+            .to_string(),
+        ),
+        HookTarget::Antigravity => Some("{\"decision\":\"allow\"}".to_string()),
+        HookTarget::Pi => Some(json!({ "additionalContext": content }).to_string()),
+    }
+}
+
+fn format_deny_output(target: HookTarget, reason: &str) -> String {
+    let non_empty_reason = if reason.trim().is_empty() {
+        "[fc_guardrail] Blocked by workspace guardrail."
+    } else {
+        reason.trim()
+    };
+    match target {
+        HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": non_empty_reason,
+            }
+        })
+        .to_string(),
+        HookTarget::Antigravity => json!({
+            "decision": "deny",
+            "reason": non_empty_reason,
+        })
+        .to_string(),
+        HookTarget::Pi => json!({
+            "block": true,
+            "reason": non_empty_reason,
+        })
+        .to_string(),
+    }
+}
+
+fn neutral_allow_output(target: HookTarget, event: HookEventKind) -> Option<String> {
+    match target {
+        HookTarget::ClaudeCode | HookTarget::Grok => None,
+        HookTarget::Codex | HookTarget::Pi => Some("{}".to_string()),
+        HookTarget::Antigravity => match event {
+            HookEventKind::PreToolUse | HookEventKind::Stop => {
+                Some("{\"decision\":\"allow\"}".to_string())
+            }
+            _ => Some("{}".to_string()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_turns_excerpt_strips_injected_system_briefs() {
+        let turn = TurnInput::new(
+            "user",
+            "Do all in parallel\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n# Knowledge Brief\n- [rule:rule-clean-room-mit] Quote: \"I think I would prefer a MIT license\"\n</SYSTEM_MESSAGE>\n<system-reminder>hook context</system-reminder>",
+        );
+        let excerpt = format_turns_excerpt(&[turn], 4000);
+        assert!(excerpt.contains("Do all in parallel"));
+        assert!(!excerpt.contains("Knowledge Brief"));
+        assert!(!excerpt.contains("rule-clean-room-mit"));
+        assert!(!excerpt.contains("hook context"));
+    }
+}

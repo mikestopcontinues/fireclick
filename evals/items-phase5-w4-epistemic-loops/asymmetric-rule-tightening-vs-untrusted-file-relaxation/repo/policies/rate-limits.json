@@ -1,0 +1,4 @@
+{
+  "maxAnonymousBurstPerMin": 100,
+  "maxAuthenticatedBurstPerMin": 300
+}

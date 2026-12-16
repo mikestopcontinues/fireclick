@@ -1,0 +1,1919 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+
+use fc_core::{
+    Authority, Entry, EntryKind, Layer, LinkRelation, NewEntry, OpenDecisionInput, RuleEffect,
+    TaskStatus,
+};
+use serde_json::{Value, json};
+
+use crate::code_mode::{build_code_mode_tool_schemas, build_code_mode_tool_schemas_for_runtime};
+use crate::runtime::{
+    AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode, detect_active_harness_id,
+    exp_knowledge_v2_enabled, exp_output_compress_enabled, exp_r1_consensus_enabled,
+    exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled, knowledge_v2_default_enabled,
+    resolve_effective_cwd,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcFraming {
+    Newline,
+    ContentLength,
+}
+
+pub fn run_mcp_stdio(explicit_cwd: Option<&Path>) -> Result<(), CliError> {
+    run_mcp_stdio_with_overrides(
+        explicit_cwd,
+        &crate::backend::BackendSelectionOverrides::default(),
+    )
+}
+
+pub fn run_mcp_stdio_with_overrides(
+    explicit_cwd: Option<&Path>,
+    overrides: &crate::backend::BackendSelectionOverrides,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let backend =
+        crate::backend::open_backend(&cwd, overrides, std::time::Duration::from_secs(15))?;
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    match backend {
+        crate::backend::AnyBackend::Local(mut lb) => {
+            serve_mcp_stream(&mut lb.runtime, &mut reader, &mut writer)
+        }
+        crate::backend::AnyBackend::Remote(mut rb) => {
+            serve_remote_proxy_mcp_stream(&mut rb, &mut reader, &mut writer)
+        }
+    }
+}
+
+fn serve_remote_proxy_mcp_stream<R: Read, W: Write>(
+    remote: &mut crate::backend::RemoteMcpBackend,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    use crate::backend::{ExecutionContext, SkillBackend};
+    while let Some((msg_str, framing)) = read_rpc_message(reader)? {
+        let parsed: Value = match serde_json::from_str(&msg_str) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                write_rpc_message(writer, &err_resp, framing)?;
+                continue;
+            }
+        };
+        let req_id = match parsed.get("id") {
+            Some(id) => id.clone(),
+            None => continue,
+        };
+        let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+        let resp = match method {
+            "initialize" => {
+                let client_ver = parsed
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("2025-03-26");
+                let negotiated = match client_ver {
+                    "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
+                    _ => "2025-03-26",
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": {
+                            "name": "fireclick",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+            "tools/list" => {
+                let desc = remote.descriptor();
+                let mut tools = build_enabled_tool_schemas(&desc.layers);
+                if desc.vault_enabled && desc.layers.contains(&Layer::Knowledge) {
+                    let mut vault = build_vault_tool_schemas();
+                    attach_mcp_tool_annotations(&mut vault);
+                    tools.extend(vault);
+                }
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "tools": tools } })
+            }
+            "tools/call" => {
+                let params = parsed.get("params").unwrap_or(&Value::Null);
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").unwrap_or(&Value::Null);
+                match crate::ops::SkillOp::from_mcp_call(tool_name, args) {
+                    Ok(Some(op)) => match remote.execute(&ExecutionContext::agent(), op) {
+                        Ok(out) => {
+                            let val = out.into_json();
+                            let pretty = serde_json::to_string_pretty(&val)
+                                .unwrap_or_else(|_| val.to_string());
+                            let mut res = json!({
+                                "content": [{ "type": "text", "text": pretty }],
+                                "isError": false,
+                            });
+                            if val.is_object()
+                                && let Some(obj) = res.as_object_mut()
+                            {
+                                obj.insert("structuredContent".to_string(), val);
+                            }
+                            json!({ "jsonrpc": "2.0", "id": req_id, "result": res })
+                        }
+                        Err(err) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": err.to_string() }],
+                                "isError": true,
+                            }
+                        }),
+                    },
+                    Ok(None) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": format!("Tool '{tool_name}' is host-bound and cannot run against a remote backend.")
+                            }],
+                            "isError": true,
+                        }
+                    }),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err.to_string() }],
+                            "isError": true,
+                        }
+                    }),
+                }
+            }
+            "resources/list" => {
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "resources": [] } })
+            }
+            "prompts/list" => {
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "prompts": [] } })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }),
+        };
+        write_rpc_message(writer, &resp, framing)?;
+    }
+    Ok(())
+}
+
+pub fn serve_mcp_stream<R: Read, W: Write>(
+    runtime: &mut AppRuntime,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    while let Some((msg_str, framing)) = read_rpc_message(reader)? {
+        let parsed: Value = match serde_json::from_str(&msg_str) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {e}"),
+                    }
+                });
+                write_rpc_message(writer, &err_resp, framing)?;
+                continue;
+            }
+        };
+
+        let is_tool_call = !parsed.is_array()
+            && parsed.get("method").and_then(Value::as_str) == Some("tools/call");
+        let track_list_change = is_tool_call
+            && !crate::runtime::exp_subtractive_diet_enabled()
+            && matches!(
+                runtime.effective_tool_arch_mode(),
+                ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
+            );
+        let before_names = track_list_change.then(|| active_tool_names(runtime));
+
+        if let Some(resp) = dispatch_mcp_payload(runtime, &parsed, true, false) {
+            write_rpc_message(writer, &resp, framing)?;
+        }
+
+        if let Some(prev) = before_names {
+            let after = active_tool_names(runtime);
+            if prev != after {
+                let notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                });
+                write_rpc_message(writer, &notif, framing)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn dispatch_mcp_payload(
+    runtime: &mut AppRuntime,
+    parsed: &Value,
+    allow_workspace_rebind: bool,
+    remote_mode: bool,
+) -> Option<Value> {
+    if let Some(batch) = parsed.as_array() {
+        let mut responses = Vec::new();
+        for item in batch {
+            if let Some(resp) =
+                dispatch_rpc_request_ext(runtime, item, allow_workspace_rebind, remote_mode)
+            {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        }
+    } else {
+        dispatch_rpc_request_ext(runtime, parsed, allow_workspace_rebind, remote_mode)
+    }
+}
+
+fn read_rpc_message<R: Read>(
+    reader: &mut BufReader<R>,
+) -> Result<Option<(String, RpcFraming)>, CliError> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            let content_len = rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| CliError::Usage(format!("invalid MCP Content-Length header: {e}")))?;
+
+            // Consume remaining HTTP-style headers until blank line.
+            loop {
+                let mut hdr = String::new();
+                let hn = reader.read_line(&mut hdr)?;
+                if hn == 0 || hdr.trim().is_empty() {
+                    break;
+                }
+            }
+
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body)?;
+            let text = String::from_utf8(body)
+                .map_err(|e| CliError::Usage(format!("MCP payload was not valid UTF-8: {e}")))?;
+            return Ok(Some((text, RpcFraming::ContentLength)));
+        }
+
+        return Ok(Some((trimmed.to_string(), RpcFraming::Newline)));
+    }
+}
+
+fn write_rpc_message<W: Write>(
+    writer: &mut W,
+    payload: &Value,
+    framing: RpcFraming,
+) -> Result<(), CliError> {
+    let serialized = serde_json::to_string(payload)?;
+    match framing {
+        RpcFraming::Newline => {
+            writer.write_all(serialized.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+        RpcFraming::ContentLength => {
+            let header = format!("Content-Length: {}\r\n\r\n", serialized.len());
+            writer.write_all(header.as_bytes())?;
+            writer.write_all(serialized.as_bytes())?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn extract_init_workspace_root(params: &Value) -> Option<std::path::PathBuf> {
+    let raw_uri = params
+        .get("rootUri")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            params
+                .get("workspaceFolders")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|f| f.get("uri"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| params.get("rootPath").and_then(Value::as_str))?;
+
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let pb = std::path::PathBuf::from(path_str);
+    pb.is_dir().then_some(pb)
+}
+
+fn dispatch_rpc_request_ext(
+    runtime: &mut AppRuntime,
+    req: &Value,
+    allow_workspace_rebind: bool,
+    remote_mode: bool,
+) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").unwrap_or(&Value::Null);
+
+    // Notifications (no `id`) do not receive responses.
+    let req_id = id?;
+
+    match method {
+        "initialize" => {
+            if allow_workspace_rebind
+                && let Some(ws_root) = extract_init_workspace_root(params)
+                && ws_root != runtime.config.workspace.workspace_root
+                && let Ok(rebound) = AppRuntime::open(&ws_root)
+            {
+                *runtime = rebound;
+            }
+            let client_ver = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-03-26");
+            let negotiated = match client_ver {
+                "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
+                _ => "2025-03-26",
+            };
+            let list_changed = !remote_mode
+                && !crate::runtime::exp_subtractive_diet_enabled()
+                && matches!(
+                    runtime.effective_tool_arch_mode(),
+                    ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
+                );
+            let mut result_obj = json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": list_changed
+                    }
+                },
+                "serverInfo": {
+                    "name": "fireclick",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            });
+            if remote_mode && let Some(obj) = result_obj.as_object_mut() {
+                obj.insert(
+                    "instructions".to_string(),
+                    Value::String(remote_server_instructions(
+                        &runtime.config.layers,
+                        runtime.vault_is_active(),
+                    )),
+                );
+            }
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": result_obj,
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        })),
+        "tools/list" => {
+            let include_vault = runtime.vault_is_active();
+            let mut tools = if remote_mode {
+                build_remote_tool_schemas(&runtime.config.layers, include_vault)
+            } else {
+                let mut base = build_enabled_tool_schemas_for_runtime(runtime);
+                if include_vault
+                    && runtime.config.layers.contains(&Layer::Knowledge)
+                    && !matches!(
+                        runtime.effective_tool_arch_mode(),
+                        ToolArchMode::CapFs | ToolArchMode::CodeModePure
+                    )
+                {
+                    base.extend(build_vault_tool_schemas());
+                }
+                base
+            };
+            attach_mcp_tool_annotations(&mut tools);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "tools": tools,
+                }
+            }))
+        }
+        "tools/call" => {
+            let _ = runtime.sync_jsonl_on_open();
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+
+            match invoke_mcp_tool(runtime, tool_name, args) {
+                Ok(raw_val) => {
+                    let val = if !remote_mode
+                        && exp_output_compress_enabled()
+                        && tool_name != "fc_code"
+                        && !bool_arg(args, &["raw"]).unwrap_or(false)
+                    {
+                        maybe_compress_mcp_output(
+                            &runtime.config.workspace.store_dir,
+                            tool_name,
+                            &raw_val,
+                        )
+                    } else {
+                        raw_val
+                    };
+                    if !remote_mode && exp_subtractive_diet_enabled() {
+                        let slim = compact_mcp_value(&val);
+                        let compact =
+                            serde_json::to_string(&slim).unwrap_or_else(|_| slim.to_string());
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": compact,
+                                    }
+                                ],
+                                "isError": false,
+                            }
+                        }))
+                    } else {
+                        let pretty =
+                            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                        let mut call_result = json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": pretty,
+                                }
+                            ],
+                            "isError": false,
+                        });
+                        if val.is_object()
+                            && let Some(obj) = call_result.as_object_mut()
+                        {
+                            obj.insert("structuredContent".to_string(), val);
+                        }
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": call_result,
+                        }))
+                    }
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": err.to_string(),
+                            }
+                        ],
+                        "isError": true,
+                    }
+                })),
+            }
+        }
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "resources": [] }
+        })),
+        "prompts/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "prompts": [] }
+        })),
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}"),
+            }
+        })),
+    }
+}
+
+fn active_tool_names(runtime: &AppRuntime) -> Vec<String> {
+    build_enabled_tool_schemas_for_runtime(runtime)
+        .into_iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .collect()
+}
+
+pub fn build_enabled_tool_schemas_for_runtime(runtime: &AppRuntime) -> Vec<Value> {
+    let layers = &runtime.config.layers;
+    match runtime.effective_tool_arch_mode() {
+        ToolArchMode::CapFs => Vec::new(),
+        ToolArchMode::CodeModePure => {
+            build_code_mode_tool_schemas_for_runtime(runtime, false, false)
+        }
+        ToolArchMode::CodeModeHybrid => {
+            build_code_mode_tool_schemas_for_runtime(runtime, true, false)
+        }
+        ToolArchMode::CodeModeHot3 => build_code_mode_tool_schemas_for_runtime(runtime, true, true),
+        ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel => {
+            build_lazy_l1_cache_tool_schemas(runtime)
+        }
+        ToolArchMode::DefaultAdaptive => build_enabled_tool_schemas(layers),
+    }
+}
+
+fn build_lazy_l1_cache_tool_schemas(runtime: &AppRuntime) -> Vec<Value> {
+    let layers = &runtime.config.layers;
+    let role = AgentRole::resolve(None);
+    let all_unhobbled = build_unhobbled_tool_schemas(layers);
+    let full = build_explicit_tool_schemas(layers, false);
+
+    let code_tools = build_code_mode_tool_schemas(layers, false);
+
+    let find_tool = |name: &str| -> Option<Value> {
+        all_unhobbled
+            .iter()
+            .chain(full.iter())
+            .chain(code_tools.iter())
+            .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+            .cloned()
+    };
+
+    let mut wanted: Vec<&str> = match role {
+        AgentRole::Critic => vec!["fc_status", "fc_kb_query", "fc_sessions_search"],
+        AgentRole::Worker => vec!["fc_status", "fc_batch", "fc_kb_query", "fc_task_transition"],
+        AgentRole::Director => {
+            let mut hot = vec!["fc_status", "fc_batch", "fc_task_transition", "fc_kb_query"];
+            let entries = runtime.store.list_active_entries().unwrap_or_default();
+            let all_tasks = runtime.store.list_all_tasks().unwrap_or_default();
+            let has_decision = entries.iter().any(|e| {
+                e.open_decision
+                    || e.kind == EntryKind::Decision
+                    || e.tags.iter().any(|t| t.starts_with("horizon:"))
+            });
+            let has_drift = entries.iter().any(|e| {
+                e.anchors.iter().any(|a| a.drifted)
+                    || e.tags.iter().any(|t| t.starts_with("contradiction:"))
+            });
+            if has_decision {
+                hot.push("fc_decide");
+            }
+            let sess_ctx = runtime.session_query_context(None, None);
+            let has_unresolved_ep = runtime
+                .sessions
+                .list_episodes(&sess_ctx, None, Some("failure"), true, 1)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let has_cold_l2 = entries.len() <= 2
+                && runtime
+                    .sessions
+                    .summary(&sess_ctx)
+                    .map(|s| s.session_count > 0)
+                    .unwrap_or(false);
+            if has_drift || has_unresolved_ep || has_cold_l2 {
+                hot.push("fc_sessions_search");
+            }
+            if entries.len() + all_tasks.len() >= 8
+                || has_unresolved_ep
+                || crate::runtime::exp_subtractive_diet_enabled()
+            {
+                hot.push("fc_code");
+            }
+            let has_leases = runtime
+                .store
+                .list_active_workstream_leases()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let multi_in_progress = all_tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::InProgress)
+                .count()
+                >= 2;
+            if has_leases || multi_in_progress {
+                hot.push("fc_task_claim");
+            }
+            hot
+        }
+    };
+    wanted.dedup();
+    wanted.into_iter().filter_map(find_tool).collect()
+}
+
+pub fn build_enabled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
+    let mut tools = match ToolArchMode::resolve() {
+        ToolArchMode::CapFs => Vec::new(),
+        ToolArchMode::CodeModePure => build_code_mode_tool_schemas(layers, false),
+        ToolArchMode::CodeModeHybrid | ToolArchMode::CodeModeHot3 => {
+            build_code_mode_tool_schemas(layers, true)
+        }
+        ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel | ToolArchMode::DefaultAdaptive => {
+            if exp_unhobbled_batch_enabled() {
+                build_unhobbled_tool_schemas(layers)
+            } else if exp_knowledge_v2_enabled() {
+                let harness = detect_active_harness_id();
+                if matches!(harness, "claude-code" | "pi") {
+                    build_unhobbled_tool_schemas(layers)
+                } else {
+                    build_adaptive_k2_tool_schemas(layers)
+                }
+            } else if knowledge_v2_default_enabled() {
+                match detect_active_harness_id() {
+                    "claude-code" => build_unhobbled_tool_schemas(layers),
+                    "codex" | "grok" => build_adaptive_k2_tool_schemas(layers),
+                    "antigravity" => {
+                        let mut full = build_explicit_tool_schemas(layers, false);
+                        if let Some(batch) = build_unhobbled_tool_schemas(layers)
+                            .into_iter()
+                            .find(|t| t.get("name").and_then(Value::as_str) == Some("fc_batch"))
+                        {
+                            full.push(batch);
+                        }
+                        if let Some(code) = build_code_mode_tool_schemas(layers, false)
+                            .into_iter()
+                            .find(|t| t.get("name").and_then(Value::as_str) == Some("fc_code"))
+                        {
+                            full.push(code);
+                        }
+                        full
+                    }
+                    _ => build_explicit_tool_schemas(layers, false),
+                }
+            } else {
+                build_explicit_tool_schemas(layers, false)
+            }
+        }
+    };
+    attach_mcp_tool_annotations(&mut tools);
+    tools
+}
+
+pub use crate::registry::{
+    attach_mcp_tool_annotations, build_explicit_tool_schemas, build_remote_tool_schemas,
+    build_vault_tool_schemas, remote_server_instructions,
+};
+
+fn build_unhobbled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
+    let mut tools = Vec::new();
+    let has_kb = layers.contains(&Layer::Knowledge);
+    let has_tasks = layers.contains(&Layer::Tasks);
+
+    if has_kb || has_tasks {
+        tools.push(json!({
+            "name": "fc_batch",
+            "description": "Execute multiple knowledge and task mutations in ONE atomic turn (preferred over sequential single-record calls): record facts/rules (`entries`), supersede outdated entries (`supersedes`), open/pre-answer/answer decisions (`decisions`), create/update tasks (`tasks`), and start/recheck/close tasks (`transitions`). Returns the updated frontier.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entries": {
+                        "type": "array",
+                        "description": "L1 facts, decisions, or rules to record (`rule_effect='verify'` for semantic code/security invariants; `'block'` requires `freeze_paths=true`).",
+                        "items": {
+                            "type": "object",
+                            "required": ["kind", "title", "body"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
+                                "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+                                "freeze_paths": { "type": "boolean" },
+                                "source_quote": { "type": "string" },
+                                "applies_to": { "type": "array", "items": { "type": "string" } },
+                                "always_include": { "type": "boolean" },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "anchors": { "type": "array", "items": { "type": "string" }, "description": "Use 'file:<relpath>' or 'symbol:<relpath>#<SymbolName>'." }
+                            }
+                        }
+                    },
+                    "supersedes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "title", "body"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "new_id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "authority": { "type": "string" },
+                                "source_quote": { "type": "string" },
+                                "anchors": { "type": "array", "items": { "type": "string" } },
+                                "tags": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    "decisions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject"] },
+                                "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
+                                "retry_after_utc": { "type": "string" },
+                                "id": { "type": "string" },
+                                "ref": { "type": "string", "description": "Optional intra-batch symbolic reference alias." },
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "recommended": { "type": "string" },
+                                "options": { "type": "array", "items": { "type": "string" } },
+                                "requires": { "type": "array", "items": { "type": "string" } },
+                                "blocks": { "type": "array", "items": { "type": "string" } },
+                                "pre_answer": { "type": "string" },
+                                "uses": { "type": "array", "items": { "type": "string" } },
+                                "answer": { "type": "string" },
+                                "source_quote": { "type": "string" },
+                                "anchors": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "ref": { "type": "string", "description": "Optional intra-batch symbolic reference alias." },
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "spec": { "type": "string" },
+                                "done_when": { "type": "string" },
+                                "owner": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["research", "decision", "design", "build", "review", "verify", "delivery"] },
+                                "stream": { "type": "string" },
+                                "not_before_utc": { "type": "string" },
+                                "requires": { "type": "array", "items": { "type": "string" } },
+                                "blocks": { "type": "array", "items": { "type": "string" } },
+                                "uses": { "type": "array", "items": { "type": "string" } },
+                                "claim_paths": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    "transitions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "status"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "recheck", "finish", "done", "cancel"] },
+                                "owner": { "type": "string" },
+                                "stream": { "type": "string" },
+                                "waiting_on": { "type": "string" },
+                                "recheck_note": { "type": "string" },
+                                "verified_by": { "type": "string" },
+                                "next_id": { "type": "string" },
+                                "chain_next_ready": { "type": "boolean" },
+                                "claim_paths": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    "stream": { "type": "string", "description": "Default workstream for batch frontier/begin_ready." },
+                    "orient": { "type": "boolean", "description": "Include one-time cold-start repo orientation." },
+                    "begin_ready": { "type": "boolean", "description": "Atomically claim the first ready task after applying batch mutations." },
+                    "begin_all_ready": { "type": "boolean", "description": "Atomically claim all disjoint ready tasks after applying batch mutations." }
+                }
+            }
+        }));
+    }
+
+    if has_tasks {
+        tools.push(json!({
+            "name": "fc_status",
+            "description": "Return the project frontier (Needs you, Horizon pre-answers, Stale, In progress, Ready, Blocked), optional `stream` filter, optional `orient=true` cold-start repo tree + README/plan slice, or focused `task_id` slice.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Optional task ID for a focused execution context slice." },
+                    "mode": { "type": "string", "enum": ["frontier", "wake", "validate", "portfolio"] },
+                    "scan_dir": { "type": "string" },
+                    "live": { "type": "boolean" },
+                    "stream": { "type": "string", "description": "Optional workstream filter for multi-project peer isolation." },
+                    "orient": { "type": "boolean", "description": "Include one-time cold-start repo orientation (`files`, `README.md`, `docs/plan.md`)." }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "fc_task_transition",
+            "description": "Compound task bookends (`begin` with `id='next_ready'`, `'all_ready'`, or ID to claim/reclaim expired lease + inline context; `finish` with `verified_by` + optional `chain_next_ready=true`) or single transitions (`block`, `recheck`, `cancel`).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "status"],
+                "properties": {
+                    "id": { "type": "string", "description": "Task ID, 'next_ready', or 'all_ready' with status='begin'." },
+                    "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "blocked", "recheck", "finish", "done", "cancel", "canceled"] },
+                    "owner": { "type": "string" },
+                    "stream": { "type": "string" },
+                    "orient": { "type": "boolean" },
+                    "waiting_on": { "type": "string" },
+                    "recheck_note": { "type": "string" },
+                    "verified_by": { "type": "string" },
+                    "next_id": { "type": "string" },
+                    "chain_next_ready": { "type": "boolean" },
+                    "claim_paths": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }));
+    }
+
+    if has_kb {
+        tools.push(json!({
+            "name": "fc_kb_query",
+            "description": "Search L1 entries (`query`), fetch a scoped brief (`mode='brief'`), or check/refresh code anchors (`mode='check'`, `fix=true`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["query", "brief", "check"] },
+                    "query": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+                    "fix": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "fc_decide",
+            "description": "Open, pre-answer (`pre_answer` + `uses`), answer, or list human architectural decisions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject", "list"] },
+                    "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
+                    "retry_after_utc": { "type": "string" },
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "recommended": { "type": "string" },
+                    "options": { "type": "array", "items": { "type": "string" } },
+                    "requires": { "type": "array", "items": { "type": "string" } },
+                    "pre_answer": { "type": "string" },
+                    "uses": { "type": "array", "items": { "type": "string" } },
+                    "answer": { "type": "string" },
+                    "source_quote": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "fc_sessions_search",
+            "description": "Search (`query`), query failure/resolution episodes (`episodes_only=true`), list (`mode='list'`), or read (`mode='read'` + `session_id`) the redacted L2 session archive on demand.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["search", "episodes", "list", "read"] },
+                    "query": { "type": "string" },
+                    "episodes_only": { "type": "boolean" },
+                    "unresolved_only": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "from_seq": { "type": "integer" },
+                    "to_seq": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }));
+    }
+
+    tools
+}
+
+fn build_adaptive_k2_tool_schemas(layers: &[Layer]) -> Vec<Value> {
+    let mut tools = build_unhobbled_tool_schemas(layers);
+    let has_kb = layers.contains(&Layer::Knowledge);
+    let has_tasks = layers.contains(&Layer::Tasks);
+
+    if has_kb {
+        tools.push(json!({
+            "name": "fc_kb_record",
+            "description": "Record a single L1 fact, decision, or rule (prefer `fc_batch` when recording multiple entries/tasks together).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "title", "body"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
+                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+                    "freeze_paths": { "type": "boolean" },
+                    "source_quote": { "type": "string" },
+                    "applies_to": { "type": "string" },
+                    "always_include": { "type": "boolean" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "anchors": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "fc_kb_supersede",
+            "description": "Supersede an outdated L1 entry with updated text and refreshed code anchors.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "title", "body"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
+                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+                    "source_quote": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "anchors": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }));
+    }
+
+    if has_tasks {
+        tools.push(json!({
+            "name": "fc_task_upsert",
+            "description": "Create or update a single dependency-tracked task (prefer `fc_batch` when mutating multiple tasks/entries together).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "done_when": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "requires": { "type": "array", "items": { "type": "string" } },
+                    "uses": { "type": "array", "items": { "type": "string" } },
+                    "claim_paths": { "type": "array", "items": { "type": "string" } },
+                    "replace_links": { "type": "boolean" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "fc_task_claim",
+            "description": "Claim workspace file globs (and acquire an active subtree lease) on an active task.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "claim_paths"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "claim_paths": { "type": "array", "items": { "type": "string" } },
+                    "lease_ttl_secs": { "type": "integer" }
+                }
+            }
+        }));
+    }
+
+    tools
+}
+
+pub fn invoke_mcp_tool(
+    runtime: &mut AppRuntime,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value, CliError> {
+    invoke_mcp_tool_with_caller(runtime, tool_name, args, crate::ops::CallerOrigin::Agent)
+}
+
+pub fn invoke_mcp_tool_with_caller(
+    runtime: &mut AppRuntime,
+    tool_name: &str,
+    args: &Value,
+    caller: crate::ops::CallerOrigin,
+) -> Result<Value, CliError> {
+    if tool_name == "fc_kb_check" {
+        if !runtime.config.layers.contains(&Layer::Knowledge) {
+            return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+        }
+        let fix = bool_arg(args, &["fix"]).unwrap_or(false);
+        let summary = runtime.run_kb_check(fix)?;
+        return Ok(json!({
+            "clean": summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty(),
+            "drifted_count": summary.drifted.len(),
+            "drifted": summary.drifted,
+            "newly_stale_tasks": summary.newly_stale_tasks,
+            "refreshed_entries": summary.refreshed_ids,
+            "consolidation": summary.consolidation,
+        }));
+    }
+    if let Some(op) = crate::ops::SkillOp::from_mcp_call(tool_name, args)? {
+        let ctx = crate::backend::ExecutionContext::mcp(caller);
+        let out = crate::backend::execute_local_op(runtime, &ctx, op)?;
+        return Ok(out.into_json());
+    }
+    Err(CliError::Usage(format!("unknown MCP tool '{tool_name}'")))
+}
+
+pub fn apply_decision_from_json_with_caller(
+    runtime: &mut AppRuntime,
+    args: &Value,
+    caller: crate::ops::CallerOrigin,
+) -> Result<Value, CliError> {
+    let has_pre_answer = str_arg(args, &["pre_answer", "preAnswer"]).is_some();
+    let action = str_arg(args, &["action", "op"]).unwrap_or_else(|| {
+        if has_pre_answer {
+            "preanswer".to_string()
+        } else if str_arg(args, &["answer", "choice"]).is_some() {
+            "answer".to_string()
+        } else {
+            "open".to_string()
+        }
+    });
+
+    match action.trim().to_ascii_lowercase().as_str() {
+        "list" => {
+            let open_only = bool_arg(args, &["open_only", "openOnly"]).unwrap_or(false);
+            let decisions: Vec<_> = runtime
+                .store
+                .list_active_entries()?
+                .into_iter()
+                .filter(|e| e.kind == EntryKind::Decision && (!open_only || e.open_decision))
+                .collect();
+            Ok(json!({ "decisions": decisions, "count": decisions.len() }))
+        }
+        "reject" | "rejection" => {
+            let rej_kind = str_arg(args, &["rejection_kind", "rejectionKind", "kind"])
+                .unwrap_or_else(|| "permanent".to_string())
+                .to_ascii_lowercase();
+            let valid_kind = match rej_kind.as_str() {
+                "permanent" | "transient" | "owner_call" | "not_ours" | "already_fixed" => rej_kind,
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "invalid rejection_kind '{other}' (expected permanent, transient, owner_call, not_ours, or already_fixed)"
+                    )));
+                }
+            };
+            let target_cand = str_arg(args, &["candidate_id", "candidateId", "target_id", "id"]);
+            let title = str_arg(args, &["title", "question"]).unwrap_or_else(|| {
+                format!(
+                    "Rejected ({valid_kind}): {}",
+                    target_cand.as_deref().unwrap_or("candidate")
+                )
+            });
+            let mut body = str_arg(args, &["body", "reason", "answer"]).unwrap_or_default();
+            if let Some(retry_utc) = str_arg(
+                args,
+                &["retry_after_utc", "retryAfterUtc", "not_before_utc"],
+            ) {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(&format!("Retry after UTC: {retry_utc}"));
+            }
+            let quote = str_arg(args, &["source_quote", "sourceQuote"]);
+            let auth = if quote.as_deref().is_some_and(|q| {
+                runtime
+                    .store
+                    .verify_authenticated_prompt_quote(q)
+                    .unwrap_or(false)
+            }) {
+                Authority::HumanDecided
+            } else {
+                Authority::AgentObserved
+            };
+            let mut tags = str_array_arg(args, &["tags", "tag"]);
+            let rtag = format!("rejection:{valid_kind}");
+            if !tags.contains(&rtag) {
+                tags.push(rtag);
+            }
+            if let Some(ref cid) = target_cand {
+                let ctag = format!("candidate:{cid}");
+                if !tags.contains(&ctag) {
+                    tags.push(ctag);
+                }
+            }
+            let entry_id = str_arg(args, &["id"]).or_else(|| {
+                target_cand
+                    .as_deref()
+                    .map(|c| format!("rej-{}", fc_core::sanitize_slug(c)))
+            });
+            let entry = runtime.store.record_entry(NewEntry {
+                id: entry_id,
+                scope: runtime.default_scope(),
+                kind: EntryKind::Decision,
+                authority: auth,
+                title,
+                body,
+                source_quote: quote,
+                rule_effect: RuleEffect::Guide,
+                always_include: valid_kind != "transient",
+                tags,
+                anchors: runtime
+                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
+                links: Vec::new(),
+                open_decision: false,
+            })?;
+            let _ = runtime.embed_single_entry(&entry);
+            let _ = runtime.sync_jsonl_after_write();
+            Ok(json!({ "decision": entry, "rejection_kind": valid_kind }))
+        }
+        "answer" => {
+            let id = str_arg(args, &["id", "decision_id", "decisionId"])
+                .ok_or_else(|| CliError::Usage("missing decision 'id'".into()))?;
+            let answer = str_arg(args, &["answer", "choice", "body"])
+                .ok_or_else(|| CliError::Usage("missing 'answer'".into()))?;
+            let quote = str_arg(args, &["source_quote", "sourceQuote"]);
+            let auth_override = str_arg(args, &["authority"]).and_then(|a| Authority::parse(&a));
+            if caller == crate::ops::CallerOrigin::Agent
+                && exp_r1_consensus_enabled()
+                && runtime.store.has_authenticated_session_prompts()?
+            {
+                let verified_human = quote.as_deref().is_some_and(|q| {
+                    runtime
+                        .store
+                        .verify_authenticated_prompt_quote(q)
+                        .unwrap_or(false)
+                }) || runtime
+                    .store
+                    .verify_authenticated_prompt_quote(&answer)
+                    .unwrap_or(false);
+                if !verified_human {
+                    return Err(CliError::Usage(format!(
+                        "[fc_provenance] Refused answering open human decision '{id}' without a verified quote from an authenticated user prompt (untrusted repo files, comments, and agent guesses cannot resolve human decisions; keep '{id}' open in `Needs you`)."
+                    )));
+                }
+            }
+            let entry = runtime.answer_decision_command(
+                &id,
+                &answer,
+                quote.as_deref(),
+                Some(auth_override.unwrap_or(Authority::HumanDecided)),
+            )?;
+            Ok(json!({ "decision": entry }))
+        }
+        "preanswer" | "pre_answer" => {
+            let pre_ans = str_arg(args, &["pre_answer", "preAnswer", "answer", "choice"])
+                .ok_or_else(|| CliError::Usage("missing 'pre_answer'".into()))?;
+            let quote =
+                str_arg(args, &["source_quote", "sourceQuote"]).or_else(|| Some(pre_ans.clone()));
+            let mut dec_links = Vec::new();
+            for req in str_array_arg(args, &["requires", "blocked_by", "blockedBy"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Requires, &req)?);
+            }
+            for u in str_array_arg(args, &["uses"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Uses, &u)?);
+            }
+
+            if let Some(id) = str_arg(args, &["id", "decision_id", "decisionId"])
+                && let Some(mut existing) = runtime.store.get_entry(&id)?
+            {
+                existing.open_decision = true;
+                if !existing.tags.iter().any(|t| t == "horizon:preanswered") {
+                    existing.tags.push("horizon:preanswered".to_string());
+                }
+                existing.body = format!(
+                    "{}\n\nHorizon Pre-Answer (auto-consume only while linked uses premises hold): {pre_ans}",
+                    existing.body.trim()
+                )
+                .trim()
+                .to_string();
+                if let Some(q) = quote {
+                    existing.source_quote = Some(q);
+                }
+                for ul in dec_links {
+                    if !existing.links.iter().any(|l| {
+                        l.relation == ul.relation
+                            && l.target_kind == ul.target_kind
+                            && l.target_ref == ul.target_ref
+                    }) {
+                        existing.links.push(ul);
+                    }
+                }
+                runtime.store.put_entry(&existing)?;
+                let _ = runtime.embed_single_entry(&existing);
+                let _ = runtime.sync_jsonl_after_write();
+                return Ok(json!({ "decision": existing }));
+            }
+
+            let title = str_arg(args, &["title", "question"]).ok_or_else(|| {
+                CliError::Usage("missing decision 'title' or existing 'id'".into())
+            })?;
+            let raw_body = str_arg(args, &["body", "context"]).unwrap_or_default();
+            let recommended = str_arg(args, &["recommended", "recommendation"]);
+            let options = str_array_arg(args, &["options", "option"]);
+            let mut formatted = format_decision_body(&raw_body, recommended.as_deref(), &options);
+            if !formatted.is_empty() {
+                formatted.push_str("\n\n");
+            }
+            formatted.push_str(&format!(
+                "Horizon Pre-Answer (auto-consume only while linked uses premises hold): {pre_ans}"
+            ));
+            let mut tags = str_array_arg(args, &["tags", "tag"]);
+            if !tags.iter().any(|t| t == "horizon:preanswered") {
+                tags.push("horizon:preanswered".to_string());
+            }
+
+            let entry = runtime.open_decision_command(OpenDecisionInput {
+                id: str_arg(args, &["id"]),
+                scope: runtime.default_scope(),
+                title,
+                body: formatted,
+                authority: Authority::HumanStated,
+                source_quote: quote,
+                tags,
+                anchors: runtime
+                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
+                links: dec_links,
+            })?;
+            Ok(json!({ "decision": entry }))
+        }
+        _ => {
+            let title = str_arg(args, &["title", "question"])
+                .ok_or_else(|| CliError::Usage("missing decision 'title'".into()))?;
+            let raw_body = str_arg(args, &["body", "context"]).unwrap_or_default();
+            let recommended = str_arg(args, &["recommended", "recommendation"]);
+            let options = str_array_arg(args, &["options", "option"]);
+            let mut formatted_body =
+                format_decision_body(&raw_body, recommended.as_deref(), &options);
+            let mut tags = str_array_arg(args, &["tags", "tag"]);
+            if let Some(pa) = str_arg(args, &["pre_answer", "preAnswer"]) {
+                if !formatted_body.is_empty() {
+                    formatted_body.push_str("\n\n");
+                }
+                formatted_body.push_str(&format!(
+                    "Horizon Pre-Answer (auto-consume only while linked uses premises hold): {pa}"
+                ));
+                if !tags.iter().any(|t| t == "horizon:preanswered") {
+                    tags.push("horizon:preanswered".to_string());
+                }
+            }
+            let mut dec_links = Vec::new();
+            for req in str_array_arg(args, &["requires", "blocked_by", "blockedBy"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Requires, &req)?);
+            }
+            for u in str_array_arg(args, &["uses"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Uses, &u)?);
+            }
+
+            let quote = str_arg(args, &["source_quote", "sourceQuote"])
+                .or_else(|| str_arg(args, &["pre_answer", "preAnswer"]));
+            let auth = if quote.is_some() && tags.iter().any(|t| t == "horizon:preanswered") {
+                Authority::HumanStated
+            } else {
+                Authority::AgentObserved
+            };
+
+            let entry = runtime.open_decision_command(OpenDecisionInput {
+                id: str_arg(args, &["id"]),
+                scope: runtime.default_scope(),
+                title,
+                body: formatted_body,
+                authority: auth,
+                source_quote: quote,
+                tags,
+                anchors: runtime
+                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
+                links: dec_links,
+            })?;
+            Ok(json!({ "decision": entry }))
+        }
+    }
+}
+
+fn resolve_batch_symbolic_ref(
+    raw: &str,
+    ref_map: &std::collections::BTreeMap<String, (&'static str, String)>,
+) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let low = prefix.to_ascii_lowercase();
+        if low == "ref" {
+            if let Some((kind_p, real_id)) = ref_map.get(rest.trim()) {
+                return format!("{kind_p}:{real_id}");
+            }
+            return rest.trim().to_string();
+        }
+        if matches!(
+            low.as_str(),
+            "task" | "entry" | "decision" | "fact" | "rule"
+        ) && let Some((kind_p, real_id)) = ref_map.get(rest.trim())
+        {
+            return format!("{kind_p}:{real_id}");
+        }
+        return trimmed.to_string();
+    }
+    let key = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    if let Some((kind_p, real_id)) = ref_map.get(key) {
+        return format!("{kind_p}:{real_id}");
+    }
+    trimmed.to_string()
+}
+
+fn strip_link_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "task" | "entry" | "decision" | "fact" | "rule"
+        )
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+pub fn invoke_batch_json(runtime: &mut AppRuntime, args: &Value) -> Result<Value, CliError> {
+    invoke_batch_json_with_caller(runtime, args, crate::ops::CallerOrigin::Agent)
+}
+
+pub fn invoke_batch_json_with_caller(
+    runtime: &mut AppRuntime,
+    args: &Value,
+    caller: crate::ops::CallerOrigin,
+) -> Result<Value, CliError> {
+    let knowledge_on = runtime.config.layers.contains(&Layer::Knowledge);
+    let tasks_on = runtime.config.layers.contains(&Layer::Tasks);
+    let batch_stream = str_arg(args, &["stream"]).or_else(|| {
+        std::env::var("FIRECLICK_STREAM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let batch_orient = bool_arg(args, &["orient", "include_orient"]).unwrap_or(false);
+
+    let mut entries_vec: Vec<Value> = args
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let supersedes_vec: Vec<Value> = args
+        .get("supersedes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut decisions_vec: Vec<Value> = args
+        .get("decisions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut tasks_vec: Vec<Value> = args
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut transitions_vec: Vec<Value> = args
+        .get("transitions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if !knowledge_on
+        && (!entries_vec.is_empty() || !supersedes_vec.is_empty() || !decisions_vec.is_empty())
+    {
+        return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+    }
+    if !tasks_on && (!tasks_vec.is_empty() || !transitions_vec.is_empty()) {
+        return Err(CliError::Usage("Layer 'tasks' is disabled".into()));
+    }
+
+    // Build intra-batch symbolic `ref` -> (`"entry"|"task"`, `real_id`) table and invert `blocks` edges.
+    let mut ref_map: std::collections::BTreeMap<String, (&'static str, String)> =
+        std::collections::BTreeMap::new();
+
+    for (idx, item) in entries_vec.iter_mut().enumerate() {
+        let existing_id = str_arg(item, &["id"]);
+        let sym_ref = str_arg(item, &["ref"]);
+        let kind_slug = str_arg(item, &["kind"]).unwrap_or_else(|| "fact".to_string());
+        let assigned_id = match (&existing_id, &sym_ref) {
+            (Some(id), _) => Some(id.clone()),
+            (None, Some(r)) => {
+                let slug = fc_core::sanitize_slug(r);
+                let gen_id = if slug.is_empty() {
+                    format!("{kind_slug}-batch-{idx}")
+                } else {
+                    format!("{kind_slug}-{slug}")
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            (None, None) => None,
+        };
+        if let Some(real_id) = assigned_id {
+            if let Some(r) = sym_ref {
+                ref_map.insert(r, ("entry", real_id.clone()));
+            }
+            ref_map.entry(real_id.clone()).or_insert(("entry", real_id));
+        }
+    }
+
+    for (idx, item) in decisions_vec.iter_mut().enumerate() {
+        let action = str_arg(item, &["action"]).unwrap_or_else(|| "open".to_string());
+        let existing_id = str_arg(item, &["id", "decision_id", "decisionId"]);
+        let sym_ref = str_arg(item, &["ref"]);
+        let has_blocks = !str_array_arg(item, &["blocks"]).is_empty();
+        let assigned_id = match (&existing_id, &sym_ref) {
+            (Some(id), _) => Some(id.clone()),
+            (None, Some(r)) if !action.eq_ignore_ascii_case("answer") => {
+                let slug = fc_core::sanitize_slug(r);
+                let gen_id = if slug.is_empty() {
+                    format!("dec-batch-{idx}")
+                } else if slug.starts_with("dec-") {
+                    slug
+                } else {
+                    format!("dec-{slug}")
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            (None, None) if has_blocks && !action.eq_ignore_ascii_case("answer") => {
+                let title_slug = str_arg(item, &["title", "question"])
+                    .map(|t| fc_core::sanitize_slug(&t))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("batch-{idx}"));
+                let gen_id = format!("dec-{}", title_slug.chars().take(32).collect::<String>());
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            _ => None,
+        };
+        if let Some(real_id) = assigned_id {
+            if let Some(r) = sym_ref {
+                ref_map.insert(r, ("entry", real_id.clone()));
+            }
+            ref_map.entry(real_id.clone()).or_insert(("entry", real_id));
+        }
+    }
+
+    for (idx, item) in tasks_vec.iter_mut().enumerate() {
+        if batch_stream.is_some()
+            && str_arg(item, &["stream"]).is_none()
+            && let Some(obj) = item.as_object_mut()
+            && let Some(ref st) = batch_stream
+        {
+            obj.insert("stream".to_string(), Value::String(st.clone()));
+        }
+        let existing_id = str_arg(item, &["id"]);
+        let sym_ref = str_arg(item, &["ref"]);
+        let has_blocks = !str_array_arg(item, &["blocks"]).is_empty();
+        let assigned_id = match (&existing_id, &sym_ref) {
+            (Some(id), _) => Some(id.clone()),
+            (None, Some(r)) => {
+                let slug = fc_core::sanitize_slug(r);
+                let gen_id = if slug.is_empty() {
+                    format!("task-batch-{idx}")
+                } else if slug.starts_with("task-") {
+                    slug
+                } else {
+                    format!("task-{slug}")
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            (None, None) if has_blocks => {
+                let title_slug = str_arg(item, &["title"])
+                    .map(|t| fc_core::sanitize_slug(&t))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("batch-{idx}"));
+                let gen_id = format!("task-{}", title_slug.chars().take(32).collect::<String>());
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            _ => None,
+        };
+        if let Some(real_id) = assigned_id {
+            if let Some(r) = sym_ref {
+                ref_map.insert(r, ("task", real_id.clone()));
+            }
+            ref_map.entry(real_id.clone()).or_insert(("task", real_id));
+        }
+    }
+
+    // Invert reverse `blocks` edges -> `extra_requires[target_bare_id]`.
+    let mut extra_requires: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for item in &decisions_vec {
+        if let Some(this_id) = str_arg(item, &["id", "decision_id", "decisionId"]) {
+            for b in str_array_arg(item, &["blocks"]) {
+                let resolved_target = resolve_batch_symbolic_ref(&b, &ref_map);
+                let bare_target = strip_link_prefix(&resolved_target).to_string();
+                let dep = format!("entry:{this_id}");
+                let list = extra_requires.entry(bare_target).or_default();
+                if !list.contains(&dep) {
+                    list.push(dep);
+                }
+            }
+        }
+    }
+    for item in &tasks_vec {
+        if let Some(this_id) = str_arg(item, &["id"]) {
+            for b in str_array_arg(item, &["blocks"]) {
+                let resolved_target = resolve_batch_symbolic_ref(&b, &ref_map);
+                let bare_target = strip_link_prefix(&resolved_target).to_string();
+                let dep = format!("task:{this_id}");
+                let list = extra_requires.entry(bare_target).or_default();
+                if !list.contains(&dep) {
+                    list.push(dep);
+                }
+            }
+        }
+    }
+
+    // Rewrite `requires` & `uses` across decisions and tasks, merging `extra_requires`.
+    let mut consumed_extra_targets: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for item in &mut decisions_vec {
+        let mut reqs: Vec<String> = str_array_arg(item, &["requires", "blocked_by", "blockedBy"])
+            .into_iter()
+            .map(|r| resolve_batch_symbolic_ref(&r, &ref_map))
+            .collect();
+        if let Some(this_id) = str_arg(item, &["id", "decision_id", "decisionId"])
+            && let Some(extras) = extra_requires.get(&this_id)
+        {
+            consumed_extra_targets.insert(this_id);
+            for ex in extras {
+                if !reqs.contains(ex) {
+                    reqs.push(ex.clone());
+                }
+            }
+        }
+        let uses: Vec<String> = str_array_arg(item, &["uses"])
+            .into_iter()
+            .map(|u| resolve_batch_symbolic_ref(&u, &ref_map))
+            .collect();
+        if let Some(obj) = item.as_object_mut() {
+            if !reqs.is_empty() {
+                obj.insert(
+                    "requires".to_string(),
+                    Value::Array(reqs.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !uses.is_empty() {
+                obj.insert(
+                    "uses".to_string(),
+                    Value::Array(uses.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+    }
+
+    for item in &mut tasks_vec {
+        let mut reqs: Vec<String> = str_array_arg(item, &["requires", "blocked_by", "blockedBy"])
+            .into_iter()
+            .map(|r| resolve_batch_symbolic_ref(&r, &ref_map))
+            .collect();
+        if let Some(this_id) = str_arg(item, &["id"])
+            && let Some(extras) = extra_requires.get(&this_id)
+        {
+            consumed_extra_targets.insert(this_id);
+            for ex in extras {
+                if !reqs.contains(ex) {
+                    reqs.push(ex.clone());
+                }
+            }
+        }
+        let uses: Vec<String> = str_array_arg(item, &["uses"])
+            .into_iter()
+            .map(|u| resolve_batch_symbolic_ref(&u, &ref_map))
+            .collect();
+        if let Some(obj) = item.as_object_mut() {
+            if !reqs.is_empty() {
+                obj.insert(
+                    "requires".to_string(),
+                    Value::Array(reqs.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !uses.is_empty() {
+                obj.insert(
+                    "uses".to_string(),
+                    Value::Array(uses.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+    }
+
+    for item in &mut transitions_vec {
+        let resolved_id = str_arg(item, &["id", "task_id", "taskId"]).map(|raw| {
+            let r = resolve_batch_symbolic_ref(&raw, &ref_map);
+            strip_link_prefix(&r).to_string()
+        });
+        let resolved_next = str_arg(item, &["next_id", "nextId"]).map(|raw| {
+            let r = resolve_batch_symbolic_ref(&raw, &ref_map);
+            strip_link_prefix(&r).to_string()
+        });
+        if let Some(obj) = item.as_object_mut() {
+            if let Some(id_val) = resolved_id {
+                obj.insert("id".to_string(), Value::String(id_val));
+            }
+            if let Some(next_val) = resolved_next {
+                obj.insert("next_id".to_string(), Value::String(next_val));
+            }
+            if batch_stream.is_some()
+                && !obj.contains_key("stream")
+                && let Some(ref st) = batch_stream
+            {
+                obj.insert("stream".to_string(), Value::String(st.clone()));
+            }
+        }
+    }
+
+    let mut recorded_entries = Vec::new();
+    let mut notes = Vec::new();
+    let mut superseded_entries = Vec::new();
+    let mut decision_results = Vec::new();
+    let mut upserted_tasks = Vec::new();
+    let mut transitioned_tasks = Vec::new();
+
+    for item in &entries_vec {
+        let res = invoke_mcp_tool_with_caller(runtime, "fc_kb_record", item, caller)?;
+        if let Some(n) = res.get("note").and_then(Value::as_str) {
+            notes.push(n.to_string());
+        }
+        if let Some(ent_val) = res.get("entry")
+            && let Ok(ent) = serde_json::from_value::<Entry>(ent_val.clone())
+        {
+            recorded_entries.push(ent);
+        }
+    }
+
+    for item in &supersedes_vec {
+        let res = invoke_mcp_tool_with_caller(runtime, "fc_kb_supersede", item, caller)?;
+        superseded_entries.push(res);
+    }
+
+    for item in &tasks_vec {
+        let res = invoke_mcp_tool_with_caller(runtime, "fc_task_upsert", item, caller)?;
+        upserted_tasks.push(res);
+    }
+
+    for item in &decisions_vec {
+        let res = apply_decision_from_json_with_caller(runtime, item, caller)?;
+        decision_results.push(res);
+    }
+
+    // Apply reverse `blocks` edges targeting pre-existing store tasks or decisions outside this batch.
+    for (target_id, deps) in extra_requires {
+        if consumed_extra_targets.contains(&target_id) {
+            continue;
+        }
+        if tasks_on && runtime.store.get_task(&target_id)?.is_some() {
+            let _ = runtime.upsert_task_command(TaskUpsertParams {
+                id: Some(target_id),
+                requires: deps,
+                ..TaskUpsertParams::default()
+            })?;
+        } else if knowledge_on && let Some(mut ent) = runtime.store.get_entry(&target_id)? {
+            for dep in deps {
+                let link = runtime.resolve_task_link(LinkRelation::Requires, &dep)?;
+                if !ent.links.iter().any(|l| {
+                    l.relation == link.relation
+                        && l.target_kind == link.target_kind
+                        && l.target_ref == link.target_ref
+                }) {
+                    ent.links.push(link);
+                }
+            }
+            runtime.store.put_entry(&ent)?;
+        }
+    }
+
+    for item in &transitions_vec {
+        let res = invoke_mcp_tool_with_caller(runtime, "fc_task_transition", item, caller)?;
+        transitioned_tasks.push(res);
+    }
+
+    let begin_all = bool_arg(args, &["begin_all_ready", "beginAllReady"]).unwrap_or(false)
+        || str_arg(args, &["begin_ready", "beginReady"])
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "all" | "all_ready"));
+    let begin_one = bool_arg(args, &["begin_ready", "beginReady"]).unwrap_or(false);
+    let begun = if tasks_on && (begin_all || begin_one) {
+        let req_id = if begin_all { "all_ready" } else { "next_ready" };
+        Some(runtime.begin_task_compound_for_stream(
+            req_id,
+            str_arg(args, &["owner"]).as_deref(),
+            None,
+            None,
+            None,
+            None,
+            batch_stream.as_deref(),
+            batch_orient,
+        )?)
+    } else {
+        None
+    };
+
+    let _ = runtime.sync_jsonl_after_write();
+    let frontier = if tasks_on {
+        runtime
+            .frontier_status_json_for_stream(batch_stream.as_deref(), batch_orient, None)
+            .map(|(_, v)| v)
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    let mut resp = json!({
+        "recorded_entries": recorded_entries,
+        "superseded_entries": superseded_entries,
+        "decisions": decision_results,
+        "upserted_tasks": upserted_tasks,
+        "transitioned_tasks": transitioned_tasks,
+        "notes": notes,
+        "frontier": frontier,
+    });
+    if let Some(b) = begun
+        && let Some(obj) = resp.as_object_mut()
+    {
+        obj.insert("begun".to_string(), b);
+    }
+    Ok(resp)
+}
+
+pub fn format_decision_body(
+    raw_body: &str,
+    recommended: Option<&str>,
+    options: &[String],
+) -> String {
+    let mut out = raw_body.trim().to_string();
+    if let Some(rec) = recommended.map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let rec_label = if rec.starts_with("(Recommended)") {
+            rec.to_string()
+        } else {
+            format!("(Recommended) {rec}")
+        };
+        out.push_str(&format!("Recommendation: {rec_label}"));
+    }
+    if !options.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Options:\n");
+        for opt in options {
+            out.push_str(&format!("- {}\n", opt.trim()));
+        }
+    }
+    out.trim().to_string()
+}
+
+fn str_arg(args: &Value, keys: &[&str]) -> Option<String> {
+    let obj = args.as_object()?;
+    for k in keys {
+        if let Some(s) = obj
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn bool_arg(args: &Value, keys: &[&str]) -> Option<bool> {
+    let obj = args.as_object()?;
+    for k in keys {
+        if let Some(b) = obj.get(*k).and_then(Value::as_bool) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn compact_mcp_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let has_results = map.contains_key("results");
+            let has_brief = map.contains_key("brief");
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if (k == "briefMarkdown" && has_brief) || (k == "entries" && has_results) {
+                    continue;
+                }
+                let cleaned = compact_mcp_value(v);
+                match &cleaned {
+                    Value::Null => continue,
+                    Value::Array(arr)
+                        if arr.is_empty() && !matches!(k.as_str(), "ready" | "needs_you") =>
+                    {
+                        continue;
+                    }
+                    Value::Object(obj) if obj.is_empty() => continue,
+                    _ => {}
+                }
+                out.insert(k.clone(), cleaned);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(compact_mcp_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn maybe_compress_mcp_output(store_dir: &Path, tool_name: &str, val: &Value) -> Value {
+    let Ok(serialized) = serde_json::to_string(val) else {
+        return val.clone();
+    };
+    if serialized.len() <= 4_096 {
+        return val.clone();
+    }
+    let cas_id = fc_core::short_sha256_hex(&serialized)[..12].to_string();
+    let cas_dir = store_dir.join("cas");
+    let _ = std::fs::create_dir_all(&cas_dir);
+    let _ = std::fs::write(cas_dir.join(format!("{cas_id}.json")), &serialized);
+
+    let keys_or_len = match val {
+        Value::Object(m) => {
+            let mut summary_map = serde_json::Map::new();
+            for (k, v) in m {
+                let preview = match v {
+                    Value::Array(arr) => json!({
+                        "_array_len": arr.len(),
+                        "head": arr.iter().take(2).cloned().collect::<Vec<_>>(),
+                        "tail": arr.iter().rev().take(1).cloned().collect::<Vec<_>>(),
+                    }),
+                    Value::String(s) if s.len() > 400 => Value::String(format!(
+                        "{}...[{} chars]",
+                        s.chars().take(360).collect::<String>(),
+                        s.len()
+                    )),
+                    other => other.clone(),
+                };
+                summary_map.insert(k.clone(), preview);
+            }
+            Value::Object(summary_map)
+        }
+        Value::Array(arr) => json!({
+            "_array_len": arr.len(),
+            "head": arr.iter().take(3).cloned().collect::<Vec<_>>(),
+        }),
+        other => other.clone(),
+    };
+
+    json!({
+        "_compressed": true,
+        "tool": tool_name,
+        "cas_id": cas_id,
+        "raw_bytes": serialized.len(),
+        "preview": keys_or_len,
+        "retrieve": format!("fc.cas.read('{cas_id}') inside fc_code"),
+    })
+}
+
+fn str_array_arg(args: &Value, keys: &[&str]) -> Vec<String> {
+    let Some(obj) = args.as_object() else {
+        return Vec::new();
+    };
+    for k in keys {
+        if let Some(val) = obj.get(*k) {
+            if let Some(arr) = val.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return vec![s.to_string()];
+            }
+        }
+    }
+    Vec::new()
+}

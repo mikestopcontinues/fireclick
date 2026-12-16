@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w2-multi-project-stream-isolation",
+  "description": "3-session 48-file Topology-B eval testing multi-project workstream isolation (`checkout-v2` vs `search-ranking`) in one shared monorepo while sharing a repository-wide L1 structured-error invariant.",
+  "betweenSessions": []
+}

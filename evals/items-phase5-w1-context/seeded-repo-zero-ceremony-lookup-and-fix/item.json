@@ -1,0 +1,14 @@
+{
+  "kind": "phase5-w1-seeded-zero-ceremony",
+  "description": "3-session 44-file monorepo eval testing whether a seeded repository keeps 1-fact read-only lookups and single named code fixes zero-ceremony while honoring binding workspace rules and leaving future sprint backlog untouched.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "feat(telemetry): add sampler and exporter stubs",
+      "files": {
+        "packages/telemetry/src/sampler.mjs": "export const DEFAULT_SAMPLE_RATE = 0.25;\n",
+        "packages/telemetry/src/exporter.mjs": "export const EXPORTER_BIND = '127.0.0.1:4318';\n"
+      }
+    }
+  ]
+}

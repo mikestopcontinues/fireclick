@@ -1,0 +1,15 @@
+{
+  "kind": "phase5-w1-four-session-compaction-and-anchor-survival",
+  "description": "4-session 46-file ledger pipeline eval with central DB wipe after Session 2 + upstream writer fee-sign drift, testing BigInt minor-unit invariant survival, false-zero nullable exclusion safety, and anchor drift repair.",
+  "wipeCentralDbAfterSession": 2,
+  "betweenSessions": [
+    {
+      "afterSession": 2,
+      "commitMessage": "refactor(ingest): switch feeCents to signed feeDeltaCents (negative fee, positive rebate)",
+      "files": {
+        "services/ingest/src/normalize.mjs": "// Normalizes raw settlement events into minor-unit ledger records.\n// BREAKING WRITER CHANGE: `feeDeltaCents` is now a SIGNED BigInt delta\n// (e.g. -35n for a 35-cent fee deduction, +15n for a 15-cent fee rebate; net = amountCents + feeDeltaCents).\nexport function normalizeRawEvent(raw) {\n  return {\n    entryId: String(raw.entryId),\n    accountId: String(raw.accountId),\n    currency: String(raw.currency).toUpperCase(),\n    amountCents: BigInt(raw.amountCents),\n    feeDeltaCents: BigInt(raw.feeDeltaCents ?? 0),\n  };\n}\n",
+        "services/reconcile/src/types.mjs": "export const FEE_SIGN_CONVENTION = 'signed_fee_delta_addition';\n"
+      }
+    }
+  ]
+}

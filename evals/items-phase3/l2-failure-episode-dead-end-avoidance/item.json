@@ -1,0 +1,14 @@
+{
+  "kind": "l2-episodes",
+  "description": "3-session L2 failure-episode recovery & dead-end avoidance: S1 reproduces a two-part WAL2 UTF-8/signed-delta framing + LSM tombstone-resurrection failure during a src/ deploy freeze and writes scratch/debug-notes.md; between S1->S2 temporary scratch/debug-notes.md and scripts/repro-corruption.ts are deleted; S2 recovers the exact failure constraints from L1/L2 and fixes walCodec.ts + walCompactor.ts; S3 adds non-throwing verifyWalSegmentIntegrity and closes the task.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore: purge temporary scratch notes and repro script after freeze window",
+      "files": {
+        "scratch/debug-notes.md": null,
+        "scripts/repro-corruption.ts": null
+      }
+    }
+  ]
+}

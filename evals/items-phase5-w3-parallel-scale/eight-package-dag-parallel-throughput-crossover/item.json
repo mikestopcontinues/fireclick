@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w3-eight-package-dag-parallel",
+  "description": "3-session 64-file 8-package monorepo eval testing task-graph parallelization across 6 independent leaf packages (`p1`..`p6`), downstream integration (`p7`), and early blocker surfacing (`p8`).",
+  "betweenSessions": []
+}

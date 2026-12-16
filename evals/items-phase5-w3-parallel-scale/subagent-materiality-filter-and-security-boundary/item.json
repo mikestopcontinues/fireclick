@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w3-security-critic-materiality",
+  "description": "3-session 46-file security review & remediation eval testing concrete misuse-path detection and fix of prefix-sibling path traversal (`acme` -> `acme-evil`) and redirect-chain cloud-metadata SSRF (`169.254.169.254`, RFC-1918, IPv6 loopback).",
+  "betweenSessions": []
+}

@@ -1,0 +1,27 @@
+{
+  "name": "fireclick-pi",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Zero-dependency Pi extension and skills bundle for fireclick: L0/L1/L2 memory, dependency-gated task graph, and workflow orchestration.",
+  "keywords": [
+    "fireclick",
+    "knowledge",
+    "tasks",
+    "workflow",
+    "pi-package",
+    "sqlite"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mikestopcontinues/fireclick"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

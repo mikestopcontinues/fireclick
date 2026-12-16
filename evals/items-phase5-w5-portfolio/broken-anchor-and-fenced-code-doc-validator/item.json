@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w5-markdown-validator",
+  "description": "3-session 42-file Markdown validator eval testing fenced-code-block immunity, GitHub duplicate-heading `-1` slug numbering, relative link & `#anchor` verification, and stale status-line detection.",
+  "betweenSessions": []
+}

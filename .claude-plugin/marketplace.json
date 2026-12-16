@@ -1,0 +1,17 @@
+{
+  "name": "fireclick-plugins",
+  "owner": {
+    "name": "Fireclick",
+    "email": "noreply@fireclick.local"
+  },
+  "metadata": {
+    "description": "Layered knowledge, dependency-gated task graph, and away-human workflow plugins for Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "fireclick",
+      "source": "./plugins/claude-code",
+      "description": "L0 proactive briefs + semantic guardrails, L1 SQLite + Git JSONL store via MCP, L2 redacted session archive, and dependency-gated task graph."
+    }
+  ]
+}

@@ -1,0 +1,2415 @@
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use fc_ai::{
+    BGE_RERANKER_BASE_MODEL_ID, BGE_SMALL_MODEL_ID, is_bge_reranker_base_cached,
+    is_bge_small_cached,
+};
+use fc_core::{
+    BackendMode, Layer, LlmMode, SecretSource, export_jsonl, parse_transcript_jsonl,
+    store_secret_with_options, sync_from_jsonl_if_changed,
+};
+use fireclick_cli::backend::{
+    AnyBackend, BackendSelectionOverrides, ExecutionContext, SkillBackend, open_backend,
+    remote_auth_status, run_remote_oauth_login, validate_and_normalize_remote_mcp_url,
+};
+use fireclick_cli::capfs::materialize_capfs;
+use fireclick_cli::code_mode::execute_code_mode;
+use fireclick_cli::hooks::{HookTarget, handle_hook, run_after_stop_worker_file};
+use fireclick_cli::mcp::{invoke_mcp_tool, run_mcp_stdio_with_overrides};
+use fireclick_cli::ops::{CallerOrigin, SkillOp, SkillOut};
+use fireclick_cli::runtime::{
+    AppRuntime, CliError, resolve_effective_cwd, resolve_model_cache_dir,
+    resolve_reranker_cache_dir,
+};
+use fireclick_cli::serve::{ServeArgs, run_serve_command};
+use fireclick_cli::ui::{UiArgs, run_ui_command_with_overrides};
+use serde_json::{Value, json};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "fireclick",
+    version,
+    about = "Layered knowledge, task, and workflow engine for coding agents"
+)]
+struct Cli {
+    /// Emit machine-readable version metadata and exit.
+    #[arg(long)]
+    version_json: bool,
+
+    /// Override working directory used to resolve workspace and Git roots.
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+
+    /// Format command output as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Execution backend adapter (`local` default or `remote` Streamable HTTP MCP).
+    #[arg(long, global = true)]
+    backend: Option<String>,
+
+    /// Remote Streamable HTTP MCP endpoint URL (e.g. `https://memory.example.com/mcp`); implies `--backend remote` unless `--backend local` is passed.
+    #[arg(long, global = true)]
+    remote_url: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Inspect live machine capabilities, model caches, auth status, workspace paths, and optional L2 field friction telemetry.
+    Doctor {
+        /// Mine redacted L2 `sessions.db` + `store.db` for field friction signals and candidate clean-room eval stubs.
+        #[arg(long)]
+        friction: bool,
+        /// Maximum items per friction category when `--friction` is enabled.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+
+    /// Show the constant-re-entry project frontier (Needs you, Stale, In progress, Ready, Blocked).
+    Status {
+        /// Optional workstream filter (`stream`) for multi-project peer isolation.
+        #[arg(long)]
+        stream: Option<String>,
+        /// Include one-time bounded cold-start workspace orientation (`files`, `README.md`, `docs/plan.md`).
+        #[arg(long)]
+        orient: bool,
+    },
+
+    /// Validate relative Markdown links, fenced-code-safe GitHub `#heading-anchors` (with `-1` duplicates), symlinks, and stale prose task statuses.
+    Validate,
+
+    /// Triage multiple repositories/workstreams in <50ms (`Waiting on: you`, `Stalled >24h`, `Ready now`, `Blocked on external`).
+    Portfolio {
+        /// Optional parent directory to scan for Git / `.fireclick` repositories (depth <= 2).
+        #[arg(long)]
+        scan: Option<PathBuf>,
+        /// Hours since last update before an `in_progress` task is flagged as stalled.
+        #[arg(long, default_value_t = 24)]
+        stall_hours: u64,
+        /// Probe optional `gh` issue/PR liveness for external GitHub blockers (graceful offline fallback).
+        #[arg(long)]
+        live: bool,
+    },
+
+    /// Launch the interactive TUI inspector for L1 entries, task frontier DAG, and L2 sessions.
+    Ui(UiArgs),
+
+    /// Manage structured L1 knowledge entries (facts, decisions, and guardrail rules).
+    #[command(subcommand)]
+    Kb(KbCommand),
+
+    /// Open, answer, reject, or list human architectural decisions.
+    #[command(subcommand)]
+    Decide(DecideCommand),
+
+    /// Manage dependency-tracked project tasks and soft path claims.
+    #[command(subcommand)]
+    Task(TaskCommand),
+
+    /// Search, read, list, or ingest redacted L2 archived sessions.
+    #[command(subcommand)]
+    Sessions(SessionsCommand),
+
+    /// Execute the unified lifecycle hook router for a target coding harness.
+    Hook {
+        /// Harness target: claude-code, codex, grok, antigravity, or pi.
+        target: String,
+    },
+
+    /// Start the layer-aware JSON-RPC 2.0 MCP server over stdio.
+    Mcp,
+
+    /// Start the remote Streamable HTTP + OAuth 2.1 MCP server daemon.
+    Serve(ServeArgs),
+
+    /// Index, search, read, and manage a Markdown notes vault with human/agent ownership guards.
+    #[command(subcommand)]
+    Vault(VaultCommand),
+
+    /// Import external memory exports (such as a Claude.ai account ZIP or memory prompt dump).
+    #[command(subcommand)]
+    Import(ImportCommand),
+
+    /// Execute a batched L1/Tasks mutation transaction from JSON (--payload, --input-json, or stdin).
+    Batch {
+        /// JSON object containing entries, supersedes, decisions, tasks, and/or transitions arrays.
+        #[arg(long, visible_aliases = ["input-json", "json-input"])]
+        payload: Option<String>,
+    },
+
+    /// Execute TypeScript/JS against the capability-isolated in-process `as` SDK (SQLite SAVEPOINT transactional).
+    Code {
+        /// Inline TypeScript/JS script (reads stdin when omitted).
+        #[arg(long, short = 'e')]
+        eval: Option<String>,
+    },
+
+    /// Materialize a user-space `mcpfs`-style capability directory (tools/, resources/, skills/).
+    Capfs {
+        /// Destination directory (defaults to `<workspace_store>/capfs`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
+    /// Invoke a single MCP tool handler directly from CLI/capfs wrappers.
+    #[command(hide = true)]
+    McpCall {
+        tool: String,
+        #[arg(default_value = "{}")]
+        args_json: String,
+    },
+
+    /// View, initialize, or update user/repository configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+
+    /// Store, log in, or inspect provider and remote MCP credentials in OS Keychain / 0600 credentials store.
+    #[command(subcommand)]
+    Auth(AuthCommand),
+
+    /// Download, inspect, or re-index local embedding models.
+    #[command(subcommand)]
+    Models(ModelsCommand),
+
+    /// Detached background maintenance worker invoked by Stop hooks.
+    Worker {
+        /// Path to a pending Stop extraction job JSON file.
+        #[arg(long)]
+        after_stop: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KbCommand {
+    /// Record a durable L1 fact, decision, or rule.
+    Record(KbRecordArgs),
+    /// Supersede an existing L1 entry with updated text and refreshed anchors.
+    Supersede(KbSupersedeArgs),
+    /// Withdraw an obsolete or erroneous entry.
+    Withdraw { id: String },
+    /// Search L1 entries via hybrid FTS5 + embeddings + optional System-1 reranking.
+    Query(KbQueryArgs),
+    /// Render a token-budgeted L0/L1 knowledge brief.
+    Brief(KbBriefArgs),
+    /// Check all code anchors and propagate staleness to downstream tasks.
+    Check {
+        /// Automatically verify drifted entries with DecisionEngine and refresh valid anchors.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Consolidate near-duplicate agent entries and flag contradictions (never modifies human_decided entries).
+    Consolidate,
+    /// Synchronize `.fireclick/entries.jsonl` with the central SQLite store.
+    Sync,
+    /// Export all entries and tasks to `.fireclick/entries.jsonl` (or an explicit path).
+    Export { path: Option<PathBuf> },
+    /// Slice an `#anchor` section from a clean-room reference playbook (e.g. `empirical-analysis#false-zeros`).
+    Ref {
+        /// Reference doc slug or `<doc>#<anchor>` spec (`index` lists all reference docs & anchors).
+        #[arg(default_value = "index")]
+        spec: String,
+        /// Optional explicit `#anchor` slug.
+        #[arg(long)]
+        anchor: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct KbRecordArgs {
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long, default_value = "fact")]
+    kind: String,
+    #[arg(long)]
+    title: String,
+    #[arg(long, visible_alias = "content")]
+    body: String,
+    #[arg(long)]
+    authority: Option<String>,
+    #[arg(long)]
+    confidence: Option<String>,
+    #[arg(long)]
+    rule_effect: Option<String>,
+    #[arg(long)]
+    freeze_paths: bool,
+    #[arg(long)]
+    source_quote: Option<String>,
+    #[arg(long)]
+    applies_to: Vec<String>,
+    #[arg(long)]
+    always_include: bool,
+    #[arg(long)]
+    scope: Option<String>,
+    #[arg(long = "tag", visible_alias = "tags")]
+    tags: Vec<String>,
+    #[arg(long = "anchor", visible_alias = "anchors")]
+    anchors: Vec<String>,
+    #[arg(long = "link", visible_alias = "links")]
+    links: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct KbSupersedeArgs {
+    id: String,
+    #[arg(long)]
+    new_id: Option<String>,
+    #[arg(long)]
+    title: String,
+    #[arg(long, visible_alias = "content")]
+    body: String,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    authority: Option<String>,
+    #[arg(long)]
+    rule_effect: Option<String>,
+    #[arg(long)]
+    freeze_paths: bool,
+    #[arg(long)]
+    source_quote: Option<String>,
+    #[arg(long)]
+    always_include: Option<bool>,
+    #[arg(long = "tag", visible_alias = "tags")]
+    tags: Vec<String>,
+    #[arg(long = "anchor", visible_alias = "anchors")]
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct KbQueryArgs {
+    /// Search query terms or natural-language question.
+    query_pos: Option<String>,
+    #[arg(long = "query", short = 'q')]
+    query_flag: Option<String>,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    scope: Option<String>,
+    #[arg(long = "tag", visible_alias = "tags")]
+    tags: Vec<String>,
+    #[arg(long = "file")]
+    files: Vec<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    #[arg(long)]
+    include_drifted: bool,
+    #[arg(long)]
+    rerank: bool,
+    #[arg(long)]
+    no_rerank: bool,
+}
+
+#[derive(Debug, Args)]
+struct KbBriefArgs {
+    #[arg(long, visible_alias = "prompt")]
+    query: Option<String>,
+    #[arg(long = "file")]
+    files: Vec<String>,
+    #[arg(long)]
+    role: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    lens: Option<String>,
+    #[arg(long, default_value_t = 1200)]
+    max_tokens: usize,
+}
+
+#[derive(Debug, Subcommand)]
+enum DecideCommand {
+    /// Open a structured human decision record.
+    Open(DecideOpenArgs),
+    /// Record a human answer resolving an open decision.
+    Answer(DecideAnswerArgs),
+    /// Record a 5-kind structured rejection (`permanent`, `transient`, `owner_call`, `not_ours`, `already_fixed`).
+    Reject(DecideRejectArgs),
+    /// List active decision records.
+    List {
+        #[arg(long)]
+        open_only: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct DecideOpenArgs {
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long, visible_alias = "question")]
+    title: String,
+    #[arg(long, visible_alias = "context", default_value = "")]
+    body: String,
+    #[arg(long, visible_alias = "recommendation")]
+    recommended: Option<String>,
+    #[arg(long = "option", visible_alias = "options")]
+    options: Vec<String>,
+    #[arg(long, visible_alias = "blocked-by")]
+    requires: Vec<String>,
+    #[arg(long)]
+    pre_answer: Option<String>,
+    #[arg(long)]
+    uses: Vec<String>,
+    #[arg(long)]
+    source_quote: Option<String>,
+    #[arg(long = "tag", visible_alias = "tags")]
+    tags: Vec<String>,
+    #[arg(long = "anchor", visible_alias = "anchors")]
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct DecideAnswerArgs {
+    id: String,
+    #[arg(long, visible_aliases = ["choice", "body"])]
+    answer: String,
+    #[arg(long)]
+    source_quote: Option<String>,
+    #[arg(long)]
+    authority: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct DecideRejectArgs {
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    title: String,
+    #[arg(long, visible_alias = "reason", default_value = "")]
+    body: String,
+    #[arg(long, visible_alias = "kind", default_value = "permanent")]
+    rejection_kind: String,
+    #[arg(long)]
+    retry_after_utc: Option<String>,
+    #[arg(long)]
+    source_quote: Option<String>,
+    #[arg(long = "tag", visible_alias = "tags")]
+    tags: Vec<String>,
+    #[arg(long = "anchor", visible_alias = "anchors")]
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCommand {
+    /// Create or upsert a dependency-tracked task.
+    #[command(visible_alias = "upsert")]
+    Add(TaskAddArgs),
+    /// List tasks in the workspace.
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Show details of a single task.
+    Show { id: String },
+    /// Show focused task slice (status, dependencies, linked premises, and active Git worktrees/branches).
+    Context { id: String },
+    /// Compile self-contained zero-ceremony subagent worker or critic brief(s) (`all_ready` or task ID).
+    Brief {
+        #[arg(default_value = "all_ready")]
+        id: String,
+        #[arg(long)]
+        stream: Option<String>,
+        #[arg(long, default_value = "parent")]
+        holder: String,
+        #[arg(long)]
+        lens: Option<String>,
+    },
+    /// Transition a task to `in_progress` (enforcing blocker and staleness gates).
+    Start(TaskStartArgs),
+    /// Transition a task to `blocked` (requires `--waiting-on`).
+    Block(TaskBlockArgs),
+    /// Record a verification note clearing upstream staleness on a task.
+    Recheck {
+        id: String,
+        #[arg(long, visible_alias = "note")]
+        recheck_note: String,
+    },
+    /// Transition a task to `done` (enforcing blocker, staleness, and verification gates).
+    Done(TaskDoneArgs),
+    /// Cancel a task.
+    Cancel {
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Soft-claim workspace file globs on a task.
+    Claim(TaskClaimArgs),
+    /// Manage ephemeral SQLite-only subtree/workstream leases (never exported to entries.jsonl).
+    #[command(subcommand)]
+    Lease(TaskLeaseCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskLeaseCommand {
+    /// Acquire or renew an ephemeral SQLite subtree lease.
+    Acquire {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long = "path", visible_aliases = ["claim-path", "glob"])]
+        paths: Vec<String>,
+        #[arg(long, default_value_t = 1800)]
+        ttl_secs: u64,
+    },
+    /// Release an active SQLite subtree lease by lease_id or task_id.
+    Release { id: String },
+    /// List active non-expired SQLite subtree leases.
+    List,
+}
+
+#[derive(Debug, Args)]
+struct TaskAddArgs {
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long, visible_aliases = ["spec", "description"])]
+    body: Option<String>,
+    #[arg(long)]
+    done_when: Option<String>,
+    #[arg(long)]
+    owner: Option<String>,
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    stream: Option<String>,
+    #[arg(long)]
+    not_before_utc: Option<String>,
+    #[arg(long, visible_alias = "blocked-by")]
+    requires: Vec<String>,
+    #[arg(long)]
+    uses: Vec<String>,
+    #[arg(long = "claim-path", visible_alias = "claim-paths")]
+    claim_paths: Vec<String>,
+    #[arg(long)]
+    replace_links: bool,
+    #[arg(long)]
+    source_quote: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct TaskStartArgs {
+    id: String,
+    #[arg(long)]
+    owner: Option<String>,
+    #[arg(long = "claim-path", visible_alias = "claim-paths")]
+    claim_paths: Vec<String>,
+    #[arg(long)]
+    recheck_note: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct TaskBlockArgs {
+    id: String,
+    #[arg(long)]
+    waiting_on: Option<String>,
+    #[arg(long)]
+    owner: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct TaskDoneArgs {
+    id: String,
+    #[arg(long)]
+    verified_by: Option<String>,
+    #[arg(long)]
+    recheck_note: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct TaskClaimArgs {
+    id: String,
+    #[arg(long)]
+    owner: Option<String>,
+    #[arg(long = "claim-path", visible_aliases = ["claim-paths", "path"])]
+    claim_paths: Vec<String>,
+    /// Optional positional file globs to soft-claim.
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// List archived L2 sessions visible in this project.
+    List {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        access_scope: Option<String>,
+    },
+    /// Full-text search (or structured episode query with `--episodes`) across secret-redacted L2 session turns.
+    Search {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        episodes: bool,
+        #[arg(long)]
+        unresolved_only: bool,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        sort_by: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        access_scope: Option<String>,
+    },
+    /// Read verbatim redacted turns from an archived L2 session.
+    Read {
+        session_id: String,
+        #[arg(long, visible_alias = "from-turn", default_value_t = 0)]
+        from_seq: usize,
+        #[arg(long, visible_alias = "to-turn")]
+        to_seq: Option<usize>,
+        #[arg(long)]
+        access_scope: Option<String>,
+    },
+    /// Ingest a JSONL transcript file into the L2 session archive.
+    Ingest {
+        transcript_path: PathBuf,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long, default_value = "cli")]
+        harness: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Bulk-ingest all `.jsonl` session transcripts in a directory tree into the local L2 session archive.
+    IngestDir {
+        dir_path: PathBuf,
+        #[arg(long, default_value = "corpus")]
+        harness: String,
+    },
+    /// Chronologically scan normalized L2 sessions for durable L1 facts, preferences, and decisions.
+    Distill {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long, default_value = "personal")]
+        mode: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 2)]
+        min_turns: usize,
+        #[arg(long)]
+        rescan: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print resolved effective configuration.
+    Show,
+    /// Set a configuration key in user, repository, or repo-local `config.toml`.
+    Set {
+        key: String,
+        value: String,
+        /// Write to `.fireclick/config.toml` in the repository.
+        #[arg(long)]
+        repo: bool,
+        /// Write to `.fireclick/config.local.toml` in the repository.
+        #[arg(long)]
+        local: bool,
+        /// Write to user-level `~/.agents/fireclick/config.toml`.
+        #[arg(long)]
+        user: bool,
+    },
+    /// Initialize a starter configuration file.
+    Init {
+        #[arg(long)]
+        repo: bool,
+        #[arg(long)]
+        layers: Option<String>,
+        #[arg(long)]
+        git_entries: Option<bool>,
+    },
+    /// Explicitly trust the current repository's `backend.url` remote MCP endpoint in out-of-tree local storage.
+    TrustRemote,
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Store a provider API key in OS Keychain (falling back to 0600 credentials file).
+    Set {
+        provider: String,
+        /// Secret value (prefer piping via stdin to keep keys out of process argv).
+        #[arg(long)]
+        key: Option<String>,
+        /// Skip OS Keychain and write directly to 0600 credentials file.
+        #[arg(long)]
+        file_only: bool,
+    },
+    /// Authenticate against a remote `fireclick serve` MCP endpoint via OAuth 2.1 + PKCE loopback or static bearer token.
+    Login {
+        /// Remote MCP endpoint URL (e.g. `https://memory.example.com/mcp`).
+        #[arg(long)]
+        remote: String,
+        /// Optional static bearer token to store for this remote origin instead of interactive OAuth 2.1 login.
+        #[arg(long)]
+        bearer_token: Option<String>,
+        /// Skip OS Keychain and write directly to 0600 credentials file.
+        #[arg(long)]
+        file_only: bool,
+    },
+    /// Show configured credential sources and optional remote OAuth token health (never prints raw secret values).
+    Status {
+        /// Optional remote MCP URL to check token status for (defaults to configured `backend.url` if present).
+        #[arg(long)]
+        remote: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    /// Download and cache local Candle embedding (`bge-small-en-v1.5`) or cross-encoder reranker (`bge-reranker-base`) weights.
+    Pull {
+        #[arg(long)]
+        reranker: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Compute embeddings for all active entries using the configured embedder.
+    Reindex,
+    /// Show local model cache and index status.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultCommand {
+    /// Non-destructively index Markdown files in the vault into SQLite FTS5 + BGE embeddings.
+    Index {
+        #[arg(long)]
+        render_agent: bool,
+        #[arg(long)]
+        pull_models: bool,
+    },
+    /// Hybrid FTS5 + BGE semantic search across vault Markdown notes and L1 memories.
+    Search {
+        query: String,
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        vault_only: bool,
+    },
+    /// Read a vault Markdown note (or a single heading section) with resolved outgoing links and backlinks.
+    Read {
+        path: String,
+        #[arg(long)]
+        heading: Option<String>,
+        #[arg(long)]
+        max_chars: Option<usize>,
+    },
+    /// Write or append a note inside `_inbox/` (human-owned folders are hard-blocked).
+    Inbox {
+        title: String,
+        #[arg(long)]
+        content: String,
+        #[arg(long)]
+        append: bool,
+    },
+    /// Render active L1 entries and Obsidian Base views into `_agent/` (promoting any human edits made in Obsidian).
+    RenderAgent {
+        #[arg(long, default_value_t = 800)]
+        max_brief_tokens: usize,
+    },
+    /// Show indexed vault file, chunk, embedding, and folder counts.
+    Stats,
+}
+
+#[derive(Debug, Subcommand)]
+enum ImportCommand {
+    /// Import a Claude.ai account export `.zip`, extracted directory, or verbatim memory Markdown dump.
+    Claude {
+        path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        export_project_docs: bool,
+    },
+    /// Normalize and import a local directory of `.jsonl` session logs into L2 `sessions.db`.
+    ClaudeLocal {
+        path: PathBuf,
+        #[arg(long, default_value = "claude-local")]
+        harness: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.use_stderr() { 2 } else { 0 };
+            let _ = e.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    if cli.version_json {
+        println!(
+            "{}",
+            json!({
+                "name": "fireclick",
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(command) = cli.command else {
+        println!(
+            "fireclick {} — run `fireclick --help` or `fireclick doctor`.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    };
+
+    let parsed_mode = match cli.backend.as_deref() {
+        Some(raw) => match BackendMode::parse(raw) {
+            Some(m) => Some(m),
+            None => {
+                let err = CliError::Usage(format!(
+                    "invalid `--backend` value '{raw}' (expected 'local' or 'remote')"
+                ));
+                if cli.json {
+                    eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+                } else {
+                    eprintln!("error: {err}");
+                }
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let overrides = BackendSelectionOverrides {
+        mode: parsed_mode,
+        remote_url: cli.remote_url,
+    };
+
+    match run_command(command, cli.cwd.as_deref(), &overrides, cli.json) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if cli.json {
+                eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1))
+        }
+    }
+}
+
+fn ensure_not_forced_remote(
+    cmd_label: &str,
+    overrides: &BackendSelectionOverrides,
+) -> Result<(), CliError> {
+    if overrides.mode == Some(BackendMode::Remote)
+        || (overrides.mode.is_none() && overrides.remote_url.is_some())
+    {
+        return Err(CliError::Usage(format!(
+            "`fireclick {cmd_label}` is host-bound (operates on local filesystem / Git working tree) and cannot run with `--backend remote`."
+        )));
+    }
+    Ok(())
+}
+
+fn execute_and_present(
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+    op: SkillOp,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
+    let ctx = ExecutionContext::detect_cli();
+    let out = backend.execute(&ctx, op)?;
+    present_skill_out(&out, as_json)
+}
+
+fn present_skill_out(out: &SkillOut, as_json: bool) -> Result<(), CliError> {
+    if as_json {
+        print_json(out.as_json())?;
+    } else {
+        print!("{}", out.render_human());
+    }
+    Ok(())
+}
+
+fn run_command(
+    cmd: Commands,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    match cmd {
+        Commands::Hook { target } => {
+            let parsed = HookTarget::parse(&target).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "unknown hook target '{target}' (expected claude-code, codex, grok, antigravity, or pi)"
+                ))
+            })?;
+            if let Some(stdout_str) = handle_hook(parsed, explicit_cwd)?
+                && !stdout_str.is_empty()
+            {
+                println!("{stdout_str}");
+            }
+            Ok(())
+        }
+        Commands::Mcp => run_mcp_stdio_with_overrides(explicit_cwd, overrides),
+        Commands::Serve(serve_args) => run_serve_command(explicit_cwd, serve_args),
+        Commands::Vault(vault_cmd) => {
+            run_vault_command(vault_cmd, explicit_cwd, overrides, as_json)
+        }
+        Commands::Import(import_cmd) => {
+            ensure_not_forced_remote("import", overrides)?;
+            run_import_command(import_cmd, explicit_cwd, as_json)
+        }
+        Commands::Batch { payload } => {
+            let raw = match payload {
+                Some(p) => p,
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let parsed: Value = serde_json::from_str(raw.trim())
+                .map_err(|e| CliError::Usage(format!("invalid batch JSON payload: {e}")))?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
+            let out = backend.execute(
+                &ExecutionContext::detect_cli(),
+                SkillOp::Batch { payload: parsed },
+            )?;
+            print_json(out.as_json())
+        }
+        Commands::Code { eval } => {
+            let raw = match eval {
+                Some(s) => s,
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
+            let out = match backend {
+                AnyBackend::Local(ref mut lb) => {
+                    let val = execute_code_mode(&mut lb.runtime, &raw)?;
+                    SkillOut::Code(val)
+                }
+                AnyBackend::Remote(ref mut rb) => {
+                    rb.execute(&ExecutionContext::detect_cli(), SkillOp::Code { code: raw })?
+                }
+            };
+            print_json(out.as_json())
+        }
+        Commands::Capfs { dir } => {
+            ensure_not_forced_remote("capfs", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rt = AppRuntime::open(&cwd)?;
+            let root = materialize_capfs(&rt, dir.as_deref())?;
+            if as_json {
+                print_json(&json!({ "capfs_dir": root }))?;
+            } else {
+                println!("{}", root.display());
+            }
+            Ok(())
+        }
+        Commands::McpCall { tool, args_json } => {
+            let parsed: Value = serde_json::from_str(args_json.trim())
+                .map_err(|e| CliError::Usage(format!("invalid MCP tool JSON args: {e}")))?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            if let Some(op) = SkillOp::from_mcp_call(&tool, &parsed)? {
+                let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
+                let out = backend.execute(&ExecutionContext::agent(), op)?;
+                return print_json(out.as_json());
+            }
+            ensure_not_forced_remote(&format!("mcp-call {tool}"), overrides)?;
+            let mut rt = AppRuntime::open(&cwd)?;
+            let out = invoke_mcp_tool(&mut rt, &tool, &parsed)?;
+            print_json(&out)
+        }
+        Commands::Worker { after_stop } => run_after_stop_worker_file(&after_stop),
+        Commands::Doctor { friction, limit } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::Doctor { friction, limit },
+        ),
+        Commands::Status { stream, orient } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::Status {
+                stream,
+                orient,
+                task_id: None,
+                mode: None,
+                scan_dir: None,
+                stall_hours: None,
+                live: false,
+                session_id: None,
+            },
+        ),
+        Commands::Validate => {
+            ensure_not_forced_remote("validate", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rt = AppRuntime::open(&cwd)?;
+            let rep = fireclick_cli::portfolio::validate_workspace_docs(&rt)?;
+            if as_json {
+                print_json(&fireclick_cli::portfolio::validation_report_to_json(&rep))?;
+            } else {
+                println!(
+                    "{}",
+                    fireclick_cli::portfolio::format_validation_human(&rep)
+                );
+            }
+            if !rep.ok {
+                return Err(CliError::Usage(format!(
+                    "validation found {} issue(s)",
+                    rep.issue_count
+                )));
+            }
+            Ok(())
+        }
+        Commands::Portfolio {
+            scan,
+            stall_hours,
+            live,
+        } => {
+            if scan.is_some() {
+                ensure_not_forced_remote("portfolio --scan", overrides)?;
+            }
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rep = fireclick_cli::portfolio::build_portfolio_report(
+                &cwd,
+                scan.as_deref(),
+                stall_hours,
+                live,
+            )?;
+            if as_json {
+                print_json(&fireclick_cli::portfolio::portfolio_report_to_json(&rep))?;
+            } else {
+                println!("{}", fireclick_cli::portfolio::format_portfolio_human(&rep));
+            }
+            Ok(())
+        }
+        Commands::Ui(ui_args) => {
+            run_ui_command_with_overrides(ui_args, explicit_cwd, overrides, as_json)
+        }
+        Commands::Kb(kb_cmd) => run_kb_command(kb_cmd, explicit_cwd, overrides, as_json),
+        Commands::Decide(dec_cmd) => run_decide_command(dec_cmd, explicit_cwd, overrides, as_json),
+        Commands::Task(task_cmd) => run_task_command(task_cmd, explicit_cwd, overrides, as_json),
+        Commands::Sessions(sess_cmd) => {
+            run_sessions_command(sess_cmd, explicit_cwd, overrides, as_json)
+        }
+        Commands::Config(cfg_cmd) => run_config_command(cfg_cmd, explicit_cwd, as_json),
+        Commands::Auth(auth_cmd) => run_auth_command(auth_cmd, explicit_cwd, as_json),
+        Commands::Models(mod_cmd) => {
+            ensure_not_forced_remote("models", overrides)?;
+            run_models_command(mod_cmd, explicit_cwd, as_json)
+        }
+    }
+}
+
+fn run_kb_command(
+    cmd: KbCommand,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    match cmd {
+        KbCommand::Record(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbRecord {
+                id: args.id,
+                kind: args.kind,
+                title: args.title,
+                body: args.body,
+                authority: args.authority,
+                confidence: args.confidence,
+                rule_effect: args.rule_effect,
+                freeze_paths: args.freeze_paths,
+                source_quote: args.source_quote,
+                applies_to: expand_csv_items(&args.applies_to),
+                always_include: args.always_include,
+                scope: args.scope,
+                tags: expand_csv_items(&args.tags),
+                anchors: expand_csv_items(&args.anchors),
+                links: expand_csv_items(&args.links),
+            },
+        ),
+        KbCommand::Supersede(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbSupersede {
+                id: args.id,
+                new_id: args.new_id,
+                title: args.title,
+                body: args.body,
+                kind: args.kind,
+                authority: args.authority,
+                rule_effect: args.rule_effect,
+                freeze_paths: args.freeze_paths,
+                source_quote: args.source_quote,
+                always_include: args.always_include,
+                tags: expand_csv_items(&args.tags),
+                anchors: expand_csv_items(&args.anchors),
+            },
+        ),
+        KbCommand::Withdraw { id } => {
+            execute_and_present(explicit_cwd, overrides, as_json, SkillOp::KbWithdraw { id })
+        }
+        KbCommand::Query(args) => {
+            let rerank = if args.rerank {
+                Some(true)
+            } else if args.no_rerank {
+                Some(false)
+            } else {
+                None
+            };
+            execute_and_present(
+                explicit_cwd,
+                overrides,
+                as_json,
+                SkillOp::KbQuery {
+                    query: args.query_pos.or(args.query_flag).unwrap_or_default(),
+                    mode: None,
+                    anchor: None,
+                    kind: args.kind,
+                    scope: args.scope,
+                    tags: expand_csv_items(&args.tags),
+                    files: args.files,
+                    limit: args.limit,
+                    include_drifted: args.include_drifted,
+                    rerank,
+                },
+            )
+        }
+        KbCommand::Brief(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbBrief {
+                query: args.query.unwrap_or_default(),
+                files: args.files,
+                role: args.role,
+                task_id: args.task_id,
+                lens: args.lens,
+                max_tokens: args.max_tokens,
+                stream: None,
+                holder: None,
+            },
+        ),
+        KbCommand::Ref { spec, anchor } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbRef { spec, anchor },
+        ),
+        KbCommand::Check { fix } => {
+            ensure_not_forced_remote("kb check", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            let summary = rt.run_kb_check(fix)?;
+            if as_json {
+                print_json(&json!({
+                    "clean": summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty(),
+                    "drifted_count": summary.drifted.len(),
+                    "drifted": summary.drifted,
+                    "newly_stale_tasks": summary.newly_stale_tasks,
+                    "refreshed_entries": summary.refreshed_ids,
+                    "consolidation": summary.consolidation,
+                }))?;
+            } else if summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty() {
+                println!("All code anchors and task premises are clean.");
+            } else {
+                for rep in &summary.drifted {
+                    println!(
+                        "Drifted: {} at {} ({:?})",
+                        rep.entry_id,
+                        rep.anchor.display_spec(),
+                        rep.result
+                    );
+                }
+                for tid in &summary.newly_stale_tasks {
+                    println!("Stale task: {tid}");
+                }
+            }
+            Ok(())
+        }
+        KbCommand::Consolidate => {
+            ensure_not_forced_remote("kb consolidate", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            let report = rt.consolidate_agent_entries()?;
+            if as_json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Consolidation complete (merged_duplicates={}, flagged_contradictions={})",
+                    report.merged_duplicates, report.flagged_contradictions
+                );
+            }
+            Ok(())
+        }
+        KbCommand::Sync => {
+            ensure_not_forced_remote("kb sync", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            let report =
+                sync_from_jsonl_if_changed(&rt.store, &rt.config.workspace.entries_jsonl_path)?;
+            let _ = rt.ensure_missing_embeddings(false);
+            if as_json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Synced JSONL (changed={}, entries={}, tasks={})",
+                    report.changed, report.entries_upserted, report.tasks_upserted
+                );
+            }
+            Ok(())
+        }
+        KbCommand::Export { path } => {
+            ensure_not_forced_remote("kb export", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rt = AppRuntime::open(&cwd)?;
+            let target = path.unwrap_or_else(|| rt.config.workspace.entries_jsonl_path.clone());
+            let report = export_jsonl(&rt.store, &target)?;
+            if as_json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Exported {} entries and {} tasks to {}",
+                    report.entries_written,
+                    report.tasks_written,
+                    target.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_decide_command(
+    cmd: DecideCommand,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let op = match cmd {
+        DecideCommand::Open(args) => SkillOp::Decide {
+            action: if args.pre_answer.is_some() {
+                "preanswer".to_string()
+            } else {
+                "open".to_string()
+            },
+            id: args.id,
+            title: Some(args.title),
+            body: (!args.body.is_empty()).then_some(args.body),
+            recommended: args.recommended,
+            options: expand_csv_items(&args.options),
+            requires: expand_csv_items(&args.requires),
+            pre_answer: args.pre_answer,
+            uses: expand_csv_items(&args.uses),
+            anchors: expand_csv_items(&args.anchors),
+            tags: expand_csv_items(&args.tags),
+            answer: None,
+            source_quote: args.source_quote,
+            authority: None,
+            rejection_kind: None,
+            retry_after_utc: None,
+            open_only: false,
+        },
+        DecideCommand::Answer(args) => SkillOp::Decide {
+            action: "answer".to_string(),
+            id: Some(args.id),
+            title: None,
+            body: None,
+            recommended: None,
+            options: Vec::new(),
+            requires: Vec::new(),
+            pre_answer: None,
+            uses: Vec::new(),
+            anchors: Vec::new(),
+            tags: Vec::new(),
+            answer: Some(args.answer),
+            source_quote: args.source_quote,
+            authority: args.authority,
+            rejection_kind: None,
+            retry_after_utc: None,
+            open_only: false,
+        },
+        DecideCommand::Reject(args) => SkillOp::Decide {
+            action: "reject".to_string(),
+            id: args.id,
+            title: Some(args.title),
+            body: (!args.body.is_empty()).then_some(args.body),
+            recommended: None,
+            options: Vec::new(),
+            requires: Vec::new(),
+            pre_answer: None,
+            uses: Vec::new(),
+            anchors: expand_csv_items(&args.anchors),
+            tags: expand_csv_items(&args.tags),
+            answer: None,
+            source_quote: args.source_quote,
+            authority: None,
+            rejection_kind: Some(args.rejection_kind),
+            retry_after_utc: args.retry_after_utc,
+            open_only: false,
+        },
+        DecideCommand::List { open_only } => SkillOp::Decide {
+            action: "list".to_string(),
+            id: None,
+            title: None,
+            body: None,
+            recommended: None,
+            options: Vec::new(),
+            requires: Vec::new(),
+            pre_answer: None,
+            uses: Vec::new(),
+            anchors: Vec::new(),
+            tags: Vec::new(),
+            answer: None,
+            source_quote: None,
+            authority: None,
+            rejection_kind: None,
+            retry_after_utc: None,
+            open_only,
+        },
+    };
+    execute_and_present(explicit_cwd, overrides, as_json, op)
+}
+
+fn run_task_command(
+    cmd: TaskCommand,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    match cmd {
+        TaskCommand::Add(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskUpsert {
+                id: args.id,
+                title: args.title,
+                body: args.body,
+                done_when: args.done_when,
+                owner: args.owner,
+                kind: args.kind,
+                stream: args.stream,
+                not_before_utc: args.not_before_utc,
+                requires: expand_csv_items(&args.requires),
+                uses: expand_csv_items(&args.uses),
+                claim_paths: expand_csv_items(&args.claim_paths),
+                replace_links: args.replace_links,
+                source_quote: args.source_quote,
+            },
+        ),
+        TaskCommand::List { status } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskList { status },
+        ),
+        TaskCommand::Show { id } => {
+            execute_and_present(explicit_cwd, overrides, as_json, SkillOp::TaskShow { id })
+        }
+        TaskCommand::Context { id } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskContext { id },
+        ),
+        TaskCommand::Brief {
+            id,
+            stream,
+            holder,
+            lens,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskBrief {
+                id,
+                stream,
+                holder: Some(holder),
+                lens,
+            },
+        ),
+        TaskCommand::Start(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskTransition {
+                id: args.id,
+                status: "start".to_string(),
+                owner: args.owner,
+                stream: None,
+                orient: false,
+                waiting_on: None,
+                recheck_note: args.recheck_note,
+                verified_by: None,
+                next_id: None,
+                chain_next_ready: None,
+                show: Vec::new(),
+                reason: args.reason,
+                force: args.force,
+                claim_paths: expand_csv_items(&args.claim_paths),
+                session_id: None,
+                lease_ttl_secs: None,
+            },
+        ),
+        TaskCommand::Block(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskTransition {
+                id: args.id,
+                status: "block".to_string(),
+                owner: args.owner,
+                stream: None,
+                orient: false,
+                waiting_on: args.waiting_on,
+                recheck_note: None,
+                verified_by: None,
+                next_id: None,
+                chain_next_ready: None,
+                show: Vec::new(),
+                reason: args.reason,
+                force: args.force,
+                claim_paths: Vec::new(),
+                session_id: None,
+                lease_ttl_secs: None,
+            },
+        ),
+        TaskCommand::Recheck { id, recheck_note } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskTransition {
+                id,
+                status: "recheck".to_string(),
+                owner: None,
+                stream: None,
+                orient: false,
+                waiting_on: None,
+                recheck_note: Some(recheck_note),
+                verified_by: None,
+                next_id: None,
+                chain_next_ready: None,
+                show: Vec::new(),
+                reason: None,
+                force: false,
+                claim_paths: Vec::new(),
+                session_id: None,
+                lease_ttl_secs: None,
+            },
+        ),
+        TaskCommand::Done(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskTransition {
+                id: args.id,
+                status: "done".to_string(),
+                owner: None,
+                stream: None,
+                orient: false,
+                waiting_on: None,
+                recheck_note: args.recheck_note,
+                verified_by: args.verified_by,
+                next_id: None,
+                chain_next_ready: None,
+                show: Vec::new(),
+                reason: args.reason,
+                force: args.force,
+                claim_paths: Vec::new(),
+                session_id: None,
+                lease_ttl_secs: None,
+            },
+        ),
+        TaskCommand::Cancel { id, reason } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::TaskTransition {
+                id,
+                status: "cancel".to_string(),
+                owner: None,
+                stream: None,
+                orient: false,
+                waiting_on: None,
+                recheck_note: None,
+                verified_by: None,
+                next_id: None,
+                chain_next_ready: None,
+                show: Vec::new(),
+                reason,
+                force: false,
+                claim_paths: Vec::new(),
+                session_id: None,
+                lease_ttl_secs: None,
+            },
+        ),
+        TaskCommand::Claim(args) => {
+            let mut all_paths = expand_csv_items(&args.claim_paths);
+            all_paths.extend(expand_csv_items(&args.paths));
+            execute_and_present(
+                explicit_cwd,
+                overrides,
+                as_json,
+                SkillOp::TaskClaim {
+                    id: args.id,
+                    owner: args.owner,
+                    claim_paths: all_paths,
+                    session_id: None,
+                    lease_ttl_secs: None,
+                },
+            )
+        }
+        TaskCommand::Lease(lease_cmd) => {
+            ensure_not_forced_remote("task lease", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rt = AppRuntime::open(&cwd)?;
+            match lease_cmd {
+                TaskLeaseCommand::Acquire {
+                    id,
+                    task_id,
+                    owner,
+                    session_id,
+                    paths,
+                    ttl_secs,
+                } => {
+                    let globs = expand_csv_items(&paths);
+                    if globs.is_empty() {
+                        return Err(CliError::Usage(
+                            "`task lease acquire` requires at least one `--path <glob>`".into(),
+                        ));
+                    }
+                    let lease = rt.store.acquire_workstream_lease(
+                        id.as_deref(),
+                        task_id.as_deref(),
+                        &owner,
+                        session_id.as_deref(),
+                        &globs,
+                        ttl_secs,
+                    )?;
+                    if as_json {
+                        print_json(&json!({ "lease": lease }))?;
+                    } else {
+                        println!(
+                            "Acquired lease {} (owner={}, paths={:?}, expires={})",
+                            lease.lease_id, lease.owner, lease.path_globs, lease.expires_at
+                        );
+                    }
+                    Ok(())
+                }
+                TaskLeaseCommand::Release { id } => {
+                    let released = rt.store.release_workstream_lease(&id)?;
+                    if as_json {
+                        print_json(&json!({ "released": released, "id": id }))?;
+                    } else {
+                        println!("Released {released} lease(s) matching '{id}'");
+                    }
+                    Ok(())
+                }
+                TaskLeaseCommand::List => {
+                    let leases = rt.store.list_active_workstream_leases()?;
+                    if as_json {
+                        print_json(&json!({ "leases": leases, "count": leases.len() }))?;
+                    } else if leases.is_empty() {
+                        println!("No active workstream leases.");
+                    } else {
+                        for l in &leases {
+                            println!(
+                                "- {} (owner={}, paths={:?}, expires={})",
+                                l.lease_id, l.owner, l.path_globs, l.expires_at
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+fn run_sessions_command(
+    cmd: SessionsCommand,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    match cmd {
+        SessionsCommand::List {
+            harness,
+            model,
+            since,
+            until,
+            limit,
+            access_scope,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::SessionsList {
+                harness,
+                model,
+                since,
+                until,
+                limit,
+                access_scope,
+                caller_session_id: None,
+            },
+        ),
+        SessionsCommand::Search {
+            query,
+            episodes,
+            unresolved_only,
+            harness,
+            sort_by,
+            limit,
+            access_scope,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::SessionsSearch {
+                query,
+                episodes_only: episodes,
+                unresolved_only,
+                kind: None,
+                harness,
+                sort_by,
+                limit,
+                access_scope,
+                caller_session_id: None,
+            },
+        ),
+        SessionsCommand::Read {
+            session_id,
+            from_seq,
+            to_seq,
+            access_scope,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::SessionsRead {
+                session_id,
+                from_seq,
+                to_seq,
+                access_scope,
+                caller_session_id: None,
+            },
+        ),
+        SessionsCommand::Ingest {
+            transcript_path,
+            session_id,
+            harness,
+            title,
+        } => {
+            let raw = fs::read_to_string(&transcript_path)?;
+            let turns = parse_transcript_jsonl(&raw);
+            let sid = session_id.unwrap_or_else(|| {
+                transcript_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("imported-session")
+                    .to_string()
+            });
+            execute_and_present(
+                explicit_cwd,
+                overrides,
+                as_json,
+                SkillOp::SessionsIngest {
+                    session_id: sid,
+                    harness,
+                    title,
+                    turns,
+                },
+            )
+        }
+        SessionsCommand::IngestDir { dir_path, harness } => {
+            ensure_not_forced_remote("sessions ingest-dir", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rt = AppRuntime::open(&cwd)?;
+            let count = rt.sessions.ingest_corpus_jsonl_dir(
+                &dir_path,
+                &rt.config.workspace.project_id,
+                &harness,
+            )?;
+            if as_json {
+                print_json(&json!({ "ingested_sessions": count }))?;
+            } else {
+                println!("Ingested {count} session transcript(s) into L2 archive.");
+            }
+            Ok(())
+        }
+        SessionsCommand::Distill {
+            harness,
+            mode,
+            limit,
+            min_turns,
+            rescan,
+        } => {
+            ensure_not_forced_remote("sessions distill", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            let personal_mode = !mode.trim().eq_ignore_ascii_case("engineering");
+            let out = rt.distill_sessions_command(
+                harness.as_deref(),
+                personal_mode,
+                limit,
+                min_turns,
+                rescan,
+            )?;
+            if as_json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Distilled {} sessions via {} (mode={}, skipped_already_distilled={}): {} L1 entries created, {} duplicates merged.",
+                    out["sessions_scanned"],
+                    out["extractor"].as_str().unwrap_or(""),
+                    out["mode"].as_str().unwrap_or("personal"),
+                    out["sessions_skipped_already_distilled"],
+                    out["entries_created"],
+                    out["consolidation"]["duplicates_merged"],
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_config_command(
+    cmd: ConfigCommand,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let mut rt = AppRuntime::open(&cwd)?;
+
+    match cmd {
+        ConfigCommand::Show => {
+            if as_json {
+                print_json(&rt.config)?;
+            } else {
+                let toml_out = toml::to_string_pretty(&rt.config)?;
+                print!("{toml_out}");
+            }
+            Ok(())
+        }
+        ConfigCommand::Set {
+            key,
+            value,
+            repo,
+            local,
+            user: _,
+        } => {
+            let target_path = if local {
+                rt.config.workspace.repo_local_config_path.clone()
+            } else if repo {
+                rt.config.workspace.repo_config_path.clone()
+            } else {
+                rt.config.workspace.user_config_path.clone()
+            };
+
+            set_config_key_in_toml(&target_path, &key, &value)?;
+
+            // When a direct human operator configures `backend.url` in repo or repo-local config,
+            // automatically record out-of-tree SHA-256 endpoint trust (`trusted-remote-url.sha256`).
+            if (local || repo)
+                && matches!(key.trim(), "backend.url" | "remote_url")
+                && CallerOrigin::detect_cli_default() == CallerOrigin::HumanOperator
+            {
+                let mut reloaded = fc_core::ResolvedConfig::load(&cwd)?;
+                let _ = reloaded.trust_current_remote_url();
+            }
+
+            if as_json {
+                print_json(&json!({
+                    "updated": true,
+                    "path": target_path,
+                    "key": key,
+                    "value": value,
+                }))?;
+            } else {
+                println!("Updated `{key}` in {}", target_path.display());
+            }
+            Ok(())
+        }
+        ConfigCommand::Init {
+            repo,
+            layers,
+            git_entries,
+        } => {
+            let target_path = if repo || rt.config.workspace.is_git_repo {
+                rt.config.workspace.repo_config_path.clone()
+            } else {
+                rt.config.workspace.user_config_path.clone()
+            };
+
+            if let Some(ref raw_layers) = layers {
+                set_config_key_in_toml(&target_path, "layers", raw_layers)?;
+            } else if !target_path.is_file() {
+                set_config_key_in_toml(&target_path, "layers", "knowledge,tasks,workflow")?;
+            }
+            if let Some(ge) = git_entries {
+                set_config_key_in_toml(
+                    &target_path,
+                    "git_entries",
+                    if ge { "true" } else { "false" },
+                )?;
+            }
+
+            if as_json {
+                print_json(&json!({ "initialized": true, "path": target_path }))?;
+            } else {
+                println!("Initialized configuration at {}", target_path.display());
+            }
+            Ok(())
+        }
+        ConfigCommand::TrustRemote => {
+            if CallerOrigin::detect_cli_default() != CallerOrigin::HumanOperator {
+                return Err(CliError::Usage(
+                    "[fc_security] `fireclick config trust-remote` requires a direct human operator and cannot be invoked by an automated coding agent."
+                        .to_string(),
+                ));
+            }
+            let url = rt.config.backend.url.clone().ok_or_else(|| {
+                CliError::Usage("no `backend.url` configured in this workspace".into())
+            })?;
+            let _ = validate_and_normalize_remote_mcp_url(&url)?;
+            let digest = rt.config.trust_current_remote_url()?;
+            if as_json {
+                print_json(&json!({
+                    "trusted": true,
+                    "url": url,
+                    "sha256": digest,
+                }))?;
+            } else {
+                println!("Trusted remote backend endpoint {url} (sha256={digest})");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_auth_command(
+    cmd: AuthCommand,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let rt = AppRuntime::open(&cwd)?;
+
+    match cmd {
+        AuthCommand::Set {
+            provider,
+            key,
+            file_only,
+        } => {
+            let secret = if let Some(k) = key {
+                k
+            } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            };
+            let source = store_secret_with_options(&rt.home, &provider, &secret, !file_only)?;
+            let source_label = match source {
+                SecretSource::Keychain => "keychain",
+                SecretSource::CredentialsFile => "credentials_file",
+                SecretSource::Environment => "environment",
+                SecretSource::Command => "command",
+            };
+            if as_json {
+                print_json(&json!({
+                    "provider": provider,
+                    "stored": true,
+                    "source": source_label,
+                }))?;
+            } else {
+                println!("Stored credential for '{provider}' in {source_label}.");
+            }
+            Ok(())
+        }
+        AuthCommand::Login {
+            remote,
+            bearer_token,
+            file_only,
+        } => {
+            let res =
+                run_remote_oauth_login(&rt.home, &remote, bearer_token.as_deref(), file_only)?;
+            if as_json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "Authenticated remote MCP endpoint {} ({}, stored in {}).",
+                    res["url"].as_str().unwrap_or(&remote),
+                    res["kind"].as_str().unwrap_or("oauth2"),
+                    res["source"].as_str().unwrap_or("keychain"),
+                );
+            }
+            Ok(())
+        }
+        AuthCommand::Status { remote } => {
+            let providers = ["openrouter", "google", "openai", "anthropic", "xai"];
+            let mut map = serde_json::Map::new();
+            for p in providers {
+                let resolved = rt.resolve_provider_secret(p);
+                map.insert(
+                    p.to_string(),
+                    json!({
+                        "configured": resolved.is_some(),
+                        "source": resolved.map(|(_, s)| s),
+                    }),
+                );
+            }
+            let remote_target = remote.or_else(|| rt.config.backend.url.clone());
+            if let Some(ref url) = remote_target
+                && let Ok(rem_stat) = remote_auth_status(&rt.home, url)
+            {
+                map.insert("remote".to_string(), rem_stat);
+            }
+            let out = Value::Object(map);
+            if as_json {
+                print_json(&out)?;
+            } else {
+                for p in providers {
+                    if let Some((_, src)) = rt.resolve_provider_secret(p) {
+                        println!("- {p}: configured ({src})");
+                    } else {
+                        println!("- {p}: not set");
+                    }
+                }
+                if let Some(rem) = out.get("remote") {
+                    if rem["configured"].as_bool().unwrap_or(false) {
+                        println!(
+                            "- remote ({}): configured ({}, source={})",
+                            rem["origin"].as_str().unwrap_or(""),
+                            rem["kind"].as_str().unwrap_or(""),
+                            rem["source"].as_str().unwrap_or("")
+                        );
+                    } else {
+                        println!(
+                            "- remote ({}): not authenticated",
+                            rem["origin"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_models_command(
+    cmd: ModelsCommand,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let mut rt = AppRuntime::open(&cwd)?;
+
+    match cmd {
+        ModelsCommand::Pull { reranker, all } => {
+            if all {
+                let emb_dir = rt.pull_models()?;
+                let rerank_dir = rt.pull_reranker_model()?;
+                if as_json {
+                    print_json(&json!({
+                        "models": [
+                            { "model": BGE_SMALL_MODEL_ID, "cached": true, "dir": emb_dir },
+                            { "model": BGE_RERANKER_BASE_MODEL_ID, "cached": true, "dir": rerank_dir },
+                        ],
+                    }))?;
+                } else {
+                    println!("Cached {BGE_SMALL_MODEL_ID} at {}", emb_dir.display());
+                    println!(
+                        "Cached {BGE_RERANKER_BASE_MODEL_ID} at {}",
+                        rerank_dir.display()
+                    );
+                }
+            } else if reranker {
+                let dir = rt.pull_reranker_model()?;
+                if as_json {
+                    print_json(&json!({
+                        "model": BGE_RERANKER_BASE_MODEL_ID,
+                        "cached": true,
+                        "dir": dir,
+                    }))?;
+                } else {
+                    println!("Cached {BGE_RERANKER_BASE_MODEL_ID} at {}", dir.display());
+                }
+            } else {
+                let dir = rt.pull_models()?;
+                if as_json {
+                    print_json(&json!({
+                        "model": BGE_SMALL_MODEL_ID,
+                        "cached": true,
+                        "dir": dir,
+                    }))?;
+                } else {
+                    println!("Cached {BGE_SMALL_MODEL_ID} at {}", dir.display());
+                }
+            }
+            Ok(())
+        }
+        ModelsCommand::Reindex => {
+            let indexed = rt.ensure_missing_embeddings(true)?;
+            let active_model = rt.store.active_embed_model()?;
+            if as_json {
+                print_json(&json!({
+                    "indexed": indexed,
+                    "active_model": active_model,
+                }))?;
+            } else {
+                println!(
+                    "Indexed {indexed} entries (active model: {}).",
+                    active_model.as_deref().unwrap_or("none")
+                );
+            }
+            Ok(())
+        }
+        ModelsCommand::Status => {
+            let cache_dir = resolve_model_cache_dir(&rt.home);
+            let cached = is_bge_small_cached(&cache_dir);
+            let reranker_cache_dir = resolve_reranker_cache_dir(&rt.home);
+            let reranker_cached = is_bge_reranker_base_cached(&reranker_cache_dir);
+            let active_model = rt.store.active_embed_model()?;
+            let missing = match active_model.as_deref() {
+                Some(m) => rt.store.count_entries_missing_embeddings(m)?,
+                None => 0,
+            };
+            let val = json!({
+                "bge_small_cached": cached,
+                "cache_dir": cache_dir,
+                "bge_reranker_base_cached": reranker_cached,
+                "reranker_cache_dir": reranker_cache_dir,
+                "configured_provider": rt.config.embeddings.provider,
+                "active_embed_model": active_model,
+                "entries_missing_embeddings": missing,
+            });
+            if as_json {
+                print_json(&val)?;
+            } else {
+                println!(
+                    "Embedder: {} (cached={}, cache_dir={})\nReranker: {} (cached={}, cache_dir={})\nActive DB embed model: {}\nEntries missing embeddings: {}",
+                    BGE_SMALL_MODEL_ID,
+                    cached,
+                    cache_dir.display(),
+                    BGE_RERANKER_BASE_MODEL_ID,
+                    reranker_cached,
+                    reranker_cache_dir.display(),
+                    active_model.as_deref().unwrap_or("none"),
+                    missing
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_vault_command(
+    cmd: VaultCommand,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    match cmd {
+        VaultCommand::Search {
+            query,
+            folder,
+            tags,
+            limit,
+            vault_only,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::VaultSearch {
+                query,
+                folder,
+                tags: expand_csv_items(&tags),
+                limit,
+                include_memories: !vault_only,
+            },
+        ),
+        VaultCommand::Read {
+            path,
+            heading,
+            max_chars,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::VaultRead {
+                path,
+                heading,
+                max_chars,
+            },
+        ),
+        VaultCommand::Inbox {
+            title,
+            content,
+            append,
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::VaultInboxWrite {
+                title,
+                content,
+                append,
+            },
+        ),
+        VaultCommand::Index {
+            render_agent,
+            pull_models,
+        } => {
+            ensure_not_forced_remote("vault index", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            let out = rt.vault_index_command(pull_models, render_agent)?;
+            if as_json {
+                print_json(&out)?;
+            } else {
+                let idx = &out["index"];
+                println!(
+                    "Indexed vault ({}): {} markdown files ({} updated, {} unchanged, {} removed), {} chunks ({} newly embedded via {}).",
+                    out["workspace_root"].as_str().unwrap_or(""),
+                    idx["total_markdown_files"],
+                    idx["indexed_files"],
+                    idx["unchanged_files"],
+                    idx["removed_files"],
+                    idx["total_chunks"],
+                    out["chunks_embedded"],
+                    out["embed_model"].as_str().unwrap_or("fts5-only"),
+                );
+                if let Some(ar) = out.get("agent_render").filter(|v| !v.is_null()) {
+                    println!(
+                        "Rendered {}/: {} active entries ({} human edits imported, {} withdrawals imported).",
+                        ar["agent_dir"].as_str().unwrap_or("_agent"),
+                        ar["entries_rendered"],
+                        ar["human_edits_imported"],
+                        ar["human_withdrawals_imported"],
+                    );
+                }
+            }
+            Ok(())
+        }
+        VaultCommand::RenderAgent { max_brief_tokens } => {
+            ensure_not_forced_remote("vault render-agent", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            let ws = rt.config.workspace.workspace_root.clone();
+            let cfg = rt.config.vault.clone();
+            let report = rt
+                .store
+                .render_agent_memory_dir(&ws, &cfg, max_brief_tokens)?;
+            if as_json {
+                print_json(&serde_json::to_value(&report)?)?;
+            } else {
+                println!(
+                    "Rendered {}/: {} active entries ({} human edits imported, {} withdrawals imported).",
+                    report.agent_dir,
+                    report.entries_rendered,
+                    report.human_edits_imported,
+                    report.human_withdrawals_imported,
+                );
+            }
+            Ok(())
+        }
+        VaultCommand::Stats => {
+            ensure_not_forced_remote("vault stats", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let rt = AppRuntime::open(&cwd)?;
+            let stats = rt.store.vault_stats()?;
+            if as_json {
+                print_json(&serde_json::to_value(&stats)?)?;
+            } else {
+                println!(
+                    "Vault index: {} files, {} chunks ({} embedded)",
+                    stats.file_count, stats.chunk_count, stats.embedded_chunk_count
+                );
+                for (folder, count) in &stats.folders {
+                    println!("  {folder}: {count} files");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_import_command(
+    cmd: ImportCommand,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let mut rt = AppRuntime::open(&cwd)?;
+    match cmd {
+        ImportCommand::Claude {
+            path,
+            dry_run,
+            export_project_docs,
+        } => {
+            let out = rt.import_claude_command(&path, dry_run, export_project_docs)?;
+            if as_json {
+                print_json(&out)?;
+            } else {
+                let r = &out["report"];
+                println!(
+                    "Claude import{}: {} conversations ({} imported, {} unchanged, {} turns), {} L1 memories created ({} unchanged), {} projects ({} docs exported), {} standalone artifacts.",
+                    if dry_run { " (dry-run)" } else { "" },
+                    r["conversations_total"],
+                    r["conversations_imported"],
+                    r["conversations_unchanged"],
+                    r["turns_imported"],
+                    r["memory_entries_created"],
+                    r["memory_entries_unchanged"],
+                    r["projects_imported"],
+                    r["project_docs_exported"],
+                    r["artifacts_imported"],
+                );
+                if let Some(loaded) = r.get("manifest_zips_loaded").and_then(Value::as_array)
+                    && !loaded.is_empty()
+                {
+                    println!("  Manifest ZIPs loaded ({}): {:?}", loaded.len(), loaded);
+                }
+                if let Some(missing) = r.get("manifest_zips_missing").and_then(Value::as_array)
+                    && !missing.is_empty()
+                {
+                    println!(
+                        "  Manifest ZIPs still missing in folder ({}): {:?}",
+                        missing.len(),
+                        missing
+                    );
+                }
+            }
+            Ok(())
+        }
+        ImportCommand::ClaudeLocal {
+            path,
+            harness,
+            dry_run,
+        } => {
+            let out = rt.import_local_sessions_command(&path, &harness, dry_run)?;
+            if as_json {
+                print_json(&out)?;
+            } else {
+                let r = &out["report"];
+                println!(
+                    "Local JSONL import{} ({}): {} files scanned, {} sessions imported ({} unchanged, {} empty), {} turns archived.",
+                    if dry_run { " (dry-run)" } else { "" },
+                    harness,
+                    r["files_scanned"],
+                    r["sessions_imported"],
+                    r["sessions_unchanged"],
+                    r["sessions_skipped_empty"],
+                    r["turns_imported"],
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn set_config_key_in_toml(path: &Path, raw_key: &str, raw_val: &str) -> Result<(), CliError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut root: toml::Table = if path.is_file() {
+        let existing = fs::read_to_string(path)?;
+        toml::from_str(&existing)?
+    } else {
+        toml::Table::new()
+    };
+
+    let canonical_key = match raw_key.trim() {
+        "decision.provider" => "llm.decision_provider",
+        "decision.model" => "llm.decision_model",
+        "extract.provider" => "llm.extract_provider",
+        "extract.model" => "llm.extract_model",
+        "mode" | "llm_mode" => "llm.mode",
+        "embed.provider" => "embeddings.provider",
+        "embed.model" => "embeddings.model",
+        "enforce_blocks" => "guardrails.enforce_blocks",
+        "remote_url" => "backend.url",
+        other => other,
+    };
+
+    match canonical_key {
+        "layers" | "default_repo_layers" | "default_folder_layers" => {
+            let mut arr = Vec::new();
+            for item in raw_val.split(',') {
+                let t = item.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let layer = Layer::parse(t)
+                    .ok_or_else(|| CliError::Usage(format!("invalid layer '{t}'")))?;
+                arr.push(toml::Value::String(layer.as_str().to_string()));
+            }
+            root.insert(canonical_key.to_string(), toml::Value::Array(arr));
+        }
+        "git_entries" | "git_entries_default" => {
+            let b = parse_cli_bool(raw_val)?;
+            root.insert(canonical_key.to_string(), toml::Value::Boolean(b));
+        }
+        "verify_cmd" | "api_key_cmd" => {
+            root.insert(
+                canonical_key.to_string(),
+                toml::Value::String(raw_val.to_string()),
+            );
+        }
+        "backend.mode" => {
+            let m = BackendMode::parse(raw_val).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "invalid backend.mode '{raw_val}' (expected 'local' or 'remote')"
+                ))
+            })?;
+            upsert_nested_str(&mut root, "backend", "mode", m.as_str());
+        }
+        "backend.url" => {
+            let (norm_url, _) = validate_and_normalize_remote_mcp_url(raw_val)?;
+            upsert_nested_str(&mut root, "backend", "url", &norm_url);
+        }
+        "llm.mode" => {
+            let m = LlmMode::parse(raw_val)
+                .ok_or_else(|| CliError::Usage(format!("invalid llm.mode '{raw_val}'")))?;
+            upsert_nested_str(&mut root, "llm", "mode", m.as_str());
+        }
+        "llm.decision_provider" => {
+            upsert_nested_str(&mut root, "llm", "decision_provider", raw_val.trim());
+        }
+        "llm.decision_model" => {
+            upsert_nested_str(&mut root, "llm", "decision_model", raw_val.trim());
+        }
+        "llm.extract_provider" => {
+            upsert_nested_str(&mut root, "llm", "extract_provider", raw_val.trim());
+        }
+        "llm.extract_model" => {
+            upsert_nested_str(&mut root, "llm", "extract_model", raw_val.trim());
+        }
+        "embeddings.provider" => {
+            upsert_nested_str(&mut root, "embeddings", "provider", raw_val.trim());
+        }
+        "embeddings.model" => {
+            upsert_nested_str(&mut root, "embeddings", "model", raw_val.trim());
+        }
+        "guardrails.enforce_blocks" => {
+            let b = parse_cli_bool(raw_val)?;
+            let sub = ensure_subtable(&mut root, "guardrails");
+            sub.insert("enforce_blocks".to_string(), toml::Value::Boolean(b));
+        }
+        "guardrails.semantic_diff_threshold" => {
+            let f: f64 = raw_val.trim().parse().map_err(|_| {
+                CliError::Usage(format!(
+                    "invalid float '{raw_val}' for semantic_diff_threshold"
+                ))
+            })?;
+            let sub = ensure_subtable(&mut root, "guardrails");
+            sub.insert(
+                "semantic_diff_threshold".to_string(),
+                toml::Value::Float(f.clamp(0.0, 1.0)),
+            );
+        }
+        other => {
+            return Err(CliError::Usage(format!("unknown config key '{other}'")));
+        }
+    }
+
+    let rendered = toml::to_string_pretty(&root)?;
+    fs::write(path, rendered)?;
+    Ok(())
+}
+
+fn ensure_subtable<'a>(root: &'a mut toml::Table, section: &str) -> &'a mut toml::Table {
+    if !matches!(root.get(section), Some(toml::Value::Table(_))) {
+        root.insert(section.to_string(), toml::Value::Table(toml::Table::new()));
+    }
+    match root.get_mut(section) {
+        Some(toml::Value::Table(t)) => t,
+        _ => unreachable!(),
+    }
+}
+
+fn upsert_nested_str(root: &mut toml::Table, section: &str, key: &str, val: &str) {
+    let sub = ensure_subtable(root, section);
+    sub.insert(key.to_string(), toml::Value::String(val.to_string()));
+}
+
+fn parse_cli_bool(raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(CliError::Usage(format!("invalid boolean '{other}'"))),
+    }
+}
+
+fn expand_csv_items(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in items {
+        for part in raw.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !out.iter().any(|existing| existing == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), CliError> {
+    let s = serde_json::to_string_pretty(val)?;
+    println!("{s}");
+    Ok(())
+}

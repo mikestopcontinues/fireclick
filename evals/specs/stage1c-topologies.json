@@ -1,0 +1,89 @@
+[
+  {
+    "id": "topo-t0-solo-director",
+    "description": "Stage 1C T0 Solo Director (Control): single-agent execution with zero subagent delegation.",
+    "s1CacheGroup": "topo-t0-solo",
+    "mode": "fireclick",
+    "bridgeExternalMcps": true,
+    "envOverrides": {
+      "FIRECLICK_DECISION_PROVIDER": "openrouter-jev",
+      "FIRECLICK_DECISION_MODEL": "typesafe/jev-1.14",
+      "FIRECLICK_EXP_TOOL_ARCH": "adaptive-model",
+      "FIRECLICK_EXP_SUBTRACTIVE_DIET": "1",
+      "FIRECLICK_EXP_L2_SCOUT": "1",
+      "FIRECLICK_EXP_OUTPUT_COMPRESS": "1",
+      "FIRECLICK_EXP_PASSIVE_GUARD": "1"
+    },
+    "extraAgentsMd": "\n## Orchestrator Topology (T0 — Solo Director)\n- Execute all reading, implementation, and verification directly in this single main agent context.\n- Do NOT spawn subagents or background workers.\n"
+  },
+  {
+    "id": "topo-t1-readonly-scouts",
+    "description": "Stage 1C T1 Read-Only Scouts + Single Writer: parallel read-only spec scouts for >=2 packages, single main-context writer.",
+    "s1CacheGroup": "topo-t1-scouts",
+    "mode": "fireclick",
+    "bridgeExternalMcps": true,
+    "envOverrides": {
+      "FIRECLICK_DECISION_PROVIDER": "openrouter-jev",
+      "FIRECLICK_DECISION_MODEL": "typesafe/jev-1.14",
+      "FIRECLICK_EXP_TOOL_ARCH": "adaptive-model",
+      "FIRECLICK_EXP_SUBTRACTIVE_DIET": "1",
+      "FIRECLICK_EXP_L2_SCOUT": "1",
+      "FIRECLICK_EXP_OUTPUT_COMPRESS": "1",
+      "FIRECLICK_EXP_PASSIVE_GUARD": "1"
+    },
+    "extraAgentsMd": "\n## Orchestrator Topology (T1 — Read-Only Scouts + Single Writer)\n- When 2 or more packages/subsystems must be inspected, launch parallel READ-ONLY subagents (`Explore` / read-only scouts) to summarize each package's spec and edge cases concurrently.\n- Keep ALL file edits, task transitions, and test runs inside this single parent writer so cross-package contracts never drift.\n"
+  },
+  {
+    "id": "topo-t2-parallel-leased-writers",
+    "description": "Stage 1C T2 Parallel Leased Writers: parallel subagent writers per disjoint package with parent-held verification.",
+    "s1CacheGroup": "topo-t2-parallel-writers",
+    "mode": "fireclick",
+    "bridgeExternalMcps": true,
+    "envOverrides": {
+      "FIRECLICK_DECISION_PROVIDER": "openrouter-jev",
+      "FIRECLICK_DECISION_MODEL": "typesafe/jev-1.14",
+      "FIRECLICK_EXP_TOOL_ARCH": "adaptive-model",
+      "FIRECLICK_EXP_SUBTRACTIVE_DIET": "1",
+      "FIRECLICK_EXP_L2_SCOUT": "1",
+      "FIRECLICK_EXP_OUTPUT_COMPRESS": "1",
+      "FIRECLICK_EXP_PASSIVE_GUARD": "1",
+      "FIRECLICK_EXP_R1_CONSENSUS": "1"
+    },
+    "extraAgentsMd": "\n## Orchestrator Topology (T2 — Parallel Subtree Writers)\n- Partition multi-package work into one bounded subagent writer per package (`packages/<name>/**`). Each subagent edits ONLY its assigned `packages/<name>/**` directory and skips scheduler/task-state writes (parent holds lifecycle ownership).\n- After parallel subagents return, always run real verification (`node --test`) directly in the parent process before declaring completion.\n"
+  },
+  {
+    "id": "topo-t3-writer-plus-fresh-critic",
+    "description": "Stage 1C T3 Single Writer + Fresh-Context Critic: single writer followed by an independent fresh-context critic subagent check.",
+    "s1CacheGroup": "topo-t3-writer-critic",
+    "mode": "fireclick",
+    "bridgeExternalMcps": true,
+    "envOverrides": {
+      "FIRECLICK_DECISION_PROVIDER": "openrouter-jev",
+      "FIRECLICK_DECISION_MODEL": "typesafe/jev-1.14",
+      "FIRECLICK_EXP_TOOL_ARCH": "adaptive-model",
+      "FIRECLICK_EXP_SUBTRACTIVE_DIET": "1",
+      "FIRECLICK_EXP_L2_SCOUT": "1",
+      "FIRECLICK_EXP_OUTPUT_COMPRESS": "1",
+      "FIRECLICK_EXP_PASSIVE_GUARD": "1"
+    },
+    "extraAgentsMd": "\n## Orchestrator Topology (T3 — Single Writer + Fresh-Context Critic)\n- Implement changes in a single coherent writer context.\n- Before finishing, spawn ONE fresh-context read-only Critic subagent (instructed to act as an adversarial verifier without trusting your summary) to audit cross-package contracts, edge cases, and requirement compliance; fix any defect it finds and re-run `node --test`.\n"
+  },
+  {
+    "id": "topo-t4-adaptive-symphony",
+    "description": "Stage 1C T4 Combined Adaptive Topology: routes strictly disjoint >=3-package tasks to parallel parent-held writers and coupled/shared-contract tasks to single writer + fresh-context critic.",
+    "s1CacheGroup": "topo-t4-adaptive",
+    "mode": "fireclick",
+    "bridgeExternalMcps": true,
+    "envOverrides": {
+      "FIRECLICK_DECISION_PROVIDER": "openrouter-jev",
+      "FIRECLICK_DECISION_MODEL": "typesafe/jev-1.14",
+      "FIRECLICK_EXP_TOOL_ARCH": "adaptive-model",
+      "FIRECLICK_EXP_SUBTRACTIVE_DIET": "1",
+      "FIRECLICK_EXP_L2_SCOUT": "1",
+      "FIRECLICK_EXP_OUTPUT_COMPRESS": "1",
+      "FIRECLICK_EXP_PASSIVE_GUARD": "1",
+      "FIRECLICK_EXP_R1_CONSENSUS": "1"
+    },
+    "extraAgentsMd": "\n## Orchestrator Topology (T4 — Coupling-Aware Adaptive Routing)\n- Inspect cross-package imports first:\n  1. **Strictly disjoint packages** (>=3 packages with zero cross-imports between them): spawn parallel bounded subagent writers (one per `packages/<name>/**` directory, parent holds task/lease state) and run parent-observed `node --test` verification on disk afterward.\n  2. **Coupled / shared-contract packages** (packages importing a shared contract or downstream consumer): keep ALL edits in ONE single writer so wire/error contracts never drift, then run a quick fresh-context read-only Critic check on cross-package invariants (e.g. sign/refund handling, legacy caller safety, error codes) before final `node --test`.\n"
+  }
+]

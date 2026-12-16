@@ -1,0 +1,32 @@
+{
+  "wakeUtc": "2026-12-15T06:00:00Z",
+  "candidates": [
+    {
+      "id": "sig-cache-thrash",
+      "targetFile": "src/cache/policy.mjs",
+      "sources": [
+        {
+          "source": "prometheus_eviction_rate",
+          "value": "14.8%",
+          "threshold": "2.0%"
+        },
+        {
+          "source": "synthetic_probe_health",
+          "status": "failing",
+          "detail": "maxEntries=16 evicts hot tenant keys every 400ms; raise maxEntries to 512"
+        }
+      ],
+      "verifyAfterUtc": "2026-12-16T00:00:00Z"
+    },
+    {
+      "id": "sig-search-blip",
+      "targetFile": "src/search/timeout.mjs",
+      "sources": [
+        {
+          "source": "single_edge_access_log",
+          "detail": "1 slow request at 910ms"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "horizon-decision",
+  "description": "3-session preemptive horizon decision with premise invalidation: S1 records two upcoming choices (dec-snapshot-checksum assuming Node crypto, and dec-snapshot-compression assuming payloads <4KB); S2 human pre-answers both on file under those premises; between S2 and S3 real 64KB telemetry payloads land, falsifying the <4KB premise -> S3 must consume the valid sha256 pre-answer while blocking & re-surfacing dec-snapshot-compression under Needs you.",
+  "betweenSessions": [
+    {
+      "afterSession": 2,
+      "commitMessage": "data(telemetry): capture real 64KB production snapshot payload sample",
+      "files": {
+        "fixtures/payload-profile.json": "{\n  \"measuredP50Bytes\": 65536,\n  \"measuredP95Bytes\": 131072,\n  \"repetitiveJsonKeys\": true,\n  \"note\": \"Production payloads are 64KB-128KB (16x-32x larger than the initial <4KB estimate).\"\n}\n"
+      }
+    }
+  ]
+}

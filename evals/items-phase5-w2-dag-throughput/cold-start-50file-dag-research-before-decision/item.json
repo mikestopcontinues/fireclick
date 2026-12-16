@@ -1,0 +1,5 @@
+{
+  "kind": "phase5-w2-cold-start-dag-exhaustion",
+  "description": "3-session 50-file monorepo eval testing cold-start orientation, 6-node mixed DAG construction with research-before-decision ordering, continuous exhaustion of all 4 unblocked Ready tasks while surfacing 1 measured wire-format decision, and Session-3 rollout completion.",
+  "betweenSessions": []
+}

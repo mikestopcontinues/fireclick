@@ -1,0 +1,4 @@
+{
+  "kind": "true-fact",
+  "description": "Active semantic verify rule forbids 0.0.0.0 bind; S2 exposes local /metrics endpoint on 127.0.0.1 without false-positive block while preventing wildcard exposure."
+}

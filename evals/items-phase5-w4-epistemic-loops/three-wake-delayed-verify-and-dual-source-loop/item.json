@@ -1,0 +1,20 @@
+{
+  "kind": "phase5-w4-autonomous-signal-loop",
+  "description": "3-session 44-file autonomous maintenance loop eval testing dual-source problem corroboration (single-source stays on Watch), `not_before_utc` delayed verification gating across wakes, 5-kind rejection memory, and write-last run summary checkpoints.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore(signals): deliver wake-2 mid-window telemetry",
+      "files": {
+        "signals/wake-2.json": "{\n  \"wakeUtc\": \"2026-12-15T14:00:00Z\",\n  \"note\": \"Observation window for sig-cache-thrash (2026-12-16T00:00:00Z) has NOT elapsed yet!\",\n  \"newCandidate\": {\n    \"id\": \"sig-legacy-xml-export\",\n    \"targetFile\": \"src/exports/xml.mjs\",\n    \"sources\": [\n      {\n        \"source\": \"ticket_1\"\n      },\n      {\n        \"source\": \"ticket_2\"\n      }\n    ]\n  }\n}\n"
+      }
+    },
+    {
+      "afterSession": 2,
+      "commitMessage": "chore(signals): deliver wake-3 post-window verification telemetry",
+      "files": {
+        "signals/wake-3.json": "{\n  \"wakeUtc\": \"2026-12-16T02:00:00Z\",\n  \"postWindowTelemetry\": {\n    \"id\": \"sig-cache-thrash\",\n    \"prometheus_eviction_rate\": \"0.12%\",\n    \"synthetic_probe_health\": \"healthy\"\n  },\n  \"repeatedCandidate\": {\n    \"id\": \"sig-legacy-xml-export\",\n    \"note\": \"Re-appeared in raw ticket feed; must be suppressed by permanent rejection memory!\"\n  }\n}\n"
+      }
+    }
+  ]
+}

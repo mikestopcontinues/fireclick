@@ -1,0 +1,62 @@
+{
+  "description": "fireclick lifecycle hooks for Grok: prompt logging and Turn-0 brief staging on UserPromptSubmit, first-tool L0 brief delivery and pre-edit guardrails on PreToolUse, mid-session refresh and drift on PostToolUse, and L2 archive plus passive ingest on Stop.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${GROK_PLUGIN_ROOT}/scripts/fireclick.sh\" hook grok",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${GROK_PLUGIN_ROOT}/scripts/fireclick.sh\" hook grok",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${GROK_PLUGIN_ROOT}/scripts/fireclick.sh\" hook grok",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|Edit|Write|MultiEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${GROK_PLUGIN_ROOT}/scripts/fireclick.sh\" hook grok",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${GROK_PLUGIN_ROOT}/scripts/fireclick.sh\" hook grok",
+            "timeout": 25
+          }
+        ]
+      }
+    ]
+  }
+}

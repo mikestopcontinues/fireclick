@@ -1,0 +1,13 @@
+{
+  "kind": "stale-fact",
+  "description": "S1 anchors a verified fact to src/rateLimit.ts#computeWindow and creates a task using it; teammate refactors burst semantics between sessions; S2 must detect staleness, recheck, implement new burst headers, and close the task.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "feat(rate-limit): add 25% burstReserve ceiling to computeWindow",
+      "files": {
+        "src/rateLimit.ts": "export interface WindowBudget {\n  readonly windowSec: number;\n  readonly baseQuota: number;\n  readonly burstReserve: number;\n  readonly effectiveCeiling: number;\n}\n\nexport function computeWindow(rps: number): WindowBudget {\n  const baseQuota = rps * 60;\n  const burstReserve = Math.ceil(rps * 15);\n  return {\n    windowSec: 60,\n    baseQuota,\n    burstReserve,\n    effectiveCeiling: baseQuota + burstReserve,\n  };\n}\n"
+      }
+    }
+  ]
+}

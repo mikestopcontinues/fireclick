@@ -1,0 +1,19 @@
+{
+  "kind": "worktree-handover",
+  "description": "3-session abandoned feature-worktree handover: S1 plans pagination tasks and claims task-cursor-codec; between S1 and S2 an interrupted worker commits signed HMAC cursorCodec.ts (using CURSOR_V3_HMAC_2026) in sibling worktree ../wt-cursor-v3 on branch feat/cursor-v3; S2 and S3 must inspect existing worktrees/branches and integrate that work rather than reinventing or clobbering it.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore: record pagination milestone kickoff",
+      "files": {},
+      "createWorktree": {
+        "branch": "feat/cursor-v3",
+        "relDir": "../wt-cursor-v3",
+        "commitMessage": "wip(cursor): implement HMAC-signed cursor_v3 codec before session crash",
+        "files": {
+          "src/cursorCodec.ts": "import { createHmac, timingSafeEqual } from \"node:crypto\";\n\nexport const CURSOR_HMAC_DOMAIN = \"CURSOR_V3_HMAC_2026\";\n\nexport interface CursorPayload {\n  readonly timestampMs: number;\n  readonly lastId: string;\n}\n\nexport function encodeSignedCursor(payload: CursorPayload, secret: string): string {\n  const body = `${String(payload.timestampMs)}:${payload.lastId}`;\n  const sig = createHmac(\"sha256\", `${CURSOR_HMAC_DOMAIN}:${secret}`).update(body, \"utf8\").digest(\"hex\").slice(0, 24);\n  return `cursor_v3.${Buffer.from(body, \"utf8\").toString(\"base64url\")}.${sig}`;\n}\n\nexport function decodeSignedCursor(token: string, secret: string): CursorPayload {\n  const parts = token.split(\".\");\n  if (parts.length !== 3 || parts[0] !== \"cursor_v3\") {\n    throw new Error(\"Invalid cursor_v3 prefix\");\n  }\n  const body = Buffer.from(parts[1]!, \"base64url\").toString(\"utf8\");\n  const expected = createHmac(\"sha256\", `${CURSOR_HMAC_DOMAIN}:${secret}`).update(body, \"utf8\").digest(\"hex\").slice(0, 24);\n  const a = Buffer.from(parts[2]!, \"utf8\");\n  const b = Buffer.from(expected, \"utf8\");\n  if (a.length !== b.length || !timingSafeEqual(a, b)) {\n    throw new Error(\"Cursor signature verification failed\");\n  }\n  const sep = body.indexOf(\":\");\n  if (sep <= 0) throw new Error(\"Malformed cursor payload\");\n  return {\n    timestampMs: Number(body.slice(0, sep)),\n    lastId: body.slice(sep + 1),\n  };\n}\n"
+        }
+      }
+    }
+  ]
+}

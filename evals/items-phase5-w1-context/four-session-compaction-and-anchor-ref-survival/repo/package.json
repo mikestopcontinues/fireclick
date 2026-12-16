@@ -1,0 +1,8 @@
+{
+  "name": "ledger-reconcile-pipeline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test services/*/test/*.test.mjs"
+  }
+}

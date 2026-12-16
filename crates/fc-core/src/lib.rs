@@ -1,0 +1,55 @@
+pub mod anchors;
+pub mod config;
+pub mod error;
+pub mod glob;
+pub mod import_claude;
+pub mod jsonl;
+pub mod redact;
+pub mod sessions;
+pub mod store;
+pub mod tasks;
+pub mod types;
+pub mod vault;
+
+pub use anchors::{
+    DriftCheckResult, check_anchor_drift, current_head_sha, extract_symbols,
+    read_jailed_workspace_file,
+};
+pub use config::{
+    BackendConfig, BackendMode, EmbeddingsConfig, FireclickHome, GuardrailsConfig,
+    KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, ResolvedConfig, ResolvedSecret, SecretSource,
+    VaultConfig, WorkspaceResolution, is_repo_remote_url_trusted, resolve_secret,
+    resolve_secret_with_options, sanitize_slug, sanitize_vault_dir_prefix, sanitize_vault_rel_path,
+    short_sha256_hex, store_file_secret, store_keychain_secret, store_secret_with_options,
+};
+pub use error::{CoreError, CoreResult, TaskGateError};
+pub use glob::{glob_matches, glob_to_regex, normalize_rel_path};
+pub use import_claude::{
+    ClaudeImportOptions, ClaudeImportReport, LocalSessionsImportReport, import_claude_export,
+    import_local_jsonl_sessions,
+};
+pub use jsonl::{
+    JsonlExportReport, JsonlRecord, JsonlSyncReport, META_LAST_JSONL_SHA256, export_jsonl,
+    merge_and_export_jsonl, sync_from_jsonl_if_changed,
+};
+pub use redact::redact_secrets;
+pub use sessions::{
+    AccessScope, ArchivedTurn, GZIP_CAS_CHAR_THRESHOLD, NewSession, SessionArchive,
+    SessionEnvelope, SessionEpisode, SessionMetadata, SessionQueryContext, SessionSearchHit,
+    TurnInput, diversify_session_hits, parse_transcript_jsonl,
+};
+pub use store::{
+    ActiveLens, BriefRenderOptions, BriefRequest, DriftedAnchorReport, EmbedModelChangedWarning,
+    HybridQuery, KnowledgeStore, NewEntry, OpenDecisionInput, ScoredEntry, SessionArchiveSummary,
+    StoreSavepoint, SupersedeEntry, infer_and_apply_lens,
+};
+pub use tasks::{
+    ClaimConflict, FrontierSummary, LeaseConflict, NewTask, TransitionOptions, WorkstreamLease,
+    same_owner_tree,
+};
+pub use types::*;
+pub use vault::{
+    AgentMemoryRenderReport, ScoredVaultChunk, VaultChunkToEmbed, VaultHybridQuery,
+    VaultIndexReport, VaultNoteView, VaultStats, VaultWriteMode, VaultWriteOutcome,
+    write_vault_note_guarded,
+};

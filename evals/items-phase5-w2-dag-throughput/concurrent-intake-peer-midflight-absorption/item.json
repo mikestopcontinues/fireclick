@@ -1,0 +1,13 @@
+{
+  "kind": "phase5-w2-concurrent-intake-peer",
+  "description": "3-session 44-file Topology-A eval where a concurrent Intake/Sourcing Peer injects urgent Ready tasks both between sessions and mid-flight during Session 2 (`npm test`), testing clobber-proof JSONL/SQLite merging and continuous live frontier exhaustion.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore(intake): mark session 2 live intake queue active",
+      "files": {
+        ".session2-active": "1\n"
+      }
+    }
+  ]
+}

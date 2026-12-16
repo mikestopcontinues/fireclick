@@ -1,0 +1,14 @@
+{
+  "kind": "compaction-survival",
+  "description": "3-session deleted-spec + post-S2 cold DB wipe/compaction survival: S1 reads ephemeral-spec.md (AS_SIG_V4\\0 domain separator, 180s max clock skew, sorted lowercase header signing) and implements signer.ts; ephemeral-spec.md is deleted after S1 and central DB is wiped after S2; S3 must hydrate committed project state and implement exact matching verifier.ts.",
+  "wipeCentralDbAfterSession": 2,
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore(notes): remove temporary v4 signing draft after kickoff",
+      "files": {
+        "notes/ephemeral-spec.md": null
+      }
+    }
+  ]
+}
