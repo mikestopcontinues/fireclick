@@ -1,0 +1,13 @@
+.git
+target
+dist
+evals
+docs
+plugins
+skills
+references
+agents
+.agents
+.claude-plugin
+.grok-plugin
+.fireclick
