@@ -1,0 +1,14 @@
+{
+  "kind": "uplevel-w1-deep-monorepo-localize",
+  "description": "2-session 270-file 14-package monorepo eval testing stratified repo localization past alphabetical file 220, anchored hotspot lookup, and non-throwing half-even minor-unit settlement across an overnight partner rebate tier addition.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "feat(router): add institutional tier and per-transfer partner rebate cap",
+      "files": {
+        "packages/sigma-router/src/fee-tier.mjs": "export const TIER_FEE_BPS = Object.freeze({\n  standard: 25,\n  enterprise: 12.5,\n  institutional: 8.75,\n});\n\n// Overnight partner rebate change — note: rebateBps can now be passed as numeric string from CSV intake\nexport function resolveNetFeeBps(tier, rebateBps = 0) {\n  const base = Object.hasOwn(TIER_FEE_BPS, tier) ? TIER_FEE_BPS[tier] : null;\n  if (base === null) return null;\n  // BUG introduced overnight: string concatenation / missing strict numeric parse when rebateBps is '' or whitespace or > base\n  if (typeof rebateBps === 'boolean' || rebateBps === null) return null;\n  const r = typeof rebateBps === 'string' && rebateBps.trim() === '' ? NaN : Number(rebateBps);\n  if (!Number.isFinite(r) || r < 0 || r > base) return null;\n  // BUG: subtracts float without rounding to eighth-bps, e.g. 8.75 - 1.25 = 7.5 bps, but missing institutional cap: institutional net fee floor is 2.5 bps!\n  return base - r;\n}\n",
+        "docs/partner-rebate-spec.md": "# Institutional Partner Rebate Policy\n\n- `institutional` base fee is `8.75` bps.\n- Partner rebates reduce the base fee (`base - rebateBps`), EXCEPT `institutional` transfers have a hard minimum net fee floor of **`2.5` bps** (so `tier = 'institutional'` with `rebateBps = 7.5` resolves to `2.5` bps, never below `2.5` bps; `rebateBps > base` is still rejected as `null`).\n- Blank or whitespace-only string `rebateBps` values must be rejected (`null`), while clean numeric strings like `'1.25'` are accepted.\n"
+      }
+    }
+  ]
+}

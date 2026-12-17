@@ -1865,6 +1865,33 @@ fn push_turn_if_meaningful(
     });
 }
 
+fn uplevel_signal_gate_active() -> bool {
+    !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+}
+
+fn line_has_nonzero_exit_code(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    for needle in ["exited with code ", "exit code "] {
+        if let Some(idx) = lower.find(needle) {
+            let after = lower[idx + needle.len()..].trim_start();
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(code) = digits.parse::<i64>()
+                && code != 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn classify_turn_episode(
     role: &str,
     tool_name: Option<&str>,
@@ -1876,10 +1903,16 @@ fn classify_turn_episode(
         return None;
     }
     let trimmed = content.trim();
+    let strict_gate = uplevel_signal_gate_active();
     if trimmed.is_empty()
         || trimmed.contains("<SYSTEM_MESSAGE>")
         || trimmed.contains("\"isError\":false")
         || trimmed.contains("\"isError\": false")
+        || (strict_gate
+            && (trimmed.contains("<ADDITIONAL_METADATA>")
+                || trimmed.contains("<EPHEMERAL_MESSAGE>")
+                || trimmed.contains("<CONTEXT_SUMMARY>")
+                || trimmed.contains("YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS")))
     {
         return None;
     }
@@ -1892,10 +1925,6 @@ fn classify_turn_episode(
         "ReferenceError:",
         "ERR_",
         "panicked at",
-        "exited with code 1",
-        "exited with code 2",
-        "exit code 1",
-        "exit code 2",
         "not ok ",
         "FAIL ",
         "✖ ",
@@ -1904,6 +1933,12 @@ fn classify_turn_episode(
         "deadlock",
         "corrupt",
         "Error:",
+    ];
+    let legacy_exit_markers = [
+        "exited with code 1",
+        "exited with code 2",
+        "exit code 1",
+        "exit code 2",
     ];
 
     for line in trimmed.lines() {
@@ -1919,10 +1954,19 @@ fn classify_turn_episode(
             || lower.contains("fail 0")
             || lower.contains("fail: 0")
             || lower.contains("0 errors")
+            || (strict_gate
+                && (lower.contains("exited with code 0")
+                    || lower.contains("exit code 0")
+                    || lower.starts_with("you must take one of the following two actions")))
         {
             continue;
         }
-        if failure_markers.iter().any(|m| l.contains(m)) {
+        let exit_failed = if strict_gate {
+            line_has_nonzero_exit_code(l)
+        } else {
+            legacy_exit_markers.iter().any(|m| l.contains(m))
+        };
+        if exit_failed || failure_markers.iter().any(|m| l.contains(m)) {
             let prefix = tool_name
                 .filter(|t| !t.trim().is_empty())
                 .map_or_else(String::new, |t| format!("[{t}] "));
@@ -1932,16 +1976,34 @@ fn classify_turn_episode(
     }
 
     if has_open_failure {
-        let resolution_markers = [
-            "all tests pass",
-            "# fail 0",
-            "ℹ fail 0",
-            "0 failed",
-            "root cause:",
-            "fixed by ",
-            "resolved by ",
-            "PASS ",
-        ];
+        let resolution_markers: &[&str] = if strict_gate {
+            &[
+                "all tests pass",
+                "# fail 0",
+                "ℹ fail 0",
+                "0 failed",
+                "root cause:",
+                "fixed by ",
+                "resolved by ",
+                "PASS ",
+                "test result: ok",
+                "tests passed",
+                "build succeeded",
+                "exited with code 0",
+                "exit code 0",
+            ]
+        } else {
+            &[
+                "all tests pass",
+                "# fail 0",
+                "ℹ fail 0",
+                "0 failed",
+                "root cause:",
+                "fixed by ",
+                "resolved by ",
+                "PASS ",
+            ]
+        };
         for line in trimmed.lines() {
             let l = line.trim();
             if l.is_empty() {

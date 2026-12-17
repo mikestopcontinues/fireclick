@@ -4340,3 +4340,237 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
     let _ = srv_thread.join();
     Ok(())
 }
+
+#[test]
+fn uplevel_knowledge_only_status_and_stratified_orient_localize()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("mono");
+    let fc_home = tmp.path().join("fc-home");
+    fs::create_dir_all(&repo)?;
+    init_git_repo(&repo)?;
+
+    // Create 12 early alphabetical packages (22 files each = 264 files) + alphabetically late `packages/zeta-tail/index.ts`.
+    for i in 1..=12 {
+        let pkg_dir = repo.join(format!("packages/alpha-{i:02}/src"));
+        fs::create_dir_all(&pkg_dir)?;
+        for f in 1..=22 {
+            fs::write(
+                pkg_dir.join(format!("mod_{f:02}.ts")),
+                "export const x = 1;\n",
+            )?;
+        }
+    }
+    let zeta_dir = repo.join("packages/zeta-tail/src");
+    fs::create_dir_all(&zeta_dir)?;
+    fs::write(zeta_dir.join("index.ts"), "export const settlement = 42;\n")?;
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"mono","scripts":{"test":"node --test","typecheck":"tsc --noEmit"}}"#,
+    )?;
+
+    // Configure knowledge-only layers (`layers = ["knowledge"]`) to verify layer-adaptive `status`!
+    fs::create_dir_all(repo.join(".fireclick"))?;
+    fs::write(
+        repo.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\"]\n",
+    )?;
+    let rec = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--kind",
+            "rule",
+            "--title",
+            "Use basis-point settlement in zeta-tail",
+            "--body",
+            "Always settle integer basis points in packages/zeta-tail/src/index.ts.",
+            "--anchor",
+            "file:packages/zeta-tail/src/index.ts",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(rec.code, 0, "stderr: {}", rec.stderr);
+
+    let st = run_cli(
+        &repo,
+        &fc_home,
+        &["status", "--orient", "--json"],
+        &[("FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE", "1")],
+        None,
+    )?;
+    assert_eq!(st.code, 0, "knowledge-only status failed: {}", st.stderr);
+    let val: Value = serde_json::from_str(&st.stdout)?;
+    assert_eq!(val["knowledge_only"], true);
+    assert_eq!(val["active_entries_count"], 1);
+    let orient = &val["orientation"];
+    assert!(
+        orient["workspace_files_total"].as_u64().unwrap_or(0) >= 265,
+        "expected >=265 scanned files, got {}",
+        orient["workspace_files_total"]
+    );
+    let sampled = orient["files"]
+        .as_array()
+        .ok_or("missing orientation.files")?;
+    assert!(
+        sampled
+            .iter()
+            .any(|f| f.as_str() == Some("packages/zeta-tail/src/index.ts")),
+        "stratified sampling must include alphabetically late packages/zeta-tail/src/index.ts"
+    );
+    assert_eq!(
+        orient["manifest_commands"]["package_scripts"]["test"],
+        "node --test"
+    );
+    assert_eq!(
+        orient["anchored_hotspots"][0]["path"],
+        "packages/zeta-tail/src/index.ts"
+    );
+    Ok(())
+}
+
+#[test]
+fn uplevel_signal_gate_resolves_exit_128_on_exit_0_and_strips_harness_exhaust()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("sig-repo");
+    let fc_home = tmp.path().join("fc-home");
+    fs::create_dir_all(&repo)?;
+    init_git_repo(&repo)?;
+    fs::write(repo.join("lib.rs"), "pub fn ok() -> bool { true }\n")?;
+
+    let transcript = tmp.path().join("sess1.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            "{\"role\":\"user\",\"content\":\"Check git status and run tests.\"}\n",
+            "{\"role\":\"tool\",\"tool_name\":\"bash\",\"content\":\"fatal: not a worktree\\nCommand exited with code 128.\"}\n",
+            "{\"role\":\"tool\",\"tool_name\":\"bash\",\"content\":\"running 4 tests\\nCommand exited with code 0.\"}\n",
+            "{\"role\":\"assistant\",\"content\":\"All checks green.\\n\\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) proceed or B) stop.\"}\n"
+        ),
+    )?;
+    let stop_payload = serde_json::json!({
+        "hook_event_name": "Stop",
+        "cwd": repo,
+        "session_id": "sess-signal-gate-1",
+        "transcript_path": transcript,
+    })
+    .to_string();
+
+    let hook_res = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[
+            ("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE", "1"),
+            ("FIRECLICK_OFFLINE", "1"),
+        ],
+        Some(&stop_payload),
+    )?;
+    assert_eq!(hook_res.code, 0, "stderr: {}", hook_res.stderr);
+
+    // Query unresolved episodes: exit 128 must have been resolved by the subsequent exit 0 turn!
+    let ep_res = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "sessions",
+            "search",
+            "exited",
+            "--episodes",
+            "--unresolved-only",
+            "--json",
+        ],
+        &[("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE", "1")],
+        None,
+    )?;
+    assert_eq!(ep_res.code, 0, "stderr: {}", ep_res.stderr);
+    let ep_val: Value = serde_json::from_str(&ep_res.stdout)?;
+    assert_eq!(
+        ep_val["count"], 0,
+        "Expected 0 unresolved failure episodes after subsequent exit code 0, got: {}",
+        ep_res.stdout
+    );
+    Ok(())
+}
+
+#[test]
+fn uplevel_batch_begin_ready_never_self_blocks_own_session_lease()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let repo = tmp.path().join("lease-repo");
+    let fc_home = tmp.path().join("fc-home");
+    fs::create_dir_all(repo.join("packages/cache/src"))?;
+    init_git_repo(&repo)?;
+    fs::write(
+        repo.join("packages/cache/src/lru.mjs"),
+        "export const lru = 1;\n",
+    )?;
+
+    let batch_payload = serde_json::json!({
+        "tasks": [
+            {
+                "id": "task-fix-lru",
+                "title": "Fix LRU eviction",
+                "kind": "build",
+                "done_when": "tests pass",
+                "claim_paths": ["packages/cache/src/lru.mjs"]
+            }
+        ],
+        "begin_ready": true
+    })
+    .to_string();
+
+    let b_res = run_cli(
+        &repo,
+        &fc_home,
+        &["batch", "--payload", &batch_payload, "--json"],
+        &[
+            ("FIRECLICK_HARNESS", "pi"),
+            ("FIRECLICK_SESSION_ID", "pi-sess-own-42"),
+        ],
+        None,
+    )?;
+    assert_eq!(b_res.code, 0, "stderr: {}", b_res.stderr);
+
+    // Same Pi session editing its own claimed path -> MUST ALLOW (zero self-block!)
+    let own_edit = serde_json::json!({
+        "hook_event_name": "tool_call",
+        "hookEventName": "PreToolUse",
+        "cwd": repo,
+        "session_id": "pi-sess-own-42",
+        "tool_name": "edit",
+        "tool_input": { "path": "packages/cache/src/lru.mjs" }
+    })
+    .to_string();
+    let own_res = run_cli(&repo, &fc_home, &["hook", "pi"], &[], Some(&own_edit))?;
+    assert_eq!(own_res.code, 0, "stderr: {}", own_res.stderr);
+    assert!(
+        !own_res.stdout.contains("fc_claim_overlap"),
+        "Own Pi session must not self-block on its own lease, got: {}",
+        own_res.stdout
+    );
+
+    // Distinct peer session editing the leased path in shared checkout -> MUST BLOCK!
+    let peer_edit = serde_json::json!({
+        "hook_event_name": "tool_call",
+        "hookEventName": "PreToolUse",
+        "cwd": repo,
+        "session_id": "pi-sess-foreign-99",
+        "tool_name": "edit",
+        "tool_input": { "path": "packages/cache/src/lru.mjs" }
+    })
+    .to_string();
+    let peer_res = run_cli(&repo, &fc_home, &["hook", "pi"], &[], Some(&peer_edit))?;
+    assert_eq!(peer_res.code, 0, "stderr: {}", peer_res.stderr);
+    assert!(
+        peer_res.stdout.contains("fc_claim_overlap"),
+        "Foreign peer session must still be blocked by active lease, got: {}",
+        peer_res.stdout
+    );
+    Ok(())
+}

@@ -1,0 +1,9 @@
+{
+  "name": "ledgermesh-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "verify:workspace": "node scripts/run-all-checks.mjs",
+    "test": "node scripts/run-all-checks.mjs"
+  }
+}

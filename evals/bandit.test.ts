@@ -9,7 +9,10 @@ import { describe, it } from "node:test";
 
 import {
   buildBanditCells,
+  classifyProvider,
+  computeBanditSentinelDiffs,
   computeEffectiveProviderCap,
+  computeWilsonLcb90,
   createBanditState,
   createRng,
   discoverRegimeCrossovers,
@@ -646,5 +649,157 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       crossovers.some((c) => c.feature === "dag_wide_parallel" || c.feature === "scale_large_repo"),
       `Expected dag_wide_parallel/scale_large_repo crossover, got ${JSON.stringify(crossovers)}`,
     );
+  });
+
+  it("separates pi-gemini quota pool from AGY google pool and tracks LCB90 + sentinel lost diffs", async () => {
+    assert.equal(classifyProvider("pi", "google/gemini-4-neon"), "pi-gemini");
+    assert.equal(classifyProvider("pi", "google/gemini-4-hydrogen"), "pi-gemini");
+    assert.equal(classifyProvider("antigravity", "gemini-4-neon"), "google");
+    assert.equal(classifyProvider("pi", "antigravity-acp/gemini-4-neon"), "google");
+
+    const nowSec = Math.floor(Date.now() / 1_000);
+    const targets = parseBanditCellTargets({
+      cellsRaw: "antigravity:gemini-4-neon,pi:google/gemini-4-neon",
+      defaultHarness: "pi",
+    });
+    const cells = buildBanditCells(
+      [{ suite: "uplevel-w1", itemId: "item-1", itemKind: "localize" }],
+      targets,
+      0,
+    );
+    const statePool = createBanditState({
+      armIds: ["base-arm", "uplevel-arm"],
+      cells,
+      initialQuotaSnapshots: [
+        { provider: "google", weekly: { usedFraction: 0.85, resetsAtEpochSec: nowSec + 7_200 } },
+        { provider: "pi-gemini", weekly: { usedFraction: 0.15, resetsAtEpochSec: nowSec + 7_200 } },
+      ],
+      config: {
+        minBlocks: 1,
+        maxRounds: 1,
+        budget: {
+          defaultMaxWindowUtilization: 0.8,
+          maxWindowUtilizationByKey: { google: 0.8, "pi-gemini": 0.8 },
+        },
+      },
+    });
+
+    const agyCell = cells.find((c) => c.harness === "antigravity")!;
+    const piGemCell = cells.find((c) => c.harness === "pi")!;
+    assert.equal(isCellWithinProviderCaps(statePool, agyCell, nowSec), false);
+    assert.equal(isCellWithinProviderCaps(statePool, piGemCell, nowSec), true);
+
+    await runBanditCampaign({
+      state: statePool,
+      evaluatePair: async (armA, armB, cell) => [
+        {
+          armId: armA,
+          passed: armA === "base-arm",
+          error: null,
+          listUsd: 0.1,
+          marginalUsd: 0,
+          openrouterUsd: 0,
+          savedS1Usd: 0,
+          turns: 10,
+          durationMs: 10,
+          providers: [classifyProvider(cell.harness, cell.model)],
+        },
+        {
+          armId: armB,
+          passed: armB === "base-arm",
+          error: null,
+          listUsd: 0.1,
+          marginalUsd: 0,
+          openrouterUsd: 0,
+          savedS1Usd: 0,
+          turns: 10,
+          durationMs: 10,
+          providers: [classifyProvider(cell.harness, cell.model)],
+        },
+      ],
+    });
+
+    assert.ok(computeWilsonLcb90(6, 6) > 0.7 && computeWilsonLcb90(6, 6) < 1.0);
+    const diffs = computeBanditSentinelDiffs(statePool, "base-arm");
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0]!.armId, "uplevel-arm");
+    assert.equal(diffs[0]!.lostCells.length, 1);
+    assert.equal(diffs[0]!.gainedCells.length, 0);
+  });
+
+  it("deduplicates unchanged full-file Pi reads by SHA-256 while preserving modified reads and slices", async () => {
+    const { createFireclickPiExtension } = await import("../plugins/pi/index.ts");
+    const handlers = new Map<string, (ev: unknown, ctx: unknown) => unknown>();
+    const ext = createFireclickPiExtension({
+      launcherPath: "/usr/bin/true",
+      env: { FIRECLICK_EXP_UPLEVEL_PI_CONTEXT: "1" },
+    });
+    ext({
+      on(event: string, handler: (ev: unknown, ctx: unknown) => unknown) {
+        handlers.set(event, handler);
+      },
+    } as never);
+
+    const toolResultHandler = handlers.get("tool_result")!;
+    const ctx = { cwd: "/tmp/ws-pi-test" };
+    const bodyA = Array.from({ length: 40 }, (_, i) => `export const line_${String(i)} = ${String(i)};`).join("\n");
+
+    // 1st full read -> untouched (undefined / original content preserved)
+    const first = toolResultHandler(
+      {
+        type: "tool_result",
+        toolCallId: "tc-1",
+        toolName: "read",
+        input: { path: "src/ledger.ts" },
+        content: [{ type: "text", text: bodyA }],
+        isError: false,
+      },
+      ctx,
+    );
+    assert.equal(first, undefined);
+
+    // 2nd identical full read -> deduplicated compact pointer!
+    const second = toolResultHandler(
+      {
+        type: "tool_result",
+        toolCallId: "tc-2",
+        toolName: "read",
+        input: { path: "src/ledger.ts" },
+        content: [{ type: "text", text: bodyA }],
+        isError: false,
+      },
+      ctx,
+    ) as { content: { type: string; text: string }[] } | undefined;
+    assert.ok(second !== undefined);
+    assert.match(second.content[0]!.text, /unchanged since earlier full read in this session/);
+
+    // Explicit offset/limit slice -> never deduplicated
+    const sliced = toolResultHandler(
+      {
+        type: "tool_result",
+        toolCallId: "tc-3",
+        toolName: "read",
+        input: { path: "src/ledger.ts", offset: 1, limit: 10 },
+        content: [{ type: "text", text: bodyA }],
+        isError: false,
+      },
+      ctx,
+    );
+    assert.equal(sliced, undefined);
+
+    // Modified file content (different SHA-256) -> full updated content shown!
+    const bodyB = `${bodyA}\nexport const extra = 999;`;
+    const modified = toolResultHandler(
+      {
+        type: "tool_result",
+        toolCallId: "tc-4",
+        toolName: "read",
+        input: { path: "src/ledger.ts" },
+        content: [{ type: "text", text: bodyB }],
+        isError: false,
+      },
+      ctx,
+    );
+    assert.equal(modified, undefined);
   });
 });

@@ -1135,9 +1135,19 @@ fn host_leases_acquire(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                     .collect()
             })
             .unwrap_or_default();
-        let lease = rt
-            .store
-            .acquire_workstream_lease(None, task_id, owner, None, &paths, ttl)?;
+        let sid = payload
+            .get("session_id")
+            .or_else(|| payload.get("sessionId"))
+            .and_then(Value::as_str);
+        let resolved_sid = crate::runtime::resolve_ambient_session_id(sid);
+        let lease = rt.store.acquire_workstream_lease(
+            None,
+            task_id,
+            owner,
+            resolved_sid.as_deref(),
+            &paths,
+            ttl,
+        )?;
         Ok(serde_json::to_value(lease)?)
     })
 }

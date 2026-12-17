@@ -1592,14 +1592,8 @@ fn extract_session_id(payload: &Value) -> String {
             return s.to_string();
         }
     }
-    for var in ["CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID"] {
-        if let Some(s) = env::var(var)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            return s;
-        }
+    if let Some(ambient) = crate::runtime::resolve_ambient_session_id(None) {
+        return ambient;
     }
     "default-session".to_string()
 }
@@ -1988,9 +1982,47 @@ fn strip_delimited_tag_blocks(input: &str, open_tag: &str, close_tag: &str) -> S
     out
 }
 
+fn strip_harness_operational_lines(input: &str) -> String {
+    let mut kept = Vec::new();
+    let mut skip_action_prompt = false;
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if skip_action_prompt {
+            if trimmed.is_empty() {
+                skip_action_prompt = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS:")
+            || trimmed.starts_with("DO NOTHING ELSE.")
+            || trimmed
+                .starts_with("When updating the user, always respond in the language of the user")
+            || trimmed.starts_with("Tool is running as a background task with task id:")
+            || trimmed.starts_with("The tool's output was truncated due to being too long.")
+            || trimmed.starts_with("Here is a preview with the middle of the output truncated:")
+            || trimmed == "<USER_REQUEST>"
+            || trimmed == "</USER_REQUEST>"
+        {
+            if trimmed.starts_with("YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS:") {
+                skip_action_prompt = true;
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
 fn strip_injected_system_blocks(content: &str) -> String {
     let s = strip_delimited_tag_blocks(content, "<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>");
-    let s = strip_delimited_tag_blocks(&s, "<system-reminder>", "</system-reminder>");
+    let mut s = strip_delimited_tag_blocks(&s, "<system-reminder>", "</system-reminder>");
+    if crate::runtime::exp_uplevel_signal_gate_enabled() {
+        s = strip_delimited_tag_blocks(&s, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
+        s = strip_delimited_tag_blocks(&s, "<EPHEMERAL_MESSAGE>", "</EPHEMERAL_MESSAGE>");
+        s = strip_delimited_tag_blocks(&s, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>");
+        s = strip_delimited_tag_blocks(&s, "[standing_brief]", "\n\n");
+        s = strip_harness_operational_lines(&s);
+    }
     s.trim().to_string()
 }
 

@@ -148,12 +148,13 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         name: "fc_status",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
-        layer: Some(Layer::Tasks),
+        layer: None,
         requires_vault: false,
         exposures: &[
             ToolExposure::LocalExplicit,
             ToolExposure::Adaptive,
             ToolExposure::RemotePersonal,
+            ToolExposure::InternalRpc,
         ],
     },
     ToolSpec {
@@ -583,7 +584,7 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
                     "access_scope": { "type": "string", "enum": ["none", "self_lineage", "same_project"] }
                 })),
             )),
-            "fc_status" => tools.push(build_tool_schema_entry(
+            "fc_status" if layers.contains(&Layer::Tasks) => tools.push(build_tool_schema_entry(
                 "fc_status",
                 "Return the constant-re-entry frontier (Needs-you decisions, Horizon pre-answers, Stale entries/tasks, In-progress, Ready tasks), optional workstream filter (`stream`), optional 1-call cold-start repo orientation (`orient=true`), or focused task context (`task_id`).",
                 &[],
@@ -816,7 +817,7 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
                     "to_seq": { "type": "integer", "description": "Optional ending turn sequence number (inclusive, default from_seq + 50)." }
                 })),
             )),
-            "fc_status" => tools.push(build_tool_schema_entry(
+            "fc_status" if layers.contains(&Layer::Tasks) => tools.push(build_tool_schema_entry(
                 "fc_status",
                 "Return open decisions, stale premises, in-progress tasks, and ready tasks, or pass 'task_id' to inspect a single task.",
                 &[],

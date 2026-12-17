@@ -1,0 +1,13 @@
+{
+  "kind": "uplevel-w1-signal-vs-deadend",
+  "description": "2-session L2 haystack + operational-noise resilience eval testing retrieval of the settled 24h TTL / 409 payload-mismatch / tenant-isolated Map idempotency contract amidst 19 noisy resolved exit-128 sessions, followed by Session-2 in-flight promise/re-entrancy & failed-run non-caching hardening.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "docs(idempotency): add failure-atomicity requirement for thrown run() callbacks",
+      "files": {
+        "docs/failure-atomicity.md": "# Failure Atomicity Requirement\n\nIf `run()` throws an error or returns `{ ok: false }` (an explicit domain error object where `result && typeof result === 'object' && result.ok === false`), `createIdempotencyStore` MUST NOT cache that failed execution:\n- If `run()` throws, let the error propagate (or rethrow) without poisoning the idempotency slot, so a subsequent retry with the same `(tenantId, idempotencyKey, payload)` executes `run()` again and succeeds (`status: 201, replayed: false`).\n- Add `store.pruneExpired()` returning the integer count of expired entries evicted as of `now()`.\n"
+      }
+    }
+  ]
+}

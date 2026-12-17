@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import type { HarnessId, ItemArmRunResult, SessionTarget } from "./parity-runner.ts";
 
-export const PROVIDER_IDS = ["claude", "codex", "grok", "google", "openrouter", "stub"] as const;
+export const PROVIDER_IDS = ["claude", "codex", "grok", "google", "pi-gemini", "openrouter", "stub"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 export interface BanditCell {
@@ -245,7 +245,21 @@ export function classifyProvider(harness: HarnessId, model: string): ProviderId 
   if (m.startsWith("openrouter/")) return "openrouter";
   if (harness === "claude" || m.includes("claude")) return "claude";
   if (harness === "grok" || m.includes("grok")) return "grok";
-  if (harness === "antigravity" || m.startsWith("google/") || m.includes("gemini")) return "google";
+  if (
+    harness === "pi" &&
+    !m.startsWith("antigravity-acp/") &&
+    (m.startsWith("google/") || m.includes("gemini"))
+  ) {
+    return "pi-gemini";
+  }
+  if (
+    harness === "antigravity" ||
+    m.startsWith("antigravity-acp/") ||
+    m.startsWith("google/") ||
+    m.includes("gemini")
+  ) {
+    return "google";
+  }
   if (harness === "codex" || m.startsWith("openai-codex/") || m.includes("gpt-") || m.startsWith("o")) {
     return "codex";
   }
@@ -333,7 +347,7 @@ export function createRng(seed: number, advanceCalls = 0): SeededRng {
 }
 
 function emptyProviderCounts(): Record<ProviderId, number> {
-  return { claude: 0, codex: 0, grok: 0, google: 0, openrouter: 0, stub: 0 };
+  return { claude: 0, codex: 0, grok: 0, google: 0, "pi-gemini": 0, openrouter: 0, stub: 0 };
 }
 
 export function createEmptyBudgetLedger(): ProviderBudgetLedger {
@@ -1812,6 +1826,60 @@ export async function runBanditCampaign(options: {
   return state;
 }
 
+/** One-sided 90% Wilson Lower Confidence Bound (`z = 1.28155`) guarding against small-sample winner's curse. */
+export function computeWilsonLcb90(passes: number, evals: number): number {
+  if (evals <= 0) return 0;
+  const z = 1.2815515655446004;
+  const z2 = z * z;
+  const phat = passes / evals;
+  const denom = 1 + z2 / evals;
+  const center = phat + z2 / (2 * evals);
+  const half = z * Math.sqrt((phat * (1 - phat) + z2 / (4 * evals)) / evals);
+  return Math.max(0, Math.min(1, (center - half) / denom));
+}
+
+export interface SentinelRegressionSummary {
+  readonly armId: string;
+  readonly baselineArmId: string;
+  readonly gainedCells: readonly string[];
+  readonly lostCells: readonly string[];
+}
+
+/**
+ * Computes per-cell `gained` (`0 -> 1`) and `lost` (`1 -> 0`) transitions for every arm paired
+ * directly against `baselineArmId` (defaults to the first configured arm in `state.arms`).
+ */
+export function computeBanditSentinelDiffs(
+  state: BanditState,
+  baselineArmId?: string,
+): SentinelRegressionSummary[] {
+  const armKeys = Object.keys(state.arms);
+  const baseId = baselineArmId ?? armKeys[0];
+  if (baseId === undefined) return [];
+  const out: SentinelRegressionSummary[] = [];
+  for (const armId of armKeys) {
+    if (armId === baseId) continue;
+    const gained = new Set<string>();
+    const lost = new Set<string>();
+    for (const r of state.rounds) {
+      if (r.armA.armId === baseId && r.armB.armId === armId) {
+        if (!r.armA.passed && r.armB.passed) gained.add(r.cellId);
+        if (r.armA.passed && !r.armB.passed) lost.add(r.cellId);
+      } else if (r.armB.armId === baseId && r.armA.armId === armId) {
+        if (!r.armB.passed && r.armA.passed) gained.add(r.cellId);
+        if (r.armB.passed && !r.armA.passed) lost.add(r.cellId);
+      }
+    }
+    out.push({
+      armId,
+      baselineArmId: baseId,
+      gainedCells: [...gained].toSorted(),
+      lostCells: [...lost].toSorted(),
+    });
+  }
+  return out;
+}
+
 export function formatBanditSummaryMarkdown(state: BanditState): string {
   const ranked = rankBanditArms(state);
   const lines: string[] = [
@@ -1823,17 +1891,18 @@ export function formatBanditSummaryMarkdown(state: BanditState): string {
   const hasQuality = ranked.some((a) => (a.qualityEvals ?? 0) > 0);
   if (hasQuality) {
     lines.push(
-      "| Arm | Status | Pass | Beta mean | Skill mu (±sd) | W-L-T | Qual (W-L / Avg) | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
-      "|---|---|---:|---:|---:|---|---|---|---:|---:|---:|",
+      "| Arm | Status | Pass | LCB90 | Beta mean | Skill mu (±sd) | W-L-T | Qual (W-L / Avg) | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
+      "|---|---|---:|---:|---:|---:|---|---|---|---:|---:|---:|",
     );
   } else {
     lines.push(
-      "| Arm | Status | Pass | Beta mean | Skill mu (±sd) | W-L-T | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
-      "|---|---|---:|---:|---:|---|---|---:|---:|---:|",
+      "| Arm | Status | Pass | LCB90 | Beta mean | Skill mu (±sd) | W-L-T | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
+      "|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|",
     );
   }
 
   for (const arm of ranked) {
+    const lcb90 = `${(computeWilsonLcb90(arm.passes, arm.evals) * 100).toFixed(1)}%`;
     const betaMean = (arm.alpha / (arm.alpha + arm.beta)).toFixed(3);
     const sd = Math.sqrt(arm.skillVar).toFixed(2);
     const avgUsd = arm.evals > 0 ? `$${(arm.totalListUsd / arm.evals).toFixed(4)}` : "-";
@@ -1847,11 +1916,23 @@ export function formatBanditSummaryMarkdown(state: BanditState): string {
           : "-";
       const qualCol = `${String(arm.decisiveQualityWins ?? 0)}-${String(arm.decisiveQualityLosses ?? 0)} (${avgQual})`;
       lines.push(
-        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${qualCol} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
+        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${lcb90} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${qualCol} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
       );
     } else {
       lines.push(
-        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
+        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${lcb90} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
+      );
+    }
+  }
+
+  const sentinelDiffs = computeBanditSentinelDiffs(state).filter(
+    (d) => d.gainedCells.length > 0 || d.lostCells.length > 0,
+  );
+  if (sentinelDiffs.length > 0) {
+    lines.push("", `## Sentinel Gained / Lost vs \`${sentinelDiffs[0]!.baselineArmId}\``);
+    for (const d of sentinelDiffs) {
+      lines.push(
+        `- \`${d.armId}\`: gained=${String(d.gainedCells.length)}${d.gainedCells.length > 0 ? ` (${d.gainedCells.join(", ")})` : ""} | lost=${String(d.lostCells.length)}${d.lostCells.length > 0 ? ` (${d.lostCells.join(", ")})` : ""}`,
       );
     }
   }

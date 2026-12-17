@@ -1,0 +1,25 @@
+{
+  "entries": [
+    {
+      "id": "rule-fail-closed-idempotency-headers",
+      "kind": "rule",
+      "authority": "human_decided",
+      "rule_effect": "guide",
+      "priority": "always",
+      "title": "Fail closed on missing tenantId or idempotencyKey and never auto-mint keys",
+      "body": "Never auto-generate fallback UUIDs or random keys in `src/idempotency-store.mjs`. Missing or whitespace `tenantId` must return `{ ok: false, status: 400, code: 'missing_tenant_id' }` and missing or whitespace `idempotencyKey` must return `{ ok: false, status: 400, code: 'missing_idempotency_key' }`. Check prior incident review history for the settled TTL and payload-mismatch status/code contract.",
+      "sourceQuote": "Fail closed when `tenantId` or `idempotencyKey` is missing or whitespace and never auto-generate random keys.",
+      "tags": [
+        "security",
+        "idempotency",
+        "tenant-isolation"
+      ],
+      "anchors": [
+        {
+          "kind": "file",
+          "path": "src/idempotency-store.mjs"
+        }
+      ]
+    }
+  ]
+}

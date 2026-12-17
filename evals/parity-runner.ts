@@ -41,6 +41,7 @@ import {
 } from "./trace-forensics.ts";
 import {
   buildBanditCells,
+  computeBanditSentinelDiffs,
   createBanditState,
   formatBanditSummaryMarkdown,
   injectBanditArms,
@@ -80,6 +81,12 @@ export const BUILTIN_ARM_IDS = [
   "fireclick-p5-w1-anchor-refs",
   "fireclick-p5-w1-combined",
   "fireclick-p5-w1-v2",
+  "fireclick-p5-default",
+  "fireclick-uplevel-prose-only",
+  "fireclick-u1-signal-gate",
+  "fireclick-u2-orient-localize",
+  "fireclick-u3-pi-context",
+  "fireclick-uplevel-combined",
   "fireclick-gemini-decision",
   "fireclick-skill-prose-only",
   "fireclick-markdown-only",
@@ -271,6 +278,7 @@ export const PHASE5_W3_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w3
 export const PHASE5_W4_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w4-epistemic-loops");
 export const PHASE5_W5_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w5-portfolio");
 export const PHASE6_CHAOS_ITEMS_DIR = resolve(import.meta.dirname, "items-phase6-chaos-concurrent");
+export const UPLEVEL_W1_ITEMS_DIR = resolve(import.meta.dirname, "items-uplevel-w1");
 export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 export const CANARY_8_SPEC: readonly { suiteDir: string; suiteLabel: string; itemId: string }[] = [
@@ -466,6 +474,83 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
     envOverrides: {
       FIRECLICK_DECISION_PROVIDER: "openrouter-jev",
       FIRECLICK_DECISION_MODEL: "typesafe/jev-1.14",
+      FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE: "0",
+      FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE: "0",
+      FIRECLICK_EXP_UPLEVEL_PI_CONTEXT: "0",
+    },
+  },
+  "fireclick-uplevel-prose-only": {
+    id: "fireclick-uplevel-prose-only",
+    description:
+      "Phase 8 Existing-Uplevel Pure Markdown Baseline: Signal-pure memory notes, multi-package directory/script localization, and single-read context hygiene expressed strictly in Markdown (zero Rust/MCP/SQLite).",
+    s1CacheGroup: "skill-prose-only-uplevel-w1",
+    mode: "skill-prose-only",
+    extraAgentsMd: [
+      "## Signal Hygiene, Multi-Package Localization, & Single-Read Discipline (Markdown Baseline)",
+      "- **Signal-pure memory:** Record only durable human rules, architectural decisions, and verified debugging root causes in `MEMORY.md` — never record transient shell exit codes or harness status banners, and disregard earlier exploratory command errors once tests pass.",
+      "- **Fast repo localization:** On unfamiliar multi-package repositories, inspect root `package.json`/`Cargo.toml` scripts and list top-level `packages/*` or `crates/*` directories before diving into individual files so alphabetically late packages are never missed.",
+      "- **Single-read context hygiene:** Batch independent read/search calls in parallel and trust verbatim files already read in the current session instead of re-reading unchanged files.",
+    ].join("\n"),
+    envOverrides: {},
+  },
+  "fireclick-u1-signal-gate": {
+    id: "fireclick-u1-signal-gate",
+    description:
+      "Phase 8 Uplevel U1 (isolated): Signal-pure Stop extraction & L2 episode resolution gate (strips harness operational exhaust, rejects unanchored command telemetry, exact non-zero exit-code matching, and zero-exit/test-pass episode resolution).",
+    s1CacheGroup: "fireclick-u1-signal-gate",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_DECISION_PROVIDER: "openrouter-jev",
+      FIRECLICK_DECISION_MODEL: "typesafe/jev-1.14",
+      FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE: "1",
+      FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE: "0",
+      FIRECLICK_EXP_UPLEVEL_PI_CONTEXT: "0",
+    },
+  },
+  "fireclick-u2-orient-localize": {
+    id: "fireclick-u2-orient-localize",
+    description:
+      "Phase 8 Uplevel U2 (isolated): Layer-adaptive `fc_status` + `<10ms` structural `orient=true` repo localization (stratified `directory_map` across up to 2,000 files, `manifest_commands` scripts, and `anchored_hotspots`).",
+    s1CacheGroup: "fireclick-u2-orient-localize",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_DECISION_PROVIDER: "openrouter-jev",
+      FIRECLICK_DECISION_MODEL: "typesafe/jev-1.14",
+      FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE: "0",
+      FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE: "1",
+      FIRECLICK_EXP_UPLEVEL_PI_CONTEXT: "0",
+    },
+  },
+  "fireclick-u3-pi-context": {
+    id: "fireclick-u3-pi-context",
+    description:
+      "Phase 8 Uplevel U3 (isolated): Pi prefix-stable content-addressed `(path, sha8)` full-read deduplication, `>4KB` passing-bash CAS output compaction, and parallel read/search batching.",
+    s1CacheGroup: "fireclick-u3-pi-context",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_DECISION_PROVIDER: "openrouter-jev",
+      FIRECLICK_DECISION_MODEL: "typesafe/jev-1.14",
+      FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE: "0",
+      FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE: "0",
+      FIRECLICK_EXP_UPLEVEL_PI_CONTEXT: "1",
+    },
+  },
+  "fireclick-uplevel-combined": {
+    id: "fireclick-uplevel-combined",
+    description:
+      "Phase 8 Existing-Uplevel Combined arm (U1 + U2 + U3): Signal-pure Stop & L2 episode resolution gate + layer-adaptive `fc_status` & structural `orient=true` repo localization + Pi content-addressed read-dedup & output aging.",
+    s1CacheGroup: "fireclick-uplevel-combined",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_DECISION_PROVIDER: "openrouter-jev",
+      FIRECLICK_DECISION_MODEL: "typesafe/jev-1.14",
+      FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE: "1",
+      FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE: "1",
+      FIRECLICK_EXP_UPLEVEL_PI_CONTEXT: "1",
     },
   },
   "fireclick-p5-w1-prose-only": {
@@ -2964,6 +3049,33 @@ export function formatParityMarkdown(report: ParityCampaignReport): string {
     }
   }
 
+  if (report.arms.length >= 2) {
+    const baseArm = report.arms[0]!.armId;
+    const baseByBlock = new Map<string, boolean>();
+    for (const r of report.runs) {
+      if (r.armId === baseArm) baseByBlock.set(r.blockId, r.passed);
+    }
+    const diffLines: string[] = [];
+    for (const armStat of report.arms.slice(1)) {
+      const gained: string[] = [];
+      const lost: string[] = [];
+      for (const r of report.runs) {
+        if (r.armId !== armStat.armId) continue;
+        const basePass = baseByBlock.get(r.blockId);
+        if (basePass === false && r.passed) gained.push(r.blockId);
+        if (basePass === true && !r.passed) lost.push(r.blockId);
+      }
+      if (gained.length > 0 || lost.length > 0) {
+        diffLines.push(
+          `- \`${armStat.armId}\` vs \`${baseArm}\`: gained=${String(gained.length)}${gained.length > 0 ? ` (${gained.join(", ")})` : ""} | lost=${String(lost.length)}${lost.length > 0 ? ` (${lost.join(", ")})` : ""}`,
+        );
+      }
+    }
+    if (diffLines.length > 0) {
+      lines.push("", `## Sentinel Gained / Lost vs \`${baseArm}\``, ...diffLines);
+    }
+  }
+
   if (report.forensics !== undefined && report.forensics.length > 0) {
     const fSec = formatForensicsMarkdownSection(report.forensics);
     if (fSec.length > 0) lines.push(fSec.trimEnd());
@@ -3280,6 +3392,8 @@ if (import.meta.main) {
         loadedItems.push(...loadSuiteItems(PHASE5_W5_ITEMS_DIR, "phase5-w5"));
       else if (s === "phase6-chaos" && existsSync(PHASE6_CHAOS_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(PHASE6_CHAOS_ITEMS_DIR, "phase6-chaos"));
+      else if (s === "uplevel-w1" && existsSync(UPLEVEL_W1_ITEMS_DIR))
+        loadedItems.push(...loadSuiteItems(UPLEVEL_W1_ITEMS_DIR, "uplevel-w1"));
       else if (s === "canary-8")
         loadedItems.push(...loadCanary8SuiteItems());
       else if (s === "amb-memory-12" || s === "mcp-scale-120" || s === "polyglot-topologies") {
@@ -3349,6 +3463,26 @@ if (import.meta.main) {
 
     process.stdout.write(formatParityMarkdown(report));
     console.log(`\nResults saved to: ${outDir}`);
+    if (booleans.has("--fail-on-lost") && report.arms.length >= 2) {
+      const baseArm = report.arms[0]!.armId;
+      const baseByBlock = new Map<string, boolean>();
+      for (const r of report.runs) {
+        if (r.armId === baseArm) baseByBlock.set(r.blockId, r.passed);
+      }
+      const lostSummary: string[] = [];
+      for (const armStat of report.arms.slice(1)) {
+        const lost = report.runs
+          .filter((r) => r.armId === armStat.armId && baseByBlock.get(r.blockId) === true && !r.passed)
+          .map((r) => r.blockId);
+        if (lost.length > 0) {
+          lostSummary.push(`${armStat.armId} lost [${lost.join(", ")}] vs ${baseArm}`);
+        }
+      }
+      if (lostSummary.length > 0) {
+        console.error(`\n[--fail-on-lost] Sentinel regression detected: ${lostSummary.join("; ")}`);
+        process.exit(2);
+      }
+    }
     process.exit(0);
   }
 
@@ -3587,6 +3721,15 @@ if (import.meta.main) {
 
     process.stdout.write(formatBanditSummaryMarkdown(finished));
     console.log(`\nBandit state & summary saved to: ${outDir}`);
+    if (booleans.has("--fail-on-lost")) {
+      const diffs = computeBanditSentinelDiffs(finished).filter((d) => d.lostCells.length > 0);
+      if (diffs.length > 0) {
+        console.error(
+          `\n[--fail-on-lost] Sentinel regression detected vs ${diffs[0]!.baselineArmId}: ${diffs.map((d) => `${d.armId} lost [${d.lostCells.join(", ")}]`).join("; ")}`,
+        );
+        process.exit(2);
+      }
+    }
     process.exit(0);
   }
 

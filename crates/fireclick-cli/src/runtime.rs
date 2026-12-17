@@ -205,6 +205,38 @@ pub fn exp_p5_portfolio_validate_enabled() -> bool {
     !env_flag_disabled("FIRECLICK_EXP_P5_PORTFOLIO_VALIDATE")
 }
 
+pub fn exp_uplevel_signal_gate_enabled() -> bool {
+    !env_flag_disabled("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE")
+}
+
+pub fn exp_uplevel_orient_localize_enabled() -> bool {
+    !env_flag_disabled("FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE")
+}
+
+/// Resolves the active session identifier from explicit input or ambient harness environment variables
+/// (`FIRECLICK_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `GROK_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`).
+pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    for var in [
+        "FIRECLICK_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "GROK_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ] {
+        if let Some(val) = env::var(var)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolArchMode {
     DefaultAdaptive,
@@ -600,27 +632,54 @@ impl AppRuntime {
         }
 
         let ws_root = &self.config.workspace.workspace_root;
-        let mut files: Vec<String> = Vec::new();
-        collect_non_hidden_files_bounded(ws_root, ws_root, &mut files, 320);
-        files.sort();
-        let total_found = files.len();
-        files.truncate(220);
-
         let readme_excerpt = fc_core::read_jailed_workspace_file(ws_root, "README.md")
             .map(|s| s.chars().take(1_600).collect::<String>());
         let plan_excerpt = fc_core::read_jailed_workspace_file(ws_root, "docs/plan.md")
             .map(|s| s.chars().take(1_600).collect::<String>());
 
+        let payload = if exp_uplevel_orient_localize_enabled() {
+            let mut all_files: Vec<String> = Vec::new();
+            collect_non_hidden_files_bounded(ws_root, ws_root, &mut all_files, 2_000);
+            all_files.sort();
+            let total_found = all_files.len();
+            let (sampled_files, directory_map) = stratify_workspace_files(&all_files, 84);
+            let manifest_commands = discover_workspace_manifest_commands(ws_root);
+            let anchored_hotspots = self.collect_anchored_hotspots(16);
+            let mut orient_obj = json!({
+                "workspace_files_total": total_found,
+                "workspace_files_sampled": sampled_files.len(),
+                "workspace_files_truncated": total_found > sampled_files.len(),
+                "manifest_commands": manifest_commands,
+                "anchored_hotspots": anchored_hotspots,
+                "files": sampled_files,
+                "readme": readme_excerpt,
+                "plan": plan_excerpt,
+            });
+            if total_found > 20
+                && let Some(obj) = orient_obj.as_object_mut()
+            {
+                obj.insert("directory_map".to_string(), Value::Array(directory_map));
+            }
+            orient_obj
+        } else {
+            let mut files: Vec<String> = Vec::new();
+            collect_non_hidden_files_bounded(ws_root, ws_root, &mut files, 320);
+            files.sort();
+            let total_found = files.len();
+            files.truncate(220);
+            json!({
+                "workspace_files_sampled": files.len(),
+                "workspace_files_truncated": total_found > files.len(),
+                "files": files,
+                "readme": readme_excerpt,
+                "plan": plan_excerpt,
+            })
+        };
+
         let _ = fs::create_dir_all(&self.config.workspace.store_dir);
         let _ = fs::write(&marker, "1");
 
-        Some(json!({
-            "workspace_files_sampled": files.len(),
-            "workspace_files_truncated": total_found > files.len(),
-            "files": files,
-            "readme": readme_excerpt,
-            "plan": plan_excerpt,
-        }))
+        Some(payload)
     }
 
     pub fn default_scope(&self) -> ScopeRef {
@@ -2071,6 +2130,16 @@ impl AppRuntime {
             if is_ephemeral_turn_deferral(&item.title, &item.body, norm_quote) {
                 continue;
             }
+            if exp_uplevel_signal_gate_enabled()
+                && is_ephemeral_operational_noise(
+                    &item.title,
+                    &item.body,
+                    norm_quote,
+                    &item.file_anchors,
+                )
+            {
+                continue;
+            }
             if existing.iter().any(|e| {
                 e.title.eq_ignore_ascii_case(item.title.trim())
                     || e.id.eq_ignore_ascii_case(item.title.trim())
@@ -2536,6 +2605,101 @@ impl AppRuntime {
             }
         }
         Ok((frontier, val))
+    }
+
+    pub fn knowledge_only_status_json(
+        &self,
+        include_orient: bool,
+        session_id: Option<&str>,
+    ) -> Result<Value, CliError> {
+        if self.config.workspace.is_git_repo {
+            let drifted = self
+                .store
+                .mark_drifted_anchors(&self.config.workspace.workspace_root)
+                .unwrap_or_default();
+            if !drifted.is_empty() {
+                let _ = self.sync_jsonl_after_write();
+            }
+        }
+        let active_entries = self.store.list_active_entries()?;
+        let mut facts = 0usize;
+        let mut decisions = 0usize;
+        let mut rules = 0usize;
+        let mut needs_you = Vec::new();
+        let mut drifted_entries = Vec::new();
+        for entry in &active_entries {
+            match entry.kind {
+                EntryKind::Fact => facts += 1,
+                EntryKind::Decision => decisions += 1,
+                EntryKind::Rule => rules += 1,
+            }
+            if entry.open_decision {
+                needs_you.push(entry.clone());
+            }
+            if entry.anchors.iter().any(|a| a.drifted) {
+                drifted_entries.push(entry.clone());
+            }
+        }
+        let sess_ctx = self.session_query_context(None, session_id.map(ToString::to_string));
+        let sessions = self.sessions.list_sessions(&sess_ctx).unwrap_or_default();
+        let archived_turns: usize = sessions.iter().map(|s| s.turn_count).sum();
+        let mut val = json!({
+            "project_id": self.config.workspace.project_id,
+            "layers": self.config.layers,
+            "knowledge_only": true,
+            "vault_enabled": self.vault_is_active(),
+            "active_entries_count": active_entries.len(),
+            "entries_by_kind": {
+                "fact": facts,
+                "decision": decisions,
+                "rule": rules,
+            },
+            "needs_you": needs_you,
+            "drifted_entries": drifted_entries,
+            "archived_sessions": sessions.len(),
+            "archived_turns": archived_turns,
+        });
+        if include_orient
+            && let Some(orient) = self.build_cold_start_orientation(session_id, true)
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("orientation".to_string(), orient);
+        }
+        if let Some(quota_line) = self.read_quota_headroom_line()
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("resource_headroom".to_string(), Value::String(quota_line));
+        }
+        Ok(val)
+    }
+
+    fn collect_anchored_hotspots(&self, limit: usize) -> Vec<Value> {
+        let Ok(entries) = self.store.list_active_entries() else {
+            return Vec::new();
+        };
+        let mut by_path: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for entry in entries {
+            for anchor in &entry.anchors {
+                by_path
+                    .entry(anchor.path.clone())
+                    .or_default()
+                    .push(format!("{}: {}", entry.id, entry.title));
+            }
+        }
+        let mut ranked: Vec<(String, Vec<String>)> = by_path.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(path, refs)| {
+                json!({
+                    "path": path,
+                    "entry_count": refs.len(),
+                    "entries": refs.into_iter().take(4).collect::<Vec<_>>(),
+                })
+            })
+            .collect()
     }
 
     pub fn build_task_context_json(&self, task_id: &str) -> Result<Value, CliError> {
@@ -3096,6 +3260,8 @@ impl AppRuntime {
         stream: Option<&str>,
         include_orient: bool,
     ) -> Result<Value, CliError> {
+        let ambient_sid = resolve_ambient_session_id(session_id);
+        let session_id = ambient_sid.as_deref();
         if exp_p5_streams_intake_enabled() {
             self.refresh_external_intake();
         }
@@ -4890,6 +5056,201 @@ pub fn is_ephemeral_turn_deferral(title: &str, body: &str, quote: Option<&str>) 
     ];
     deferral_actions.iter().any(|a| combined.contains(a))
         && temporal_horizons.iter().any(|h| combined.contains(h))
+}
+
+/// Rejects transient harness wrapper text and shell-runner telemetry so passive `Stop` extraction
+/// never promotes operational exhaust (`Command exited with code 0`, `Task Description:`, background
+/// task notices, or harness action-selection prompts) into `L1`.
+pub fn is_ephemeral_operational_noise(
+    title: &str,
+    body: &str,
+    quote: Option<&str>,
+    file_anchors: &[String],
+) -> bool {
+    let title_lower = title.trim().to_ascii_lowercase();
+    let body_trimmed = body.trim();
+    let body_lower = body_trimmed.to_ascii_lowercase();
+    let combined = format!(
+        "{} {} {}",
+        title_lower,
+        body_lower,
+        quote.unwrap_or("").to_ascii_lowercase()
+    );
+
+    let hard_harness_markers = [
+        "you must take one of the following two actions",
+        "the following is a <system_message>",
+        "tool is running as a background task with task id",
+        "the tool's output was truncated due to being too long",
+        "here is a preview with the middle of the output truncated",
+        "<additional_metadata>",
+        "<ephemeral_message>",
+        "execution spine: pass `orient=true` on cold `fc_status`",
+        "negative gate: 1-fact read-only lookups and single named",
+        "# knowledge brief",
+    ];
+    if hard_harness_markers.iter().any(|m| combined.contains(m)) {
+        return true;
+    }
+
+    if body_trimmed.starts_with("Task Description:")
+        || body_lower == "command exited with code 0."
+        || body_lower == "command exited with code 0"
+    {
+        return true;
+    }
+
+    if file_anchors.is_empty() && quote.is_none() {
+        let noisy_unanchored_titles = [
+            "command execution status",
+            "command execution context",
+            "background task status",
+            "tool output truncation",
+            "action selection",
+        ];
+        if noisy_unanchored_titles
+            .iter()
+            .any(|t| title_lower == *t || title_lower.starts_with(t))
+        {
+            return true;
+        }
+        if body_lower.starts_with("command exited with code ") && body_trimmed.len() < 96 {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn workspace_bucket_for_path(rel_path: &str) -> String {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() <= 1 {
+        return ".".to_string();
+    }
+    if matches!(
+        parts[0],
+        "packages" | "crates" | "apps" | "services" | "libs" | "modules" | "plugins"
+    ) && parts.len() >= 3
+    {
+        format!("{}/{}", parts[0], parts[1])
+    } else {
+        parts[0].to_string()
+    }
+}
+
+fn is_high_signal_entrypoint(rel_path: &str) -> bool {
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    matches!(
+        base,
+        "package.json"
+            | "Cargo.toml"
+            | "pyproject.toml"
+            | "Makefile"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "main.ts"
+            | "main.rs"
+            | "lib.rs"
+            | "mod.rs"
+            | "app.ts"
+            | "server.ts"
+    )
+}
+
+fn stratify_workspace_files(all_sorted_files: &[String], cap: usize) -> (Vec<String>, Vec<Value>) {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in all_sorted_files {
+        groups
+            .entry(workspace_bucket_for_path(path))
+            .or_default()
+            .push(path.clone());
+    }
+
+    let mut directory_map = Vec::with_capacity(groups.len());
+    let mut queues: Vec<VecDeque<String>> = Vec::with_capacity(groups.len());
+    for (bucket, mut paths) in groups {
+        let entrypoints: Vec<String> = paths
+            .iter()
+            .filter(|p| is_high_signal_entrypoint(p))
+            .take(4)
+            .cloned()
+            .collect();
+        directory_map.push(json!({
+            "dir": bucket,
+            "file_count": paths.len(),
+            "entrypoints": entrypoints,
+        }));
+        // Prioritize entrypoints first within each bucket so round-robin sampling always surfaces them.
+        paths.sort_by(|a, b| {
+            is_high_signal_entrypoint(b)
+                .cmp(&is_high_signal_entrypoint(a))
+                .then_with(|| a.cmp(b))
+        });
+        queues.push(VecDeque::from(paths));
+    }
+
+    let mut sampled = Vec::with_capacity(cap.min(all_sorted_files.len()));
+    while sampled.len() < cap {
+        let mut progressed = false;
+        for q in &mut queues {
+            if let Some(p) = q.pop_front() {
+                sampled.push(p);
+                progressed = true;
+                if sampled.len() >= cap {
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    sampled.sort();
+    (sampled, directory_map)
+}
+
+fn discover_workspace_manifest_commands(ws_root: &Path) -> Value {
+    let mut scripts = serde_json::Map::new();
+    if let Some(pkg_raw) = fc_core::read_jailed_workspace_file(ws_root, "package.json")
+        && let Ok(pkg_val) = serde_json::from_str::<Value>(&pkg_raw)
+        && let Some(sc_obj) = pkg_val.get("scripts").and_then(Value::as_object)
+    {
+        for (k, v) in sc_obj {
+            let kl = k.to_ascii_lowercase();
+            if (kl.contains("test")
+                || kl.contains("check")
+                || kl.contains("lint")
+                || kl.contains("build")
+                || kl.contains("verify"))
+                && let Some(cmd_str) = v.as_str()
+            {
+                scripts.insert(
+                    k.clone(),
+                    Value::String(cmd_str.chars().take(140).collect()),
+                );
+            }
+        }
+    }
+    let has_cargo = ws_root.join("Cargo.toml").is_file();
+    let has_pyproject = ws_root.join("pyproject.toml").is_file();
+    let has_makefile = ws_root.join("Makefile").is_file();
+    let mut hints = Vec::new();
+    if has_cargo {
+        hints.push("cargo test");
+    }
+    if has_pyproject {
+        hints.push("pytest");
+    }
+    if has_makefile {
+        hints.push("make test");
+    }
+    json!({
+        "package_scripts": scripts,
+        "ecosystem_hints": hints,
+    })
 }
 
 fn token_jaccard_similarity(a: &str, b: &str) -> f64 {

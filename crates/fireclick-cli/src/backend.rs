@@ -243,12 +243,14 @@ pub fn execute_local_op(
             live,
             session_id,
         } => {
-            if !tasks_on {
-                return Err(CliError::Usage("Layer 'tasks' is disabled".into()));
+            if !tasks_on && !knowledge_on {
+                return Err(CliError::Usage(
+                    "Layers 'tasks' and 'knowledge' are disabled".into(),
+                ));
             }
             if let Some(m) = mode {
                 match m.to_ascii_lowercase().as_str() {
-                    "wake" | "pulse" => {
+                    "wake" | "pulse" if tasks_on => {
                         return Ok(SkillOut::Status(runtime.wake_status_pulse()?));
                     }
                     "validate" | "docs" => {
@@ -272,6 +274,12 @@ pub fn execute_local_op(
                     _ => {}
                 }
             }
+            let sid = crate::runtime::resolve_ambient_session_id(session_id.as_deref());
+            if !runtime.config.layers.contains(&Layer::Tasks) {
+                return Ok(SkillOut::Status(
+                    runtime.knowledge_only_status_json(orient, sid.as_deref())?,
+                ));
+            }
             if let Some(tid) = task_id {
                 return Ok(SkillOut::Status(runtime.build_task_context_json(&tid)?));
             }
@@ -280,9 +288,6 @@ pub fn execute_local_op(
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
-            let sid = session_id
-                .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
-                .or_else(|| std::env::var("GROK_SESSION_ID").ok());
             let (_, val) = runtime.frontier_status_json_for_stream(
                 eff_stream.as_deref(),
                 orient,
@@ -822,9 +827,7 @@ pub fn execute_local_op(
                 return Err(CliError::Usage("Layer 'tasks' is disabled".into()));
             }
             let status_norm = status.trim().to_ascii_lowercase();
-            let sid = session_id
-                .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
-                .or_else(|| std::env::var("GROK_SESSION_ID").ok());
+            let sid = crate::runtime::resolve_ambient_session_id(session_id.as_deref());
             let is_auto_id = matches!(
                 id.to_ascii_lowercase().as_str(),
                 "next_ready" | "next-ready" | "auto" | "all_ready" | "all-ready"
@@ -955,9 +958,7 @@ pub fn execute_local_op(
             if !task.soft_claim_paths.is_empty()
                 && (exp_overlap_leases_lenses_enabled() || lease_ttl_secs.is_some() || !is_agent)
             {
-                let sid = session_id
-                    .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
-                    .or_else(|| std::env::var("GROK_SESSION_ID").ok());
+                let sid = crate::runtime::resolve_ambient_session_id(session_id.as_deref());
                 let lease = runtime.store.acquire_workstream_lease(
                     None,
                     Some(&task.id),

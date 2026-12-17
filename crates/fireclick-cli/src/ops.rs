@@ -1609,10 +1609,27 @@ fn render_status_human_str(val: &Value) -> String {
         }
     }
 
-    out.push_str(&format!(
-        "\nCompleted tasks: {}\n",
-        val["done_count"].as_u64().unwrap_or(0)
-    ));
+    if val["knowledge_only"].as_bool() == Some(true) {
+        out.push_str(&format!(
+            "\nActive entries: {} (facts={}, decisions={}, rules={}) | Archived sessions: {} ({} turns) | Vault: {}\n",
+            val["active_entries_count"].as_u64().unwrap_or(0),
+            val["entries_by_kind"]["fact"].as_u64().unwrap_or(0),
+            val["entries_by_kind"]["decision"].as_u64().unwrap_or(0),
+            val["entries_by_kind"]["rule"].as_u64().unwrap_or(0),
+            val["archived_sessions"].as_u64().unwrap_or(0),
+            val["archived_turns"].as_u64().unwrap_or(0),
+            if val["vault_enabled"].as_bool() == Some(true) {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nCompleted tasks: {}\n",
+            val["done_count"].as_u64().unwrap_or(0)
+        ));
+    }
     out
 }
 

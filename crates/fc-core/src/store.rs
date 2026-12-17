@@ -1470,12 +1470,32 @@ impl KnowledgeStore {
         let mut rendered_ids: BTreeSet<String> = BTreeSet::new();
         let mut binding_lines = Vec::new();
         let mut fact_lines = Vec::new();
+        let strict_signal_gate = !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            });
+        let mut inline_unanchored_inferred = 0usize;
 
         for entry in &ordered_clean {
+            let is_unanchored_inferred = entry.authority == Authority::AgentInferred
+                && entry.anchors.is_empty()
+                && entry.source_quote.is_none()
+                && !entry.always_include
+                && !entry.open_decision;
+            if strict_signal_gate && is_unanchored_inferred && inline_unanchored_inferred >= 2 {
+                continue;
+            }
             let formatted = format_brief_entry(entry);
             let cost = estimate_tokens(&formatted);
             if used_tokens + cost > max_budget_tokens && !entry.always_include {
                 continue;
+            }
+            if is_unanchored_inferred {
+                inline_unanchored_inferred += 1;
             }
             used_tokens += cost;
             rendered_ids.insert(entry.id.clone());

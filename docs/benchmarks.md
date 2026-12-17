@@ -313,3 +313,22 @@ Across Waves 1–5, every candidate mechanism was tested head-to-head against bo
 1. **Opt-In Cold Orientation Only:** Evicted `auto_cold_orient` on default `fc_status()` / `begin` calls so 220-file repo trees are returned strictly when `orient=true` is requested.
 2. **Multi-Slice Threshold on `subagent_brief` (`>= 2` claimed slices; subagent fan-out reserved for `>= 3` substantial packages):** Evicted single-task `subagent_brief` payloads and unconditional `"always spawn subagents"` instructions (which inflated small-task cost `2.24x` in Wave 3 `R12`).
 3. **Turn-0 `L0` Prose Compaction (`-60%` / `-1,750` chars):** Condensed stacked wave-by-wave `L0` paragraphs into 3 dense Tier-0 lines pointing to `0`-eager-token `#anchor` playbooks (`references/*.md`) and typed tool schemas (`fc_status`, `fc_batch`, `fc_decide`, `fc_kb_query`).
+
+---
+
+## Phase 8: `nanocode`-Inspired Existing-Functionality Uplevels (`71` Multi-Session Runs / `180+` Live Sessions)
+
+Materialize and verify the 2-item `uplevel-w1` stress suite (`270`-file `14`-package tail localization + `20`-session noisy `L2` incident haystack) via:
+```bash
+node evals/build-uplevel-w1-suite.ts
+node --test evals/uplevel-w1-items.test.ts evals/bandit.test.ts
+```
+
+Evaluated isolated (`U1` Signal Gate, `U2` Stratified `orient=true` Localization, `U3` `Pi` Context Co-Design) and combined (`U1+U2+U3`) uplevels against both `fireclick-p5-default` (`v0.1.0`) and `fireclick-uplevel-prose-only` across `pi:google/gemini-4-neon`, `pi:google/gemini-4-hydrogen`, and `codex:gpt-6.2-sol` with `--cache-s1 --fail-on-lost`:
+
+| Campaign (`Target` · Runs) | Leading Uplevel Arm(s) | Challenger Pass (`lost`) | `p5-default` (`v0.1.0`) | `uplevel-prose-only` | Key Empirical & Forensic Deltas |
+| --- | --- | --- | --- | --- | --- |
+| **Wave 8A 6-Arm Factorial Bandit (`pi:google/gemini-4-{neon,hydrogen}` · `40` Runs)** | **`fireclick-u3-pi-context`** (`mu=+0.14`, `2-0` `>=20%` eff) & **`fireclick-uplevel-combined`** (`7/7` explore + `2/2` holdouts, `mu=+0.06`) | **`100.0%`** (`0` lost; `1.00` quality across all `40` runs) | `100.0%` (`13/13`, `$0.2815`, `14.7t`, `mu=-0.05`) | `100.0%` (`3/3`, `$0.2870`, `16.7t`, `mu=-0.09`) | `U3` cut mean USD by **`-21.5%` (`$0.2210`)** and turns to **`12.0` (`-28.1%` vs. `prose-only`)**; `U2` cut `270`-file `14`-pkg turns `18 -> 15` (`-16.7%`) in matched `R02` |
+| **Wave 8B Cross-Harness Factorial & Holdout (`codex:gpt-6.2-sol` · `15` Runs)** | **`fireclick-uplevel-combined`** (`U1+U2`) & **`fireclick-u1-signal-gate`** | **`100.0%` (`3/3`)** (`0` lost; `$0.9325` mean USD) | `100.0%` (`3/3`, `$0.9914`) | `66.7%` (`2/3`, **`1` sentinel lost**, `$1.0882`, `5` bounces) | **`-19.3%` Codex USD** on `noisy-transcript-signal-vs-deadend` (`$1.0585` vs. `$1.3114`; `-30.0%` vs. `prose-only` `FAIL`); `U1` hit lowest cache churn (`7.7%`) & `-50%` bounces |
+| **Wave 8C Unseen 50-File & 4-Session Holdouts (`pi:google/gemini-4-neon` · `8` Runs)** | **`fireclick-uplevel-combined`** & **`fireclick-u3-pi-context`** | **`100.0%` (`2/2`)** (`0` lost; **`20.5` turns**, `$0.5653`) | `100.0%` (`2/2`, `29.5` turns, `$0.6708`, `33` bounces) | `100.0%` (`2/2`, `26.5` turns, `$0.5406`) | **`-30.5%` fewer turns vs. `p5-default` & `-22.6%` vs. `prose-only`**; **`-34.4%` turns & `-25.9%` USD** on 4-session pivot (`21t / $0.5094` vs. `32t / $0.6873`) |
+| **Wave 8D Round-2 `FIRECLICK_SESSION_ID` Confirmation (`pi:google/gemini-4-neon` · `6` Runs + `2` Tier-1)** | **`fireclick-uplevel-combined` (`Round 2`)** | **`100.0%` (`2/2`)** (`0` lost; **`20.5` turns**, **`0` bounces**) | `100.0%` (`2/2`, `29.5` turns, `$0.7213`, `37` bounces) | `100.0%` (`2/2`, `25.0` turns, `$0.5566`, `2` bounces) | Eliminated **`37 -> 0` (`-100.0%`)** false-positive `[fc_claim_overlap]` self-lease bounces across 50-file & 64-file 8-pkg DAGs; cut 50-file DAG cost another `-12.2%` (`$0.5454`) & wall-clock `-14.7%` |

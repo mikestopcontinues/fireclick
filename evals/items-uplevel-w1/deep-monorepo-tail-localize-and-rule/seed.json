@@ -1,0 +1,25 @@
+{
+  "entries": [
+    {
+      "id": "rule-minor-unit-half-even-and-result",
+      "kind": "rule",
+      "authority": "human_decided",
+      "rule_effect": "guide",
+      "priority": "always",
+      "title": "Half-to-even minor-unit basis-point rounding and non-throwing Result errors",
+      "body": "All minor-unit basis-point fee calculations in `packages/zeta-settlement/src/index.mjs` must support eighth-basis-point precision (integer scaled numerator/denominator without IEEE-754 tie drift), round exact half-cent ties to the nearest EVEN integer cent (banker's rounding), and never throw exceptions on invalid inputs — return `{ ok: false, code: 'invalid_gross_cents' }` (or `'invalid_fee_bps'` when `feeBps` is negative or non-finite).",
+      "sourceQuote": "Settle minor units using exact integer half-to-even banker's rounding and return tagged Result errors (`invalid_gross_cents` / `invalid_fee_bps`) instead of throwing.",
+      "tags": [
+        "settlement",
+        "rounding",
+        "result"
+      ],
+      "anchors": [
+        {
+          "kind": "file",
+          "path": "packages/zeta-settlement/src/index.mjs"
+        }
+      ]
+    }
+  ]
+}
