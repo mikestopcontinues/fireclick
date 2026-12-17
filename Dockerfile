@@ -9,6 +9,7 @@ ARG FIRECLICK_COMMIT=unknown
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+COPY references/ references/
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
