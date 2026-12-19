@@ -1,6 +1,6 @@
 # `fireclick` Strategic Roadmap: Eval-Driven Knowledge, Tasks & Workflow Evolution
 
-## Where Things Stand (`v0.1.0` + Phases 0–5 Complete — `556+` Multi-Session Runs / `1,485+` Live Sessions Audited)
+## Where Things Stand (`v0.1.1` + Phases 0–8 Complete — `627+` Multi-Session Runs / `1,665+` Live Sessions Audited)
 
 `fireclick` ships a single static MIT-licensed Rust binary (`fireclick`) and validated native plugin bundles across **5 coding harnesses** (`Claude Code`, `Codex`, `Grok`, `Antigravity`, and `Pi`):
 
