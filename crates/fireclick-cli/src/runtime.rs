@@ -975,7 +975,7 @@ impl AppRuntime {
                 }
                 Box::new(LexicalCosineDecisionEngine::new())
             }
-            "gemini-decision" | "google-decision" => {
+            "google" | "gemini" | "gemini-decision" | "google-decision" => {
                 let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
                 if online_allowed {
                     if configured_model.starts_with("google/")
@@ -988,9 +988,10 @@ impl AppRuntime {
                     } else if let Some((g_key, _)) = self.resolve_provider_secret("google") {
                         let model = if configured_model.is_empty()
                             || configured_model == "gemini-decision"
+                            || configured_model == "google"
                             || configured_model.starts_with("google/")
                         {
-                            "gemini-decision-1"
+                            "gemini-decision-2"
                         } else {
                             configured_model
                         };
@@ -1014,7 +1015,15 @@ impl AppRuntime {
             _ => {
                 let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
                 if online_allowed {
-                    if let Some((or_key, _)) = self.resolve_provider_secret("openrouter") {
+                    let prefers_google = configured_model.starts_with("gemini-decision");
+                    if prefers_google
+                        && let Some((g_key, _)) = self.resolve_provider_secret("google")
+                    {
+                        chain.push(Box::new(HttpDecisionsEngine::google_direct(
+                            g_key,
+                            configured_model,
+                        )));
+                    } else if let Some((or_key, _)) = self.resolve_provider_secret("openrouter") {
                         let model = if configured_model.is_empty() || configured_model == "auto" {
                             MODEL_JEV_1_14
                         } else {
@@ -1022,10 +1031,12 @@ impl AppRuntime {
                         };
                         chain.push(Box::new(HttpDecisionsEngine::openrouter(or_key, model)));
                     } else if let Some((g_key, _)) = self.resolve_provider_secret("google") {
-                        chain.push(Box::new(HttpDecisionsEngine::google_direct(
-                            g_key,
-                            "gemini-decision-1",
-                        )));
+                        let model = if configured_model.starts_with("gemini-decision") {
+                            configured_model
+                        } else {
+                            "gemini-decision-2"
+                        };
+                        chain.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
                     }
                 }
                 if !fast_turn0 && macos_fm_available() {

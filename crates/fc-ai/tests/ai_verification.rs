@@ -72,27 +72,36 @@ where
         let mut raw = Vec::new();
         let mut buf = [0u8; 4096];
         let mut expected_total: Option<usize> = None;
+        let mut is_chunked = false;
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     raw.extend_from_slice(&buf[..n]);
                     if expected_total.is_none()
+                        && !is_chunked
                         && let Some(hdr_end) = find_header_end(&raw)
                     {
                         let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-                        let content_len = hdr_str
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    v.trim().parse::<usize>().ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0);
-                        expected_total = Some(hdr_end + content_len);
+                        if hdr_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                            is_chunked = true;
+                        } else {
+                            let content_len = hdr_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + content_len);
+                        }
+                    }
+                    if is_chunked && raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
                     }
                     if let Some(total) = expected_total
                         && raw.len() >= total
@@ -445,12 +454,54 @@ fn http_decisions_engine_mock_roundtrip_and_secret_redaction() -> TestResult {
     assert!(violations[0].1 >= 0.90);
     assert_eq!(stats.input_tokens, 88);
 
-    // Ensure Google query-key URL errors never leak API keys in AiError strings.
+    // Verify Google direct Decisions API wire schema (`input` + `x-goog-api-key` + `total_input_tokens`).
+    let (google_base, google_handle) = spawn_single_http_mock(|_req| {
+        let resp = json!({
+            "answers": {
+                "q0": { "type": "noul", "noul": 0.97, "confidence": 0.97 }
+            },
+            "usage": { "total_input_tokens": 142, "total_output_tokens": 0 }
+        })
+        .to_string();
+        (200, resp)
+    })?;
+    let google_engine = HttpDecisionsEngine::with_endpoint(
+        "google",
+        format!("{google_base}/v1beta/decisions"),
+        Some("TEST_GOOG_HEADER_KEY".into()),
+        "gemini-decision-2",
+    );
+    let mut gq = BTreeMap::new();
+    gq.insert(
+        "q0".into(),
+        DecisionQuestion::Noul {
+            instructions: "Does this violate loopback?".into(),
+        },
+    );
+    let (g_answers, g_stats) = google_engine.decide("bind 0.0.0.0:8080", &gq)?;
+    let g_req = google_handle.join().map_err(|_| "google mock panicked")?;
+    let g_req_lower = g_req.to_ascii_lowercase();
+    assert!(g_req_lower.contains("x-goog-api-key: test_goog_header_key"));
+    let g_body_str = g_req
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or("");
+    let g_body: Value = serde_json::from_str(g_body_str)?;
+    assert_eq!(g_body["model"], "gemini-decision-2");
+    assert_eq!(g_body["input"], "bind 0.0.0.0:8080");
+    assert!(g_body.get("state").is_none());
+    assert_eq!(g_stats.input_tokens, 142);
+    assert!(matches!(
+        g_answers.get("q0"),
+        Some(DecisionAnswer::Noul { prob }) if *prob > 0.95
+    ));
+
+    // Ensure Google API errors never leak API keys in AiError strings.
     let bad_google = HttpDecisionsEngine::with_endpoint(
         "google",
         "http://127.0.0.1:9/generativelanguage.googleapis.com/v1beta/decisions",
         Some("TOP_SECRET_GOOGLE_KEY_XYZ".into()),
-        "gemini-decision-1",
+        "gemini-decision-2",
     )
     .with_timeout(Duration::from_millis(250));
 

@@ -17,6 +17,7 @@ pub const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/deci
 pub const GOOGLE_DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 pub const MODEL_JEV_1_14: &str = "typesafe/jev-1.14";
 pub const MODEL_GEMINI_DECISION_1: &str = "google/gemini-decision-1";
+pub const MODEL_GEMINI_DECISION_2: &str = "gemini-decision-2";
 
 const FM_MAX_STATE_CHARS: usize = 5_000;
 const FM_QUESTIONS_CHUNK_SIZE: usize = 8;
@@ -44,7 +45,7 @@ pub trait DecisionEngine: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionsAuthStyle {
     BearerHeader,
-    GoogleQueryKey,
+    GoogleApiKeyHeader,
     None,
 }
 
@@ -59,10 +60,18 @@ pub struct HttpDecisionsEngine {
 }
 
 #[derive(Serialize)]
-struct DecisionsWireRequest<'a> {
+struct OpenRouterDecisionsWireRequest<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     model: &'a str,
     state: &'a str,
+    questions: Value,
+}
+
+#[derive(Serialize)]
+struct GoogleDecisionsWireRequest<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    model: &'a str,
+    input: &'a str,
     questions: Value,
 }
 
@@ -89,18 +98,18 @@ impl HttpDecisionsEngine {
 
     pub fn google_direct(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         let model_str = model.into();
-        let label = if model_str.is_empty() {
-            "gemini-decision-1".to_string()
+        let resolved_model = if model_str.trim().is_empty() {
+            MODEL_GEMINI_DECISION_2.to_string()
         } else {
-            model_str.clone()
+            model_str
         };
         Self::new_internal(
-            format!("google-decisions:{label}"),
+            format!("google-decisions:{resolved_model}"),
             "google".to_string(),
             GOOGLE_DECISIONS_URL.to_string(),
             Some(api_key.into()),
-            DecisionsAuthStyle::GoogleQueryKey,
-            model_str,
+            DecisionsAuthStyle::GoogleApiKeyHeader,
+            resolved_model,
         )
     }
 
@@ -115,8 +124,10 @@ impl HttpDecisionsEngine {
         let model_str = model.into();
         let auth_style = if api_key.as_ref().is_none_or(|k| k.trim().is_empty()) {
             DecisionsAuthStyle::None
-        } else if endpoint_str.contains("generativelanguage.googleapis.com") {
-            DecisionsAuthStyle::GoogleQueryKey
+        } else if endpoint_str.contains("generativelanguage.googleapis.com")
+            || provider_str.eq_ignore_ascii_case("google")
+        {
+            DecisionsAuthStyle::GoogleApiKeyHeader
         } else {
             DecisionsAuthStyle::BearerHeader
         };
@@ -166,17 +177,7 @@ impl HttpDecisionsEngine {
     }
 
     fn build_request_url(&self) -> String {
-        match (&self.auth_style, &self.api_key) {
-            (DecisionsAuthStyle::GoogleQueryKey, Some(key)) if !self.endpoint.contains("key=") => {
-                let sep = if self.endpoint.contains('?') {
-                    '&'
-                } else {
-                    '?'
-                };
-                format!("{}{sep}key={}", self.endpoint, key.trim())
-            }
-            _ => self.endpoint.clone(),
-        }
+        self.endpoint.clone()
     }
 }
 
@@ -245,6 +246,7 @@ pub fn parse_decisions_response(
         .and_then(|u| {
             u.get("input_tokens")
                 .and_then(Value::as_u64)
+                .or_else(|| u.get("total_input_tokens").and_then(Value::as_u64))
                 .or_else(|| u.get("prompt_tokens").and_then(Value::as_u64))
         })
         .or_else(|| {
@@ -576,22 +578,35 @@ impl DecisionEngine for HttpDecisionsEngine {
 
         let started = Instant::now();
         let url = self.build_request_url();
-        let payload = DecisionsWireRequest {
-            model: &self.model,
-            state,
-            questions: serialize_decision_questions(questions),
-        };
+        let serialized_questions = serialize_decision_questions(questions);
 
         let mut req = self.agent.post(&url);
-        if self.auth_style == DecisionsAuthStyle::BearerHeader
-            && let Some(key) = &self.api_key
-        {
-            req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+        match (&self.auth_style, &self.api_key) {
+            (DecisionsAuthStyle::BearerHeader, Some(key)) => {
+                req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+            }
+            (DecisionsAuthStyle::GoogleApiKeyHeader, Some(key)) => {
+                req = req.header("x-goog-api-key", key.trim());
+            }
+            _ => {}
         }
 
-        let mut resp = req
-            .send_json(&payload)
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+        let mut resp = if self.auth_style == DecisionsAuthStyle::GoogleApiKeyHeader {
+            let payload = GoogleDecisionsWireRequest {
+                model: &self.model,
+                input: state,
+                questions: serialized_questions,
+            };
+            req.send_json(&payload)
+        } else {
+            let payload = OpenRouterDecisionsWireRequest {
+                model: &self.model,
+                state,
+                questions: serialized_questions,
+            };
+            req.send_json(&payload)
+        }
+        .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
 
         let status = resp.status().as_u16();
         let body_str = resp
@@ -1226,7 +1241,7 @@ impl AutoDecisionEngine {
             .or_else(|| std::env::var("GOOGLE_API_KEY").ok())
             .filter(|s| !s.trim().is_empty())
         {
-            let model = model_override.unwrap_or_else(|| "gemini-decision-1".to_string());
+            let model = model_override.unwrap_or_else(|| MODEL_GEMINI_DECISION_2.to_string());
             engines.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
         }
 

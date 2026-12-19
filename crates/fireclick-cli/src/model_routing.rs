@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::runtime::CliError;
 
-pub const MODEL_BANDS_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const MODEL_BANDS_CACHE_SCHEMA_VERSION: u32 = 2;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const EPOCH_BENCHMARKS_ZIP_URL: &str = "https://epoch.ai/data/benchmark_data.zip";
 const ARTIFICIAL_ANALYSIS_FREE_URL: &str = "https://artificialanalysis.ai/api/v2/language/models/free";
@@ -150,8 +150,9 @@ impl RoutingTask {
 pub enum ModelBand {
     Band0Apex,
     Band1Workhorse,
-    Band2Utility,
-    Band3System1,
+    Band2Scout,
+    Band3Micro,
+    BelowFloor,
     UnscoredNew,
 }
 
@@ -160,8 +161,9 @@ impl ModelBand {
         match self {
             Self::Band0Apex => "band0-apex",
             Self::Band1Workhorse => "band1-workhorse",
-            Self::Band2Utility => "band2-utility",
-            Self::Band3System1 => "band3-system1",
+            Self::Band2Scout => "band2-scout",
+            Self::Band3Micro => "band3-micro",
+            Self::BelowFloor => "below-floor",
             Self::UnscoredNew => "unscored-new",
         }
     }
@@ -474,25 +476,64 @@ pub fn compute_effective_agentic_cost_per_1m(
     Some((blended * 1000.0).round() / 1000.0)
 }
 
-pub fn aa_key_source_signature(config: &ResolvedConfig, home: &FireclickHome) -> String {
-    let cmd = config
-        .api_key_cmd_for("artificial-analysis")
-        .unwrap_or("")
-        .trim();
-    let env_present = env::var("ARTIFICIAL_ANALYSIS_API_KEY")
-        .ok()
-        .or_else(|| env::var("AA_API_KEY").ok())
-        .is_some_and(|s| !s.trim().is_empty());
-    let cred_file = home.credentials_dir().join("artificial-analysis");
+fn provider_secret_source_sig(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+    provider: &str,
+    env_vars: &[&str],
+) -> String {
+    let cmd = config.api_key_cmd_for(provider).unwrap_or("").trim();
+    let env_present = env_vars
+        .iter()
+        .any(|k| env::var(k).ok().is_some_and(|s| !s.trim().is_empty()));
+    let cred_file = home.credentials_dir().join(provider);
     let cred_mtime = fs::metadata(&cred_file)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
     format!(
-        "cmd={cmd}|env={}|cred_mtime={cred_mtime}",
+        "{provider}:cmd={cmd}|env={}|cred_mtime={cred_mtime}",
         u8::from(env_present)
     )
+}
+
+fn provider_secret_configured(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+    provider: &str,
+    env_vars: &[&str],
+) -> bool {
+    config
+        .api_key_cmd_for(provider)
+        .is_some_and(|c| !c.trim().is_empty())
+        || env_vars
+            .iter()
+            .any(|k| env::var(k).ok().is_some_and(|s| !s.trim().is_empty()))
+        || home.credentials_dir().join(provider).is_file()
+}
+
+pub fn aa_key_source_signature(config: &ResolvedConfig, home: &FireclickHome) -> String {
+    let aa = provider_secret_source_sig(
+        config,
+        home,
+        "artificial-analysis",
+        &["ARTIFICIAL_ANALYSIS_API_KEY", "AA_API_KEY"],
+    );
+    let google = provider_secret_source_sig(
+        config,
+        home,
+        "google",
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    );
+    let openrouter = provider_secret_source_sig(
+        config,
+        home,
+        "openrouter",
+        &["OPENROUTER_API_KEY"],
+    );
+    let fm = u8::from(fc_ai::macos_fm_available());
+    format!("{aa};{google};{openrouter};fm={fm}")
 }
 
 pub fn compute_config_fingerprint(
@@ -1068,6 +1109,8 @@ fn fetch_epoch_benchmarks(
         ("cursorbench_external.csv", "Score", "epoch-cursorbench"),
         ("frontierswe_external.csv", "Score", "epoch-frontierswe"),
         ("frontiercode_external.csv", "Main score", "epoch-frontiercode"),
+        ("deepswe_external.csv", "Pass@1", "epoch-deepswe"),
+        ("mirrorcode.csv", "mean_score", "epoch-mirrorcode"),
     ] {
         let rows = read_csv(file);
         let bench_max = rows
@@ -1126,7 +1169,71 @@ fn fetch_epoch_benchmarks(
         }
     }
 
-    // 3. METR long-horizon autonomy (minutes -> 0..100 log scale)
+    // 3. Modern agentic/autonomy benchmarks normalized PER-BENCHMARK to % of frontier
+    //    (Apex Agents, Vending-Bench 2, OSWorld-2), plus METR time horizons as fallback for older models.
+    let mut autonomy_accum: BTreeMap<(String, Option<String>), Vec<f64>> = BTreeMap::new();
+    for (file, col, tag) in [
+        ("apex_agents_external.csv", "Pass@1 score", "epoch-apex-agents"),
+        ("vending_bench_2_external.csv", "Score", "epoch-vending-bench-2"),
+        ("osworld_2_external.csv", "Binary accuracy", "epoch-osworld-2"),
+    ] {
+        let rows = read_csv(file);
+        let bench_max = rows
+            .iter()
+            .filter_map(|r| r.get(col).and_then(|s| s.parse::<f64>().ok()))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !bench_max.is_finite() || bench_max <= 0.0 {
+            continue;
+        }
+        let mut per_bench: BTreeMap<(String, Option<String>), f64> = BTreeMap::new();
+        for row in rows {
+            let Some(raw_model) = row.get("Model version").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(raw_score) = row.get(col).and_then(|s| s.parse::<f64>().ok()) else {
+                continue;
+            };
+            if !raw_score.is_finite() || raw_score <= 0.0 {
+                continue;
+            }
+            let (key, eff) = normalize_model_key_and_effort(raw_model);
+            if key.is_empty() {
+                continue;
+            }
+            let norm_100 = ((raw_score / bench_max) * 100.0).clamp(0.0, 100.0);
+            let slot = per_bench.entry((key.clone(), eff)).or_insert(0.0);
+            if norm_100 > *slot {
+                *slot = norm_100;
+            }
+            let entry = merged.entry(key.clone()).or_default();
+            if entry.display_name.is_empty() {
+                entry.display_name = key;
+            }
+            if entry.family.is_empty() || entry.family == "other" {
+                entry.family = infer_model_family(&entry.display_name);
+            }
+            entry.sources.insert(tag.to_string());
+            updates += 1;
+        }
+        for ((key, eff), score) in per_bench {
+            autonomy_accum.entry((key, eff)).or_default().push(score);
+        }
+    }
+    for ((key, eff), vals) in autonomy_accum {
+        if vals.is_empty() {
+            continue;
+        }
+        let avg = vals.iter().sum::<f64>() / (vals.len() as f64);
+        let entry = merged.entry(key).or_default();
+        if let Some(e) = eff {
+            update_max(&mut entry.effort_scores.entry(e).or_default().autonomy, avg);
+        } else {
+            update_max(&mut entry.base_scores.autonomy, avg);
+        }
+    }
+
+    // METR long-horizon autonomy (minutes -> 0..100 log scale, only fills slots not already scored by 2026 agentic suites)
     for row in read_csv("metr_time_horizons_external.csv") {
         let Some(raw_model) = row.get("Model version").filter(|s| !s.is_empty()) else {
             continue;
@@ -1151,16 +1258,15 @@ fn fetch_epoch_benchmarks(
         if entry.family.is_empty() || entry.family == "other" {
             entry.family = infer_model_family(&key);
         }
-        if let Some(e) = eff {
-            update_max(
-                &mut entry.effort_scores.entry(e).or_default().autonomy,
-                score_100,
-            );
-        } else {
-            update_max(&mut entry.base_scores.autonomy, score_100);
+        let slot = match eff {
+            Some(e) => &mut entry.effort_scores.entry(e).or_default().autonomy,
+            None => &mut entry.base_scores.autonomy,
+        };
+        if slot.is_none() {
+            update_max(slot, score_100);
+            entry.sources.insert("epoch-metr".to_string());
+            updates += 1;
         }
-        entry.sources.insert("epoch-metr".to_string());
-        updates += 1;
     }
 
     // 4. Writing benchmark (Lech Mazur 0..10 -> 0..100)
@@ -1524,18 +1630,35 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                 sources,
             });
         } else {
+            // Inherit unsuffixed `base_scores` ONLY onto a single non-low target effort (never onto
+            // `low`/`minimal`/`none` so unsuffixed leaderboard rows cannot inflate cheap low-effort variants).
+            let inherit_effort: Option<String> = if !matches!(
+                default_eff.as_str(),
+                "low" | "minimal" | "none"
+            ) && m.effort_scores.contains_key(&default_eff)
+            {
+                Some(default_eff.clone())
+            } else {
+                ["high", "medium", "xhigh", "max"]
+                    .iter()
+                    .find(|&&cand| m.effort_scores.contains_key(cand))
+                    .map(|&s| s.to_string())
+            };
+
             for (eff, mut es) in m.effort_scores {
-                if es.general.is_none() {
-                    es.general = m.base_scores.general;
-                }
-                if es.coding.is_none() {
-                    es.coding = m.base_scores.coding;
-                }
-                if es.autonomy.is_none() {
-                    es.autonomy = m.base_scores.autonomy;
-                }
-                if es.writing.is_none() {
-                    es.writing = m.base_scores.writing;
+                if inherit_effort.as_deref() == Some(eff.as_str()) {
+                    if es.general.is_none() {
+                        es.general = m.base_scores.general;
+                    }
+                    if es.coding.is_none() {
+                        es.coding = m.base_scores.coding;
+                    }
+                    if es.autonomy.is_none() {
+                        es.autonomy = m.base_scores.autonomy;
+                    }
+                    if es.writing.is_none() {
+                        es.writing = m.base_scores.writing;
+                    }
                 }
                 let eff_cost = compute_effective_agentic_cost_per_1m(
                     m.input_per_1m,
@@ -1584,6 +1707,9 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
         }
         "opencode" => format!("opencode run -m {model_arg} \"<task>\""),
         "agy" => format!("Antigravity model: {model_arg} (effort: {effort})"),
+        "fireclick-decisions" => format!(
+            "fireclick decide --state \"<text>\" --question \"<yes/no or choice>\" (engine: {model_arg})"
+        ),
         _ => format!("{cli} --model {model_arg}"),
     }
 }
@@ -1696,18 +1822,29 @@ pub fn cluster_variants_into_bands(
         };
 
         for c in &mut raw_candidates {
-            if let Some(s) = c.score {
+            let is_system1 = c.sources.iter().any(|s| s == "system1-decisions");
+            if is_system1 {
+                c.band = ModelBand::Band3Micro;
+                c.pareto_optimal = true;
+            } else if let Some(s) = c.score {
                 let gap = s_max - s;
                 let deep_cost_advantage = match (c.effective_cost_per_1m, band0_median_cost) {
                     (Some(cost), Some(b0)) if b0 > 0.0 => cost <= b0 * 0.45,
                     _ => false,
                 };
+                let is_micro_priced = c
+                    .effective_cost_per_1m
+                    .is_some_and(|cost| cost <= 0.35);
                 if gap <= 5.0 {
                     c.band = ModelBand::Band0Apex;
                 } else if gap <= 14.0 || (gap <= 18.0 && deep_cost_advantage) {
                     c.band = ModelBand::Band1Workhorse;
+                } else if s >= 70.0 {
+                    c.band = ModelBand::Band2Scout;
+                } else if s >= 55.0 && is_micro_priced {
+                    c.band = ModelBand::Band3Micro;
                 } else {
-                    c.band = ModelBand::Band2Utility;
+                    c.band = ModelBand::BelowFloor;
                 }
             } else {
                 c.band = ModelBand::UnscoredNew;
@@ -1818,9 +1955,8 @@ fn axis_and_band_for_request(req: &RouteRequest) -> (RoutingAxis, ModelBand, &'s
     };
 
     let (band, preferred_effort) = match (req.role, req.task) {
-        (_, Some(RoutingTask::Lookup | RoutingTask::Extraction)) | (RoutingRole::Scout, _) => {
-            (ModelBand::Band2Utility, "low")
-        }
+        (_, Some(RoutingTask::Extraction)) => (ModelBand::Band3Micro, "low"),
+        (_, Some(RoutingTask::Lookup)) | (RoutingRole::Scout, _) => (ModelBand::Band2Scout, "low"),
         (RoutingRole::Architect | RoutingRole::Autonomous, _)
         | (_, Some(RoutingTask::Architecture | RoutingTask::Concurrency | RoutingTask::Overnight)) => {
             (ModelBand::Band0Apex, "high")
@@ -1840,6 +1976,19 @@ fn axis_and_band_for_request(req: &RouteRequest) -> (RoutingAxis, ModelBand, &'s
     };
 
     (axis, band, preferred_effort)
+}
+
+/// Speed-adjusted cost metric for interactive roles (`Executor`, `Verifier`, `Scout`, `Micro`):
+/// rewards faster output throughput (`tok/s`) without letting a wildly expensive model beat a lean one.
+fn cost_speed_rank(cost: Option<f64>, speed: Option<f64>) -> f64 {
+    let c = cost.unwrap_or(f64::INFINITY);
+    if !c.is_finite() {
+        return f64::INFINITY;
+    }
+    let spd_factor = speed
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(1.0, |s| (s / 100.0).clamp(0.45, 3.5).sqrt());
+    c / spd_factor
 }
 
 /// Pure-core recommendation engine applying the 4 routing laws over live clustered candidates.
@@ -1907,32 +2056,54 @@ pub fn recommend_route(
     };
 
     let rank_pool = |pool: Vec<BandedCandidate>| -> Vec<BandedCandidate> {
-        let mut p = pool;
+        let mut p: Vec<BandedCandidate> = pool
+            .iter()
+            .filter(|c| c.band != ModelBand::BelowFloor)
+            .cloned()
+            .collect();
+        if p.is_empty() {
+            p = pool;
+        }
         p.sort_by(|a, b| {
-            // Prioritize exact target band, then adjacent bands, then Pareto optimality, then score/cost.
+            // Prioritize exact target band, then adjacent bands, then Pareto optimality, then role-appropriate score/cost-speed.
             let band_dist = |band: ModelBand| -> i32 {
                 let ord = |x: ModelBand| -> i32 {
                     match x {
                         ModelBand::Band0Apex => 0,
                         ModelBand::Band1Workhorse => 1,
-                        ModelBand::Band2Utility => 2,
-                        ModelBand::Band3System1 => 3,
+                        ModelBand::Band2Scout => 2,
+                        ModelBand::Band3Micro => 3,
                         ModelBand::UnscoredNew => 4,
+                        ModelBand::BelowFloor => 5,
                     }
                 };
                 (ord(band) - ord(target_band)).abs()
             };
+            let is_sys1 = |c: &BandedCandidate| c.sources.iter().any(|s| s == "system1-decisions");
             band_dist(a.band)
                 .cmp(&band_dist(b.band))
                 .then_with(|| b.pareto_optimal.cmp(&a.pareto_optimal))
                 .then_with(|| match target_band {
-                    ModelBand::Band2Utility | ModelBand::Band1Workhorse
-                        if matches!(req.role, RoutingRole::Executor | RoutingRole::Scout | RoutingRole::Verifier) =>
+                    ModelBand::Band3Micro => is_sys1(b)
+                        .cmp(&is_sys1(a))
+                        .then_with(|| {
+                            cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
+                                .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
+                        })
+                        .then_with(|| {
+                            b.score
+                                .unwrap_or(-1.0)
+                                .total_cmp(&a.score.unwrap_or(-1.0))
+                        }),
+                    ModelBand::Band2Scout | ModelBand::Band1Workhorse
+                        if matches!(
+                            req.role,
+                            RoutingRole::Executor | RoutingRole::Scout | RoutingRole::Verifier
+                        ) =>
                     {
-                        // For executors & scouts inside their competence band, optimize cost/speed first while staying near the top of the band.
-                        a.effective_cost_per_1m
-                            .unwrap_or(f64::INFINITY)
-                            .total_cmp(&b.effective_cost_per_1m.unwrap_or(f64::INFINITY))
+                        // For executors, verifiers, and scouts inside their competence band, optimize speed-adjusted cost first.
+                        cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
+                            .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
                             .then_with(|| {
                                 b.score
                                     .unwrap_or(-1.0)
@@ -1944,9 +2115,8 @@ pub fn recommend_route(
                         .unwrap_or(-1.0)
                         .total_cmp(&a.score.unwrap_or(-1.0))
                         .then_with(|| {
-                            a.effective_cost_per_1m
-                                .unwrap_or(f64::INFINITY)
-                                .total_cmp(&b.effective_cost_per_1m.unwrap_or(f64::INFINITY))
+                            cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
+                                .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
                         }),
                 })
         });
@@ -2156,8 +2326,9 @@ pub fn load_or_refresh_model_bands(
         return Ok((stale, false, true));
     }
 
-    let variants = materialize_variants(merged);
+    let mut variants = materialize_variants(merged);
     enrich_family_native_clis(&mut detected_clis, &variants);
+    inject_system1_decision_engines(config, home, &mut detected_clis, &mut variants);
 
     let cache = ModelBandsCache {
         schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
@@ -2182,6 +2353,109 @@ pub fn load_or_refresh_model_bands(
     Ok((cache, false, false))
 }
 
+fn inject_system1_decision_engines(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+    detected_clis: &mut Vec<DetectedCli>,
+    variants: &mut Vec<CatalogModelVariant>,
+) {
+    let mut sys1_models: Vec<CliModelAccess> = Vec::new();
+
+    if provider_secret_configured(
+        config,
+        home,
+        "google",
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    ) {
+        variants.push(CatalogModelVariant {
+            canonical_key: "gemini-decision-2".to_string(),
+            display_name: "Gemini Decision 2 (System-1)".to_string(),
+            family: "google".to_string(),
+            effort: "0-tok".to_string(),
+            scores: AxisScores::default(),
+            speed_tok_s: None,
+            input_per_1m: Some(0.05),
+            output_per_1m: Some(0.0),
+            cache_read_per_1m: Some(0.01),
+            effective_cost_per_1m: Some(0.05),
+            context_length: Some(262_144),
+            created_epoch_s: None,
+            supported_efforts: vec!["0-tok".to_string()],
+            sources: vec!["system1-decisions".to_string()],
+        });
+        sys1_models.push(CliModelAccess {
+            cli: "fireclick-decisions".to_string(),
+            cli_model_id: "gemini-decision-2".to_string(),
+            canonical_key: "gemini-decision-2".to_string(),
+            supported_efforts: vec!["0-tok".to_string()],
+            provider_prefix: Some("google".to_string()),
+        });
+    }
+
+    if provider_secret_configured(config, home, "openrouter", &["OPENROUTER_API_KEY"]) {
+        variants.push(CatalogModelVariant {
+            canonical_key: "jev-1-14".to_string(),
+            display_name: "Jev 1.14 (System-1)".to_string(),
+            family: "other".to_string(),
+            effort: "0-tok".to_string(),
+            scores: AxisScores::default(),
+            speed_tok_s: None,
+            input_per_1m: Some(0.05),
+            output_per_1m: Some(0.0),
+            cache_read_per_1m: Some(0.01),
+            effective_cost_per_1m: Some(0.05),
+            context_length: Some(128_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["0-tok".to_string()],
+            sources: vec!["system1-decisions".to_string()],
+        });
+        sys1_models.push(CliModelAccess {
+            cli: "fireclick-decisions".to_string(),
+            cli_model_id: "typesafe/jev-1.14".to_string(),
+            canonical_key: "jev-1-14".to_string(),
+            supported_efforts: vec!["0-tok".to_string()],
+            provider_prefix: Some("openrouter".to_string()),
+        });
+    }
+
+    if fc_ai::macos_fm_available() {
+        variants.push(CatalogModelVariant {
+            canonical_key: "apple-foundation-models".to_string(),
+            display_name: "Apple FoundationModels (Local)".to_string(),
+            family: "apple".to_string(),
+            effort: "local".to_string(),
+            scores: AxisScores::default(),
+            speed_tok_s: None,
+            input_per_1m: Some(0.0),
+            output_per_1m: Some(0.0),
+            cache_read_per_1m: Some(0.0),
+            effective_cost_per_1m: Some(0.0),
+            context_length: Some(4_096),
+            created_epoch_s: None,
+            supported_efforts: vec!["local".to_string()],
+            sources: vec!["system1-decisions".to_string()],
+        });
+        sys1_models.push(CliModelAccess {
+            cli: "fireclick-decisions".to_string(),
+            cli_model_id: "macos-fm".to_string(),
+            canonical_key: "apple-foundation-models".to_string(),
+            supported_efforts: vec!["local".to_string()],
+            provider_prefix: Some("apple".to_string()),
+        });
+    }
+
+    if !sys1_models.is_empty() {
+        detected_clis.push(DetectedCli {
+            name: "fireclick-decisions".to_string(),
+            binary_path: "builtin".to_string(),
+            binary_mtime_secs: 0,
+            allowed: true,
+            discovery_source: "system1-decisions".to_string(),
+            models: sys1_models,
+        });
+    }
+}
+
 pub fn format_bands_table(
     candidates: &[BandedCandidate],
     cache: &ModelBandsCache,
@@ -2191,6 +2465,7 @@ pub fn format_bands_table(
 ) -> String {
     let mut out = String::new();
     let age_mins = (jiff::Timestamp::now().as_second() - cache.fetched_at_epoch_s).max(0) / 60;
+    let count_band = |b: ModelBand| candidates.iter().filter(|c| c.band == b).count();
     out.push_str(&format!(
         "Model Pareto Bands (cache: {}, age: {}m / TTL {}m{})\n",
         if cache_hit { "hit" } else { "refreshed" },
@@ -2201,52 +2476,104 @@ pub fn format_bands_table(
     for (src, st) in &cache.sources_status {
         out.push_str(&format!("  source[{src}]: {st}\n"));
     }
-    out.push('\n');
+    out.push_str(&format!(
+        "  counts: apex={} workhorse={} scout={} micro={} below-floor={} unscored-new={}\n\n",
+        count_band(ModelBand::Band0Apex),
+        count_band(ModelBand::Band1Workhorse),
+        count_band(ModelBand::Band2Scout),
+        count_band(ModelBand::Band3Micro),
+        count_band(ModelBand::BelowFloor),
+        count_band(ModelBand::UnscoredNew),
+    ));
     out.push_str(&format!(
         "{:<16} {:<26} {:<8} {:<10} {:>6} {:>10} {:>8} {:<7} {}\n",
         "BAND", "MODEL", "EFFORT", "FAMILY", "SCORE", "EFF $/1M", "TOK/S", "PARETO", "CLIS"
     ));
     out.push_str(&"-".repeat(108));
     out.push('\n');
-    for c in candidates.iter().take(limit) {
-        let sc = c
-            .score
-            .map_or_else(|| "   -  ".to_string(), |s| format!("{s:6.1}"));
-        let cost = c
-            .effective_cost_per_1m
-            .map_or_else(|| "     -    ".to_string(), |v| format!("${v:8.3}"));
-        let spd = c
-            .speed_tok_s
-            .map_or_else(|| "    -   ".to_string(), |v| format!("{v:7.1}"));
-        let pareto = if c.pareto_optimal { "yes" } else { "dom" };
-        let clis: Vec<&str> = c
-            .available_via
+
+    let per_band_cap = (limit / 4).max(5);
+    let mut printed = 0usize;
+    for active_band in [
+        ModelBand::Band0Apex,
+        ModelBand::Band1Workhorse,
+        ModelBand::Band2Scout,
+        ModelBand::Band3Micro,
+    ] {
+        let mut group: Vec<&BandedCandidate> = candidates
             .iter()
-            .map(|o| o.cli.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .filter(|c| c.band == active_band)
             .collect();
-        let clis_txt = if clis.is_empty() {
-            "-".to_string()
-        } else {
-            clis.join(",")
-        };
-        let mut name = c.display_name.clone();
-        if name.chars().count() > 25 {
-            name = name.chars().take(24).collect::<String>() + "…";
+        if group.is_empty() {
+            continue;
         }
-        out.push_str(&format!(
-            "{:<16} {:<26} {:<8} {:<10} {} {} {} {:<7} {}\n",
-            c.band.as_str(),
-            name,
-            c.effort,
-            c.family,
-            sc,
-            cost,
-            spd,
-            pareto,
-            clis_txt
-        ));
+        // Inside Scout/Micro, show Pareto-optimal candidates sorted by score desc (with System-1 at top of Micro).
+        if active_band == ModelBand::Band3Micro {
+            group.sort_by(|a, b| {
+                let a_sys = a.sources.iter().any(|s| s == "system1-decisions");
+                let b_sys = b.sources.iter().any(|s| s == "system1-decisions");
+                b_sys
+                    .cmp(&a_sys)
+                    .then_with(|| b.pareto_optimal.cmp(&a.pareto_optimal))
+                    .then_with(|| b.score.unwrap_or(-1.0).total_cmp(&a.score.unwrap_or(-1.0)))
+                    .then_with(|| {
+                        cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
+                            .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
+                    })
+            });
+        }
+        let take_n = per_band_cap.min(limit.saturating_sub(printed));
+        if take_n == 0 {
+            break;
+        }
+        for c in group.into_iter().take(take_n) {
+            let sc = c.score.map_or_else(
+                || {
+                    if c.sources.iter().any(|s| s == "system1-decisions") {
+                        " sys1 ".to_string()
+                    } else {
+                        "   -  ".to_string()
+                    }
+                },
+                |s| format!("{s:6.1}"),
+            );
+            let cost = c
+                .effective_cost_per_1m
+                .map_or_else(|| "     -    ".to_string(), |v| format!("${v:8.3}"));
+            let spd = c
+                .speed_tok_s
+                .map_or_else(|| "    -   ".to_string(), |v| format!("{v:7.1}"));
+            let pareto = if c.pareto_optimal { "yes" } else { "dom" };
+            let clis: Vec<&str> = c
+                .available_via
+                .iter()
+                .map(|o| o.cli.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let clis_txt = if clis.is_empty() {
+                "-".to_string()
+            } else {
+                clis.join(",")
+            };
+            let mut name = c.display_name.clone();
+            if name.chars().count() > 25 {
+                name = name.chars().take(24).collect::<String>() + "…";
+            }
+            out.push_str(&format!(
+                "{:<16} {:<26} {:<8} {:<10} {} {} {} {:<7} {}\n",
+                c.band.as_str(),
+                name,
+                c.effort,
+                c.family,
+                sc,
+                cost,
+                spd,
+                pareto,
+                clis_txt
+            ));
+            printed += 1;
+        }
     }
     let mut unscored_new: Vec<&BandedCandidate> = candidates
         .iter()
@@ -2906,5 +3233,206 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unsuffixed_base_scores_do_not_leak_onto_low_effort_variants() {
+        let mut merged = BTreeMap::new();
+        let mut m = MutableModelMerge {
+            display_name: "Gemini 4 Argon".to_string(),
+            family: "google".to_string(),
+            input_per_1m: Some(4.0),
+            output_per_1m: Some(20.0),
+            base_scores: AxisScores {
+                general: Some(87.7),
+                ..AxisScores::default()
+            },
+            ..MutableModelMerge::default()
+        };
+        m.effort_scores.insert(
+            "high".to_string(),
+            AxisScores {
+                coding: Some(81.0),
+                ..AxisScores::default()
+            },
+        );
+        m.effort_scores.insert(
+            "low".to_string(),
+            AxisScores {
+                coding: Some(70.8),
+                ..AxisScores::default()
+            },
+        );
+        merged.insert("gemini-4-argon".to_string(), m);
+
+        let variants = materialize_variants(merged);
+        let low = variants.iter().find(|v| v.effort == "low");
+        let high = variants.iter().find(|v| v.effort == "high");
+        assert!(low.is_some());
+        assert!(high.is_some());
+        if let Some(l) = low {
+            assert_eq!(
+                l.scores.general, None,
+                "low effort must not inherit unsuffixed base_scores.general"
+            );
+        }
+        if let Some(h) = high {
+            assert_eq!(h.scores.general, Some(87.7));
+        }
+    }
+
+    #[test]
+    fn band_split_speed_tiebreak_and_system1_micro_routing() {
+        let mut cache = sample_cache();
+        // Add a fast Band-2 scout, a cheap Band-3 micro, a weak BelowFloor model, and a System-1 engine.
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "gpt-6-luna".to_string(),
+            display_name: "GPT-6 Luna".to_string(),
+            family: "openai".to_string(),
+            effort: "max".to_string(),
+            scores: AxisScores {
+                coding: Some(77.6),
+                general: Some(77.6),
+                autonomy: None,
+                writing: None,
+            },
+            speed_tok_s: Some(140.0),
+            input_per_1m: Some(0.1),
+            output_per_1m: Some(0.5),
+            cache_read_per_1m: Some(0.01),
+            effective_cost_per_1m: Some(0.128),
+            context_length: Some(128_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["max".into()],
+            sources: vec!["artificial-analysis".into()],
+        });
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "weak-legacy".to_string(),
+            display_name: "Weak Legacy".to_string(),
+            family: "openai".to_string(),
+            effort: "none".to_string(),
+            scores: AxisScores {
+                coding: Some(22.0),
+                general: Some(22.0),
+                autonomy: None,
+                writing: None,
+            },
+            speed_tok_s: Some(300.0),
+            input_per_1m: Some(0.05),
+            output_per_1m: Some(0.1),
+            cache_read_per_1m: Some(0.01),
+            effective_cost_per_1m: Some(0.02),
+            context_length: Some(32_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["none".into()],
+            sources: vec!["artificial-analysis".into()],
+        });
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "gemini-decision-2".to_string(),
+            display_name: "Gemini Decision 2 (System-1)".to_string(),
+            family: "google".to_string(),
+            effort: "0-tok".to_string(),
+            scores: AxisScores::default(),
+            speed_tok_s: None,
+            input_per_1m: Some(0.05),
+            output_per_1m: Some(0.0),
+            cache_read_per_1m: Some(0.01),
+            effective_cost_per_1m: Some(0.05),
+            context_length: Some(262_144),
+            created_epoch_s: None,
+            supported_efforts: vec!["0-tok".into()],
+            sources: vec!["system1-decisions".into()],
+        });
+        // Scale sample_cache apex score to 100 so absolute band floors (70/55) reflect live normalized scale.
+        if let Some(astra) = cache
+            .variants
+            .iter_mut()
+            .find(|v| v.canonical_key == "gpt-6-3-astra")
+        {
+            astra.scores.coding = Some(100.0);
+        }
+        cache.detected_clis[0].models.push(CliModelAccess {
+            cli: "codex".to_string(),
+            cli_model_id: "gpt-6-luna".to_string(),
+            canonical_key: "gpt-6-luna".to_string(),
+            supported_efforts: vec!["max".into()],
+            provider_prefix: Some("openai".into()),
+        });
+        cache.detected_clis[0].models.push(CliModelAccess {
+            cli: "codex".to_string(),
+            cli_model_id: "weak-legacy".to_string(),
+            canonical_key: "weak-legacy".to_string(),
+            supported_efforts: vec!["none".into()],
+            provider_prefix: Some("openai".into()),
+        });
+        cache.detected_clis.push(DetectedCli {
+            name: "fireclick-decisions".to_string(),
+            binary_path: "builtin".to_string(),
+            binary_mtime_secs: 0,
+            allowed: true,
+            discovery_source: "system1-decisions".to_string(),
+            models: vec![CliModelAccess {
+                cli: "fireclick-decisions".to_string(),
+                cli_model_id: "gemini-decision-2".to_string(),
+                canonical_key: "gemini-decision-2".to_string(),
+                supported_efforts: vec!["0-tok".into()],
+                provider_prefix: Some("google".into()),
+            }],
+        });
+
+        let cfg = ModelRoutingConfig::default();
+        let bands = cluster_variants_into_bands(
+            &cache.variants,
+            &cache.detected_clis,
+            &cfg,
+            RoutingAxis::Coding,
+            true,
+        );
+        assert_eq!(
+            bands
+                .iter()
+                .find(|c| c.canonical_key == "gpt-6-luna")
+                .map(|c| c.band),
+            Some(ModelBand::Band2Scout)
+        );
+        assert_eq!(
+            bands
+                .iter()
+                .find(|c| c.canonical_key == "weak-legacy")
+                .map(|c| c.band),
+            Some(ModelBand::BelowFloor)
+        );
+        assert_eq!(
+            bands
+                .iter()
+                .find(|c| c.canonical_key == "gemini-decision-2")
+                .map(|c| c.band),
+            Some(ModelBand::Band3Micro)
+        );
+
+        // Extraction task routes to System-1 `gemini-decision-2` in Band3Micro and never picks `weak-legacy`.
+        let ext_rec = recommend_route(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                task: Some(RoutingTask::Extraction),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+            },
+            true,
+            false,
+            1_100,
+        );
+        assert_eq!(ext_rec.target_band, ModelBand::Band3Micro);
+        assert_eq!(
+            ext_rec.recommended.as_ref().map(|r| r.canonical_key.as_str()),
+            Some("gemini-decision-2")
+        );
+
+        // Speed-adjusted cost rewards 243 tok/s over 46 tok/s at comparable dollar price.
+        assert!(cost_speed_rank(Some(1.52), Some(243.0)) < cost_speed_rank(Some(1.28), Some(46.0)));
     }
 }

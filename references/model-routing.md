@@ -16,7 +16,7 @@ fireclick models route --role critic --task security --current-model <current>
 # Escape a stuck loop after >=2 failed fix attempts (auto-triggers cross-family alt)
 fireclick models route --role director --task concurrency --current-model <current> --stuck-attempts 2
 
-# Inspect live Pareto bands (Band 0 Apex, Band 1 Workhorse, Band 2 Utility) across allowed CLIs
+# Inspect live Pareto bands (Band 0 Apex, Band 1 Workhorse, Band 2 Scout, Band 3 Micro) across allowed CLIs
 fireclick models bands --axis coding
 
 # Inspect installed CLIs, discovered models, allowlists, and data-source freshness

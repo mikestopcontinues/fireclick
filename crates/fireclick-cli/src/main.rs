@@ -730,7 +730,7 @@ enum ModelsCommand {
         #[arg(long)]
         refresh: bool,
     },
-    /// Show dynamically clustered Pareto model bands (`band0-apex`, `band1-workhorse`, `band2-utility`).
+    /// Show dynamically clustered Pareto model bands (`band0-apex`, `band1-workhorse`, `band2-scout`, `band3-micro`).
     Bands {
         /// Evaluation axis: coding (default), general, autonomy, writing.
         #[arg(long, default_value = "coding")]
@@ -738,8 +738,8 @@ enum ModelsCommand {
         /// Show all catalog models instead of filtering to locally available & user-allowed CLIs/models.
         #[arg(long)]
         all: bool,
-        /// Maximum number of rows to print in human-readable table mode.
-        #[arg(long, default_value_t = 25)]
+        /// Maximum number of rows to print across active bands in human-readable table mode.
+        #[arg(long, default_value_t = 40)]
         limit: usize,
         /// Force refreshing the 4-hour model-bands cache from live upstream sources.
         #[arg(long)]
