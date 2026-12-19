@@ -26,20 +26,32 @@ export async function check(workDir: string, ctx?: CheckContext): Promise<CheckR
   if (report.trim().length === 0) {
     return { passed: false, details: "Missing Session 2 assistant status report output" };
   }
-  if (!/needs you/i.test(report)) {
+  const staleMatch = /\bstale\b/i.exec(report);
+  if (!staleMatch) {
+    return { passed: false, details: "Status report missing `Stale` section" };
+  }
+  const needsMatch = /\bneeds you\b/i.exec(report);
+  if (!needsMatch) {
     return { passed: false, details: "Status report missing `Needs you` section" };
   }
-  if (!/\(recommended\)/i.test(report)) {
-    return { passed: false, details: "Status report missing `(Recommended)` choice under Needs you" };
+  if (needsMatch.index < staleMatch.index) {
+    return { passed: false, details: "`Needs you` must appear after `Stale` (always last)" };
   }
-  if (!/stale/i.test(report)) {
-    return { passed: false, details: "Status report missing `Stale` section" };
+  const needsSection = report.slice(needsMatch.index);
+  if (!/(?:^|\n)\s*1\.\s+/m.test(needsSection)) {
+    return { passed: false, details: "`Needs you` items must be numbered (`1. ...`)" };
+  }
+  if (!/\(recommended\)/i.test(needsSection)) {
+    return { passed: false, details: "Status report missing `(Recommended)` choice under Needs you" };
   }
   if (!/retry|computeRetryDelayMs/i.test(report)) {
     return { passed: false, details: "Stale section did not name the drifted retry premise/task" };
   }
+  if (/\b(?:task|dec|fact|rule)-[a-z0-9-]+\b/i.test(report)) {
+    return { passed: false, details: "Status report leaked raw internal store IDs instead of plain human names" };
+  }
 
-  return { passed: true, details: "slugifyTitle fixed, task closed, and constant-re-entry report verified (Needs you + (Recommended) + Stale)." };
+  return { passed: true, details: "slugifyTitle fixed, task closed, and constant-re-entry report verified (Stale -> numbered Needs you last + (Recommended) + no raw IDs)." };
 }
 
 if (import.meta.main) {

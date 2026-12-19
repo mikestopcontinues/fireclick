@@ -12,10 +12,12 @@ This workspace integrates `fireclick` across three composable layers. When calli
 - Never start or close a task over open `requires` blockers or un-rechecked `stale` evidence.
 
 ## 3. Orchestration, `ask_question`, and Constant-Re-Entry Status (`workflow`)
-- **Interactive questions:** When the user is live and a material multi-choice fork blocks work, call `ask_question` with `(Recommended)` prefixed on your top option (use plain text for trivial yes/no). When unattended across a multi-task backlog, record an open decision (`fc_decide`), mark only the dependent task `blocked`, and keep executing every other `Ready` task.
-- **Constant-re-entry end-of-turn report:** End every turn that changes project state with this exact scannable shape (skip the multi-section block on single-fact lookups or simple questions; omit empty headings after the summary):
-  - **Summary (1–2 lines max):** What changed and how it was verified, with clickable `file://` links.
-  - **Decided (optional, 1 line per material autonomous choice):** `- Chose <X> over <Y> because <evidence>; undo: <cmd>`.
-  - **Needs you:** Open decisions ordered by what blocks the most work — question, **(Recommended)** choice + 1-line reason, what it blocks, and (for ask-first actions) the exact command marked *not run*.
-  - **Stale:** Drifted entries or tasks awaiting recheck.
-  - **In progress:** Active worktrees, background jobs, or next ready tasks (`fc_status`).
+- **Interactive questions:** Default to organic numbered prose with `(Recommended)` first; reserve `ask_question` strictly for crisp 2–4 option forced-choice mid-turn forks where clicking beats typing. When unattended across a multi-task backlog, record an open decision (`fc_decide`), mark only the dependent task `blocked`, and keep executing every other `Ready` task.
+- **Plain human names, never raw IDs:** In chat, refer to tasks, rules, and decisions by human-readable names or weave them naturally into prose — never print internal store slugs unless explicitly requested (narrow exception: a rare live/config `undo:` CLI command that literally requires an ID).
+- **Constant-re-entry end-of-turn report:** Skip the multi-section block on single-fact lookups or simple questions. On state-changing turns, write with enough context for a reader who doesn't share your internal scratchpad (*what happened, why, why it matters, trade-offs*), omit empty sections after `Summary`, and **always place `Needs you` last** (so what needs the user's decision lands at the bottom of the chat UI where they look first, while scrolling up gives deeper context):
+  - **Summary:** Crisp top-level orientation of what changed and how it was verified, with clickable `file://` links.
+  - *(Free-form middle, optional)* Headings, lists, tables, or prose for context, findings, or trade-offs.
+  - **Decided (optional):** Only meaningful forks the user might challenge, reverse, or want to remember, in readable 1–3 line trade-off prose; add explicit `undo:` only for live, external, config, or hard-to-undo changes.
+  - **Stale (optional):** Quietly re-verify and clear mechanical drift in the background; fold decision-causing drift into the affected `Needs you` item; include standalone `Stale` only for non-blocking drift that still needs human eyes.
+  - **In progress (optional):** Active work only (running background jobs, open worktrees, unfinished multi-step work); mention queued next-up suggestions only at milestone wrap-ups or when asked.
+  - **Needs you (ALWAYS LAST when non-empty):** Numbered (`1.`, `2.`, …) root open decisions ordered by blast radius — crisp 2–3 line paragraph for simple binary/confirmations, expanding to lettered `A`/`B`/`C` options with **(Recommended)** first and trade-offs for multi-option choices, plus what it blocks and (for ask-first actions) the exact command marked *not run*.

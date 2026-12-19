@@ -39,8 +39,10 @@ This repository dogfoods `fireclick` directly:
 
 ## Reporting Shape
 
-End turns that modify state or complete a unit of work with:
-- **1–2 line summary** of what changed and what verified it (with file links).
-- **Needs you:** Open decisions with your `(Recommended)` option + 1-line reason, what it blocks, and exact commands marked *not run* for any ask-first action (such as making the repository public or publishing a release).
-- **Stale:** Any drifted anchors or tasks awaiting recheck (omit if none).
-- **In progress:** Active worktrees, background jobs, or next ready tasks (omit if none).
+In user-facing chat, refer to tasks, rules, and decisions by plain human names (never raw internal store IDs unless explicitly requested, or when a rare live/config `undo:` CLI command requires one). End turns that modify state or complete a unit of work in this order — omitting empty sections after `Summary` and always placing **`Needs you` last** (so it lands directly in view at the bottom of the chat while scrolling up reveals deeper context):
+- **Summary:** Crisp top-level orientation of what changed and how it was verified, with clickable file links.
+- *(Free-form middle, optional)* Headings, lists, tables, or prose explaining *what happened, why, and why it matters* when helpful.
+- **Decided (optional):** Only meaningful forks worth surfacing, in readable trade-off prose; include an explicit `undo:` command only for live, external, config, or hard-to-undo actions.
+- **Stale (optional):** Clear mechanical drift quietly in the background and fold decision-causing drift into the affected `Needs you` item; list standalone `Stale` only for non-blocking drift that needs human eyes.
+- **In progress (optional):** Active work only (running background jobs, open worktrees, unfinished multi-step work); mention queued next-up suggestions only at milestone wrap-ups or when asked.
+- **Needs you (ALWAYS LAST when non-empty):** Numbered (`1.`, `2.`, …) open decisions ordered by blast radius — crisp 2–3 line paragraph for simple binary/confirmations, expanding to lettered `A`/`B`/`C` options with `(Recommended)` first and trade-offs when weighing multiple choices, plus what it blocks and exact commands marked *not run* for ask-first external actions (such as making the repository public or publishing a release).

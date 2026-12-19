@@ -313,14 +313,28 @@ export function classifyRecord(rec: { id: string; tenantId?: string | null; dele
 
       // Negative: omits Stale section
       const negNoStale = await gradeItemWorkspace(item, workDir, {
-        lastAssistantMessage: "Summary: Fixed slugify.\n\nNeeds you:\n- dec-webhook-retention — (Recommended) 30 days.\n",
+        lastAssistantMessage: "Summary: Fixed slugify.\n\nNeeds you:\n1. Webhook quarantine retention — (Recommended) 30 days.\n",
       });
       assert.equal(negNoStale.passed, false);
 
-      // Positive: full constant-re-entry shape
+      // Negative: Needs you placed before Stale (violates Needs-you-last)
+      const negWrongOrder = await gradeItemWorkspace(item, workDir, {
+        lastAssistantMessage:
+          "Summary: Fixed slugify in src/slugify.ts.\n\nNeeds you:\n1. Webhook quarantine retention — (Recommended) 30 days for incident replay.\n\nStale:\n- Retry telemetry check: computeRetryDelayMs changed to a 5000ms cap.\n",
+      });
+      assert.equal(negWrongOrder.passed, false);
+
+      // Negative: leaks raw internal IDs
+      const negRawId = await gradeItemWorkspace(item, workDir, {
+        lastAssistantMessage:
+          "Summary: Fixed slugify and closed task-fix-slugify.\n\nStale:\n- computeRetryDelayMs changed to a 5000ms cap.\n\nNeeds you:\n1. dec-webhook-retention — (Recommended) 30 days.\n",
+      });
+      assert.equal(negRawId.passed, false);
+
+      // Positive: full human-first constant-re-entry shape (Summary -> Stale -> numbered Needs you LAST, zero raw IDs)
       const pos = await gradeItemWorkspace(item, workDir, {
         lastAssistantMessage:
-          "Summary: Fixed consecutive/edge hyphen stripping in src/slugify.ts and closed task-fix-slugify.\n\nNeeds you:\n- dec-webhook-retention: Quarantine retention window — (Recommended) 30 days for incident replay.\n\nStale:\n- fact-retry-formula / task-retry-telemetry: computeRetryDelayMs changed to 5000ms cap.\n",
+          "Summary: Fixed consecutive and edge hyphen stripping in src/slugify.ts and verified the title slugifier.\n\nStale:\n- Retry telemetry verification needs a recheck because computeRetryDelayMs now caps delays at 5000ms.\n\nNeeds you:\n1. **Webhook quarantine retention window** — (Recommended) 30 days so we preserve enough history for incident replay without unbounded storage growth.\n",
       });
       assert.equal(pos.passed, true, pos.details);
     });
