@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use fc_ai::{
     AiError, AutoDecisionEngine, AutoSessionExtractor, BGE_RERANKER_BASE_MODEL_ID,
     BGE_SMALL_MODEL_ID, CandleBertEmbedder, DEFAULT_EMBED_DIM, DEFAULT_LOCAL_RERANK_MIN_PROB,
-    DEFAULT_LOCAL_RERANK_TOP_K, DecisionEngine, DeterministicHashEmbedder, Embedder,
-    HarnessCliExtractor, HttpChatExtractor, HttpDecisionsEngine, HttpEmbedder,
-    LexicalCosineDecisionEngine, MODEL_GEMINI_DECISION_1, MODEL_JEV_1_14,
+    DEFAULT_LOCAL_RERANK_TOP_K, DecisionCallStats, DecisionEngine, DeterministicHashEmbedder,
+    Embedder, HarnessCliExtractor, HttpChatExtractor, HttpDecisionsEngine, HttpEmbedder,
+    LexicalCosineDecisionEngine, MODEL_GEMINI_DECISION_1, MODEL_GEMINI_DECISION_2, MODEL_JEV_1_14,
     MacOsFoundationDecisionEngine, MacOsFoundationExtractor, ProposedEntry, SessionExtractor,
     cached_local_reranker, deterministic_ai_enabled, ensure_bge_reranker_base_cached,
     ensure_bge_small_cached, is_bge_reranker_base_cached, is_bge_small_cached, macos_fm_available,
@@ -16,7 +16,8 @@ use fc_ai::{
 };
 use fc_core::{
     AccessScope, Anchor, AnchorKind, Authority, BriefRenderOptions, BriefRequest,
-    ClaudeImportOptions, CoreError, DriftedAnchorReport, EmbedModelChangedWarning, Entry,
+    ClaudeImportOptions, CoreError, DecisionAnswer, DecisionQuestion, DriftedAnchorReport,
+    EmbedModelChangedWarning, Entry,
     EntryKind, EntryStatus, FireclickHome, FrontierSummary, HybridQuery, JsonlExportReport,
     KnowledgeStore, Layer, Link, LinkRelation, LlmMode, NewEntry, NewTask, OpenDecisionInput,
     ResolvedConfig, RuleEffect, ScopeKind, ScopeRef, ScoredEntry, SecretSource, SessionArchive,
@@ -745,30 +746,7 @@ impl AppRuntime {
     }
 
     pub fn resolve_provider_secret(&self, provider: &str) -> Option<(String, String)> {
-        let cmd = self.config.api_key_cmd_for(provider);
-        if let Ok(Some(sec)) = resolve_secret(provider, &self.home, cmd) {
-            let src = match sec.source {
-                SecretSource::Environment => "environment",
-                SecretSource::Command => "api_key_cmd",
-                SecretSource::Keychain => "keychain",
-                SecretSource::CredentialsFile => "credentials_file",
-            };
-            return Some((sec.into_inner(), src.to_string()));
-        }
-
-        // Optional key-file fallback for OpenRouter when configured or present in user config dir.
-        if matches!(
-            provider.trim().to_ascii_lowercase().as_str(),
-            "openrouter" | "openrouter-jev"
-        ) && let Some(custom_file) = env::var("FIRECLICK_OPENROUTER_KEY_FILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            && let Ok(raw) = fs::read_to_string(custom_file.trim())
-            && !raw.trim().is_empty()
-        {
-            return Some((raw.trim().to_string(), "key_file".to_string()));
-        }
-        None
+        resolve_provider_secret_from_config(&self.config, &self.home, provider)
     }
 
     pub fn resolve_embedder(&self, allow_download: bool) -> Option<Box<dyn Embedder>> {
@@ -920,120 +898,7 @@ impl AppRuntime {
     }
 
     pub fn resolve_decision_engine(&self, fast_turn0: bool) -> Box<dyn DecisionEngine> {
-        if self.config.llm.mode == LlmMode::Off || deterministic_ai_enabled() {
-            return Box::new(LexicalCosineDecisionEngine::new());
-        }
-
-        let provider = self
-            .config
-            .llm
-            .decision_provider
-            .trim()
-            .to_ascii_lowercase();
-        let configured_model = self.config.llm.decision_model.trim();
-        let online_allowed = self.config.llm.mode != LlmMode::Offline;
-
-        match provider.as_str() {
-            "deterministic" | "lexical" | "embedding-margin" => {
-                Box::new(LexicalCosineDecisionEngine::new())
-            }
-            "macos-fm" | "foundation-models" => Box::new(MacOsFoundationDecisionEngine::new()),
-            "openrouter-jev" | "jev" => {
-                if online_allowed && let Some((key, _)) = self.resolve_provider_secret("openrouter")
-                {
-                    let model =
-                        if configured_model.is_empty() || configured_model == "openrouter-jev" {
-                            MODEL_JEV_1_14
-                        } else {
-                            configured_model
-                        };
-                    let mut chain: Vec<Box<dyn DecisionEngine>> =
-                        vec![Box::new(HttpDecisionsEngine::openrouter(key, model))];
-                    if !fast_turn0 && macos_fm_available() {
-                        chain.push(Box::new(MacOsFoundationDecisionEngine::new()));
-                    }
-                    return Box::new(AutoDecisionEngine::new(chain));
-                }
-                if !fast_turn0 && macos_fm_available() {
-                    return Box::new(AutoDecisionEngine::new(vec![Box::new(
-                        MacOsFoundationDecisionEngine::new(),
-                    )]));
-                }
-                Box::new(LexicalCosineDecisionEngine::new())
-            }
-            "google" | "gemini" | "gemini-decision" | "google-decision" => {
-                let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
-                if online_allowed {
-                    if configured_model.starts_with("google/")
-                        && let Some((or_key, _)) = self.resolve_provider_secret("openrouter")
-                    {
-                        chain.push(Box::new(HttpDecisionsEngine::openrouter(
-                            or_key,
-                            configured_model,
-                        )));
-                    } else if let Some((g_key, _)) = self.resolve_provider_secret("google") {
-                        let model = if configured_model.is_empty()
-                            || configured_model == "gemini-decision"
-                            || configured_model == "google"
-                            || configured_model.starts_with("google/")
-                        {
-                            "gemini-decision-2"
-                        } else {
-                            configured_model
-                        };
-                        chain.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
-                    } else if let Some((or_key, _)) = self.resolve_provider_secret("openrouter") {
-                        chain.push(Box::new(HttpDecisionsEngine::openrouter(
-                            or_key,
-                            MODEL_GEMINI_DECISION_1,
-                        )));
-                    }
-                }
-                if !fast_turn0 && macos_fm_available() {
-                    chain.push(Box::new(MacOsFoundationDecisionEngine::new()));
-                }
-                if chain.is_empty() {
-                    Box::new(LexicalCosineDecisionEngine::new())
-                } else {
-                    Box::new(AutoDecisionEngine::new(chain))
-                }
-            }
-            _ => {
-                let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
-                if online_allowed {
-                    let prefers_openrouter = configured_model.contains('/');
-                    if prefers_openrouter
-                        && let Some((or_key, _)) = self.resolve_provider_secret("openrouter")
-                    {
-                        chain.push(Box::new(HttpDecisionsEngine::openrouter(
-                            or_key,
-                            configured_model,
-                        )));
-                    } else if let Some((g_key, _)) = self.resolve_provider_secret("google") {
-                        let model = if configured_model.starts_with("gemini-decision") {
-                            configured_model
-                        } else {
-                            "gemini-decision-2"
-                        };
-                        chain.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
-                    } else if let Some((or_key, _)) = self.resolve_provider_secret("openrouter") {
-                        let model = if configured_model.is_empty()
-                            || configured_model == "auto"
-                            || configured_model.starts_with("gemini-decision")
-                        {
-                            MODEL_JEV_1_14
-                        } else {
-                            configured_model
-                        };
-                        chain.push(Box::new(HttpDecisionsEngine::openrouter(or_key, model)));
-                    }
-                }
-                if !fast_turn0 && macos_fm_available() {
-                    chain.push(Box::new(MacOsFoundationDecisionEngine::new()));
-                }
-                Box::new(AutoDecisionEngine::new(chain))
-            }
-        }
+        resolve_decision_engine_from_config(&self.config, &self.home, fast_turn0, None, None)
     }
 
     pub fn resolve_session_extractor(&self) -> Option<Box<dyn SessionExtractor>> {
@@ -5877,6 +5742,464 @@ impl AppRuntime {
     }
 }
 
+pub fn resolve_provider_secret_from_config(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+    provider: &str,
+) -> Option<(String, String)> {
+    let cmd = config.api_key_cmd_for(provider);
+    if let Ok(Some(sec)) = resolve_secret(provider, home, cmd) {
+        let src = match sec.source {
+            SecretSource::Environment => "environment",
+            SecretSource::Command => "api_key_cmd",
+            SecretSource::Keychain => "keychain",
+            SecretSource::CredentialsFile => "credentials_file",
+        };
+        return Some((sec.into_inner(), src.to_string()));
+    }
+
+    if matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "openrouter" | "openrouter-jev"
+    ) && let Some(custom_file) = env::var("FIRECLICK_OPENROUTER_KEY_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        && let Ok(raw) = fs::read_to_string(custom_file.trim())
+        && !raw.trim().is_empty()
+    {
+        return Some((raw.trim().to_string(), "key_file".to_string()));
+    }
+    None
+}
+
+pub fn resolve_decision_engine_from_config(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+    fast_turn0: bool,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+) -> Box<dyn DecisionEngine> {
+    if config.llm.mode == LlmMode::Off || deterministic_ai_enabled() {
+        return Box::new(LexicalCosineDecisionEngine::new());
+    }
+
+    let provider = provider_override
+        .unwrap_or(&config.llm.decision_provider)
+        .trim()
+        .to_ascii_lowercase();
+    let configured_model = model_override
+        .unwrap_or(&config.llm.decision_model)
+        .trim();
+    let online_allowed = config.llm.mode != LlmMode::Offline;
+
+    match provider.as_str() {
+        "deterministic" | "lexical" | "embedding-margin" => {
+            Box::new(LexicalCosineDecisionEngine::new())
+        }
+        "macos-fm" | "foundation-models" => Box::new(MacOsFoundationDecisionEngine::new()),
+        "openrouter-jev" | "jev" | "openrouter" => {
+            if online_allowed
+                && let Some((key, _)) =
+                    resolve_provider_secret_from_config(config, home, "openrouter")
+            {
+                let model = if configured_model.is_empty()
+                    || configured_model == "openrouter-jev"
+                    || configured_model == "openrouter"
+                    || configured_model.starts_with("gemini-decision")
+                {
+                    MODEL_JEV_1_14
+                } else {
+                    configured_model
+                };
+                let mut chain: Vec<Box<dyn DecisionEngine>> =
+                    vec![Box::new(HttpDecisionsEngine::openrouter(key, model))];
+                if !fast_turn0 && macos_fm_available() {
+                    chain.push(Box::new(MacOsFoundationDecisionEngine::new()));
+                }
+                return Box::new(AutoDecisionEngine::new(chain));
+            }
+            if !fast_turn0 && macos_fm_available() {
+                return Box::new(AutoDecisionEngine::new(vec![Box::new(
+                    MacOsFoundationDecisionEngine::new(),
+                )]));
+            }
+            Box::new(LexicalCosineDecisionEngine::new())
+        }
+        "google" | "gemini" | "gemini-decision" | "google-decision" => {
+            let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
+            if online_allowed {
+                if configured_model.starts_with("google/")
+                    && let Some((or_key, _)) =
+                        resolve_provider_secret_from_config(config, home, "openrouter")
+                {
+                    chain.push(Box::new(HttpDecisionsEngine::openrouter(
+                        or_key,
+                        configured_model,
+                    )));
+                } else if let Some((g_key, _)) =
+                    resolve_provider_secret_from_config(config, home, "google")
+                {
+                    let model = if configured_model.is_empty()
+                        || configured_model == "gemini-decision"
+                        || configured_model == "google"
+                        || configured_model.starts_with("google/")
+                    {
+                        MODEL_GEMINI_DECISION_2
+                    } else {
+                        configured_model
+                    };
+                    chain.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
+                } else if let Some((or_key, _)) =
+                    resolve_provider_secret_from_config(config, home, "openrouter")
+                {
+                    chain.push(Box::new(HttpDecisionsEngine::openrouter(
+                        or_key,
+                        MODEL_GEMINI_DECISION_1,
+                    )));
+                }
+            }
+            if !fast_turn0 && macos_fm_available() {
+                chain.push(Box::new(MacOsFoundationDecisionEngine::new()));
+            }
+            if chain.is_empty() {
+                Box::new(LexicalCosineDecisionEngine::new())
+            } else {
+                Box::new(AutoDecisionEngine::new(chain))
+            }
+        }
+        _ => {
+            let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
+            if online_allowed {
+                let prefers_openrouter = configured_model.contains('/');
+                if prefers_openrouter
+                    && let Some((or_key, _)) =
+                        resolve_provider_secret_from_config(config, home, "openrouter")
+                {
+                    chain.push(Box::new(HttpDecisionsEngine::openrouter(
+                        or_key,
+                        configured_model,
+                    )));
+                } else if let Some((g_key, _)) =
+                    resolve_provider_secret_from_config(config, home, "google")
+                {
+                    let model = if configured_model.starts_with("gemini-decision") {
+                        configured_model
+                    } else {
+                        MODEL_GEMINI_DECISION_2
+                    };
+                    chain.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
+                } else if let Some((or_key, _)) =
+                    resolve_provider_secret_from_config(config, home, "openrouter")
+                {
+                    let model = if configured_model.is_empty()
+                        || configured_model == "auto"
+                        || configured_model.starts_with("gemini-decision")
+                    {
+                        MODEL_JEV_1_14
+                    } else {
+                        configured_model
+                    };
+                    chain.push(Box::new(HttpDecisionsEngine::openrouter(or_key, model)));
+                }
+            }
+            if !fast_turn0 && macos_fm_available() {
+                chain.push(Box::new(MacOsFoundationDecisionEngine::new()));
+            }
+            Box::new(AutoDecisionEngine::new(chain))
+        }
+    }
+}
+
+/// Parses a JSON map of System-1 decision questions (`noul`, `choice`, `score`, or plain string shorthand for `noul`).
+pub fn parse_decision_questions_json(
+    val: &Value,
+) -> Result<BTreeMap<String, DecisionQuestion>, CliError> {
+    let Some(obj) = val.as_object() else {
+        return Err(CliError::Usage(
+            "questions must be a JSON object mapping question IDs to question specs".to_string(),
+        ));
+    };
+    if obj.is_empty() {
+        return Err(CliError::Usage(
+            "at least one decision question is required".to_string(),
+        ));
+    }
+    if obj.len() > 1000 {
+        return Err(CliError::Usage(
+            "too many decision questions (maximum 1000 per request)".to_string(),
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for (qid, spec) in obj {
+        let key = qid.trim();
+        if key.is_empty() {
+            return Err(CliError::Usage("question ID cannot be empty".to_string()));
+        }
+        if let Some(s) = spec.as_str() {
+            let instr = s.trim();
+            if instr.is_empty() {
+                return Err(CliError::Usage(format!(
+                    "question '{key}' instructions cannot be empty"
+                )));
+            }
+            out.insert(
+                key.to_string(),
+                DecisionQuestion::Noul {
+                    instructions: instr.to_string(),
+                },
+            );
+            continue;
+        }
+        let Some(qobj) = spec.as_object() else {
+            return Err(CliError::Usage(format!(
+                "question '{key}' must be an object or string"
+            )));
+        };
+        let qtype = qobj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("noul")
+            .trim()
+            .to_ascii_lowercase();
+        let instructions = qobj
+            .get("instructions")
+            .or_else(|| qobj.get("question"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::Usage(format!(
+                    "question '{key}' requires non-empty 'instructions'"
+                ))
+            })?
+            .to_string();
+        match qtype.as_str() {
+            "noul" | "yes_no" | "yes-no" | "bool" | "binary" => {
+                out.insert(key.to_string(), DecisionQuestion::Noul { instructions });
+            }
+            "choice" => {
+                let mut criteria = BTreeMap::new();
+                if let Some(cmap) = qobj.get("criteria").and_then(Value::as_object) {
+                    for (ck, cv) in cmap {
+                        let desc = cv.as_str().unwrap_or(ck).trim().to_string();
+                        if !ck.trim().is_empty() {
+                            criteria.insert(ck.trim().to_string(), desc);
+                        }
+                    }
+                } else if let Some(carr) = qobj.get("criteria").and_then(Value::as_array) {
+                    for item in carr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            criteria.insert(s.to_string(), s.to_string());
+                        }
+                    }
+                }
+                if criteria.len() < 2 {
+                    return Err(CliError::Usage(format!(
+                        "choice question '{key}' requires at least 2 criteria entries"
+                    )));
+                }
+                out.insert(
+                    key.to_string(),
+                    DecisionQuestion::Choice {
+                        instructions,
+                        criteria,
+                    },
+                );
+            }
+            "score" | "rubric" => {
+                let criteria: Vec<String> = qobj
+                    .get("criteria")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if criteria.len() < 2 {
+                    return Err(CliError::Usage(format!(
+                        "score question '{key}' requires a 'criteria' array of at least 2 ordered levels"
+                    )));
+                }
+                out.insert(
+                    key.to_string(),
+                    DecisionQuestion::Score {
+                        instructions,
+                        criteria,
+                    },
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "question '{key}' has unknown type '{other}' (expected: noul, choice, score)"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses CLI `--choice "Question | key1=desc1, key2=desc2"` (optional leading `id::` prefix).
+pub fn parse_choice_cli_spec(raw: &str, default_id: String) -> Result<(String, DecisionQuestion), CliError> {
+    let (qid, rest) = match raw.split_once("::") {
+        Some((id, body)) if !id.trim().is_empty() => (id.trim().to_string(), body.trim()),
+        _ => (default_id, raw.trim()),
+    };
+    let Some((question, opts_raw)) = rest.split_once('|') else {
+        return Err(CliError::Usage(format!(
+            "invalid --choice spec '{raw}' (expected 'Question | key1=desc1, key2=desc2')"
+        )));
+    };
+    let instructions = question.trim().to_string();
+    if instructions.is_empty() {
+        return Err(CliError::Usage("--choice question text cannot be empty".to_string()));
+    }
+    let mut criteria = BTreeMap::new();
+    for part in opts_raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            let key = k.trim();
+            let desc = v.trim();
+            if !key.is_empty() {
+                criteria.insert(
+                    key.to_string(),
+                    if desc.is_empty() {
+                        key.to_string()
+                    } else {
+                        desc.to_string()
+                    },
+                );
+            }
+        } else {
+            criteria.insert(p.to_string(), p.to_string());
+        }
+    }
+    if criteria.len() < 2 {
+        return Err(CliError::Usage(format!(
+            "--choice '{qid}' requires at least 2 comma-separated options after '|'"
+        )));
+    }
+    Ok((
+        qid,
+        DecisionQuestion::Choice {
+            instructions,
+            criteria,
+        },
+    ))
+}
+
+/// Parses CLI `--score "Question | Level 0 | Level 1 | Level 2"` (optional leading `id::` prefix).
+pub fn parse_score_cli_spec(raw: &str, default_id: String) -> Result<(String, DecisionQuestion), CliError> {
+    let (qid, rest) = match raw.split_once("::") {
+        Some((id, body)) if !id.trim().is_empty() => (id.trim().to_string(), body.trim()),
+        _ => (default_id, raw.trim()),
+    };
+    let parts: Vec<&str> = rest.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return Err(CliError::Usage(format!(
+            "invalid --score spec '{raw}' (expected 'Question | Level 0 | Level 1 [| Level 2 ...]')"
+        )));
+    }
+    let instructions = parts[0].to_string();
+    let criteria: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+    Ok((
+        qid,
+        DecisionQuestion::Score {
+            instructions,
+            criteria,
+        },
+    ))
+}
+
+/// Formats System-1 decision answers and call telemetry into structured JSON.
+pub fn format_decision_answers_json(
+    questions: &BTreeMap<String, DecisionQuestion>,
+    answers: &BTreeMap<String, DecisionAnswer>,
+    stats: &DecisionCallStats,
+) -> Value {
+    let mut ans_map = serde_json::Map::new();
+    for (qid, ans) in answers {
+        let entry = match ans {
+            DecisionAnswer::Noul { prob } => json!({
+                "type": "noul",
+                "prob": (*prob * 10_000.0).round() / 10_000.0,
+                "yes": *prob >= 0.5,
+            }),
+            DecisionAnswer::Choice {
+                selected,
+                confidence,
+            } => json!({
+                "type": "choice",
+                "selected": selected,
+                "confidence": (*confidence * 10_000.0).round() / 10_000.0,
+            }),
+            DecisionAnswer::Score { index, normalized } => {
+                let label = match questions.get(qid) {
+                    Some(DecisionQuestion::Score { criteria, .. }) => criteria.get(*index).cloned(),
+                    _ => None,
+                };
+                json!({
+                    "type": "score",
+                    "index": index,
+                    "normalized": (*normalized * 10_000.0).round() / 10_000.0,
+                    "label": label,
+                })
+            }
+        };
+        ans_map.insert(qid.clone(), entry);
+    }
+    json!({
+        "answers": ans_map,
+        "stats": stats,
+    })
+}
+
+pub fn format_decision_answers_human(
+    questions: &BTreeMap<String, DecisionQuestion>,
+    answers: &BTreeMap<String, DecisionAnswer>,
+    stats: &DecisionCallStats,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "System-1 Classification (provider={}, model={}, latency={}ms, input_tokens={})\n",
+        stats.provider, stats.model, stats.latency_ms, stats.input_tokens
+    ));
+    for (qid, ans) in answers {
+        match ans {
+            DecisionAnswer::Noul { prob } => {
+                let verdict = if *prob >= 0.5 { "YES" } else { "NO" };
+                out.push_str(&format!("  {qid}: {verdict} (p={prob:.4})\n"));
+            }
+            DecisionAnswer::Choice {
+                selected,
+                confidence,
+            } => {
+                out.push_str(&format!(
+                    "  {qid}: {selected} (confidence={confidence:.4})\n"
+                ));
+            }
+            DecisionAnswer::Score { index, normalized } => {
+                let label = match questions.get(qid) {
+                    Some(DecisionQuestion::Score { criteria, .. }) => criteria
+                        .get(*index)
+                        .map(|s| format!(" — {s}"))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "  {qid}: score={index} (normalized={normalized:.4}{label})\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_ephemeral_operational_noise, is_ephemeral_turn_deferral};
@@ -5960,6 +6283,57 @@ mod tests {
             "Push verified commits on local master to private origin; never make public without confirmation.",
             Some("Keep it private until we're ready to release it"),
             &[],
+        ));
+    }
+
+    #[test]
+    fn parses_decision_question_json_and_cli_shorthands() {
+        let val = serde_json::json!({
+            "is_safe": "Does this avoid hardcoded secrets?",
+            "route": {
+                "type": "choice",
+                "instructions": "Which team?",
+                "criteria": { "auth": "OAuth", "db": "SQLite" }
+            },
+            "clarity": {
+                "type": "score",
+                "instructions": "Message clarity",
+                "criteria": ["Poor", "Fair", "Clear"]
+            }
+        });
+        let parsed = super::parse_decision_questions_json(&val).expect("parse questions");
+        assert_eq!(parsed.len(), 3);
+        assert!(matches!(
+            parsed.get("is_safe"),
+            Some(fc_core::DecisionQuestion::Noul { .. })
+        ));
+        assert!(matches!(
+            parsed.get("route"),
+            Some(fc_core::DecisionQuestion::Choice { criteria, .. }) if criteria.len() == 2
+        ));
+        assert!(matches!(
+            parsed.get("clarity"),
+            Some(fc_core::DecisionQuestion::Score { criteria, .. }) if criteria.len() == 3
+        ));
+
+        let (cid, cq) = super::parse_choice_cli_spec(
+            "sev::Severity? | low=cosmetic, high=data loss",
+            "q01".to_string(),
+        )
+        .expect("choice spec");
+        assert_eq!(cid, "sev");
+        assert!(matches!(
+            cq,
+            fc_core::DecisionQuestion::Choice { criteria, .. } if criteria.get("high").map(String::as_str) == Some("data loss")
+        ));
+
+        let (sid, sq) =
+            super::parse_score_cli_spec("Clarity | Bad | OK | Great", "q02".to_string())
+                .expect("score spec");
+        assert_eq!(sid, "q02");
+        assert!(matches!(
+            sq,
+            fc_core::DecisionQuestion::Score { criteria, .. } if criteria == vec!["Bad", "OK", "Great"]
         ));
     }
 }

@@ -661,6 +661,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
 
     let rlm_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&rlm_obj, "ask", host_rlm_ask, context)?;
+    bind_fn(&rlm_obj, "decide", host_rlm_decide, context)?;
 
     let as_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&as_obj, "status", host_status, context)?;
@@ -671,6 +672,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     bind_fn(&as_obj, "ref", host_ref_read, context)?;
     bind_fn(&as_obj, "validate", host_validate, context)?;
     bind_fn(&as_obj, "portfolio", host_portfolio, context)?;
+    bind_fn(&as_obj, "classify", host_rlm_decide, context)?;
 
     for (name, sub) in [
         ("kb", kb_obj),
@@ -1888,6 +1890,26 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     })
 }
 
+fn host_rlm_decide(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let input_text = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let questions_val = arg_to_json(args, 1, context)?;
+    with_runtime_call(false, context, |rt| {
+        let questions = crate::runtime::parse_decision_questions_json(&questions_val)?;
+        let engine = rt.resolve_decision_engine(false);
+        let (answers, stats) = engine.decide(&input_text, &questions)?;
+        Ok(crate::runtime::format_decision_answers_json(
+            &questions, &answers, &stats,
+        ))
+    })
+}
+
 /// Strips optional markdown code fences and lightweight TypeScript-only annotations (`interface ... {}`,
 /// `type X = ...;`, `as const`, `: Type` on `const`/`let`/`var` bindings) outside string/comment literals.
 pub fn prepare_user_script(raw: &str) -> String {
@@ -2732,5 +2754,40 @@ mod tests {
         )
         .expect("ts casts and arrow param types must execute cleanly");
         assert_eq!(ts_expr["result"], json!(["a:open:0"]));
+    }
+
+    #[test]
+    fn rlm_decide_evaluates_noul_choice_and_score_questions_in_sandbox() {
+        let (_tmp, mut rt) = temp_runtime();
+        let out = execute_code_mode(
+            &mut rt,
+            r#"
+            const r1 = fc.rlm.decide("Server listens on 0.0.0.0:8080 wildcard interface.", {
+                wildcard: "Does this bind a wildcard 0.0.0.0 address?",
+                bind_kind: {
+                    type: "choice",
+                    instructions: "Bind type?",
+                    criteria: { loopback: "127.0.0.1 loopback", wildcard: "0.0.0.0 wildcard" }
+                },
+                risk: {
+                    type: "score",
+                    instructions: "Exposure risk",
+                    criteria: ["None", "Moderate", "High"]
+                }
+            });
+            const r2 = fc.classify("127.0.0.1 loopback", { ok: "Is this loopback?" });
+            return { r1, r2 };
+            "#,
+        )
+        .expect("fc.rlm.decide and fc.classify should succeed");
+        let res = &out["result"]["r1"];
+        assert_eq!(res["answers"]["wildcard"]["type"], "noul");
+        assert!(res["answers"]["wildcard"]["prob"].is_f64());
+        assert_eq!(res["answers"]["bind_kind"]["type"], "choice");
+        assert!(res["answers"]["bind_kind"]["selected"].is_string());
+        assert_eq!(res["answers"]["risk"]["type"], "score");
+        assert!(res["answers"]["risk"]["label"].is_string());
+        assert!(res["stats"]["provider"].is_string());
+        assert_eq!(out["result"]["r2"]["answers"]["ok"]["type"], "noul");
     }
 }

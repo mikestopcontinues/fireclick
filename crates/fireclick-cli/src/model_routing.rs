@@ -1705,7 +1705,7 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
         "opencode" => format!("opencode run -m {model_arg} \"<task>\""),
         "agy" => format!("Antigravity model: {model_arg} (effort: {effort})"),
         "fireclick-decisions" => format!(
-            "Built-in fireclick System-1 DecisionEngine (model: {model_arg}; used automatically by guardrails & kb check)"
+            "fireclick classify --input \"<text>\" -y \"<yes/no question>\" --json (engine: {model_arg})"
         ),
         _ => format!("{cli} --model {model_arg}"),
     }

@@ -25,6 +25,25 @@ fireclick models available
 
 Pass `--json` for structured output and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache.
 
+## System-1 Classification & Batch Decisions (`#system1-classify`)
+
+For fast, 0-output-token classification, triage, rubric grading, and batched claim checks (`band3-micro` — powered by `gemini-decision-2` or `typesafe/jev-1.14`, up to 1,000 questions on one shared input in `~170 ms`), call `fireclick classify` from the CLI or `fc.rlm.decide(input, questions)` (alias `fc.classify(input, questions)`) inside `fc_code`:
+
+```bash
+# Quick yes/no (`noul`) checks (reads stdin when --input/--input-file omitted)
+git diff | fireclick classify -y "Does this expose a wildcard 0.0.0.0 bind?" -y "Does this leak secrets?" --json
+
+# Multiple-choice (`choice`) and ordered rubric (`score`) shorthand
+fireclick classify --input-file error.log \
+  --choice "Category | auth=OAuth/token error, db=SQLite/lock error, net=HTTP timeout" \
+  --score "Severity | Info | Recoverable warning | Blocking failure" --json
+
+# Full batched JSON question map (mix noul, choice, score in one request)
+fireclick classify --input-file pr.diff --questions-json '{"sec":{"type":"noul","instructions":"Any SQL injection?"},"tier":{"type":"choice","instructions":"Risk tier?","criteria":{"low":"docs/tests","high":"auth/db"}}}' --json
+```
+
+Inside `fc_code`, `fc.rlm.decide(text, { is_bug: "Contains off-by-one?", area: { type: "choice", instructions: "Subsystem?", criteria: { auth: "Auth", db: "Storage" } } })` (or `fc.classify(...)`) returns `{ answers, stats }` directly.
+
 ## Four First-Principles Laws (`#routing-laws`)
 
 1. **Separate Model Tier from Reasoning Effort:** Upgrading model tier buys missing knowledge and long-horizon taste; upgrading effort buys internal search depth, which can *degrade* accuracy on cluttered or trivial prompts (Inverse Scaling). Often a Band-1 workhorse at `high`/`xhigh` beats a Band-0 model at `medium` on both quality and cost.

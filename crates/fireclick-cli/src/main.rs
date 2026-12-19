@@ -157,6 +157,9 @@ enum Commands {
         eval: Option<String>,
     },
 
+    /// Run fast 0-output-token System-1 classification/decisions (`noul`, `choice`, `score`) over text or stdin.
+    Classify(ClassifyArgs),
+
     /// Materialize a user-space `mcpfs`-style capability directory (tools/, resources/, skills/).
     Capfs {
         /// Destination directory (defaults to `<workspace_store>/capfs`).
@@ -190,6 +193,37 @@ enum Commands {
         #[arg(long)]
         after_stop: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+struct ClassifyArgs {
+    /// Inline input text to evaluate (reads stdin when both --input and --input-file are omitted).
+    #[arg(long)]
+    input: Option<String>,
+    /// File path whose contents will be evaluated as the shared input context.
+    #[arg(long)]
+    input_file: Option<PathBuf>,
+    /// Repeatable yes/no (`noul`) question (optional `id::Question` prefix).
+    #[arg(short = 'y', long = "yes-no")]
+    yes_no: Vec<String>,
+    /// Repeatable multiple-choice (`choice`) question: `Question | key1=desc1, key2=desc2` (optional `id::` prefix).
+    #[arg(long = "choice")]
+    choice: Vec<String>,
+    /// Repeatable ordered rubric (`score`) question: `Question | Level 0 | Level 1 | Level 2` (optional `id::` prefix).
+    #[arg(long = "score")]
+    score: Vec<String>,
+    /// Full JSON map of typed questions (`noul`, `choice`, `score`; up to 1,000 per request).
+    #[arg(long)]
+    questions_json: Option<String>,
+    /// Path to a JSON file containing a typed questions map.
+    #[arg(long)]
+    questions_file: Option<PathBuf>,
+    /// Optional System-1 decision provider override (`auto`, `google`, `openrouter-jev`, `macos-fm`, `deterministic`).
+    #[arg(long)]
+    provider: Option<String>,
+    /// Optional System-1 decision model override (e.g. `gemini-decision-2`, `typesafe/jev-1.14`).
+    #[arg(long)]
+    model: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -992,6 +1026,7 @@ fn run_command(
             };
             print_json(out.as_json())
         }
+        Commands::Classify(args) => run_classify_command(args, explicit_cwd, as_json),
         Commands::Capfs { dir } => {
             ensure_not_forced_remote("capfs", overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
@@ -2592,6 +2627,115 @@ fn expand_csv_items(items: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn run_classify_command(
+    args: ClassifyArgs,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let input_text = if let Some(inline) = args.input {
+        inline
+    } else if let Some(path) = args.input_file {
+        std::fs::read_to_string(&path).map_err(|e| {
+            CliError::Usage(format!(
+                "failed to read --input-file '{}': {e}",
+                path.display()
+            ))
+        })?
+    } else {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+
+    if input_text.trim().is_empty() {
+        return Err(CliError::Usage(
+            "input text is empty (provide --input, --input-file, or pipe via stdin)".to_string(),
+        ));
+    }
+
+    let mut questions = std::collections::BTreeMap::new();
+    if let Some(raw_json) = args.questions_json {
+        let val: Value = serde_json::from_str(&raw_json)
+            .map_err(|e| CliError::Usage(format!("invalid --questions-json: {e}")))?;
+        questions.extend(fireclick_cli::runtime::parse_decision_questions_json(&val)?);
+    }
+    if let Some(path) = args.questions_file {
+        let raw_json = std::fs::read_to_string(&path).map_err(|e| {
+            CliError::Usage(format!(
+                "failed to read --questions-file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let val: Value = serde_json::from_str(&raw_json)
+            .map_err(|e| CliError::Usage(format!("invalid JSON in '{}': {e}", path.display())))?;
+        questions.extend(fireclick_cli::runtime::parse_decision_questions_json(&val)?);
+    }
+
+    let mut next_idx = questions.len() + 1;
+    for raw in &args.yes_no {
+        let (qid, instr) = match raw.split_once("::") {
+            Some((id, body)) if !id.trim().is_empty() => (id.trim().to_string(), body.trim()),
+            _ => {
+                let id = format!("q{next_idx:02}");
+                next_idx += 1;
+                (id, raw.trim())
+            }
+        };
+        if instr.is_empty() {
+            return Err(CliError::Usage("--yes-no question cannot be empty".to_string()));
+        }
+        questions.insert(
+            qid,
+            fc_core::DecisionQuestion::Noul {
+                instructions: instr.to_string(),
+            },
+        );
+    }
+    for raw in &args.choice {
+        let default_id = format!("q{next_idx:02}");
+        next_idx += 1;
+        let (qid, q) = fireclick_cli::runtime::parse_choice_cli_spec(raw, default_id)?;
+        questions.insert(qid, q);
+    }
+    for raw in &args.score {
+        let default_id = format!("q{next_idx:02}");
+        next_idx += 1;
+        let (qid, q) = fireclick_cli::runtime::parse_score_cli_spec(raw, default_id)?;
+        questions.insert(qid, q);
+    }
+
+    if questions.is_empty() {
+        return Err(CliError::Usage(
+            "at least one question is required (-y/--yes-no, --choice, --score, --questions-json, or --questions-file)"
+                .to_string(),
+        ));
+    }
+
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let home = FireclickHome::resolve()?;
+    let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+    let engine = fireclick_cli::runtime::resolve_decision_engine_from_config(
+        &config,
+        &home,
+        false,
+        args.provider.as_deref(),
+        args.model.as_deref(),
+    );
+    let (answers, stats) = engine.decide(&input_text, &questions)?;
+
+    if as_json {
+        let payload =
+            fireclick_cli::runtime::format_decision_answers_json(&questions, &answers, &stats);
+        print_json(&payload)?;
+    } else {
+        print!(
+            "{}",
+            fireclick_cli::runtime::format_decision_answers_human(&questions, &answers, &stats)
+        );
+    }
+    Ok(())
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<(), CliError> {
