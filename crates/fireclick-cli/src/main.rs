@@ -740,14 +740,23 @@ enum ModelsCommand {
     Reindex,
     /// Show local model cache and index status.
     Status,
-    /// Recommend an available, allowed `(cli, model, reasoning_effort)` for a role/task using live Pareto bands.
+    /// Recommend an available, allowed `(cli, model, reasoning_effort)` for a role/task or `--prompt` using live Pareto bands.
     Route {
-        /// Agent role: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous.
-        #[arg(long, default_value = "director")]
-        role: String,
+        /// Agent role: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous (inferred automatically when `--prompt` is set).
+        #[arg(long)]
+        role: Option<String>,
         /// Optional task archetype: lookup, bugfix, refactor, architecture, concurrency, security, research, writing, overnight, extraction.
         #[arg(long)]
         task: Option<String>,
+        /// Optional task prompt to classify with the System-1 DecisionEngine (`gemini-decision-2`) before Pareto selection.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Optional file path containing a task prompt to classify with the System-1 DecisionEngine.
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Restrict recommendations to a specific installed CLI harness (e.g. `pi`, `claude`, `codex`, `grok`, `agy`).
+        #[arg(long)]
+        cli: Option<String>,
         /// Current active model ID (used to preserve family continuity or choose a disjoint alt family).
         #[arg(long)]
         current_model: Option<String>,
@@ -2047,15 +2056,20 @@ fn run_models_command(
         ModelsCommand::Route {
             role,
             task,
+            prompt,
+            prompt_file,
+            cli,
             current_model,
             stuck_attempts,
             need_alt,
             same_family,
             refresh,
         } => {
-            let parsed_role = RoutingRole::parse(&role).ok_or_else(|| {
+            let explicit_role = role.is_some();
+            let role_str = role.as_deref().unwrap_or("director");
+            let parsed_role = RoutingRole::parse(role_str).ok_or_else(|| {
                 CliError::Usage(format!(
-                    "unknown --role '{role}' (expected: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous)"
+                    "unknown --role '{role_str}' (expected: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous)"
                 ))
             })?;
             let parsed_task = match task.as_deref() {
@@ -2066,8 +2080,29 @@ fn run_models_command(
                 })?),
                 None => None,
             };
+            let prompt_text = if let Some(p) = prompt {
+                Some(p)
+            } else if let Some(path) = prompt_file {
+                Some(std::fs::read_to_string(&path).map_err(|e| {
+                    CliError::Usage(format!(
+                        "failed to read --prompt-file '{}': {e}",
+                        path.display()
+                    ))
+                })?)
+            } else {
+                None
+            };
             let home = FireclickHome::resolve()?;
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+            let prompt_signals = match prompt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(text) => {
+                    let engine = fireclick_cli::runtime::resolve_decision_engine_from_config(
+                        &config, &home, false, None, None,
+                    );
+                    fireclick_cli::model_routing::classify_prompt_for_routing(text, &*engine).ok()
+                }
+                None => None,
+            };
             let (cache, cache_hit, stale_fallback) =
                 load_or_refresh_model_bands(&config, &home, refresh)?;
             let now_s = jiff::Timestamp::now().as_second();
@@ -2076,11 +2111,14 @@ fn run_models_command(
                 &config.model_routing,
                 &RouteRequest {
                     role: parsed_role,
+                    explicit_role,
                     task: parsed_task,
                     current_model,
                     stuck_attempts,
                     need_alt,
                     same_family,
+                    cli_filter: cli,
+                    prompt_signals,
                 },
                 cache_hit,
                 stale_fallback,

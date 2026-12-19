@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use fc_ai::DecisionEngine;
 use fc_core::{
-    FireclickHome, ModelRoutingConfig, ResolvedConfig, resolve_secret, short_sha256_hex,
+    DecisionAnswer, DecisionQuestion, FireclickHome, ModelRoutingConfig, ResolvedConfig,
+    resolve_secret, short_sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -298,14 +300,36 @@ pub struct BandedCandidate {
     pub sources: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PromptRoutingSignals {
+    pub axis: RoutingAxis,
+    /// 0 = lookup/mechanical, 1 = localized routine edit, 2 = multi-file design/refactor, 3 = frontier concurrency/security/architecture
+    pub complexity: usize,
+    pub complexity_normalized: f64,
+    /// "fast_deterministic" | "delayed_or_subjective"
+    pub oracle_speed: String,
+    /// 0 = read-only, 1 = reversible local edit, 2 = persistent state/auth/security/irreversible
+    pub blast_radius: usize,
+    pub needs_independence: bool,
+    pub independence_prob: f64,
+    pub is_pure_classification: bool,
+    pub classification_prob: f64,
+    pub engine_provider: String,
+    pub engine_model: String,
+    pub latency_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteRequest {
     pub role: RoutingRole,
+    pub explicit_role: bool,
     pub task: Option<RoutingTask>,
     pub current_model: Option<String>,
     pub stuck_attempts: u32,
     pub need_alt: bool,
     pub same_family: bool,
+    pub cli_filter: Option<String>,
+    pub prompt_signals: Option<PromptRoutingSignals>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +348,8 @@ pub struct RouteRecommendation {
     pub alternatives: Vec<BandedCandidate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_signals: Option<PromptRoutingSignals>,
     #[serde(default)]
     pub reasons: Vec<String>,
     pub cache_advice: String,
@@ -1694,12 +1720,7 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
         ),
         "grok" => format!("grok -m {model_arg} --effort {effort} \"<task>\""),
         "pi" => {
-            let pi_eff = match effort {
-                "max" | "ultra" => "xhigh",
-                "none" | "minimal" => "low",
-                "default" => "medium",
-                other => other,
-            };
+            let pi_eff = normalize_pi_thinking_level(effort);
             format!("pi -p --model {model_arg} --thinking {pi_eff} \"<task>\"")
         }
         "opencode" => format!("opencode run -m {model_arg} \"<task>\""),
@@ -1988,6 +2009,243 @@ fn cost_speed_rank(cost: Option<f64>, speed: Option<f64>) -> f64 {
     c / spd_factor
 }
 
+pub fn normalize_pi_thinking_level(effort: &str) -> &'static str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => "off",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" | "default" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" | "ultra" => "max",
+        _ => "medium",
+    }
+}
+
+/// Evaluates a task prompt with the configured System-1 `DecisionEngine` (6 batched questions in one
+/// 0-output-token pass) so pure Rust Pareto selection can route by actual task difficulty, oracle speed,
+/// blast radius, and epistemic independence rather than coarse manual labels.
+pub fn classify_prompt_for_routing(
+    prompt: &str,
+    engine: &dyn DecisionEngine,
+) -> Result<PromptRoutingSignals, CliError> {
+    let mut questions = BTreeMap::new();
+    let mut axis_criteria = BTreeMap::new();
+    axis_criteria.insert(
+        "coding".to_string(),
+        "Writing, debugging, refactoring, testing, or auditing code and developer tooling".to_string(),
+    );
+    axis_criteria.insert(
+        "general".to_string(),
+        "Architecture design, research synthesis, trade-off analysis, planning, or broad reasoning"
+            .to_string(),
+    );
+    axis_criteria.insert(
+        "autonomy".to_string(),
+        "Long-horizon multi-hour autonomous goal execution, overnight runs, or multi-step agent orchestration"
+            .to_string(),
+    );
+    axis_criteria.insert(
+        "writing".to_string(),
+        "Editorial prose, fiction, blog posts, documentation storytelling, or copywriting"
+            .to_string(),
+    );
+    questions.insert(
+        "axis".to_string(),
+        DecisionQuestion::Choice {
+            instructions: "Which primary capability axis best matches this task?".to_string(),
+            criteria: axis_criteria,
+        },
+    );
+
+    questions.insert(
+        "complexity".to_string(),
+        DecisionQuestion::Score {
+            instructions: "Rate the technical/reasoning complexity required to complete this task reliably."
+                .to_string(),
+            criteria: vec![
+                "Trivial lookup, file search, status check, typo fix, or simple mechanical formatting"
+                    .to_string(),
+                "Routine localized feature, single-module bugfix, or straightforward test update with clear requirements"
+                    .to_string(),
+                "Multi-file refactor, cross-module integration, non-trivial debugging, or substantive research/writing"
+                    .to_string(),
+                "Frontier difficulty: subtle concurrency/race conditions, cryptography/security audit, novel architecture RFC, formal proof, or high-stakes overnight autonomous work"
+                    .to_string(),
+            ],
+        },
+    );
+
+    let mut oracle_criteria = BTreeMap::new();
+    oracle_criteria.insert(
+        "fast_deterministic".to_string(),
+        "Fast (<10s) deterministic verification exists (compiler, unit tests, typecheck, grep, or exact schema check)"
+            .to_string(),
+    );
+    oracle_criteria.insert(
+        "delayed_or_subjective".to_string(),
+        "Verification is slow, flaky, delayed, or subjective (architecture, security threat model, editorial writing, long-horizon autonomy, or subtle race conditions)"
+            .to_string(),
+    );
+    questions.insert(
+        "oracle_speed".to_string(),
+        DecisionQuestion::Choice {
+            instructions: "How fast and deterministic is verification for this task?".to_string(),
+            criteria: oracle_criteria,
+        },
+    );
+
+    questions.insert(
+        "blast_radius".to_string(),
+        DecisionQuestion::Score {
+            instructions: "Rate the blast radius / stakes if the agent makes a mistake on this task."
+                .to_string(),
+            criteria: vec![
+                "Read-only exploration, lookup, summary, or pure classification with zero mutations"
+                    .to_string(),
+                "Reversible local code or doc edits inside a dev branch/worktree".to_string(),
+                "High stakes: authentication, cryptography, security boundaries, persistent storage migrations, billing, production infra, or irreversible external actions"
+                    .to_string(),
+            ],
+        },
+    );
+
+    questions.insert(
+        "needs_independence".to_string(),
+        DecisionQuestion::Noul {
+            instructions: "Is this task an adversarial code review, security audit, red-team critique, or escaping a stuck debugging loop where an independent cross-family model is specifically valuable?"
+                .to_string(),
+        },
+    );
+
+    questions.insert(
+        "is_pure_classification".to_string(),
+        DecisionQuestion::Noul {
+            instructions: "Can this task be solved directly by a non-generative classification/scoring model (bulk labeling, yes/no triage, routing, sentiment/policy scoring) without generating code or prose?"
+                .to_string(),
+        },
+    );
+
+    let (answers, stats) = engine.decide(prompt, &questions)?;
+
+    let axis = match answers.get("axis") {
+        Some(DecisionAnswer::Choice { selected, .. }) => {
+            RoutingAxis::parse(selected).unwrap_or(RoutingAxis::Coding)
+        }
+        _ => RoutingAxis::Coding,
+    };
+    let (complexity, complexity_normalized) = match answers.get("complexity") {
+        Some(DecisionAnswer::Score { index, normalized }) => (*index, *normalized),
+        _ => (1, 0.33),
+    };
+    let oracle_speed = match answers.get("oracle_speed") {
+        Some(DecisionAnswer::Choice { selected, .. }) => selected.clone(),
+        _ => "fast_deterministic".to_string(),
+    };
+    let blast_radius = match answers.get("blast_radius") {
+        Some(DecisionAnswer::Score { index, .. }) => *index,
+        _ => 1,
+    };
+    let independence_prob = match answers.get("needs_independence") {
+        Some(DecisionAnswer::Noul { prob }) => *prob,
+        _ => 0.0,
+    };
+    let classification_prob = match answers.get("is_pure_classification") {
+        Some(DecisionAnswer::Noul { prob }) => *prob,
+        _ => 0.0,
+    };
+
+    Ok(PromptRoutingSignals {
+        axis,
+        complexity,
+        complexity_normalized: (complexity_normalized * 10_000.0).round() / 10_000.0,
+        oracle_speed,
+        blast_radius,
+        needs_independence: independence_prob >= 0.72,
+        independence_prob: (independence_prob * 10_000.0).round() / 10_000.0,
+        is_pure_classification: classification_prob >= 0.75,
+        classification_prob: (classification_prob * 10_000.0).round() / 10_000.0,
+        engine_provider: stats.provider,
+        engine_model: stats.model,
+        latency_ms: stats.latency_ms,
+    })
+}
+
+/// Pure-core deterministic mapping from System-1 prompt signals + explicit request overrides
+/// onto `(axis, target_band, inferred_role, signal_trigger_alt)`.
+pub fn derive_route_from_signals(
+    signals: &PromptRoutingSignals,
+    req: &RouteRequest,
+) -> (RoutingAxis, ModelBand, RoutingRole, bool) {
+    let (explicit_axis, explicit_band, _) = axis_and_band_for_request(req);
+    let axis = if req.task.is_some() || req.explicit_role {
+        explicit_axis
+    } else {
+        signals.axis
+    };
+
+    let signal_alt = signals.needs_independence;
+    let inferred_band = if signals.is_pure_classification
+        && signals.complexity <= 1
+        && signals.blast_radius == 0
+    {
+        ModelBand::Band3Micro
+    } else if signals.complexity >= 3
+        || (signals.complexity >= 2 && signals.blast_radius >= 2)
+        || (signals.complexity >= 2
+            && signals.oracle_speed == "delayed_or_subjective"
+            && axis == RoutingAxis::Autonomy)
+        || signal_alt
+    {
+        ModelBand::Band0Apex
+    } else if (signals.complexity == 0 && signals.blast_radius == 0)
+        || (signals.complexity <= 1
+            && signals.oracle_speed == "fast_deterministic"
+            && signals.blast_radius <= 1
+            && signals.complexity_normalized < 0.40)
+    {
+        ModelBand::Band2Scout
+    } else {
+        ModelBand::Band1Workhorse
+    };
+
+    // Explicit `--task` locks band; explicit `--role` still lets prompt signals upgrade to Apex or
+    // downgrade trivial work to Scout/Micro unless the role is already Apex (Architect/Critic/Autonomous).
+    let target_band = if req.task.is_some() {
+        explicit_band
+    } else if req.explicit_role
+        && matches!(
+            req.role,
+            RoutingRole::Architect | RoutingRole::Critic | RoutingRole::Autonomous
+        )
+    {
+        ModelBand::Band0Apex
+    } else {
+        inferred_band
+    };
+
+    let effective_role = if req.explicit_role {
+        req.role
+    } else if signal_alt {
+        RoutingRole::Critic
+    } else {
+        match target_band {
+            ModelBand::Band3Micro | ModelBand::Band2Scout => RoutingRole::Scout,
+            ModelBand::Band0Apex => match axis {
+                RoutingAxis::Autonomy => RoutingRole::Autonomous,
+                _ => RoutingRole::Architect,
+            },
+            _ => match axis {
+                RoutingAxis::Writing => RoutingRole::Writer,
+                RoutingAxis::Coding => RoutingRole::Executor,
+                RoutingAxis::General | RoutingAxis::Autonomy => RoutingRole::Director,
+            },
+        }
+    };
+
+    (axis, target_band, effective_role, signal_alt)
+}
+
 /// Pure-core recommendation engine applying the 4 routing laws over live clustered candidates.
 pub fn recommend_route(
     cache: &ModelBandsCache,
@@ -1997,8 +2255,31 @@ pub fn recommend_route(
     stale_fallback: bool,
     now_epoch_s: i64,
 ) -> RouteRecommendation {
-    let (axis, target_band, _pref_effort) = axis_and_band_for_request(req);
-    let candidates = cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true);
+    let (axis, target_band, effective_role, signal_alt) = match &req.prompt_signals {
+        Some(sig) => derive_route_from_signals(sig, req),
+        None => {
+            let (ax, band, _) = axis_and_band_for_request(req);
+            (ax, band, req.role, false)
+        }
+    };
+    let mut candidates =
+        cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true);
+    if let Some(ref cli_name) = req.cli_filter {
+        let target_cli = cli_name.trim().to_ascii_lowercase();
+        if !target_cli.is_empty() {
+            for c in &mut candidates {
+                c.available_via
+                    .retain(|opt| opt.cli.eq_ignore_ascii_case(&target_cli) || opt.cli == "fireclick-decisions");
+            }
+            candidates.retain(|c| {
+                c.available_via
+                    .iter()
+                    .any(|opt| opt.cli.eq_ignore_ascii_case(&target_cli))
+                    || (target_band == ModelBand::Band3Micro
+                        && c.sources.iter().any(|s| s == "system1-decisions"))
+            });
+        }
+    }
 
     let current_family = req
         .current_model
@@ -2011,20 +2292,36 @@ pub fn recommend_route(
         false
     } else {
         req.need_alt
-            || matches!(req.role, RoutingRole::Critic)
+            || signal_alt
+            || matches!(effective_role, RoutingRole::Critic)
             || matches!(req.task, Some(RoutingTask::Security))
             || req.stuck_attempts >= 2
     };
 
     let mut reasons = Vec::new();
+    if let Some(ref sig) = req.prompt_signals {
+        reasons.push(format!(
+            "Prompt classified by {} ({}ms): axis={}, complexity={}/3 ({:.2}), oracle={}, blast_radius={}/2, independence={:.2}, pure_classification={:.2}.",
+            sig.engine_model,
+            sig.latency_ms,
+            sig.axis.as_str(),
+            sig.complexity,
+            sig.complexity_normalized,
+            sig.oracle_speed,
+            sig.blast_radius,
+            sig.independence_prob,
+            sig.classification_prob
+        ));
+    }
     let family_mode = if trigger_alt {
         if req.stuck_attempts >= 2 {
             reasons.push(format!(
                 "Stuck-loop escape triggered ({} failed attempts): switching to a cross-family alt model in a fresh context breaks correlated priors.",
                 req.stuck_attempts
             ));
-        } else if matches!(req.role, RoutingRole::Critic)
+        } else if matches!(effective_role, RoutingRole::Critic)
             || matches!(req.task, Some(RoutingTask::Security))
+            || signal_alt
         {
             reasons.push(
                 "Cross-family alt model selected for adversarial review/audit to eliminate self-preference bias and correlated blind spots."
@@ -2094,7 +2391,7 @@ pub fn recommend_route(
                         }),
                     ModelBand::Band2Scout | ModelBand::Band1Workhorse
                         if matches!(
-                            req.role,
+                            effective_role,
                             RoutingRole::Executor | RoutingRole::Scout | RoutingRole::Verifier
                         ) =>
                     {
@@ -2171,7 +2468,7 @@ pub fn recommend_route(
 
     let cache_advice = if trigger_alt
         || matches!(
-            req.role,
+            effective_role,
             RoutingRole::Scout | RoutingRole::Executor | RoutingRole::Critic | RoutingRole::Verifier
         ) {
         "Spawn at a fresh-context subagent or CLI boundary so the active Director's KV prefix cache remains intact."
@@ -2182,7 +2479,7 @@ pub fn recommend_route(
     };
 
     RouteRecommendation {
-        role: req.role,
+        role: effective_role,
         task: req.task,
         axis,
         target_band,
@@ -2191,6 +2488,7 @@ pub fn recommend_route(
         recommended,
         alternatives,
         cli_command,
+        prompt_signals: req.prompt_signals.clone(),
         reasons,
         cache_advice,
         cache_hit,
@@ -3000,11 +3298,14 @@ mod tests {
             &cfg,
             &RouteRequest {
                 role: RoutingRole::Executor,
+                explicit_role: true,
                 task: Some(RoutingTask::Bugfix),
                 current_model: Some("google/gemini-4-neon".to_string()),
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
             },
             true,
             false,
@@ -3022,11 +3323,14 @@ mod tests {
             &cfg,
             &RouteRequest {
                 role: RoutingRole::Critic,
+                explicit_role: true,
                 task: Some(RoutingTask::Security),
                 current_model: Some("google/gemini-4-neon".to_string()),
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
             },
             true,
             false,
@@ -3413,11 +3717,14 @@ mod tests {
             &cfg,
             &RouteRequest {
                 role: RoutingRole::Scout,
+                explicit_role: true,
                 task: Some(RoutingTask::Extraction),
                 current_model: Some("google/gemini-4-neon".to_string()),
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
             },
             true,
             false,
@@ -3431,5 +3738,108 @@ mod tests {
 
         // Speed-adjusted cost rewards 243 tok/s over 46 tok/s at comparable dollar price.
         assert!(cost_speed_rank(Some(1.52), Some(243.0)) < cost_speed_rank(Some(1.28), Some(46.0)));
+    }
+
+    #[test]
+    fn prompt_signals_route_across_all_four_bands_and_respect_explicit_overrides() {
+        let base_req = |explicit_role: bool, role: RoutingRole, same_family: bool| RouteRequest {
+            role,
+            explicit_role,
+            task: None,
+            current_model: Some("google/gemini-4-neon".to_string()),
+            stuck_attempts: 0,
+            need_alt: false,
+            same_family,
+            cli_filter: None,
+            prompt_signals: None,
+        };
+        let mk_sig = |axis: RoutingAxis,
+                      complexity: usize,
+                      comp_norm: f64,
+                      oracle: &str,
+                      blast: usize,
+                      indep: bool,
+                      pure_cls: bool| PromptRoutingSignals {
+            axis,
+            complexity,
+            complexity_normalized: comp_norm,
+            oracle_speed: oracle.to_string(),
+            blast_radius: blast,
+            needs_independence: indep,
+            independence_prob: if indep { 0.92 } else { 0.05 },
+            is_pure_classification: pure_cls,
+            classification_prob: if pure_cls { 0.94 } else { 0.04 },
+            engine_provider: "google".to_string(),
+            engine_model: "gemini-decision-2".to_string(),
+            latency_ms: 160,
+        };
+
+        // 1. Pure classification -> Band3Micro
+        let s_micro = mk_sig(RoutingAxis::Coding, 0, 0.1, "fast_deterministic", 0, false, true);
+        let (_, b_micro, _, alt_micro) =
+            derive_route_from_signals(&s_micro, &base_req(false, RoutingRole::Director, false));
+        assert_eq!(b_micro, ModelBand::Band3Micro);
+        assert!(!alt_micro);
+
+        // 2. Trivial lookup / typo -> Band2Scout
+        let s_scout = mk_sig(RoutingAxis::Coding, 0, 0.12, "fast_deterministic", 0, false, false);
+        let (_, b_scout, r_scout, _) =
+            derive_route_from_signals(&s_scout, &base_req(false, RoutingRole::Director, false));
+        assert_eq!(b_scout, ModelBand::Band2Scout);
+        assert_eq!(r_scout, RoutingRole::Scout);
+
+        // 3. Routine feature / multi-file refactor with fast tests -> Band1Workhorse
+        let s_work = mk_sig(RoutingAxis::Coding, 2, 0.65, "fast_deterministic", 1, false, false);
+        let (_, b_work, r_work, alt_work) =
+            derive_route_from_signals(&s_work, &base_req(false, RoutingRole::Director, false));
+        assert_eq!(b_work, ModelBand::Band1Workhorse);
+        assert_eq!(r_work, RoutingRole::Executor);
+        assert!(!alt_work);
+
+        // 4. Frontier concurrency / security audit -> Band0Apex + cross-family alt
+        let s_apex = mk_sig(
+            RoutingAxis::Coding,
+            3,
+            0.95,
+            "delayed_or_subjective",
+            2,
+            true,
+            false,
+        );
+        let (_, b_apex, r_apex, alt_apex) =
+            derive_route_from_signals(&s_apex, &base_req(false, RoutingRole::Director, false));
+        assert_eq!(b_apex, ModelBand::Band0Apex);
+        assert_eq!(r_apex, RoutingRole::Critic);
+        assert!(alt_apex);
+
+        // 5. `--cli pi` filter returns only Pi-launchable candidates
+        let cache = sample_cache();
+        let cfg = ModelRoutingConfig::default();
+        let pi_rec = recommend_route(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: Some("pi".to_string()),
+                prompt_signals: None,
+            },
+            true,
+            false,
+            1_100,
+        );
+        assert_eq!(
+            pi_rec
+                .recommended
+                .as_ref()
+                .and_then(|r| r.available_via.first())
+                .map(|o| o.cli.as_str()),
+            Some("pi")
+        );
     }
 }
