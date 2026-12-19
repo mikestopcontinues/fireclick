@@ -6,12 +6,6 @@ verify_cmd = "cargo test --workspace"
 provider = "candle"
 model = "BAAI/bge-small-en-v1.5"
 
-[llm]
-mode = "auto"
-decision_provider = "auto"
-decision_model = "typesafe/jev-1.14"
-extract_provider = "auto"
-
 [guardrails]
 enforce_blocks = true
 semantic_diff_threshold = 0.85

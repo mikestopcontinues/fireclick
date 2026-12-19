@@ -1109,8 +1109,6 @@ fn fetch_epoch_benchmarks(
         ("cursorbench_external.csv", "Score", "epoch-cursorbench"),
         ("frontierswe_external.csv", "Score", "epoch-frontierswe"),
         ("frontiercode_external.csv", "Main score", "epoch-frontiercode"),
-        ("deepswe_external.csv", "Pass@1", "epoch-deepswe"),
-        ("mirrorcode.csv", "mean_score", "epoch-mirrorcode"),
     ] {
         let rows = read_csv(file);
         let bench_max = rows
@@ -1170,12 +1168,11 @@ fn fetch_epoch_benchmarks(
     }
 
     // 3. Modern agentic/autonomy benchmarks normalized PER-BENCHMARK to % of frontier
-    //    (Apex Agents, Vending-Bench 2, OSWorld-2), plus METR time horizons as fallback for older models.
+    //    (Apex Agents, Vending-Bench 2), plus METR time horizons as fallback for older models.
     let mut autonomy_accum: BTreeMap<(String, Option<String>), Vec<f64>> = BTreeMap::new();
     for (file, col, tag) in [
         ("apex_agents_external.csv", "Pass@1 score", "epoch-apex-agents"),
         ("vending_bench_2_external.csv", "Score", "epoch-vending-bench-2"),
-        ("osworld_2_external.csv", "Binary accuracy", "epoch-osworld-2"),
     ] {
         let rows = read_csv(file);
         let bench_max = rows
@@ -1708,7 +1705,7 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
         "opencode" => format!("opencode run -m {model_arg} \"<task>\""),
         "agy" => format!("Antigravity model: {model_arg} (effort: {effort})"),
         "fireclick-decisions" => format!(
-            "fireclick decide --state \"<text>\" --question \"<yes/no or choice>\" (engine: {model_arg})"
+            "Built-in fireclick System-1 DecisionEngine (model: {model_arg}; used automatically by guardrails & kb check)"
         ),
         _ => format!("{cli} --model {model_arg}"),
     }
