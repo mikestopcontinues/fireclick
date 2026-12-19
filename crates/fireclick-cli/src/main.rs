@@ -2287,7 +2287,7 @@ fn set_config_key_in_toml(path: &Path, raw_key: &str, raw_val: &str) -> Result<(
     };
 
     match canonical_key {
-        "layers" | "default_repo_layers" | "default_folder_layers" => {
+        "layers" | "default_layers" => {
             let mut arr = Vec::new();
             for item in raw_val.split(',') {
                 let t = item.trim();

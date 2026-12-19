@@ -469,8 +469,7 @@ pub fn sanitize_vault_rel_path(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub workspace: WorkspaceResolution,
-    pub default_repo_layers: Vec<Layer>,
-    pub default_folder_layers: Vec<Layer>,
+    pub default_layers: Vec<Layer>,
     pub layers: Vec<Layer>,
     pub git_entries_default: bool,
     pub git_entries: bool,
@@ -530,8 +529,7 @@ struct PartialBackendConfig {
 
 #[derive(Debug, Default, Deserialize)]
 struct PartialConfigFile {
-    default_repo_layers: Option<Vec<Layer>>,
-    default_folder_layers: Option<Vec<Layer>>,
+    default_layers: Option<Vec<Layer>>,
     layers: Option<Vec<Layer>>,
     git_entries_default: Option<bool>,
     git_entries: Option<bool>,
@@ -569,8 +567,7 @@ impl ResolvedConfig {
         let local_exists = workspace.repo_local_config_path.is_file();
         let is_unconfigured = !user_exists && !repo_exists;
 
-        let mut default_repo_layers = vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow];
-        let mut default_folder_layers = vec![Layer::Knowledge];
+        let mut default_layers = vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow];
         let mut explicit_layers: Option<Vec<Layer>> = None;
         let mut git_entries_default = false;
         let mut explicit_git_entries: Option<bool> = None;
@@ -597,11 +594,8 @@ impl ResolvedConfig {
             }
             let raw = std::fs::read_to_string(path)?;
             let parsed: PartialConfigFile = toml::from_str(&raw)?;
-            if let Some(v) = parsed.default_repo_layers {
-                default_repo_layers = v;
-            }
-            if let Some(v) = parsed.default_folder_layers {
-                default_folder_layers = v;
+            if let Some(v) = parsed.default_layers {
+                default_layers = v;
             }
             if let Some(v) = parsed.layers {
                 explicit_layers = Some(v);
@@ -784,13 +778,7 @@ impl ResolvedConfig {
             }
         }
 
-        let layers = explicit_layers.unwrap_or_else(|| {
-            if workspace.is_git_repo {
-                default_repo_layers.clone()
-            } else {
-                default_folder_layers.clone()
-            }
-        });
+        let layers = explicit_layers.unwrap_or_else(|| default_layers.clone());
 
         let existing_repo_jsonl = workspace.is_git_repo && workspace.entries_jsonl_path.is_file();
         let git_entries = explicit_git_entries
@@ -818,8 +806,7 @@ impl ResolvedConfig {
 
         Ok(Self {
             workspace,
-            default_repo_layers,
-            default_folder_layers,
+            default_layers,
             layers,
             git_entries_default,
             git_entries,

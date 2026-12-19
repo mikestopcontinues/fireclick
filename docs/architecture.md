@@ -27,7 +27,7 @@ flowchart TD
 
 1. **One Binary & One SQLite Store, Three Configurable Layers:**
    - The highest-leverage truth-maintenance invariant (`task --uses--> fact/decision` automatically marking tasks `stale` on `git diff` symbol drift and refusing premature `task done`) lives directly on the join between `Tasks` and `Knowledge`.
-   - Keeping all three layers in one SQLite database (`~/.agents/fireclick/stores/<repo-id>/store.db`) enables `<2 ms` hook execution, atomic foreign-key staleness joins, and a single token-budgeted `L0` brief, while `layers = ["knowledge", "tasks", "workflow"]` lets users opt out cleanly (for example, `["knowledge"]` in non-Git notes vaults, where the MCP server hides task tools completely to save context tokens).
+   - Keeping all three layers in one SQLite database (`~/.agents/fireclick/stores/<repo-id>/store.db`) enables `<2 ms` hook execution, atomic foreign-key staleness joins, and a single token-budgeted `L0` brief. All local workspaces default to `["knowledge", "tasks", "workflow"]`, while explicit `layers = ["knowledge"]` lets any folder or remote personal-chat endpoint opt out cleanly (hiding task tools completely to save context tokens).
 
 2. **Central SQLite Cache + Opt-In Sorted `entries.jsonl` in Git Repos (`dec-central-sqlite-plus-optin-git-jsonl`):**
    - Live SQLite databases (`store.db` + private `sessions.db`) live under `~/.agents/fireclick/stores/<slug>-<hash>/` keyed by `git-common-dir`, so parallel Git worktrees share one live store with zero SQLite lock or binary merge conflicts.

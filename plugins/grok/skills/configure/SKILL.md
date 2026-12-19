@@ -57,9 +57,8 @@ Use the harness's richest native question mechanism (`AskUserQuestion` in Claude
 ### Global User Config (`~/.agents/fireclick/config.toml`)
 
 ```toml
-# Default layers for Git repos vs. non-Git folders (e.g. Obsidian vaults)
-default_repo_layers = ["knowledge", "tasks", "workflow"]
-default_folder_layers = ["knowledge"]
+# Default layers enabled across all workspaces (override per folder/repo with `layers = [...]`)
+default_layers = ["knowledge", "tasks", "workflow"]
 
 # Keep repositories clean by default (opt in per repo with `git_entries = true` or `fireclick kb export`)
 git_entries_default = false

@@ -111,7 +111,7 @@ fn worktrees_of_same_repo_share_canonical_store_dir() -> TestResult {
 }
 
 #[test]
-fn non_git_directory_defaults_to_knowledge_only_and_no_jsonl() -> TestResult {
+fn non_git_directory_defaults_to_all_layers_and_no_jsonl() -> TestResult {
     let tmp = TempDir::new()?;
     let home_dir = tmp.path().join("home-as");
     let plain_vault = tmp.path().join("notes-vault");
@@ -122,7 +122,10 @@ fn non_git_directory_defaults_to_knowledge_only_and_no_jsonl() -> TestResult {
 
     assert!(!cfg.workspace.is_git_repo);
     assert!(cfg.is_unconfigured);
-    assert_eq!(cfg.layers, vec![Layer::Knowledge]);
+    assert_eq!(
+        cfg.layers,
+        vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow]
+    );
     assert!(!cfg.git_entries);
     assert_eq!(cfg.llm.mode, LlmMode::Auto);
     assert_eq!(cfg.llm.decision_provider, "auto");
@@ -131,6 +134,15 @@ fn non_git_directory_defaults_to_knowledge_only_and_no_jsonl() -> TestResult {
     assert_eq!(cfg.embeddings.model, "BAAI/bge-small-en-v1.5");
     assert!(cfg.guardrails.enforce_blocks);
     assert!((cfg.guardrails.semantic_diff_threshold - 0.85).abs() < 1e-9);
+
+    // Explicit opt-out to knowledge-only still works in any folder via `.fireclick/config.toml`.
+    std::fs::create_dir_all(plain_vault.join(".fireclick"))?;
+    std::fs::write(
+        plain_vault.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\"]\n",
+    )?;
+    let opt_out_cfg = ResolvedConfig::load_for_home(&plain_vault, &home, &|_| None)?;
+    assert_eq!(opt_out_cfg.layers, vec![Layer::Knowledge]);
 
     // Unconfigured Git repo defaults to zero working-tree footprint (`git_entries = false`)
     // until `.fireclick/entries.jsonl` exists or `git_entries = true` is explicitly configured.
@@ -162,7 +174,7 @@ fn layered_toml_config_and_env_overrides_precedence() -> TestResult {
     std::fs::write(
         home_dir.join("config.toml"),
         r#"
-default_repo_layers = ["knowledge", "tasks"]
+default_layers = ["knowledge", "tasks"]
 git_entries_default = true
 
 [llm]
