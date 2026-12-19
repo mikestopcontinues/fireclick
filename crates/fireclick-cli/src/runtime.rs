@@ -565,6 +565,10 @@ pub struct AppRuntime {
 impl AppRuntime {
     pub fn open(cwd: &Path) -> Result<Self, CliError> {
         let home = FireclickHome::resolve()?;
+        Self::open_for_home(cwd, home)
+    }
+
+    pub fn open_for_home(cwd: &Path, home: FireclickHome) -> Result<Self, CliError> {
         let mut config = ResolvedConfig::load_for_home(cwd, &home, &|k| env::var(k).ok())?;
 
         if env_flag_truthy("FIRECLICK_OFFLINE") {
@@ -4705,6 +4709,12 @@ impl AppRuntime {
     /// Consolidates near-duplicate `agent_observed`/`agent_inferred` entries and flags conflicting
     /// `agent_*` entries without EVER modifying, superseding, or withdrawing `human_decided`/`human_stated` entries.
     pub fn consolidate_agent_entries(&mut self) -> Result<ConsolidationReport, CliError> {
+        const META_CONSOLIDATED_FP: &str = "last_consolidated_entries_fp";
+        let current_fp = self.store.active_entries_fingerprint()?;
+        if self.store.get_meta(META_CONSOLIDATED_FP)?.as_deref() == Some(current_fp.as_str()) {
+            return Ok(ConsolidationReport::default());
+        }
+
         let active = self.store.list_active_entries()?;
         let mut report = ConsolidationReport::default();
         let mut superseded_set: std::collections::BTreeSet<String> =
@@ -4781,7 +4791,11 @@ impl AppRuntime {
         }
 
         // Pass 2: Detect contradictions (`agent_*` vs `human_*` and `agent_*` vs `agent_*`).
-        let refreshed_active = self.store.list_active_entries()?;
+        let refreshed_active = if superseded_set.is_empty() {
+            active
+        } else {
+            self.store.list_active_entries()?
+        };
         let human_entries: Vec<&Entry> = refreshed_active
             .iter()
             .filter(|e| {
@@ -4874,6 +4888,11 @@ impl AppRuntime {
         if report.merged_duplicates > 0 || report.flagged_contradictions > 0 {
             let _ = self.store.materialize_stale_tasks();
             let _ = self.sync_jsonl_after_write();
+            if let Ok(post_fp) = self.store.active_entries_fingerprint() {
+                let _ = self.store.set_meta(META_CONSOLIDATED_FP, &post_fp);
+            }
+        } else {
+            let _ = self.store.set_meta(META_CONSOLIDATED_FP, &current_fp);
         }
         Ok(report)
     }

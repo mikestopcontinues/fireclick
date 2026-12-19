@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,82 @@ use crate::types::{
 
 static LAST_TIMESTAMP_MICROS: AtomicI64 = AtomicI64::new(0);
 static NEXT_SAVEPOINT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Deterministic SQLite statement and read/write counter driven by `sqlite3_trace_v2`.
+/// Zero runtime overhead unless explicitly attached via `attach_sql_counter`.
+#[derive(Debug, Default)]
+pub struct SqlCounter {
+    stmts: AtomicUsize,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SqlSnapshot {
+    pub stmts: usize,
+    pub reads: usize,
+    pub writes: usize,
+}
+
+static GLOBAL_SQL_COUNTER: SqlCounter = SqlCounter {
+    stmts: AtomicUsize::new(0),
+    reads: AtomicUsize::new(0),
+    writes: AtomicUsize::new(0),
+};
+
+impl SqlCounter {
+    pub fn global() -> &'static Self {
+        &GLOBAL_SQL_COUNTER
+    }
+
+    pub fn snapshot(&self) -> SqlSnapshot {
+        SqlSnapshot {
+            stmts: self.stmts.load(Ordering::Relaxed),
+            reads: self.reads.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.stmts.store(0, Ordering::Relaxed);
+        self.reads.store(0, Ordering::Relaxed);
+        self.writes.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_sql(&self, sql: &str) {
+        let trimmed = sql.trim_start();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.stmts.fetch_add(1, Ordering::Relaxed);
+        let first_word = trimmed
+            .split(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or("");
+        if first_word.eq_ignore_ascii_case("SELECT") || first_word.eq_ignore_ascii_case("WITH") {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        } else if first_word.eq_ignore_ascii_case("INSERT")
+            || first_word.eq_ignore_ascii_case("UPDATE")
+            || first_word.eq_ignore_ascii_case("DELETE")
+            || first_word.eq_ignore_ascii_case("REPLACE")
+        {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn trace_sql_stmt(ev: rusqlite::trace::TraceEvent<'_>) {
+    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = ev {
+        GLOBAL_SQL_COUNTER.record_sql(sql);
+    }
+}
+
+pub(crate) fn enable_sql_tracing_on_conn(conn: &Connection) {
+    conn.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(trace_sql_stmt),
+    );
+}
 
 /// Nestable SQLite `SAVEPOINT` guard that dereferences to `Connection` and rolls back automatically on drop
 /// unless `.commit()` is called. Unlike `BEGIN DEFERRED`, `SAVEPOINT` composes cleanly inside outer
@@ -331,6 +407,22 @@ impl KnowledgeStore {
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    pub fn enable_sql_tracing(&self) {
+        enable_sql_tracing_on_conn(&self.conn);
+    }
+
+    /// Cheap single-query fingerprint of active L1 entries so `Stop` consolidation skips
+    /// O(N^2) pairwise checks when no active entry has changed since the last pass.
+    pub fn active_entries_fingerprint(&self) -> CoreResult<String> {
+        let (count, max_updated, sum_len): (i64, String, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(length(id) + length(title) + length(body)), 0)
+             FROM entries WHERE status = 'active'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(format!("{count}|{max_updated}|{sum_len}"))
     }
 
     pub fn path(&self) -> Option<&Path> {

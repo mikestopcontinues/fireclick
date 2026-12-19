@@ -34,14 +34,15 @@ pub use jsonl::{
 };
 pub use redact::redact_secrets;
 pub use sessions::{
-    AccessScope, ArchivedTurn, GZIP_CAS_CHAR_THRESHOLD, NewSession, SessionArchive,
-    SessionEnvelope, SessionEpisode, SessionMetadata, SessionQueryContext, SessionSearchHit,
-    TurnInput, diversify_session_hits, parse_transcript_jsonl,
+    AccessScope, ArchivedTurn, GZIP_CAS_CHAR_THRESHOLD, IncrementalIngestResult, NewSession,
+    SessionArchive, SessionEnvelope, SessionEpisode, SessionMetadata, SessionQueryContext,
+    SessionSearchHit, TranscriptTailCursor, TurnInput, diversify_session_hits,
+    parse_transcript_jsonl,
 };
 pub use store::{
     ActiveLens, BriefRenderOptions, BriefRequest, DriftedAnchorReport, EmbedModelChangedWarning,
     HybridQuery, KnowledgeStore, NewEntry, OpenDecisionInput, ScoredEntry, SessionArchiveSummary,
-    StoreSavepoint, SupersedeEntry, infer_and_apply_lens,
+    SqlCounter, SqlSnapshot, StoreSavepoint, SupersedeEntry, infer_and_apply_lens,
 };
 pub use tasks::{
     ClaimConflict, FrontierSummary, LeaseConflict, NewTask, TransitionOptions, WorkstreamLease,

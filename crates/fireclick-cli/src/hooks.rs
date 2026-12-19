@@ -163,44 +163,54 @@ pub fn handle_hook_with_stdin(
         return Ok(neutral_allow_output(target, HookEventKind::Unknown));
     };
 
+    handle_hook_with_runtime(&mut runtime, target, &payload)
+}
+
+/// Dispatches a parsed hook JSON payload against an already-open `AppRuntime`.
+/// Useful for deterministic in-process profiling and allocation/SQL-read canary tests.
+pub fn handle_hook_with_runtime(
+    runtime: &mut AppRuntime,
+    target: HookTarget,
+    payload: &Value,
+) -> Result<Option<String>, CliError> {
     let has_knowledge = runtime.config.layers.contains(&Layer::Knowledge);
     let has_tasks = runtime.config.layers.contains(&Layer::Tasks);
     let has_workflow = runtime.config.layers.contains(&Layer::Workflow);
 
-    let (event_kind, raw_event_name) = classify_hook_event(&payload);
+    let (event_kind, raw_event_name) = classify_hook_event(payload);
     if !has_knowledge && !has_tasks && !has_workflow {
         return Ok(neutral_allow_output(target, event_kind));
     }
 
-    let session_id = extract_session_id(&payload);
+    let session_id = extract_session_id(payload);
     let mut state = SessionHookState::load(&runtime.config.workspace.store_dir, &session_id);
 
     match event_kind {
         HookEventKind::SessionStart => handle_turn_or_session_start(
-            &mut runtime,
+            runtime,
             &mut state,
             target,
             &session_id,
-            &payload,
+            payload,
             true,
             &raw_event_name,
         ),
         HookEventKind::TurnStart => handle_turn_or_session_start(
-            &mut runtime,
+            runtime,
             &mut state,
             target,
             &session_id,
-            &payload,
+            payload,
             false,
             &raw_event_name,
         ),
         HookEventKind::PreToolUse => {
-            handle_pre_tool_use(&mut runtime, &mut state, target, &session_id, &payload)
+            handle_pre_tool_use(runtime, &mut state, target, &session_id, payload)
         }
         HookEventKind::PostToolUse => {
-            handle_post_tool_use(&mut runtime, &mut state, target, &session_id, &payload)
+            handle_post_tool_use(runtime, &mut state, target, &session_id, payload)
         }
-        HookEventKind::Stop => handle_stop(&mut runtime, &mut state, target, &session_id, &payload),
+        HookEventKind::Stop => handle_stop(runtime, &mut state, target, &session_id, payload),
         HookEventKind::Unknown => Ok(neutral_allow_output(target, event_kind)),
     }
 }
@@ -1194,81 +1204,108 @@ fn handle_stop(
         return Ok(neutral_allow_output(target, HookEventKind::Stop));
     }
 
-    let all_turns = collect_stop_turns(payload, state.last_prompt.as_deref());
-    if !all_turns.is_empty() {
-        let sess_ctx = runtime.session_query_context(None, Some(session_id.to_string()));
-        let existing_count = runtime
+    let sess_title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| {
+            state
+                .last_prompt
+                .as_deref()
+                .map(|p| truncate_chars_safe(p, 80))
+        });
+
+    let build_meta = || {
+        let mut meta = NewSession::work(
+            session_id.to_string(),
+            runtime.config.workspace.project_id.clone(),
+            target.harness_id(),
+        );
+        meta.title.clone_from(&sess_title);
+        meta
+    };
+
+    // O(1) incremental byte-offset tail ingestion when a transcript file path is present.
+    let transcript_path = payload
+        .get("transcript_path")
+        .or_else(|| payload.get("transcriptPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_file());
+
+    let mut ingested_delta: Option<(usize, usize, Vec<TurnInput>)> = None;
+    let mut handled_by_transcript = false;
+
+    if let Some(tp) = transcript_path
+        && let Ok(res) = runtime
             .sessions
-            .list_sessions(&sess_ctx)
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|m| m.session_id == session_id)
-                    .map(|m| m.turn_count)
-            })
-            .unwrap_or(0);
+            .ingest_transcript_incremental(build_meta(), tp)
+    {
+        // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
+        if !res.ingested_turns.is_empty() || res.cursor.turn_seq > 0 || res.bytes_read > 0 {
+            handled_by_transcript = true;
+            if !res.ingested_turns.is_empty() {
+                ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+            }
+        }
+    }
 
-        let new_turns: &[TurnInput] = if all_turns.len() > existing_count {
-            &all_turns[existing_count..]
-        } else if existing_count == 0 {
-            &all_turns
-        } else {
-            &[]
-        };
+    if !handled_by_transcript {
+        let inline_turns = collect_inline_stop_turns(payload, state.last_prompt.as_deref());
+        if !inline_turns.is_empty() {
+            let existing_count = runtime
+                .sessions
+                .session_turn_count(session_id)
+                .unwrap_or(0);
+            let new_turns: &[TurnInput] = if inline_turns.len() > existing_count {
+                &inline_turns[existing_count..]
+            } else if existing_count == 0 {
+                &inline_turns
+            } else {
+                &[]
+            };
+            if !new_turns.is_empty() {
+                let from_turn = existing_count;
+                let to_turn = existing_count + new_turns.len().saturating_sub(1);
+                let _ = runtime.sessions.ingest_session(build_meta(), new_turns);
+                ingested_delta = Some((from_turn, to_turn, new_turns.to_vec()));
+            }
+        }
+    }
 
-        if !new_turns.is_empty() {
-            let from_turn = existing_count;
-            let to_turn = existing_count + new_turns.len().saturating_sub(1);
-            let mut meta = NewSession::work(
-                session_id.to_string(),
-                runtime.config.workspace.project_id.clone(),
-                target.harness_id(),
-            );
-            meta.title = payload
-                .get("title")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .or_else(|| {
-                    state
-                        .last_prompt
-                        .as_deref()
-                        .map(|p| truncate_chars_safe(p, 80))
-                });
+    if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
+        let should_push_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
+            && runtime.config.backend.url_trusted
+            && runtime.config.backend.url.is_some();
 
-            let sess_title = meta.title.clone();
-            let _ = runtime.sessions.ingest_session(meta, new_turns);
-
-            let should_push_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
-                && runtime.config.backend.url_trusted
-                && runtime.config.backend.url.is_some();
-
-            // Trigger L1 passive extraction (and/or async remote L2 push) without blocking Stop (<5ms).
-            if runtime.config.llm.mode != LlmMode::Off || should_push_remote {
-                let excerpt = format_turns_excerpt(new_turns, STOP_EXCERPT_MAX_CHARS);
-                if !excerpt.trim().is_empty() || should_push_remote {
-                    let job = StopWorkerJob {
-                        cwd: runtime.config.workspace.workspace_root.clone(),
-                        session_id: session_id.to_string(),
-                        from_turn,
-                        to_turn,
-                        transcript_excerpt: excerpt,
-                        harness: Some(target.harness_id().to_string()),
-                        title: sess_title,
-                        remote_turns: if should_push_remote {
-                            all_turns.clone()
-                        } else {
-                            Vec::new()
-                        },
-                    };
-
-                    if (runtime.config.llm.mode == LlmMode::Sync
-                        || env_flag_truthy("FIRECLICK_SYNC_STOP"))
-                        && !should_push_remote
-                    {
-                        let _ = execute_stop_job(runtime, &job);
+        // Trigger L1 passive extraction (and/or async remote L2 push) without blocking Stop (<5ms).
+        if runtime.config.llm.mode != LlmMode::Off || should_push_remote {
+            let excerpt = format_turns_excerpt(&new_turns, STOP_EXCERPT_MAX_CHARS);
+            if !excerpt.trim().is_empty() || should_push_remote {
+                let job = StopWorkerJob {
+                    cwd: runtime.config.workspace.workspace_root.clone(),
+                    session_id: session_id.to_string(),
+                    from_turn,
+                    to_turn,
+                    transcript_excerpt: excerpt,
+                    harness: Some(target.harness_id().to_string()),
+                    title: sess_title,
+                    remote_turns: if should_push_remote {
+                        new_turns
                     } else {
-                        spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
-                    }
+                        Vec::new()
+                    },
+                };
+
+                if (runtime.config.llm.mode == LlmMode::Sync
+                    || env_flag_truthy("FIRECLICK_SYNC_STOP"))
+                    && !should_push_remote
+                {
+                    let _ = execute_stop_job(runtime, &job);
+                } else {
+                    spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
                 }
             }
         }
@@ -1912,21 +1949,7 @@ fn extract_proposed_edit_content(
     tool_args.to_string()
 }
 
-fn collect_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> Vec<TurnInput> {
-    if let Some(tp) = payload
-        .get("transcript_path")
-        .or_else(|| payload.get("transcriptPath"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Ok(raw) = fs::read_to_string(tp)
-    {
-        let parsed = parse_transcript_jsonl(&raw);
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
-
+fn collect_inline_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> Vec<TurnInput> {
     if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
         let mut jsonl = String::new();
         for m in msgs {

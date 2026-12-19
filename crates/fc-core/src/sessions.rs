@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
 use crate::redact::redact_secrets;
-use crate::store::{SessionArchiveSummary, fts_sanitize_tokens, next_timestamp_rfc3339};
+use crate::store::{
+    SessionArchiveSummary, enable_sql_tracing_on_conn, fts_sanitize_tokens, next_timestamp_rfc3339,
+};
 
 pub const GZIP_CAS_CHAR_THRESHOLD: usize = 4_000;
 
@@ -256,6 +258,27 @@ pub struct SessionEpisode {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptTailCursor {
+    pub session_id: String,
+    pub transcript_path: String,
+    pub byte_offset: u64,
+    pub inode_fingerprint: String,
+    pub turn_seq: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncrementalIngestResult {
+    pub ingested_turns: Vec<TurnInput>,
+    pub from_turn: usize,
+    pub to_turn: usize,
+    pub bytes_read: u64,
+    pub cursor: TranscriptTailCursor,
+    pub was_reset: bool,
+    pub session: Option<SessionMetadata>,
+}
+
 pub struct SessionArchive {
     conn: Connection,
     db_path: Option<PathBuf>,
@@ -289,6 +312,156 @@ impl SessionArchive {
 
     pub fn path(&self) -> Option<&Path> {
         self.db_path.as_deref()
+    }
+
+    pub fn enable_sql_tracing(&self) {
+        enable_sql_tracing_on_conn(&self.conn);
+    }
+
+    /// O(1) primary-key lookup of how many turns have already been ingested for `session_id`.
+    pub fn session_turn_count(&self, session_id: &str) -> CoreResult<usize> {
+        let count: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT turn_count FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(count.and_then(|v| usize::try_from(v).ok()).unwrap_or(0))
+    }
+
+    pub fn get_tail_cursor(
+        &self,
+        session_id: &str,
+        transcript_path: &Path,
+    ) -> CoreResult<Option<TranscriptTailCursor>> {
+        let key = canonical_transcript_key(transcript_path);
+        self.conn
+            .query_row(
+                "SELECT session_id, transcript_path, byte_offset, inode_fingerprint, turn_seq, updated_at
+                 FROM session_tail_cursors
+                 WHERE session_id = ?1 AND transcript_path = ?2",
+                params![session_id, key],
+                |r| {
+                    let raw_offset: i64 = r.get(2)?;
+                    let raw_seq: i64 = r.get(4)?;
+                    Ok(TranscriptTailCursor {
+                        session_id: r.get(0)?,
+                        transcript_path: r.get(1)?,
+                        byte_offset: u64::try_from(raw_offset).unwrap_or(0),
+                        inode_fingerprint: r.get(3)?,
+                        turn_seq: usize::try_from(raw_seq).unwrap_or(0),
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    /// Incrementally tails a JSONL transcript file from its persisted `(byte_offset, inode_fingerprint)`
+    /// cursor in O(1) seek time, atomically committing newly parsed turns and the advanced cursor inside
+    /// a single SQLite savepoint. Handles unchanged files (0 bytes read), partial trailing lines without
+    /// advancing past incomplete writes, and file truncation or inode replacement without duplicating turns.
+    pub fn ingest_transcript_incremental(
+        &self,
+        meta: NewSession,
+        transcript_path: &Path,
+    ) -> CoreResult<IncrementalIngestResult> {
+        let path_key = canonical_transcript_key(transcript_path);
+        let prev_cursor = self.get_tail_cursor(&meta.session_id, transcript_path)?;
+        let existing_turns = self.session_turn_count(&meta.session_id)?;
+
+        let file_meta = std::fs::metadata(transcript_path)?;
+        let file_len = file_meta.len();
+        let fingerprint = transcript_inode_fingerprint(&file_meta);
+
+        // Fast-path: identical inode and byte offset -> zero file reads, zero JSON parsing, zero SQL writes.
+        if let Some(ref cur) = prev_cursor
+            && cur.inode_fingerprint == fingerprint
+            && cur.byte_offset == file_len
+        {
+            return Ok(IncrementalIngestResult {
+                ingested_turns: Vec::new(),
+                from_turn: existing_turns,
+                to_turn: existing_turns,
+                bytes_read: 0,
+                cursor: cur.clone(),
+                was_reset: false,
+                session: None,
+            });
+        }
+
+        let delta = read_transcript_delta(
+            transcript_path,
+            file_len,
+            &fingerprint,
+            prev_cursor.as_ref(),
+        )?;
+
+        let new_turns: Vec<TurnInput> = if delta.was_reset || (prev_cursor.is_none() && existing_turns > 0) {
+            if delta.parsed_turns.len() > existing_turns {
+                delta.parsed_turns[existing_turns..].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            delta.parsed_turns
+        };
+
+        let from_turn = existing_turns;
+        let new_turn_seq = existing_turns + new_turns.len();
+        let to_turn = if new_turns.is_empty() {
+            existing_turns
+        } else {
+            new_turn_seq.saturating_sub(1)
+        };
+        let ts = next_timestamp_rfc3339();
+        let updated_cursor = TranscriptTailCursor {
+            session_id: meta.session_id.clone(),
+            transcript_path: path_key,
+            byte_offset: delta.new_byte_offset,
+            inode_fingerprint: fingerprint,
+            turn_seq: new_turn_seq,
+            updated_at: ts,
+        };
+
+        let sp = crate::store::StoreSavepoint::new(&self.conn)?;
+        let session_meta = if new_turns.is_empty() {
+            None
+        } else {
+            Some(self.ingest_session(meta, &new_turns)?)
+        };
+        sp.execute(
+            "INSERT INTO session_tail_cursors (
+                session_id, transcript_path, byte_offset, inode_fingerprint, turn_seq, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(session_id, transcript_path) DO UPDATE SET
+                byte_offset = excluded.byte_offset,
+                inode_fingerprint = excluded.inode_fingerprint,
+                turn_seq = excluded.turn_seq,
+                updated_at = excluded.updated_at",
+            params![
+                updated_cursor.session_id,
+                updated_cursor.transcript_path,
+                i64::try_from(updated_cursor.byte_offset).unwrap_or(i64::MAX),
+                updated_cursor.inode_fingerprint,
+                i64::try_from(updated_cursor.turn_seq).unwrap_or(i64::MAX),
+                updated_cursor.updated_at,
+            ],
+        )?;
+        sp.commit()?;
+
+        Ok(IncrementalIngestResult {
+            ingested_turns: new_turns,
+            from_turn,
+            to_turn,
+            bytes_read: delta.bytes_read,
+            cursor: updated_cursor,
+            was_reset: delta.was_reset,
+            session: session_meta,
+        })
     }
 
     fn init_schema(&self) -> CoreResult<()> {
@@ -365,6 +538,16 @@ impl SessionArchive {
 
             CREATE INDEX IF NOT EXISTS idx_session_episodes_session_kind
                 ON session_episodes(session_id, kind);
+
+            CREATE TABLE IF NOT EXISTS session_tail_cursors (
+                session_id TEXT NOT NULL,
+                transcript_path TEXT NOT NULL,
+                byte_offset INTEGER NOT NULL,
+                inode_fingerprint TEXT NOT NULL,
+                turn_seq INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, transcript_path)
+            );
             ",
         )?;
         Ok(())
@@ -1415,6 +1598,134 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+struct TranscriptDelta {
+    parsed_turns: Vec<TurnInput>,
+    bytes_read: u64,
+    new_byte_offset: u64,
+    was_reset: bool,
+}
+
+fn canonical_transcript_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn transcript_inode_fingerprint(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("unix:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let created_ns = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        format!("nonunix:{created_ns}")
+    }
+}
+
+fn read_transcript_delta(
+    path: &Path,
+    file_len: u64,
+    fingerprint: &str,
+    prev_cursor: Option<&TranscriptTailCursor>,
+) -> CoreResult<TranscriptDelta> {
+    let mut file = std::fs::File::open(path)?;
+    let (seek_offset, was_reset) = match prev_cursor {
+        Some(cur) if cur.inode_fingerprint == fingerprint && file_len > cur.byte_offset => {
+            if cur.byte_offset == 0 {
+                (0u64, false)
+            } else {
+                // Verify the byte immediately preceding `cur.byte_offset` looks like a JSONL line boundary.
+                file.seek(SeekFrom::Start(cur.byte_offset - 1))?;
+                let mut boundary = [0u8; 1];
+                if file.read_exact(&mut boundary).is_ok()
+                    && matches!(boundary[0], b'\n' | b'\r' | b'}' | b']')
+                {
+                    (cur.byte_offset, false)
+                } else {
+                    (0u64, true)
+                }
+            }
+        }
+        Some(_) => (0u64, true),
+        None => (0u64, false),
+    };
+
+    file.seek(SeekFrom::Start(seek_offset))?;
+    let expected_cap = usize::try_from(file_len.saturating_sub(seek_offset))
+        .unwrap_or(0)
+        .min(64 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(expected_cap);
+    file.read_to_end(&mut buf)?;
+    let bytes_read = u64::try_from(buf.len()).unwrap_or(0);
+
+    let mut parsed_turns = Vec::new();
+    let mut consumed_bytes: u64 = 0;
+
+    for raw_line in buf.split_inclusive(|&b| b == b'\n') {
+        let ends_with_nl = raw_line.ends_with(b"\n");
+        let Ok(line_str) = std::str::from_utf8(raw_line) else {
+            if !ends_with_nl {
+                // Mid-UTF-8 trailing write: hold offset here until the next flush completes the line.
+                break;
+            }
+            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            continue;
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) => {
+                parse_single_json_event_with_ts(&val, &mut parsed_turns);
+                consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            }
+            Err(_) => {
+                if !ends_with_nl {
+                    // Partial JSON line without trailing newline: do not advance cursor past it.
+                    break;
+                }
+                consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            }
+        }
+    }
+
+    Ok(TranscriptDelta {
+        parsed_turns,
+        bytes_read,
+        new_byte_offset: seek_offset.saturating_add(consumed_bytes),
+        was_reset,
+    })
+}
+
+fn parse_single_json_event_with_ts(val: &Value, turns: &mut Vec<TurnInput>) {
+    let before_len = turns.len();
+    parse_single_json_event(val, turns);
+    if turns.len() > before_len
+        && let Some(ts) = val
+            .get("ts")
+            .or_else(|| val.get("timestamp"))
+            .or_else(|| val.get("created_at"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        for added in &mut turns[before_len..] {
+            if added.timestamp.is_none() {
+                added.timestamp = Some(ts.to_string());
+            }
+        }
+    }
+}
+
 /// Parses Claude Code, Codex, Grok, Antigravity, and Pi JSONL transcripts into normalized `TurnInput` turns.
 pub fn parse_transcript_jsonl(raw: &str) -> Vec<TurnInput> {
     let mut turns = Vec::new();
@@ -1426,23 +1737,7 @@ pub fn parse_transcript_jsonl(raw: &str) -> Vec<TurnInput> {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let before_len = turns.len();
-        parse_single_json_event(&val, &mut turns);
-        if turns.len() > before_len
-            && let Some(ts) = val
-                .get("ts")
-                .or_else(|| val.get("timestamp"))
-                .or_else(|| val.get("created_at"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            for added in &mut turns[before_len..] {
-                if added.timestamp.is_none() {
-                    added.timestamp = Some(ts.to_string());
-                }
-            }
-        }
+        parse_single_json_event_with_ts(&val, &mut turns);
     }
     turns
 }
@@ -2073,6 +2368,122 @@ mod tests {
         assert_eq!(envs[0].session_id, "sessions--lease--03-settled");
         assert!(envs[0].opening_scope.contains("Third stall on queue alpha"));
         assert!(envs[0].closing_outcome.contains("Renew every 20 seconds"));
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_tail_cursor_seeks_o1_handles_partial_lines_truncation_and_inode_swap()
+    -> CoreResult<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let db_path = tmp.path().join("sessions.db");
+        let archive = SessionArchive::open(&db_path)?;
+        let transcript = tmp.path().join("session-o1.jsonl");
+
+        // 1. Seed 100 initial turns (~20 KB+) and ingest once.
+        let mut initial = String::new();
+        for i in 0..100usize {
+            let role = if i.is_multiple_of(2) { "user" } else { "assistant" };
+            initial.push_str(&format!(
+                "{{\"role\":\"{role}\",\"content\":\"Turn {i} payload padding to verify byte-offset seeking stays O(1) across long sessions\",\"ts\":\"2026-12-19T10:{:02}:{:02}Z\"}}\n",
+                i / 60,
+                i % 60
+            ));
+        }
+        std::fs::write(&transcript, &initial)?;
+
+        let r1 = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert_eq!(r1.ingested_turns.len(), 100);
+        assert_eq!(r1.bytes_read, initial.len() as u64);
+        assert_eq!(r1.cursor.byte_offset, initial.len() as u64);
+        assert_eq!(r1.cursor.turn_seq, 100);
+        assert!(!r1.was_reset);
+
+        // 2. Unchanged file fast-path reads 0 bytes and ingests 0 turns.
+        let r_noop = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert_eq!(r_noop.bytes_read, 0);
+        assert!(r_noop.ingested_turns.is_empty());
+
+        // 3. Append 1 new complete line -> bytes_read MUST equal only that new line (true O(1) seek).
+        let line_101 = "{\"role\":\"user\",\"content\":\"Turn 100 incremental delta\",\"ts\":\"2026-12-19T10:02:00Z\"}\n";
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript)?;
+            f.write_all(line_101.as_bytes())?;
+        }
+        let r2 = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert_eq!(r2.ingested_turns.len(), 1);
+        assert_eq!(r2.from_turn, 100);
+        assert_eq!(r2.to_turn, 100);
+        assert_eq!(r2.bytes_read, line_101.len() as u64);
+        assert!(!r2.was_reset);
+        assert_eq!(archive.session_turn_count("sess-o1")?, 101);
+
+        // 4. Partial trailing JSON write (no newline, incomplete JSON) must NOT advance cursor or drop turn.
+        let offset_before_partial = r2.cursor.byte_offset;
+        let partial_head = "{\"role\":\"assistant\",\"content\":\"Turn 101 ";
+        let partial_tail = "completed cleanly\"}\n";
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript)?;
+            f.write_all(partial_head.as_bytes())?;
+        }
+        let r_partial = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert!(r_partial.ingested_turns.is_empty());
+        assert_eq!(r_partial.cursor.byte_offset, offset_before_partial);
+
+        // Completing the line picks up Turn 101 on the next Stop without loss or duplication.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript)?;
+            f.write_all(partial_tail.as_bytes())?;
+        }
+        let r_completed = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert_eq!(r_completed.ingested_turns.len(), 1);
+        assert_eq!(r_completed.ingested_turns[0].content, "Turn 101 completed cleanly");
+        assert_eq!(archive.session_turn_count("sess-o1")?, 102);
+
+        // 5. Inode replacement (atomic write-temp + rename) resets cleanly and deduplicates prior turns.
+        let replaced_tmp = tmp.path().join("session-o1.jsonl.new");
+        let mut full_replaced = std::fs::read_to_string(&transcript)?;
+        let line_103 = "{\"role\":\"user\",\"content\":\"Turn 102 after inode swap\"}\n";
+        full_replaced.push_str(line_103);
+        std::fs::write(&replaced_tmp, &full_replaced)?;
+        std::fs::rename(&replaced_tmp, &transcript)?;
+
+        let r_swap = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert!(r_swap.was_reset);
+        assert_eq!(r_swap.ingested_turns.len(), 1);
+        assert_eq!(r_swap.ingested_turns[0].content, "Turn 102 after inode swap");
+        assert_eq!(archive.session_turn_count("sess-o1")?, 103);
+
+        // 6. Truncation shorter than cursor resets cleanly with zero duplicate turns.
+        std::fs::write(
+            &transcript,
+            "{\"role\":\"user\",\"content\":\"Truncated shorter transcript\"}\n",
+        )?;
+        let r_trunc = archive.ingest_transcript_incremental(
+            NewSession::work("sess-o1", "proj-o1", "claude-code"),
+            &transcript,
+        )?;
+        assert!(r_trunc.was_reset);
+        assert!(r_trunc.ingested_turns.is_empty());
+        assert_eq!(archive.session_turn_count("sess-o1")?, 103);
+
         Ok(())
     }
 }
