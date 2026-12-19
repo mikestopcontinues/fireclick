@@ -1282,6 +1282,7 @@ dependencies = [
  "tower-http",
  "ureq",
  "url",
+ "zip",
 ]
 
 [[package]]

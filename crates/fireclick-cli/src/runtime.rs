@@ -1891,9 +1891,6 @@ impl AppRuntime {
             if let Some(footer_idx) = brief.find("\n## Prior Session Archive") {
                 brief.truncate(footer_idx);
             }
-            if let Some(quota_line) = self.read_quota_headroom_line() {
-                brief.push_str(&format!("\n## Resource Headroom\n- {quota_line}\n"));
-            }
             if self.config.layers.contains(&Layer::Workflow) {
                 let tool_arch = self.effective_tool_arch_mode();
                 let playbooks_and_docs_hint = match (
@@ -1901,7 +1898,7 @@ impl AppRuntime {
                     exp_p5_portfolio_validate_enabled(),
                 ) {
                     (true, true) => {
-                        "\n- Playbooks & living docs: Pull `#anchor` specs via `fc_kb_query({ mode:'ref', query:'<doc>#<anchor>' })` / `fc.ref` (`empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`); keep `docs/{architecture,plan}.md` current-state (`docs/logs.md` dated) and run `fc_status({ mode:'validate'|'portfolio' })` (`fc.validate()`, `fc.portfolio()`)."
+                        "\n- Playbooks & living docs: Pull `#anchor` specs via `fc_kb_query({ mode:'ref', query:'<doc>#<anchor>' })` / `fc.ref` (`empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`, `model-routing#{cli-usage,routing-laws}`); run `fireclick models route` for subagent/critic model selection; keep `docs/{architecture,plan}.md` current-state (`docs/logs.md` dated) and run `fc_status({ mode:'validate'|'portfolio' })` (`fc.validate()`, `fc.portfolio()`)."
                     }
                     (true, false) => {
                         "\n- On-demand `#anchor` playbooks (`0` eager tokens — pull via `fc_kb_query({ mode:'ref', query:'<doc>#<anchor>' })` or `fc.ref('<doc>#<anchor>')`): `empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`."
@@ -2603,12 +2600,6 @@ impl AppRuntime {
             }
             obj.insert("git_context".to_string(), git_ctx);
         }
-        if (exp_unhobbled_batch_enabled() || knowledge_v2_default_enabled())
-            && let Some(quota_line) = self.read_quota_headroom_line()
-            && let Some(obj) = val.as_object_mut()
-        {
-            obj.insert("resource_headroom".to_string(), Value::String(quota_line));
-        }
         if exp_p5_epistemic_loops_enabled()
             && let Ok(active_entries) = self.store.list_active_entries()
         {
@@ -2696,11 +2687,6 @@ impl AppRuntime {
             && let Some(obj) = val.as_object_mut()
         {
             obj.insert("orientation".to_string(), orient);
-        }
-        if let Some(quota_line) = self.read_quota_headroom_line()
-            && let Some(obj) = val.as_object_mut()
-        {
-            obj.insert("resource_headroom".to_string(), Value::String(quota_line));
         }
         Ok(val)
     }
@@ -2943,79 +2929,6 @@ impl AppRuntime {
             }
         }
         short_sha256_hex(&buf)
-    }
-
-    pub fn read_quota_headroom_line(&self) -> Option<String> {
-        let mut candidates = vec![self.home.as_path().join("quota.json")];
-        if let Some(uh) = env::var_os("HOME") {
-            let shared = PathBuf::from(uh)
-                .join(".agents")
-                .join("fireclick")
-                .join("quota.json");
-            if !candidates.contains(&shared) {
-                candidates.push(shared);
-            }
-        }
-        for path in candidates {
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let default_cap = val
-                .get("defaultMaxWindowUtilization")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.80);
-            let Some(snaps) = val.get("snapshots").and_then(Value::as_array) else {
-                continue;
-            };
-            let now_sec = jiff::Timestamp::now().as_second();
-            let mut parts = Vec::new();
-            for s in snaps {
-                let Some(prov) = s.get("provider").and_then(Value::as_str) else {
-                    continue;
-                };
-                let weekly_used = s
-                    .get("weekly")
-                    .and_then(|w| {
-                        let reset = w.get("resetsAtEpochSec").and_then(Value::as_i64);
-                        if reset.is_some_and(|r| r <= now_sec) {
-                            Some(0.0)
-                        } else {
-                            w.get("usedFraction").and_then(Value::as_f64)
-                        }
-                    })
-                    .unwrap_or(0.0);
-                let five_used = s
-                    .get("fiveHour")
-                    .and_then(|w| {
-                        let reset = w.get("resetsAtEpochSec").and_then(Value::as_i64);
-                        if reset.is_some_and(|r| r <= now_sec) {
-                            Some(0.0)
-                        } else {
-                            w.get("usedFraction").and_then(Value::as_f64)
-                        }
-                    })
-                    .unwrap_or(0.0);
-                let max_used = weekly_used.max(five_used);
-                if max_used >= default_cap {
-                    parts.push(format!(
-                        "{prov}: paused (>={:.0}% cap)",
-                        default_cap * 100.0
-                    ));
-                } else {
-                    parts.push(format!(
-                        "{prov}: {:.0}% window free",
-                        (1.0 - max_used) * 100.0
-                    ));
-                }
-            }
-            if !parts.is_empty() {
-                return Some(parts.join(" | "));
-            }
-        }
-        None
     }
 
     pub fn supersede_command(

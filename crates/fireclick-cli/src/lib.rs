@@ -3,6 +3,7 @@ pub mod capfs;
 pub mod code_mode;
 pub mod hooks;
 pub mod mcp;
+pub mod model_routing;
 pub mod ops;
 pub mod portfolio;
 pub mod references;

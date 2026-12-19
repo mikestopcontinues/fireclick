@@ -1,0 +1,54 @@
+# Model Selection, Reasoning Effort & Cross-Family Routing Playbook
+
+Dynamic model routing built into `fireclick` (`fireclick models route`, `fireclick models bands`, `fireclick models available`). Never hardcode model names or static "fast = weak" stereotypes — query the live 4-hour cached Pareto frontier instead.
+
+## Live CLI Selection (`#cli-usage`)
+
+Run `fireclick models route` before spawning a subagent, starting a fresh-context Critic, escaping a stuck debugging loop, or picking an orchestrator/executor pairing:
+
+```bash
+# Pick the right executor under a planner (stays in-family, prefers Band-1 Pareto workhorse)
+fireclick models route --role executor --task bugfix --current-model <current>
+
+# Pick an adversarial fresh-context Critic (auto-selects cross-family alt model)
+fireclick models route --role critic --task security --current-model <current>
+
+# Escape a stuck loop after >=2 failed fix attempts (auto-triggers cross-family alt)
+fireclick models route --role director --task concurrency --current-model <current> --stuck-attempts 2
+
+# Inspect live Pareto bands (Band 0 Apex, Band 1 Workhorse, Band 2 Utility) across allowed CLIs
+fireclick models bands --axis coding
+
+# Inspect installed CLIs, discovered models, allowlists, and data-source freshness
+fireclick models available
+```
+
+Pass `--json` for structured output and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache.
+
+## Four First-Principles Laws (`#routing-laws`)
+
+1. **Separate Model Tier from Reasoning Effort:** Upgrading model tier buys missing knowledge and long-horizon taste; upgrading effort buys internal search depth, which can *degrade* accuracy on cluttered or trivial prompts (Inverse Scaling). Often a Band-1 workhorse at `high`/`xhigh` beats a Band-0 model at `medium` on both quality and cost.
+2. **External Verification Beats Monologue Thinking:** When a fast deterministic oracle exists (`<10 s` compiler/test loop), prefer a Band-1 Pareto workhorse over `max`/`xhigh` monologue; reserve Band-0 `high`/`xhigh` for low-oracle or delayed-oracle work (architecture, concurrency, threat modeling, overnight runs).
+3. **Respect the KV-Cache Boundary:** Changing model or top-level reasoning effort mid-session invalidates the prompt prefix cache (~`10x` prefill cost). Lock `(model, effort)` inside an active Director thread and route across clean fresh-context subagent or CLI boundaries.
+4. **Stay In-Family for Coherence; Switch to Cross-Family ("Alt") for Epistemic Independence:** Keep same-family continuity for Director + Executor + Scout + Verifier loops. Switch to a disjoint model family for (a) high-risk Critics/audits, (b) stuck-loop escapes after `>=2` failed attempts, (c) irreversible architectural reframing, and (d) LLM-as-Judge evaluation.
+
+## User Allowlist Configuration (`#config`)
+
+Configure allowed CLIs, models, and families in `~/.agents/fireclick/config.toml` (user-only trust boundary — untrusted repo `.fireclick/config.toml` cannot expand allowed CLIs or models; any change invalidates the 4-hour cache immediately):
+
+```toml
+[model_routing]
+allowed_clis = ["claude", "codex", "grok", "pi", "agy", "opencode"]
+denied_clis = []
+allowed_models = []
+denied_models = ["*preview*"]
+allowed_families = []
+preferred_family = ""
+cache_ttl_secs = 14400
+```
+
+For Day-0 speed (`tok/s`) and composite Intelligence/Coding/Agentic indices alongside zero-auth OpenRouter pricing and Epoch AI benchmarks, optionally store a free Artificial Analysis API key in your OS Keychain:
+
+```bash
+fireclick auth set artificial-analysis
+```

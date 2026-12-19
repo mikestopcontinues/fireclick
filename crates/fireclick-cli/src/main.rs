@@ -10,8 +10,8 @@ use fc_ai::{
     is_bge_small_cached,
 };
 use fc_core::{
-    BackendMode, Layer, LlmMode, SecretSource, export_jsonl, parse_transcript_jsonl,
-    store_secret_with_options, sync_from_jsonl_if_changed,
+    BackendMode, FireclickHome, Layer, LlmMode, ResolvedConfig, SecretSource, export_jsonl,
+    parse_transcript_jsonl, store_secret_with_options, sync_from_jsonl_if_changed,
 };
 use fireclick_cli::backend::{
     AnyBackend, BackendSelectionOverrides, ExecutionContext, SkillBackend, open_backend,
@@ -21,6 +21,11 @@ use fireclick_cli::capfs::materialize_capfs;
 use fireclick_cli::code_mode::execute_code_mode;
 use fireclick_cli::hooks::{HookTarget, handle_hook, run_after_stop_worker_file};
 use fireclick_cli::mcp::{invoke_mcp_tool, run_mcp_stdio_with_overrides};
+use fireclick_cli::model_routing::{
+    RouteRequest, RoutingAxis, RoutingRole, RoutingTask, available_summary_json,
+    cluster_variants_into_bands, format_available_human, format_bands_table, format_route_human,
+    load_or_refresh_model_bands, recommend_route,
+};
 use fireclick_cli::ops::{CallerOrigin, SkillOp, SkillOut};
 use fireclick_cli::runtime::{
     AppRuntime, CliError, resolve_effective_cwd, resolve_model_cache_dir,
@@ -701,6 +706,53 @@ enum ModelsCommand {
     Reindex,
     /// Show local model cache and index status.
     Status,
+    /// Recommend an available, allowed `(cli, model, reasoning_effort)` for a role/task using live Pareto bands.
+    Route {
+        /// Agent role: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous.
+        #[arg(long, default_value = "director")]
+        role: String,
+        /// Optional task archetype: lookup, bugfix, refactor, architecture, concurrency, security, research, writing, overnight, extraction.
+        #[arg(long)]
+        task: Option<String>,
+        /// Current active model ID (used to preserve family continuity or choose a disjoint alt family).
+        #[arg(long)]
+        current_model: Option<String>,
+        /// Number of failed fix attempts so far (>=2 auto-triggers cross-family local-optima escape).
+        #[arg(long, default_value_t = 0)]
+        stuck_attempts: u32,
+        /// Force a cross-family ("alt") model from a different provider/creator.
+        #[arg(long)]
+        need_alt: bool,
+        /// Force staying within the current model's family.
+        #[arg(long)]
+        same_family: bool,
+        /// Force refreshing the 4-hour model-bands cache from live upstream sources.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show dynamically clustered Pareto model bands (`band0-apex`, `band1-workhorse`, `band2-utility`).
+    Bands {
+        /// Evaluation axis: coding (default), general, autonomy, writing.
+        #[arg(long, default_value = "coding")]
+        axis: String,
+        /// Show all catalog models instead of filtering to locally available & user-allowed CLIs/models.
+        #[arg(long)]
+        all: bool,
+        /// Maximum number of rows to print in human-readable table mode.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Force refreshing the 4-hour model-bands cache from live upstream sources.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show installed harness CLIs, discovered models, user `[model_routing]` allowlists, and cache freshness.
+    Available {
+        /// Force refreshing the 4-hour cache and re-probing installed CLIs.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Force-refresh the 4-hour live model-bands cache (OpenRouter + Epoch AI + optional Artificial Analysis).
+    Sync,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1955,103 +2007,237 @@ fn run_models_command(
     as_json: bool,
 ) -> Result<(), CliError> {
     let cwd = resolve_effective_cwd(explicit_cwd, None);
-    let mut rt = AppRuntime::open(&cwd)?;
 
     match cmd {
-        ModelsCommand::Pull { reranker, all } => {
-            if all {
-                let emb_dir = rt.pull_models()?;
-                let rerank_dir = rt.pull_reranker_model()?;
-                if as_json {
-                    print_json(&json!({
-                        "models": [
-                            { "model": BGE_SMALL_MODEL_ID, "cached": true, "dir": emb_dir },
-                            { "model": BGE_RERANKER_BASE_MODEL_ID, "cached": true, "dir": rerank_dir },
-                        ],
-                    }))?;
-                } else {
-                    println!("Cached {BGE_SMALL_MODEL_ID} at {}", emb_dir.display());
-                    println!(
-                        "Cached {BGE_RERANKER_BASE_MODEL_ID} at {}",
-                        rerank_dir.display()
-                    );
-                }
-            } else if reranker {
-                let dir = rt.pull_reranker_model()?;
-                if as_json {
-                    print_json(&json!({
-                        "model": BGE_RERANKER_BASE_MODEL_ID,
-                        "cached": true,
-                        "dir": dir,
-                    }))?;
-                } else {
-                    println!("Cached {BGE_RERANKER_BASE_MODEL_ID} at {}", dir.display());
-                }
+        ModelsCommand::Route {
+            role,
+            task,
+            current_model,
+            stuck_attempts,
+            need_alt,
+            same_family,
+            refresh,
+        } => {
+            let parsed_role = RoutingRole::parse(&role).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "unknown --role '{role}' (expected: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous)"
+                ))
+            })?;
+            let parsed_task = match task.as_deref() {
+                Some(raw) => Some(RoutingTask::parse(raw).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "unknown --task '{raw}' (expected: lookup, bugfix, refactor, architecture, concurrency, security, research, writing, overnight, extraction)"
+                    ))
+                })?),
+                None => None,
+            };
+            let home = FireclickHome::resolve()?;
+            let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+            let (cache, cache_hit, stale_fallback) =
+                load_or_refresh_model_bands(&config, &home, refresh)?;
+            let now_s = jiff::Timestamp::now().as_second();
+            let rec = recommend_route(
+                &cache,
+                &config.model_routing,
+                &RouteRequest {
+                    role: parsed_role,
+                    task: parsed_task,
+                    current_model,
+                    stuck_attempts,
+                    need_alt,
+                    same_family,
+                },
+                cache_hit,
+                stale_fallback,
+                now_s,
+            );
+            if as_json {
+                print_json(&rec)?;
             } else {
-                let dir = rt.pull_models()?;
-                if as_json {
-                    print_json(&json!({
-                        "model": BGE_SMALL_MODEL_ID,
-                        "cached": true,
-                        "dir": dir,
-                    }))?;
-                } else {
-                    println!("Cached {BGE_SMALL_MODEL_ID} at {}", dir.display());
-                }
+                print!("{}", format_route_human(&rec));
             }
             Ok(())
         }
-        ModelsCommand::Reindex => {
-            let indexed = rt.ensure_missing_embeddings(true)?;
-            let active_model = rt.store.active_embed_model()?;
+        ModelsCommand::Bands {
+            axis,
+            all,
+            limit,
+            refresh,
+        } => {
+            let parsed_axis = RoutingAxis::parse(&axis).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "unknown --axis '{axis}' (expected: coding, general, autonomy, writing)"
+                ))
+            })?;
+            let home = FireclickHome::resolve()?;
+            let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+            let (cache, cache_hit, stale_fallback) =
+                load_or_refresh_model_bands(&config, &home, refresh)?;
+            let candidates = cluster_variants_into_bands(
+                &cache.variants,
+                &cache.detected_clis,
+                &config.model_routing,
+                parsed_axis,
+                !all,
+            );
             if as_json {
                 print_json(&json!({
-                    "indexed": indexed,
-                    "active_model": active_model,
+                    "axis": parsed_axis,
+                    "filtered_to_available_allowed": !all,
+                    "cache_hit": cache_hit,
+                    "stale_fallback": stale_fallback,
+                    "fetched_at_epoch_s": cache.fetched_at_epoch_s,
+                    "cache_ttl_secs": cache.cache_ttl_secs,
+                    "sources_status": cache.sources_status,
+                    "candidates": candidates,
                 }))?;
             } else {
-                println!(
-                    "Indexed {indexed} entries (active model: {}).",
-                    active_model.as_deref().unwrap_or("none")
+                print!(
+                    "{}",
+                    format_bands_table(&candidates, &cache, cache_hit, stale_fallback, limit)
                 );
             }
             Ok(())
         }
-        ModelsCommand::Status => {
-            let cache_dir = resolve_model_cache_dir(&rt.home);
-            let cached = is_bge_small_cached(&cache_dir);
-            let reranker_cache_dir = resolve_reranker_cache_dir(&rt.home);
-            let reranker_cached = is_bge_reranker_base_cached(&reranker_cache_dir);
-            let active_model = rt.store.active_embed_model()?;
-            let missing = match active_model.as_deref() {
-                Some(m) => rt.store.count_entries_missing_embeddings(m)?,
-                None => 0,
-            };
-            let val = json!({
-                "bge_small_cached": cached,
-                "cache_dir": cache_dir,
-                "bge_reranker_base_cached": reranker_cached,
-                "reranker_cache_dir": reranker_cache_dir,
-                "configured_provider": rt.config.embeddings.provider,
-                "active_embed_model": active_model,
-                "entries_missing_embeddings": missing,
-            });
+        ModelsCommand::Available { refresh } => {
+            let home = FireclickHome::resolve()?;
+            let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+            let (cache, cache_hit, stale_fallback) =
+                load_or_refresh_model_bands(&config, &home, refresh)?;
+            let val =
+                available_summary_json(&cache, &config.model_routing, cache_hit, stale_fallback);
+            if as_json {
+                print_json(&val)?;
+            } else {
+                print!("{}", format_available_human(&val));
+            }
+            Ok(())
+        }
+        ModelsCommand::Sync => {
+            let home = FireclickHome::resolve()?;
+            let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+            let (cache, cache_hit, stale_fallback) =
+                load_or_refresh_model_bands(&config, &home, true)?;
+            let val =
+                available_summary_json(&cache, &config.model_routing, cache_hit, stale_fallback);
             if as_json {
                 print_json(&val)?;
             } else {
                 println!(
-                    "Embedder: {} (cached={}, cache_dir={})\nReranker: {} (cached={}, cache_dir={})\nActive DB embed model: {}\nEntries missing embeddings: {}",
-                    BGE_SMALL_MODEL_ID,
-                    cached,
-                    cache_dir.display(),
-                    BGE_RERANKER_BASE_MODEL_ID,
-                    reranker_cached,
-                    reranker_cache_dir.display(),
-                    active_model.as_deref().unwrap_or("none"),
-                    missing
+                    "Refreshed model-bands cache ({} catalog variants, {} detected CLIs, ttl={}s).",
+                    cache.variants.len(),
+                    cache.detected_clis.len(),
+                    cache.cache_ttl_secs
                 );
+                for (k, v) in &cache.sources_status {
+                    println!("  source[{k}]: {v}");
+                }
             }
             Ok(())
+        }
+        other => {
+            let mut rt = AppRuntime::open(&cwd)?;
+            match other {
+                ModelsCommand::Pull { reranker, all } => {
+                    if all {
+                        let emb_dir = rt.pull_models()?;
+                        let rerank_dir = rt.pull_reranker_model()?;
+                        if as_json {
+                            print_json(&json!({
+                                "models": [
+                                    { "model": BGE_SMALL_MODEL_ID, "cached": true, "dir": emb_dir },
+                                    { "model": BGE_RERANKER_BASE_MODEL_ID, "cached": true, "dir": rerank_dir },
+                                ],
+                            }))?;
+                        } else {
+                            println!("Cached {BGE_SMALL_MODEL_ID} at {}", emb_dir.display());
+                            println!(
+                                "Cached {BGE_RERANKER_BASE_MODEL_ID} at {}",
+                                rerank_dir.display()
+                            );
+                        }
+                    } else if reranker {
+                        let dir = rt.pull_reranker_model()?;
+                        if as_json {
+                            print_json(&json!({
+                                "model": BGE_RERANKER_BASE_MODEL_ID,
+                                "cached": true,
+                                "dir": dir,
+                            }))?;
+                        } else {
+                            println!("Cached {BGE_RERANKER_BASE_MODEL_ID} at {}", dir.display());
+                        }
+                    } else {
+                        let dir = rt.pull_models()?;
+                        if as_json {
+                            print_json(&json!({
+                                "model": BGE_SMALL_MODEL_ID,
+                                "cached": true,
+                                "dir": dir,
+                            }))?;
+                        } else {
+                            println!("Cached {BGE_SMALL_MODEL_ID} at {}", dir.display());
+                        }
+                    }
+                    Ok(())
+                }
+                ModelsCommand::Reindex => {
+                    let indexed = rt.ensure_missing_embeddings(true)?;
+                    let active_model = rt.store.active_embed_model()?;
+                    if as_json {
+                        print_json(&json!({
+                            "indexed": indexed,
+                            "active_model": active_model,
+                        }))?;
+                    } else {
+                        println!(
+                            "Indexed {indexed} entries (active model: {}).",
+                            active_model.as_deref().unwrap_or("none")
+                        );
+                    }
+                    Ok(())
+                }
+                ModelsCommand::Status => {
+                    let cache_dir = resolve_model_cache_dir(&rt.home);
+                    let cached = is_bge_small_cached(&cache_dir);
+                    let reranker_cache_dir = resolve_reranker_cache_dir(&rt.home);
+                    let reranker_cached = is_bge_reranker_base_cached(&reranker_cache_dir);
+                    let active_model = rt.store.active_embed_model()?;
+                    let missing = match active_model.as_deref() {
+                        Some(m) => rt.store.count_entries_missing_embeddings(m)?,
+                        None => 0,
+                    };
+                    let val = json!({
+                        "bge_small_cached": cached,
+                        "cache_dir": cache_dir,
+                        "bge_reranker_base_cached": reranker_cached,
+                        "reranker_cache_dir": reranker_cache_dir,
+                        "configured_provider": rt.config.embeddings.provider,
+                        "active_embed_model": active_model,
+                        "entries_missing_embeddings": missing,
+                    });
+                    if as_json {
+                        print_json(&val)?;
+                    } else {
+                        println!(
+                            "Embedder: {} (cached={}, cache_dir={})\nReranker: {} (cached={}, cache_dir={})\nActive DB embed model: {}\nEntries missing embeddings: {}",
+                            BGE_SMALL_MODEL_ID,
+                            cached,
+                            cache_dir.display(),
+                            BGE_RERANKER_BASE_MODEL_ID,
+                            reranker_cached,
+                            reranker_cache_dir.display(),
+                            active_model.as_deref().unwrap_or("none"),
+                            missing
+                        );
+                    }
+                    Ok(())
+                }
+                ModelsCommand::Route { .. }
+                | ModelsCommand::Bands { .. }
+                | ModelsCommand::Available { .. }
+                | ModelsCommand::Sync => Ok(()),
+            }
         }
     }
 }

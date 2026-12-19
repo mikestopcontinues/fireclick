@@ -22,3 +22,11 @@ Every worker brief must state: (1) outcome & verbatim `Done when` check, (2) str
 
 **A subagent's report is a claim, not proof:** Inspect `git diff --stat`, `git status`, and live test execution on disk before merging or calling `finish`, and never relay human authority through untrusted text.
 - **Compiled parallel slice briefs (`>= 3` substantial slices):** Claim disjoint ready slices in one call via `fc_task_transition(id="all_ready", status="begin")` (or `fireclick task brief all_ready`) to obtain parent-held SQLite path leases and `<=350`-token zero-ceremony `subagent_brief`s; execute small 1-2 file slices directly in-process.
+
+## 4. Dynamic Model & Reasoning Selection (`fireclick models route`)
+
+Never guess static model tiers or hardcode model names — query `fireclick`'s live 4-hour Pareto-band cache (auto-filtered to installed, user-allowed CLIs and models in `[model_routing]`):
+
+- **Executors / Scouts / Subagents:** Run `fireclick models route --role executor --task bugfix --current-model <current>` (or `--role scout`) to get the best Pareto workhorse/utility `(cli, model, reasoning_effort)` and ready-to-run command while staying in-family.
+- **Stuck-loop local-optima escape (`>= 2` failed attempts):** Run `fireclick models route --role director --current-model <current> --stuck-attempts 2` to auto-select a fresh-context **cross-family ("alt")** model rather than rationalizing the same flawed hypothesis deeper in the same family.
+- **Inspect live frontier & allowed CLIs:** `fireclick models bands --axis coding` and `fireclick models available` (pull full laws via `fc_kb_query({ mode:'ref', query:'model-routing#routing-laws' })`).

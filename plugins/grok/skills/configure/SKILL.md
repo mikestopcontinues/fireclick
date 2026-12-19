@@ -47,8 +47,9 @@ Use the harness's richest native question mechanism (`AskUserQuestion` in Claude
 - Instead, give them the exact terminal command to store the key directly in the OS Keychain (macOS Keychain / Linux Secret Service):
   ```sh
   fireclick auth set openrouter
-  # or: fireclick auth set google | openai | anthropic
+  # or: fireclick auth set google | openai | anthropic | artificial-analysis
   ```
+- For Day-0 speed (`tok/s`) and composite Intelligence/Coding/Agentic indices in `fireclick models route` / `bands` (alongside zero-auth OpenRouter pricing and Epoch AI benchmarks), optionally set a free Artificial Analysis key via `fireclick auth set artificial-analysis`.
 - Alternatively, users may reference a password-manager command in `~/.agents/fireclick/config.toml` (`api_key_cmd = "op read op://Personal/OpenRouter/credential"`).
 - **Important:** Changing `[embeddings].provider` or `[embeddings].model` triggers an immediate re-index warning and rebuilds vectors under the new `model_id` (`fireclick models reindex`).
 
@@ -81,6 +82,16 @@ model = "BAAI/bge-small-en-v1.5"
 [guardrails]
 enforce_blocks = true
 semantic_diff_threshold = 0.85
+
+[model_routing]
+# User-only allowlist/denylist for `fireclick models route|bands|available` (changes invalidate the 4h cache immediately).
+# Empty lists allow all detected CLIs/models/families.
+allowed_clis = ["claude", "codex", "grok", "pi", "agy", "opencode"]
+denied_clis = []
+allowed_models = []
+denied_models = ["*preview*"]
+allowed_families = []
+cache_ttl_secs = 14400
 ```
 
 ### Repo-Shared Config (`<repo>/.fireclick/config.toml` — safe to commit, zero secrets)
@@ -97,4 +108,4 @@ tags = ["sqlite", "jsonl", "sessions"]
 exclude_tags = ["ui"]
 ```
 
-After writing config changes with `fireclick config set ...` (or editing `config.toml`), run `fireclick doctor` to confirm everything resolves cleanly.
+After writing config changes with `fireclick config set ...` (or editing `config.toml`), run `fireclick doctor` and `fireclick models available` to confirm everything resolves cleanly.

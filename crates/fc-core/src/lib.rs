@@ -17,10 +17,11 @@ pub use anchors::{
 };
 pub use config::{
     BackendConfig, BackendMode, EmbeddingsConfig, FireclickHome, GuardrailsConfig,
-    KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, ResolvedConfig, ResolvedSecret, SecretSource,
-    VaultConfig, WorkspaceResolution, is_repo_remote_url_trusted, resolve_secret,
-    resolve_secret_with_options, sanitize_slug, sanitize_vault_dir_prefix, sanitize_vault_rel_path,
-    short_sha256_hex, store_file_secret, store_keychain_secret, store_secret_with_options,
+    KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, ModelRoutingConfig, ResolvedConfig,
+    ResolvedSecret, SecretSource, VaultConfig, WorkspaceResolution, glob_matches_case_insensitive,
+    is_repo_remote_url_trusted, resolve_secret, resolve_secret_with_options, sanitize_slug,
+    sanitize_vault_dir_prefix, sanitize_vault_rel_path, short_sha256_hex, store_file_secret,
+    store_keychain_secret, store_secret_with_options,
 };
 pub use error::{CoreError, CoreResult, TaskGateError};
 pub use glob::{glob_matches, glob_to_regex, normalize_rel_path};

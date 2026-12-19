@@ -79,6 +79,10 @@ impl FireclickHome {
     pub fn models_dir(&self) -> PathBuf {
         self.path.join("models")
     }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.path.join("cache")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +470,123 @@ pub fn sanitize_vault_rel_path(raw: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoutingConfig {
+    /// Allowed harness CLIs (empty = allow all detected CLIs).
+    #[serde(default)]
+    pub allowed_clis: Vec<String>,
+    /// Explicitly denied harness CLIs (always excluded even if installed).
+    #[serde(default)]
+    pub denied_clis: Vec<String>,
+    /// Allowed model IDs or `*` glob patterns (empty = allow all models from allowed CLIs).
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    /// Explicitly denied model IDs or `*` glob patterns.
+    #[serde(default)]
+    pub denied_models: Vec<String>,
+    /// Allowed model creator families (empty = all; e.g. ["google", "anthropic", "openai", "xai"]).
+    #[serde(default)]
+    pub allowed_families: Vec<String>,
+    /// Optional preferred primary family for in-family continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_family: Option<String>,
+    /// Model-band data cache TTL in seconds (defaults to 4 hours = 14,400s).
+    #[serde(default = "default_model_routing_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
+}
+
+const fn default_model_routing_cache_ttl_secs() -> u64 {
+    14_400
+}
+
+impl Default for ModelRoutingConfig {
+    fn default() -> Self {
+        Self {
+            allowed_clis: Vec::new(),
+            denied_clis: Vec::new(),
+            allowed_models: Vec::new(),
+            denied_models: Vec::new(),
+            allowed_families: Vec::new(),
+            preferred_family: None,
+            cache_ttl_secs: default_model_routing_cache_ttl_secs(),
+        }
+    }
+}
+
+impl ModelRoutingConfig {
+    pub fn allows_cli(&self, cli: &str) -> bool {
+        let norm = cli.trim().to_ascii_lowercase();
+        if self
+            .denied_clis
+            .iter()
+            .any(|p| glob_matches_case_insensitive(p, &norm))
+        {
+            return false;
+        }
+        if self.allowed_clis.is_empty() {
+            return true;
+        }
+        self.allowed_clis
+            .iter()
+            .any(|p| glob_matches_case_insensitive(p, &norm))
+    }
+
+    pub fn allows_family(&self, family: &str) -> bool {
+        if self.allowed_families.is_empty() {
+            return true;
+        }
+        let norm = family.trim().to_ascii_lowercase();
+        self.allowed_families
+            .iter()
+            .any(|p| glob_matches_case_insensitive(p, &norm))
+    }
+
+    pub fn allows_model(&self, model_id: &str) -> bool {
+        let norm = model_id.trim().to_ascii_lowercase();
+        let short = norm.rsplit('/').next().unwrap_or(&norm);
+        if self.denied_models.iter().any(|p| {
+            glob_matches_case_insensitive(p, &norm) || glob_matches_case_insensitive(p, short)
+        }) {
+            return false;
+        }
+        if self.allowed_models.is_empty() {
+            return true;
+        }
+        self.allowed_models.iter().any(|p| {
+            glob_matches_case_insensitive(p, &norm) || glob_matches_case_insensitive(p, short)
+        })
+    }
+}
+
+pub fn glob_matches_case_insensitive(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
+    let txt: Vec<char> = text.trim().to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub workspace: WorkspaceResolution,
@@ -486,6 +607,8 @@ pub struct ResolvedConfig {
     pub vault: VaultConfig,
     #[serde(default)]
     pub backend: BackendConfig,
+    #[serde(default)]
+    pub model_routing: ModelRoutingConfig,
     pub lenses: Vec<LensConfig>,
     pub is_unconfigured: bool,
 }
@@ -528,6 +651,17 @@ struct PartialBackendConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialModelRoutingConfig {
+    allowed_clis: Option<Vec<String>>,
+    denied_clis: Option<Vec<String>>,
+    allowed_models: Option<Vec<String>>,
+    denied_models: Option<Vec<String>>,
+    allowed_families: Option<Vec<String>>,
+    preferred_family: Option<String>,
+    cache_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialConfigFile {
     default_layers: Option<Vec<Layer>>,
     layers: Option<Vec<Layer>>,
@@ -542,6 +676,7 @@ struct PartialConfigFile {
     guardrails: Option<PartialGuardrailsConfig>,
     vault: Option<PartialVaultConfig>,
     backend: Option<PartialBackendConfig>,
+    model_routing: Option<PartialModelRoutingConfig>,
     lenses: Option<Vec<LensConfig>>,
 }
 
@@ -582,6 +717,7 @@ impl ResolvedConfig {
         let mut backend_mode = BackendMode::Local;
         let mut backend_url: Option<String> = None;
         let mut backend_url_from_trusted_source = false;
+        let mut model_routing = ModelRoutingConfig::default();
         let mut lenses: Vec<LensConfig> = Vec::new();
 
         for (is_user_cfg, exists, path) in [
@@ -707,6 +843,32 @@ impl ResolvedConfig {
                     backend_url_from_trusted_source = is_user_cfg;
                 }
             }
+            // Security boundary: model routing allowlists/denylists are user-controlled only
+            // (untrusted repo-tree `.fireclick/config.toml` cannot expand allowed CLIs or models).
+            if is_user_cfg && let Some(mr) = parsed.model_routing {
+                if let Some(v) = mr.allowed_clis {
+                    model_routing.allowed_clis = v;
+                }
+                if let Some(v) = mr.denied_clis {
+                    model_routing.denied_clis = v;
+                }
+                if let Some(v) = mr.allowed_models {
+                    model_routing.allowed_models = v;
+                }
+                if let Some(v) = mr.denied_models {
+                    model_routing.denied_models = v;
+                }
+                if let Some(v) = mr.allowed_families {
+                    model_routing.allowed_families = v;
+                }
+                if let Some(v) = mr.preferred_family {
+                    let trimmed = v.trim().to_string();
+                    model_routing.preferred_family = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                if let Some(v) = mr.cache_ttl_secs {
+                    model_routing.cache_ttl_secs = v.clamp(60, 86_400 * 7);
+                }
+            }
             if let Some(file_lenses) = parsed.lenses {
                 for incoming in file_lenses {
                     if let Some(existing) = lenses.iter_mut().find(|l| l.name == incoming.name) {
@@ -819,6 +981,7 @@ impl ResolvedConfig {
             guardrails,
             vault,
             backend,
+            model_routing,
             lenses,
             is_unconfigured,
         })
@@ -1239,5 +1402,53 @@ fn store_os_keychain(account: &str, secret: &str) -> bool {
         matches!(child.wait(), Ok(s) if s.success())
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_routing_config_is_user_only_and_supports_glob_allow_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("fc-home");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(repo_dir.join(".fireclick")).expect("mkdir repo");
+
+        std::fs::write(
+            home_dir.join("config.toml"),
+            r#"
+[model_routing]
+allowed_clis = ["claude", "pi"]
+denied_models = ["*preview*"]
+cache_ttl_secs = 7200
+"#,
+        )
+        .expect("write user cfg");
+
+        // Untrusted repo-tree config attempts to expand allowed CLIs and clear denylist — must be ignored.
+        std::fs::write(
+            repo_dir.join(".fireclick/config.toml"),
+            r#"
+[model_routing]
+allowed_clis = ["claude", "pi", "codex", "grok"]
+denied_models = []
+cache_ttl_secs = 60
+"#,
+        )
+        .expect("write repo cfg");
+
+        let home = FireclickHome::from_path(&home_dir);
+        let resolved = ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None)
+            .expect("load config");
+        assert_eq!(resolved.model_routing.allowed_clis, vec!["claude", "pi"]);
+        assert_eq!(resolved.model_routing.denied_models, vec!["*preview*"]);
+        assert_eq!(resolved.model_routing.cache_ttl_secs, 7200);
+        assert!(resolved.model_routing.allows_cli("claude"));
+        assert!(!resolved.model_routing.allows_cli("codex"));
+        assert!(!resolved.model_routing.allows_model("google/gemini-3-flash-preview"));
+        assert!(resolved.model_routing.allows_model("google/gemini-helium"));
     }
 }
