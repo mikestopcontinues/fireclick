@@ -129,7 +129,7 @@ fn non_git_directory_defaults_to_all_layers_and_no_jsonl() -> TestResult {
     assert!(!cfg.git_entries);
     assert_eq!(cfg.llm.mode, LlmMode::Auto);
     assert_eq!(cfg.llm.decision_provider, "auto");
-    assert_eq!(cfg.llm.decision_model, "typesafe/jev-1.14");
+    assert_eq!(cfg.llm.decision_model, "gemini-decision-2");
     assert_eq!(cfg.embeddings.provider, "candle");
     assert_eq!(cfg.embeddings.model, "BAAI/bge-small-en-v1.5");
     assert!(cfg.guardrails.enforce_blocks);

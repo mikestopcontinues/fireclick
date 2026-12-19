@@ -299,7 +299,7 @@ impl Default for LlmConfig {
         Self {
             mode: LlmMode::Auto,
             decision_provider: "auto".to_string(),
-            decision_model: "typesafe/jev-1.14".to_string(),
+            decision_model: "gemini-decision-2".to_string(),
             extract_provider: "auto".to_string(),
             extract_model: None,
             api_key_cmd: None,

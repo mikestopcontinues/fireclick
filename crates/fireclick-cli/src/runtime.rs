@@ -760,27 +760,13 @@ impl AppRuntime {
         if matches!(
             provider.trim().to_ascii_lowercase().as_str(),
             "openrouter" | "openrouter-jev"
-        ) {
-            if let Some(custom_file) = env::var("FIRECLICK_OPENROUTER_KEY_FILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                && let Ok(raw) = fs::read_to_string(custom_file.trim())
-                && !raw.trim().is_empty()
-            {
-                return Some((raw.trim().to_string(), "key_file".to_string()));
-            }
-            if let Some(user_home) = env::var_os("HOME") {
-                let candidate = PathBuf::from(user_home)
-                    .join(".config")
-                    .join("fabrikit")
-                    .join("openrouter-key");
-                if candidate.is_file()
-                    && let Ok(raw) = fs::read_to_string(candidate)
-                    && !raw.trim().is_empty()
-                {
-                    return Some((raw.trim().to_string(), "local_key_file".to_string()));
-                }
-            }
+        ) && let Some(custom_file) = env::var("FIRECLICK_OPENROUTER_KEY_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            && let Ok(raw) = fs::read_to_string(custom_file.trim())
+            && !raw.trim().is_empty()
+        {
+            return Some((raw.trim().to_string(), "key_file".to_string()));
         }
         None
     }
@@ -1015,21 +1001,14 @@ impl AppRuntime {
             _ => {
                 let mut chain: Vec<Box<dyn DecisionEngine>> = Vec::new();
                 if online_allowed {
-                    let prefers_google = configured_model.starts_with("gemini-decision");
-                    if prefers_google
-                        && let Some((g_key, _)) = self.resolve_provider_secret("google")
+                    let prefers_openrouter = configured_model.contains('/');
+                    if prefers_openrouter
+                        && let Some((or_key, _)) = self.resolve_provider_secret("openrouter")
                     {
-                        chain.push(Box::new(HttpDecisionsEngine::google_direct(
-                            g_key,
+                        chain.push(Box::new(HttpDecisionsEngine::openrouter(
+                            or_key,
                             configured_model,
                         )));
-                    } else if let Some((or_key, _)) = self.resolve_provider_secret("openrouter") {
-                        let model = if configured_model.is_empty() || configured_model == "auto" {
-                            MODEL_JEV_1_14
-                        } else {
-                            configured_model
-                        };
-                        chain.push(Box::new(HttpDecisionsEngine::openrouter(or_key, model)));
                     } else if let Some((g_key, _)) = self.resolve_provider_secret("google") {
                         let model = if configured_model.starts_with("gemini-decision") {
                             configured_model
@@ -1037,6 +1016,16 @@ impl AppRuntime {
                             "gemini-decision-2"
                         };
                         chain.push(Box::new(HttpDecisionsEngine::google_direct(g_key, model)));
+                    } else if let Some((or_key, _)) = self.resolve_provider_secret("openrouter") {
+                        let model = if configured_model.is_empty()
+                            || configured_model == "auto"
+                            || configured_model.starts_with("gemini-decision")
+                        {
+                            MODEL_JEV_1_14
+                        } else {
+                            configured_model
+                        };
+                        chain.push(Box::new(HttpDecisionsEngine::openrouter(or_key, model)));
                     }
                 }
                 if !fast_turn0 && macos_fm_available() {
