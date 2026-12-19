@@ -5128,13 +5128,23 @@ pub fn is_ephemeral_operational_noise(
         "you must take one of the following two actions",
         "the following is a <system_message>",
         "tool is running as a background task with task id",
+        "task logs are available at:",
         "the tool's output was truncated due to being too long",
         "here is a preview with the middle of the output truncated",
         "<additional_metadata>",
         "<ephemeral_message>",
+        "<user_settings_change>",
+        "<browser_host_facts>",
+        "the user changed setting",
+        "no need to comment on this change if the user doesn't ask",
+        "all your subagents and background tasks have been stopped due to server restart",
         "execution spine: pass `orient=true` on cold `fc_status`",
         "negative gate: 1-fact read-only lookups and single named",
         "# knowledge brief",
+        "fireclick kb withdraw",
+        "fireclick task recheck",
+        "fireclick task transition",
+        "2>/dev/null || true",
     ];
     if hard_harness_markers.iter().any(|m| combined.contains(m)) {
         return true;
@@ -5154,6 +5164,21 @@ pub fn is_ephemeral_operational_noise(
             "background task status",
             "tool output truncation",
             "action selection",
+            "model selection",
+            "user settings",
+            "settings change",
+            "merge operation",
+            "communication updates",
+            "status update",
+            "progress update",
+            "build status",
+            "test output",
+            "task verification",
+            "task completion workflow",
+            "task withdrawal",
+            "branch deletion",
+            "worktree cleanup",
+            "release canary benchmark result",
         ];
         if noisy_unanchored_titles
             .iter()
@@ -5162,6 +5187,40 @@ pub fn is_ephemeral_operational_noise(
             return true;
         }
         if body_lower.starts_with("command exited with code ") && body_trimmed.len() < 96 {
+            return true;
+        }
+        // Reject raw shell command snippets and transient first-person mid-turn progress narration
+        // when unanchored and lacking a verified human quote.
+        let transient_body_prefixes = [
+            "for ",
+            "while ",
+            "set -e",
+            "#!/",
+            "export ",
+            "git add ",
+            "git merge ",
+            "git push ",
+            "git worktree ",
+            "cargo test ",
+            "cargo clippy ",
+            "cargo build ",
+            "i merged ",
+            "i've merged ",
+            "i applied ",
+            "i've applied ",
+            "i kicked off ",
+            "i'm running ",
+            "i will ",
+            "i'll ",
+            "waiting for ",
+            "still waiting for ",
+            "once that finishes",
+            "recording the settled ",
+        ];
+        if transient_body_prefixes
+            .iter()
+            .any(|p| body_lower.starts_with(p))
+        {
             return true;
         }
     }
@@ -5848,7 +5907,14 @@ impl AppRuntime {
 
             for p in proposed {
                 if !personal_mode
-                    && is_ephemeral_turn_deferral(&p.title, &p.body, p.source_quote.as_deref())
+                    && (is_ephemeral_turn_deferral(&p.title, &p.body, p.source_quote.as_deref())
+                        || (exp_uplevel_signal_gate_enabled()
+                            && is_ephemeral_operational_noise(
+                                &p.title,
+                                &p.body,
+                                p.source_quote.as_deref(),
+                                &p.file_anchors,
+                            )))
                 {
                     continue;
                 }
@@ -5900,7 +5966,7 @@ impl AppRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::is_ephemeral_turn_deferral;
+    use super::{is_ephemeral_operational_noise, is_ephemeral_turn_deferral};
 
     #[test]
     fn filters_ephemeral_turn_deferrals_while_keeping_durable_rules() {
@@ -5926,6 +5992,61 @@ mod tests {
             "HMAC-SHA256 constant-time signature verification",
             "Always verify webhook signatures with timingSafeEqual over raw bytes.",
             None,
+        ));
+    }
+
+    #[test]
+    fn filters_harness_settings_shell_snippets_and_status_narration_while_keeping_real_facts() {
+        // Negative cases captured from live dogfooding Stop runs
+        assert!(is_ephemeral_operational_noise(
+            "Model Selection",
+            "The user changed setting `Model Selection` from None to Gemini Neon (High).",
+            None,
+            &[],
+        ));
+        assert!(is_ephemeral_operational_noise(
+            "Communication Updates",
+            "I merged the communication updates into `master` and kicked off the release rebuild; once that finishes I'll install the binary.",
+            None,
+            &[],
+        ));
+        assert!(is_ephemeral_operational_noise(
+            "Task withdrawal policy",
+            "for id in decision/foo; do fireclick kb withdraw \"$id\" 2>/dev/null || true; done",
+            None,
+            &[],
+        ));
+        assert!(is_ephemeral_operational_noise(
+            "Merge operation",
+            "Fast-forward merged branch into master.",
+            None,
+            &[],
+        ));
+        assert!(is_ephemeral_operational_noise(
+            "Task verification with recheck",
+            "Rechecked task after updating anchors.",
+            None,
+            &[],
+        ));
+
+        // Positive controls: durable engineering facts & decisions MUST pass through.
+        assert!(!is_ephemeral_operational_noise(
+            "Use BigInt integer cents for monetary calculations",
+            "Never use IEEE-754 floating-point Math.round for currency amounts.",
+            None,
+            &[],
+        ));
+        assert!(!is_ephemeral_operational_noise(
+            "Webhook signature format",
+            "Payloads are signed with prefix AS_SIG_V4\\0 and tolerate at most 180s clock skew.",
+            None,
+            &["src/webhook.ts".to_string()],
+        ));
+        assert!(!is_ephemeral_operational_noise(
+            "Keep repository private until release",
+            "Push verified commits on local master to private origin; never make public without confirmation.",
+            Some("Keep it private until we're ready to release it"),
+            &[],
         ));
     }
 }

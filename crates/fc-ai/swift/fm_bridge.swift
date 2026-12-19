@@ -1,6 +1,30 @@
 import Foundation
 import FoundationModels
 
+private final class FmResponseState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resultText: String? = nil
+    private var failed = false
+
+    func finish(text: String) {
+        lock.lock()
+        resultText = text
+        lock.unlock()
+    }
+
+    func fail() {
+        lock.lock()
+        failed = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (String?, Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (resultText, failed)
+    }
+}
+
 @_cdecl("fc_fm_is_available")
 public func asFmIsAvailable() -> Int32 {
     switch SystemLanguageModel.default.availability {
@@ -16,7 +40,8 @@ public func asFmRespond(
     _ instructionsPtr: UnsafePointer<CChar>?,
     _ promptPtr: UnsafePointer<CChar>?,
     _ outBuf: UnsafeMutablePointer<CChar>?,
-    _ outCap: Int
+    _ outCap: Int,
+    _ timeoutMs: Int32
 ) -> Int32 {
     guard let promptPtr = promptPtr, let outBuf = outBuf, outCap > 1 else {
         return -1
@@ -27,25 +52,31 @@ public func asFmRespond(
         return -2
     }
 
+    let effectiveTimeoutMs = max(Int(timeoutMs), 100)
     let sema = DispatchSemaphore(value: 0)
-    var resultText: String? = nil
-    var failed = false
+    let state = FmResponseState()
 
-    Task {
+    let task = Task {
         do {
             let session = instructions.isEmpty
                 ? LanguageModelSession()
                 : LanguageModelSession(instructions: instructions)
             let options = GenerationOptions(temperature: 0.0)
             let resp = try await session.respond(to: prompt, options: options)
-            resultText = resp.content
+            state.finish(text: resp.content)
         } catch {
-            failed = true
+            state.fail()
         }
         sema.signal()
     }
-    sema.wait()
 
+    let waitResult = sema.wait(timeout: .now() + .milliseconds(effectiveTimeoutMs))
+    if waitResult == .timedOut {
+        task.cancel()
+        return -5
+    }
+
+    let (resultText, failed) = state.snapshot()
     if failed {
         return -3
     }

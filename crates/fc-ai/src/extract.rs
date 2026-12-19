@@ -30,8 +30,8 @@ Extract ONLY durable, high-signal entries that a future engineer or coding agent
 3. Non-obvious debugging root causes, verified runtime invariants, or subtle external API behaviors (`kind`: \"fact\", `authority`: \"agent_observed\").
 
 STRICT ANTI-NOISE RULES:
-- Return `[]` when the transcript contains only status updates, test runs, routine code edits, greetings, or exploratory chatter.
-- Never extract temporary plans, TODOs, line numbers that drift rapidly, or raw credentials/secrets.
+- Return `[]` when the transcript contains only status updates, first-person mid-turn narration (\"I merged...\", \"kicked off...\", \"waiting for...\"), test/benchmark runs, raw shell scripts or CLI loops (`for id in ...`, `git merge`, `fireclick kb/task ...`), harness UI/settings notices (`<USER_SETTINGS_CHANGE>`, model selection changes), routine code edits, greetings, or unsettled exploratory Q&A before a decision is finalized.
+- Never extract temporary plans, TODOs, one-off CLI invocations, line numbers that drift rapidly, or raw credentials/secrets.
 - Never invent a `source_quote`; set `source_quote` to `null` for `agent_observed` and `agent_inferred` entries.
 
 Respond ONLY with a valid JSON array (no markdown fences, no commentary). Each element must follow:
@@ -47,7 +47,7 @@ Respond ONLY with a valid JSON array (no markdown fences, no commentary). Each e
 }";
 
 const EXTRACTION_COMPACT_SYSTEM_PROMPT: &str = "\
-Extract ONLY durable engineering facts, architectural decisions, or explicit human rules from the transcript. Ignore routine chatter, status updates, and trivial edits (return []). Preserve verbatim source_quote for human rules/decisions. Output ONLY a JSON array of objects with fields: kind (fact|decision|rule), authority (human_decided|human_stated|agent_observed|agent_inferred), rule_effect (guide|verify|block), title, body, source_quote (string|null), tags ([string]), file_anchors ([string]).";
+Extract ONLY durable engineering facts, settled architectural decisions, or explicit human rules from the transcript. Return [] for status updates, first-person progress narration (I merged/kicked off/waiting), raw shell scripts/CLI loops, fireclick task/kb bookkeeping, harness setting notices (model selection), one-off test/benchmark outputs, routine edits, or unsettled brainstorming. Preserve verbatim source_quote for human rules/decisions. Output ONLY a JSON array of objects with fields: kind (fact|decision|rule), authority (human_decided|human_stated|agent_observed|agent_inferred), rule_effect (guide|verify|block), title, body, source_quote (string|null), tags ([string]), file_anchors ([string]).";
 
 pub const PERSONAL_MEMORY_EXTRACTION_PROMPT: &str = "\
 You are a high-precision personal & domain memory distiller building a long-term second brain from past chat conversations.

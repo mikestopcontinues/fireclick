@@ -2021,8 +2021,10 @@ fn strip_harness_operational_lines(input: &str) -> String {
             || trimmed
                 .starts_with("When updating the user, always respond in the language of the user")
             || trimmed.starts_with("Tool is running as a background task with task id:")
+            || trimmed.starts_with("Task logs are available at:")
             || trimmed.starts_with("The tool's output was truncated due to being too long.")
             || trimmed.starts_with("Here is a preview with the middle of the output truncated:")
+            || trimmed.starts_with("[Notice] All your subagents and background tasks have been stopped")
             || trimmed == "<USER_REQUEST>"
             || trimmed == "</USER_REQUEST>"
         {
@@ -2040,9 +2042,13 @@ fn strip_injected_system_blocks(content: &str) -> String {
     let s = strip_delimited_tag_blocks(content, "<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>");
     let mut s = strip_delimited_tag_blocks(&s, "<system-reminder>", "</system-reminder>");
     if crate::runtime::exp_uplevel_signal_gate_enabled() {
+        s = strip_delimited_tag_blocks(&s, "<SYSTEM_REMINDER>", "</SYSTEM_REMINDER>");
         s = strip_delimited_tag_blocks(&s, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
         s = strip_delimited_tag_blocks(&s, "<EPHEMERAL_MESSAGE>", "</EPHEMERAL_MESSAGE>");
         s = strip_delimited_tag_blocks(&s, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>");
+        s = strip_delimited_tag_blocks(&s, "<CONVERSATION_SUMMARY>", "</CONVERSATION_SUMMARY>");
+        s = strip_delimited_tag_blocks(&s, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+        s = strip_delimited_tag_blocks(&s, "<BROWSER_HOST_FACTS>", "</BROWSER_HOST_FACTS>");
         s = strip_delimited_tag_blocks(&s, "[standing_brief]", "\n\n");
         s = strip_harness_operational_lines(&s);
     }
@@ -2254,5 +2260,19 @@ mod tests {
         assert!(!excerpt.contains("Knowledge Brief"));
         assert!(!excerpt.contains("rule-clean-room-mit"));
         assert!(!excerpt.contains("hook context"));
+    }
+
+    #[test]
+    fn format_turns_excerpt_strips_user_settings_and_browser_host_wrappers() {
+        let turn = TurnInput::new(
+            "user",
+            "<USER_REQUEST>\nFix the retry cap.\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini Neon (High). No need to comment on this change if the user doesn't ask about it.\n</USER_SETTINGS_CHANGE>\n<BROWSER_HOST_FACTS>\nvisited: https://example.com\n</BROWSER_HOST_FACTS>\n[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        );
+        let excerpt = format_turns_excerpt(&[turn], 4000);
+        assert!(excerpt.contains("Fix the retry cap."));
+        assert!(!excerpt.contains("Model Selection"));
+        assert!(!excerpt.contains("USER_SETTINGS_CHANGE"));
+        assert!(!excerpt.contains("BROWSER_HOST_FACTS"));
+        assert!(!excerpt.contains("server restart"));
     }
 }

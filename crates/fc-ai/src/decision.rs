@@ -770,7 +770,7 @@ impl DecisionEngine for MacOsFoundationDecisionEngine {
         let entries: Vec<(&String, &DecisionQuestion)> = questions.iter().collect();
 
         let mut combined = BTreeMap::new();
-        let mut used_fallback_all = false;
+        let mut used_apple = false;
 
         for slice in entries.chunks(FM_QUESTIONS_CHUNK_SIZE) {
             let mut sub = BTreeMap::new();
@@ -779,10 +779,10 @@ impl DecisionEngine for MacOsFoundationDecisionEngine {
             }
             match self.decide_chunk(&bounded_state, &sub) {
                 Ok(ans_map) => {
+                    used_apple = true;
                     combined.extend(ans_map);
                 }
                 Err(_) => {
-                    used_fallback_all = true;
                     let (fb_map, _) = self.fallback.decide(state, &sub)?;
                     combined.extend(fb_map);
                 }
@@ -790,10 +790,10 @@ impl DecisionEngine for MacOsFoundationDecisionEngine {
         }
 
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let provider = if used_fallback_all && combined.len() == questions.len() {
-            "lexical-fallback"
-        } else {
+        let provider = if used_apple {
             "apple"
+        } else {
+            "lexical-fallback"
         };
         let model = if provider == "apple" {
             "foundation-models"

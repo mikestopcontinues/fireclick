@@ -2207,6 +2207,8 @@ fn classify_turn_episode(
             && (trimmed.contains("<ADDITIONAL_METADATA>")
                 || trimmed.contains("<EPHEMERAL_MESSAGE>")
                 || trimmed.contains("<CONTEXT_SUMMARY>")
+                || trimmed.contains("<USER_SETTINGS_CHANGE>")
+                || trimmed.contains("<BROWSER_HOST_FACTS>")
                 || trimmed.contains("YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS")))
     {
         return None;
