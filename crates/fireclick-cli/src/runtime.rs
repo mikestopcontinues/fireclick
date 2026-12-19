@@ -309,10 +309,38 @@ pub fn detect_active_harness_id() -> &'static str {
     if env::var_os("PI_CODING_AGENT_DIR").is_some() || env::var_os("PI_SESSION_ID").is_some() {
         return "pi";
     }
-    if env::var_os("ANTIGRAVITY_CLI_ALIAS").is_some() {
+    if env::var_os("ANTIGRAVITY_CLI_ALIAS").is_some()
+        || env::var_os("ANTIGRAVITY_LS_ADDRESS").is_some()
+        || env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some()
+    {
         return "antigravity";
     }
     "generic"
+}
+
+/// Detects whether a non-Git workspace resolution points at a global plugin installation directory
+/// (such as `~/.gemini/config/plugins/fireclick`) rather than a user project directory.
+pub fn is_plugin_install_dir(workspace: &fc_core::WorkspaceResolution) -> bool {
+    if workspace.is_git_repo {
+        return false;
+    }
+    let root = std::fs::canonicalize(&workspace.workspace_root)
+        .unwrap_or_else(|_| workspace.workspace_root.clone());
+
+    for var in ["FIRECLICK_PLUGIN_ROOT", "PLUGIN_ROOT"] {
+        if let Some(raw) = env::var_os(var)
+            && !raw.is_empty()
+        {
+            let candidate = PathBuf::from(raw);
+            let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            if canon == root {
+                return true;
+            }
+        }
+    }
+
+    root.join("plugin.json").is_file()
+        && (root.join("mcp_config.json").is_file() || root.join("hooks.json").is_file())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

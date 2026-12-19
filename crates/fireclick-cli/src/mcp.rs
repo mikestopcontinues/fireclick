@@ -1,5 +1,6 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fc_core::{
     Authority, Entry, EntryKind, Layer, LinkRelation, NewEntry, OpenDecisionInput, RuleEffect,
@@ -11,8 +12,8 @@ use crate::code_mode::{build_code_mode_tool_schemas, build_code_mode_tool_schema
 use crate::runtime::{
     AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode, detect_active_harness_id,
     exp_knowledge_v2_enabled, exp_output_compress_enabled, exp_r1_consensus_enabled,
-    exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled, knowledge_v2_default_enabled,
-    resolve_effective_cwd,
+    exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled, is_plugin_install_dir,
+    knowledge_v2_default_enabled, resolve_effective_cwd,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,11 +179,166 @@ fn serve_remote_proxy_mcp_stream<R: Read, W: Write>(
     Ok(())
 }
 
+const MAX_CACHED_WORKSPACE_RUNTIMES: usize = 16;
+
+struct McpSessionState<'a> {
+    default_runtime: &'a mut AppRuntime,
+    default_is_plugin_dir: bool,
+    cached_runtimes: BTreeMap<PathBuf, AppRuntime>,
+    cache_order: VecDeque<PathBuf>,
+    client_supports_roots: bool,
+    pending_roots_req_id: Option<String>,
+    next_server_req_id: u64,
+}
+
+impl<'a> McpSessionState<'a> {
+    fn new(default_runtime: &'a mut AppRuntime) -> Self {
+        let default_is_plugin_dir = is_plugin_install_dir(&default_runtime.config.workspace);
+        Self {
+            default_runtime,
+            default_is_plugin_dir,
+            cached_runtimes: BTreeMap::new(),
+            cache_order: VecDeque::new(),
+            client_supports_roots: false,
+            pending_roots_req_id: None,
+            next_server_req_id: 1,
+        }
+    }
+
+    fn try_rebind_default(&mut self, ws_root: &Path) {
+        if ws_root == self.default_runtime.config.workspace.workspace_root {
+            if !is_plugin_install_dir(&self.default_runtime.config.workspace) {
+                self.default_is_plugin_dir = false;
+            }
+            return;
+        }
+        if let Ok(rebound) = AppRuntime::open(ws_root)
+            && !is_plugin_install_dir(&rebound.config.workspace)
+        {
+            *self.default_runtime = rebound;
+            self.default_is_plugin_dir = false;
+        }
+    }
+
+    fn build_roots_list_request(&mut self) -> Value {
+        let req_id = format!("fc-roots-{}", self.next_server_req_id);
+        self.next_server_req_id = self.next_server_req_id.saturating_add(1);
+        self.pending_roots_req_id = Some(req_id.clone());
+        json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "roots/list",
+        })
+    }
+
+    fn handle_client_response(&mut self, parsed: &Value) {
+        let Some(expected_id) = self.pending_roots_req_id.as_deref() else {
+            return;
+        };
+        if parsed.get("id").and_then(Value::as_str) != Some(expected_id) {
+            return;
+        }
+        self.pending_roots_req_id = None;
+        let Some(roots) = parsed
+            .get("result")
+            .and_then(|r| r.get("roots"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let dirs: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|r| r.get("uri").and_then(Value::as_str))
+            .filter_map(parse_file_uri_dir)
+            .collect();
+        if dirs.len() == 1 {
+            self.try_rebind_default(&dirs[0]);
+        }
+    }
+
+    fn runtime_for_cwd(&mut self, raw_cwd: &str) -> Result<&mut AppRuntime, CliError> {
+        let trimmed = raw_cwd.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage(
+                "`cwd` must be a non-empty directory path.".to_string(),
+            ));
+        }
+        let pb = PathBuf::from(trimmed);
+        if !pb.is_dir() {
+            return Err(CliError::Usage(format!(
+                "`cwd` directory does not exist: {}",
+                pb.display()
+            )));
+        }
+        let canon = std::fs::canonicalize(&pb).unwrap_or(pb);
+        if !self.default_is_plugin_dir {
+            let default_canon =
+                std::fs::canonicalize(&self.default_runtime.config.workspace.workspace_root)
+                    .unwrap_or_else(|_| {
+                        self.default_runtime.config.workspace.workspace_root.clone()
+                    });
+            if canon == default_canon {
+                return Ok(self.default_runtime);
+            }
+        }
+        if !self.cached_runtimes.contains_key(&canon) {
+            let opened = AppRuntime::open(&canon)?;
+            while self.cached_runtimes.len() >= MAX_CACHED_WORKSPACE_RUNTIMES {
+                if let Some(evict) = self.cache_order.pop_front() {
+                    self.cached_runtimes.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            self.cached_runtimes.insert(canon.clone(), opened);
+            self.cache_order.push_back(canon.clone());
+        }
+        self.cached_runtimes.get_mut(&canon).ok_or_else(|| {
+            CliError::Usage(format!(
+                "failed to open workspace runtime for {}",
+                canon.display()
+            ))
+        })
+    }
+}
+
+fn tool_allowed_without_cwd_in_global_plugin_mode(tool_name: &str, args: &Value) -> bool {
+    if tool_name == "fc_doctor" {
+        return true;
+    }
+    tool_name == "fc_status" && args.get("mode").and_then(Value::as_str) == Some("portfolio")
+}
+
+fn attach_local_cwd_property(tools: &mut [Value]) {
+    let cwd_prop = json!({
+        "type": "string",
+        "description": "Optional absolute path to the target workspace/repository directory (required when fireclick mcp is running globally from a plugin install directory)."
+    });
+    for tool in tools.iter_mut() {
+        let Some(schema) = tool
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut("inputSchema"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let props = schema
+            .entry("properties".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(map) = props.as_object_mut()
+            && !map.contains_key("cwd")
+        {
+            map.insert("cwd".to_string(), cwd_prop.clone());
+        }
+    }
+}
+
 pub fn serve_mcp_stream<R: Read, W: Write>(
     runtime: &mut AppRuntime,
     reader: &mut BufReader<R>,
     writer: &mut W,
 ) -> Result<(), CliError> {
+    let mut state = McpSessionState::new(runtime);
     while let Some((msg_str, framing)) = read_rpc_message(reader)? {
         let parsed: Value = match serde_json::from_str(&msg_str) {
             Ok(v) => v,
@@ -200,22 +356,47 @@ pub fn serve_mcp_stream<R: Read, W: Write>(
             }
         };
 
+        // Handle JSON-RPC responses from the client to server-initiated requests (e.g. `roots/list`).
+        if !parsed.is_array()
+            && parsed.get("method").is_none()
+            && parsed.get("id").is_some()
+            && (parsed.get("result").is_some() || parsed.get("error").is_some())
+        {
+            state.handle_client_response(&parsed);
+            continue;
+        }
+
+        // Request workspace roots when the client advertises `capabilities.roots`.
+        if !parsed.is_array()
+            && parsed.get("id").is_none()
+            && matches!(
+                parsed.get("method").and_then(Value::as_str),
+                Some("notifications/initialized" | "notifications/roots/list_changed")
+            )
+            && state.client_supports_roots
+        {
+            let req = state.build_roots_list_request();
+            write_rpc_message(writer, &req, framing)?;
+            continue;
+        }
+
         let is_tool_call = !parsed.is_array()
             && parsed.get("method").and_then(Value::as_str) == Some("tools/call");
         let track_list_change = is_tool_call
+            && !state.default_is_plugin_dir
             && !crate::runtime::exp_subtractive_diet_enabled()
             && matches!(
-                runtime.effective_tool_arch_mode(),
+                state.default_runtime.effective_tool_arch_mode(),
                 ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
             );
-        let before_names = track_list_change.then(|| active_tool_names(runtime));
+        let before_names = track_list_change.then(|| active_tool_names(state.default_runtime));
 
-        if let Some(resp) = dispatch_mcp_payload(runtime, &parsed, true, false) {
+        if let Some(resp) = dispatch_mcp_payload_with_session(&mut state, &parsed, true, false) {
             write_rpc_message(writer, &resp, framing)?;
         }
 
         if let Some(prev) = before_names {
-            let after = active_tool_names(runtime);
+            let after = active_tool_names(state.default_runtime);
             if prev != after {
                 let notif = json!({
                     "jsonrpc": "2.0",
@@ -235,11 +416,21 @@ pub fn dispatch_mcp_payload(
     allow_workspace_rebind: bool,
     remote_mode: bool,
 ) -> Option<Value> {
+    let mut state = McpSessionState::new(runtime);
+    dispatch_mcp_payload_with_session(&mut state, parsed, allow_workspace_rebind, remote_mode)
+}
+
+fn dispatch_mcp_payload_with_session(
+    state: &mut McpSessionState<'_>,
+    parsed: &Value,
+    allow_workspace_rebind: bool,
+    remote_mode: bool,
+) -> Option<Value> {
     if let Some(batch) = parsed.as_array() {
         let mut responses = Vec::new();
         for item in batch {
             if let Some(resp) =
-                dispatch_rpc_request_ext(runtime, item, allow_workspace_rebind, remote_mode)
+                dispatch_rpc_request_session(state, item, allow_workspace_rebind, remote_mode)
             {
                 responses.push(resp);
             }
@@ -250,7 +441,7 @@ pub fn dispatch_mcp_payload(
             Some(Value::Array(responses))
         }
     } else {
-        dispatch_rpc_request_ext(runtime, parsed, allow_workspace_rebind, remote_mode)
+        dispatch_rpc_request_session(state, parsed, allow_workspace_rebind, remote_mode)
     }
 }
 
@@ -319,7 +510,49 @@ fn write_rpc_message<W: Write>(
     Ok(())
 }
 
-fn extract_init_workspace_root(params: &Value) -> Option<std::path::PathBuf> {
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_file_uri_dir(raw_uri: &str) -> Option<PathBuf> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let decoded = percent_decode_path(stripped);
+    let pb = PathBuf::from(decoded);
+    pb.is_dir().then_some(pb)
+}
+
+fn extract_init_workspace_root(params: &Value) -> Option<PathBuf> {
     let raw_uri = params
         .get("rootUri")
         .and_then(Value::as_str)
@@ -333,17 +566,11 @@ fn extract_init_workspace_root(params: &Value) -> Option<std::path::PathBuf> {
         })
         .or_else(|| params.get("rootPath").and_then(Value::as_str))?;
 
-    let trimmed = raw_uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path_str = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-    let pb = std::path::PathBuf::from(path_str);
-    pb.is_dir().then_some(pb)
+    parse_file_uri_dir(raw_uri)
 }
 
-fn dispatch_rpc_request_ext(
-    runtime: &mut AppRuntime,
+fn dispatch_rpc_request_session(
+    state: &mut McpSessionState<'_>,
     req: &Value,
     allow_workspace_rebind: bool,
     remote_mode: bool,
@@ -357,12 +584,13 @@ fn dispatch_rpc_request_ext(
 
     match method {
         "initialize" => {
-            if allow_workspace_rebind
-                && let Some(ws_root) = extract_init_workspace_root(params)
-                && ws_root != runtime.config.workspace.workspace_root
-                && let Ok(rebound) = AppRuntime::open(&ws_root)
-            {
-                *runtime = rebound;
+            if allow_workspace_rebind {
+                if params.pointer("/capabilities/roots").is_some_and(Value::is_object) {
+                    state.client_supports_roots = true;
+                }
+                if let Some(ws_root) = extract_init_workspace_root(params) {
+                    state.try_rebind_default(&ws_root);
+                }
             }
             let client_ver = params
                 .get("protocolVersion")
@@ -373,9 +601,10 @@ fn dispatch_rpc_request_ext(
                 _ => "2025-03-26",
             };
             let list_changed = !remote_mode
+                && !state.default_is_plugin_dir
                 && !crate::runtime::exp_subtractive_diet_enabled()
                 && matches!(
-                    runtime.effective_tool_arch_mode(),
+                    state.default_runtime.effective_tool_arch_mode(),
                     ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
                 );
             let mut result_obj = json!({
@@ -394,8 +623,8 @@ fn dispatch_rpc_request_ext(
                 obj.insert(
                     "instructions".to_string(),
                     Value::String(remote_server_instructions(
-                        &runtime.config.layers,
-                        runtime.vault_is_active(),
+                        &state.default_runtime.config.layers,
+                        state.default_runtime.vault_is_active(),
                     )),
                 );
             }
@@ -411,19 +640,27 @@ fn dispatch_rpc_request_ext(
             "result": {}
         })),
         "tools/list" => {
-            let include_vault = runtime.vault_is_active();
+            let include_vault = state.default_runtime.vault_is_active();
             let mut tools = if remote_mode {
-                build_remote_tool_schemas(&runtime.config.layers, include_vault)
+                build_remote_tool_schemas(&state.default_runtime.config.layers, include_vault)
+            } else if state.default_is_plugin_dir {
+                let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
+                let mut base = build_enabled_tool_schemas(&all_layers);
+                attach_local_cwd_property(&mut base);
+                base
             } else {
-                let mut base = build_enabled_tool_schemas_for_runtime(runtime);
+                let mut base = build_enabled_tool_schemas_for_runtime(state.default_runtime);
                 if include_vault
-                    && runtime.config.layers.contains(&Layer::Knowledge)
+                    && state.default_runtime.config.layers.contains(&Layer::Knowledge)
                     && !matches!(
-                        runtime.effective_tool_arch_mode(),
+                        state.default_runtime.effective_tool_arch_mode(),
                         ToolArchMode::CapFs | ToolArchMode::CodeModePure
                     )
                 {
                     base.extend(build_vault_tool_schemas());
+                }
+                if allow_workspace_rebind {
+                    attach_local_cwd_property(&mut base);
                 }
                 base
             };
@@ -437,22 +674,49 @@ fn dispatch_rpc_request_ext(
             }))
         }
         "tools/call" => {
-            let _ = runtime.sync_jsonl_on_open();
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").unwrap_or(&Value::Null);
+            let explicit_cwd = if !remote_mode && allow_workspace_rebind {
+                args.get("cwd").and_then(Value::as_str)
+            } else {
+                None
+            };
 
-            match invoke_mcp_tool(runtime, tool_name, args) {
-                Ok(raw_val) => {
+            let target_runtime: Result<&mut AppRuntime, CliError> = if let Some(raw_cwd) =
+                explicit_cwd
+            {
+                state.runtime_for_cwd(raw_cwd)
+            } else if !remote_mode
+                && state.default_is_plugin_dir
+                && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
+            {
+                Err(CliError::Usage(format!(
+                    "fireclick mcp is running globally from its plugin directory ({}); pass `cwd` set to the active workspace path (e.g. {{\"cwd\": \"/path/to/repo\", ...}}) so knowledge, tasks, and sessions target the right project.",
+                    state.default_runtime.config.workspace.workspace_root.display()
+                )))
+            } else {
+                Ok(state.default_runtime)
+            };
+
+            let call_res = match target_runtime {
+                Ok(rt) => {
+                    let _ = rt.sync_jsonl_on_open();
+                    invoke_mcp_tool(rt, tool_name, args).map(|raw_val| {
+                        let store_dir = rt.config.workspace.store_dir.clone();
+                        (raw_val, store_dir)
+                    })
+                }
+                Err(err) => Err(err),
+            };
+
+            match call_res {
+                Ok((raw_val, store_dir)) => {
                     let val = if !remote_mode
                         && exp_output_compress_enabled()
                         && tool_name != "fc_code"
                         && !bool_arg(args, &["raw"]).unwrap_or(false)
                     {
-                        maybe_compress_mcp_output(
-                            &runtime.config.workspace.store_dir,
-                            tool_name,
-                            &raw_val,
-                        )
+                        maybe_compress_mcp_output(&store_dir, tool_name, &raw_val)
                     } else {
                         raw_val
                     };

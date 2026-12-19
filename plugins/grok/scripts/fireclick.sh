@@ -14,6 +14,7 @@ export PATH
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 PLUGIN_DIR="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+export FIRECLICK_PLUGIN_ROOT="${FIRECLICK_PLUGIN_ROOT:-$PLUGIN_DIR}"
 WORKSPACE_DIR="${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-$PWD}}"
 
 if [ "${1:-}" = "hook" ] && [ -n "${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-}}" ] && [ -d "$WORKSPACE_DIR" ]; then

@@ -4,6 +4,7 @@
       "command": "sh",
       "args": ["-c", "exec \"${PLUGIN_ROOT:-.}/scripts/fireclick.sh\" mcp"],
       "env": {
+        "FIRECLICK_HARNESS": "antigravity",
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       }
     }

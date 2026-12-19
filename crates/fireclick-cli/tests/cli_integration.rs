@@ -46,6 +46,10 @@ fn run_cli(
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("PI_SESSION_ID")
         .env_remove("ANTIGRAVITY_CLI_ALIAS")
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("FIRECLICK_PLUGIN_ROOT")
+        .env_remove("PLUGIN_ROOT")
         .stdin(if stdin_text.is_some() {
             Stdio::piped()
         } else {
@@ -4571,6 +4575,240 @@ fn uplevel_batch_begin_ready_never_self_blocks_own_session_lease()
         peer_res.stdout.contains("fc_claim_overlap"),
         "Foreign peer session must still be blocked by active lease, got: {}",
         peer_res.stdout
+    );
+    Ok(())
+}
+
+#[test]
+fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fc_home = tmp.path().join("fc-home");
+    let plugin_dir = tmp.path().join("global-plugin-fireclick");
+    std::fs::create_dir_all(&plugin_dir)?;
+    std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"fireclick"}"#)?;
+    std::fs::write(plugin_dir.join("mcp_config.json"), r#"{"mcpServers":{}}"#)?;
+
+    let repo_a = tmp.path().join("repo-alpha");
+    init_git_repo(&repo_a)?;
+    std::fs::create_dir_all(repo_a.join(".fireclick"))?;
+    std::fs::write(
+        repo_a.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+    )?;
+    git_commit_all(&repo_a, "init alpha")?;
+
+    let repo_b = tmp.path().join("repo-beta");
+    init_git_repo(&repo_b)?;
+    std::fs::create_dir_all(repo_b.join(".fireclick"))?;
+    std::fs::write(
+        repo_b.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+    )?;
+    git_commit_all(&repo_b, "init beta")?;
+
+    // 1. Global plugin dir launch under Antigravity:
+    //    - `tools/list` exposes all 16 Antigravity tools (including fc_status, fc_batch, fc_code, fc_task_upsert) with `cwd` property
+    //    - `fc_kb_record` without `cwd` fails closed (zero writes to plugin dir store)
+    //    - `fc_doctor` without `cwd` still works
+    //    - `fc_kb_record` + `fc_task_upsert` with `cwd: repo_a` vs `cwd: repo_b` stay strictly isolated
+    let rpc_session = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "kind":"fact",
+                    "id":"fact-should-block-plugin-dir",
+                    "title":"Should fail closed",
+                    "body":"Must never contaminate plugin install dir store"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"fc_doctor","arguments":{}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "cwd": repo_a,
+                    "kind":"fact",
+                    "id":"fact-alpha-only",
+                    "title":"Alpha fact",
+                    "body":"Belongs strictly to repo-alpha"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":6,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "cwd": repo_b,
+                    "kind":"fact",
+                    "id":"fact-beta-only",
+                    "title":"Beta fact",
+                    "body":"Belongs strictly to repo-beta"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{
+                "name":"fc_status",
+                "arguments":{"cwd": repo_a}
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = run_cli(
+        &plugin_dir,
+        &fc_home,
+        &["mcp"],
+        &[
+            ("FIRECLICK_HARNESS", "antigravity"),
+            ("FIRECLICK_PLUGIN_ROOT", plugin_dir.to_str().unwrap_or("")),
+        ],
+        Some(&rpc_session),
+    )?;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+
+    let responses: Vec<Value> = out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(responses.len(), 7, "expected 7 JSON-RPC responses: {responses:?}");
+
+    let tools = responses[1]["result"]["tools"]
+        .as_array()
+        .ok_or("tools/list missing tools array")?;
+    assert_eq!(
+        tools.len(),
+        16,
+        "Global Antigravity plugin mode must expose full 16-tool 3-layer surface, got: {:?}",
+        tools.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>()
+    );
+    for tool in tools {
+        assert!(
+            tool["inputSchema"]["properties"]["cwd"]["type"] == "string",
+            "Local MCP tool {} must expose optional string `cwd` property",
+            tool["name"]
+        );
+    }
+
+    assert_eq!(
+        responses[2]["result"]["isError"],
+        json!(true),
+        "Mutating call without `cwd` in global plugin mode must fail closed: {:?}",
+        responses[2]
+    );
+    let block_msg = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        block_msg.contains("cwd"),
+        "Fail-closed message must guide caller to pass `cwd`: {block_msg}"
+    );
+    assert_eq!(
+        responses[3]["result"]["isError"],
+        json!(false),
+        "fc_doctor without `cwd` must succeed in global plugin mode: {:?}",
+        responses[3]
+    );
+    assert_eq!(responses[4]["result"]["isError"], json!(false));
+    assert_eq!(responses[5]["result"]["isError"], json!(false));
+    assert_eq!(responses[6]["result"]["isError"], json!(false));
+
+    let alpha_jsonl = std::fs::read_to_string(repo_a.join(".fireclick/entries.jsonl"))?;
+    let beta_jsonl = std::fs::read_to_string(repo_b.join(".fireclick/entries.jsonl"))?;
+    assert!(
+        alpha_jsonl.contains("fact-alpha-only") && !alpha_jsonl.contains("fact-beta-only"),
+        "repo_a entries.jsonl must contain only alpha fact: {alpha_jsonl}"
+    );
+    assert!(
+        beta_jsonl.contains("fact-beta-only") && !beta_jsonl.contains("fact-alpha-only"),
+        "repo_b entries.jsonl must contain only beta fact: {beta_jsonl}"
+    );
+    assert!(
+        !plugin_dir.join(".fireclick/entries.jsonl").exists(),
+        "Plugin install directory must remain clean"
+    );
+
+    // 2. MCP `roots/list` handshake rebinds global plugin server when client reports 1 workspace root.
+    let roots_session = [
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{
+                "protocolVersion":"2025-03-26",
+                "capabilities":{"roots":{"listChanged":true}}
+            }
+        }),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({
+            "jsonrpc":"2.0","id":"fc-roots-1",
+            "result":{"roots":[{"uri":format!("file://{}", repo_a.display()),"name":"repo-alpha"}]}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "kind":"fact",
+                    "id":"fact-from-roots-list",
+                    "title":"Recorded via roots/list",
+                    "body":"Rebound automatically from MCP roots/list"
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let roots_out = run_cli(
+        &plugin_dir,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_HARNESS", "antigravity")],
+        Some(&roots_session),
+    )?;
+    assert_eq!(roots_out.code, 0, "stderr: {}", roots_out.stderr);
+    let roots_msgs: Vec<Value> = roots_out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(
+        roots_msgs.iter().any(|m| m["method"] == "roots/list"),
+        "Server must request `roots/list` after notifications/initialized: {roots_msgs:?}"
+    );
+    let call_resp = roots_msgs
+        .iter()
+        .find(|m| m["id"] == json!(2))
+        .ok_or("missing response for id=2")?;
+    assert_eq!(
+        call_resp["result"]["isError"],
+        json!(false),
+        "Call after single-root `roots/list` rebind must succeed without explicit `cwd`: {call_resp:?}"
+    );
+    let alpha_after = std::fs::read_to_string(repo_a.join(".fireclick/entries.jsonl"))?;
+    assert!(
+        alpha_after.contains("fact-from-roots-list"),
+        "Entry recorded after roots/list rebind must land in repo_a: {alpha_after}"
     );
     Ok(())
 }
