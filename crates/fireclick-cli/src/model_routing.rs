@@ -474,16 +474,37 @@ pub fn compute_effective_agentic_cost_per_1m(
     Some((blended * 1000.0).round() / 1000.0)
 }
 
+pub fn aa_key_source_signature(config: &ResolvedConfig, home: &FireclickHome) -> String {
+    let cmd = config
+        .api_key_cmd_for("artificial-analysis")
+        .unwrap_or("")
+        .trim();
+    let env_present = env::var("ARTIFICIAL_ANALYSIS_API_KEY")
+        .ok()
+        .or_else(|| env::var("AA_API_KEY").ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    let cred_file = home.credentials_dir().join("artificial-analysis");
+    let cred_mtime = fs::metadata(&cred_file)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!(
+        "cmd={cmd}|env={}|cred_mtime={cred_mtime}",
+        u8::from(env_present)
+    )
+}
+
 pub fn compute_config_fingerprint(
     cfg: &ModelRoutingConfig,
     detected_clis: &[DetectedCli],
-    has_aa_key: bool,
+    aa_key_source_sig: &str,
 ) -> String {
     let mut hasher = Sha256::new();
     let cfg_json = serde_json::to_string(cfg).unwrap_or_default();
     hasher.update(cfg_json.as_bytes());
     hasher.update(b"|aa:");
-    hasher.update(if has_aa_key { b"1" } else { b"0" });
+    hasher.update(aa_key_source_sig.as_bytes());
     for cli in detected_clis {
         hasher.update(b"|");
         hasher.update(cli.name.as_bytes());
@@ -839,6 +860,7 @@ struct MutableModelMerge {
     supported_efforts: Vec<String>,
     default_effort: String,
     speed_tok_s: Option<f64>,
+    effort_speeds: BTreeMap<String, f64>,
     base_scores: AxisScores,
     effort_scores: BTreeMap<String, AxisScores>,
     sources: BTreeSet<String>,
@@ -851,6 +873,19 @@ fn update_max(slot: &mut Option<f64>, val: f64) {
     match slot {
         Some(prev) if *prev >= val => {}
         _ => *slot = Some((val * 100.0).round() / 100.0),
+    }
+}
+
+fn merge_blended_score(slot: &mut Option<f64>, val: f64) {
+    if !val.is_finite() {
+        return;
+    }
+    let rounded = (val * 100.0).round() / 100.0;
+    match slot {
+        Some(prev) => {
+            *slot = Some((((*prev + rounded) / 2.0) * 100.0).round() / 100.0);
+        }
+        None => *slot = Some(rounded),
     }
 }
 
@@ -1163,104 +1198,286 @@ fn fetch_epoch_benchmarks(
     Ok(updates)
 }
 
+/// Parses an Artificial Analysis v2 `(slug, name)` pair into `(canonical_key, clean_display_name, effort)`.
+///
+/// AA encodes reasoning effort in `name`'s trailing parenthetical (e.g. `"Claude Opus 5.5 (Max, Default Fallback)"`,
+/// `"Gemini Helium (High)"`, `"GPT-6.1 Terra (Non-reasoning)"`) and often appends a matching hyphenated suffix to `slug`
+/// (`gemini-helium-high`, `gpt-6-1-terra-non-reasoning`), while keeping non-effort names like `"Qwen3 Max (Preview)"`
+/// intact so `"qwen3-max"` is never misparsed as effort `"max"`.
+pub fn parse_aa_model_key_and_effort(slug: &str, name: Option<&str>) -> (String, String, Option<String>) {
+    let mut name_effort: Option<String> = None;
+    let mut clean_name = name.unwrap_or("").trim().to_string();
+
+    if let Some(open_idx) = clean_name.rfind('(')
+        && clean_name.ends_with(')')
+    {
+        let paren = &clean_name[open_idx + 1..clean_name.len() - 1];
+        let first_tok = paren
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mapped = match first_tok.as_str() {
+            "max" => Some("max"),
+            "xhigh" | "extra high" | "extra-high" => Some("xhigh"),
+            "high" => Some("high"),
+            "medium" => Some("medium"),
+            "low" => Some("low"),
+            "minimal" => Some("minimal"),
+            "none" | "non-reasoning" | "no reasoning" => Some("none"),
+            "adaptive reasoning" | "reasoning" => Some("high"),
+            "persistent" => Some("persistent"),
+            _ => None,
+        };
+        if let Some(eff) = mapped {
+            name_effort = Some(eff.to_string());
+            clean_name = clean_name[..open_idx].trim().to_string();
+        }
+    }
+
+    let raw_slug = if slug.trim().is_empty() {
+        clean_name.as_str()
+    } else {
+        slug.trim()
+    };
+    let (mut key, mut effort) = normalize_model_key_and_effort(raw_slug);
+    if effort.is_none() {
+        effort = name_effort.clone();
+    }
+
+    // Strip hyphenated effort suffixes from AA slugs safely:
+    // - Unambiguous suffixes (`-non-reasoning`, `-xhigh`, `-minimal`, `-high`, `-medium`, `-low`, `-persistent`) always strip.
+    // - `-max` / `-none` strip only when `name`'s parenthetical explicitly confirmed that effort (protects `qwen3-max`).
+    for (suffix, mapped_eff, requires_name_confirm) in [
+        ("-non-reasoning", "none", false),
+        ("-persistent", "persistent", false),
+        ("-minimal", "minimal", false),
+        ("-xhigh", "xhigh", false),
+        ("-high", "high", false),
+        ("-medium", "medium", false),
+        ("-low", "low", false),
+        ("-max", "max", true),
+        ("-none", "none", true),
+    ] {
+        if let Some(stripped) = key.strip_suffix(suffix) {
+            let confirmed = !requires_name_confirm
+                || name_effort.as_deref() == Some(mapped_eff);
+            if confirmed && !stripped.is_empty() {
+                key = stripped.to_string();
+                if effort.is_none() {
+                    effort = Some(mapped_eff.to_string());
+                }
+                break;
+            }
+        }
+    }
+
+    if clean_name.is_empty() {
+        clean_name = key.clone();
+    }
+    (key, clean_name, effort)
+}
+
+struct ParsedAaRecord {
+    canonical_key: String,
+    display_name: String,
+    family: String,
+    effort: Option<String>,
+    intel: Option<f64>,
+    coding: Option<f64>,
+    agentic: Option<f64>,
+    speed_tok_s: Option<f64>,
+    input_per_1m: Option<f64>,
+    output_per_1m: Option<f64>,
+}
+
+fn parse_aa_items(items: &[Value]) -> Vec<ParsedAaRecord> {
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        let raw_slug = item.get("slug").and_then(Value::as_str).unwrap_or("");
+        let raw_name = item.get("name").and_then(Value::as_str);
+        let (key, display_name, effort) = parse_aa_model_key_and_effort(raw_slug, raw_name);
+        if key.is_empty() {
+            continue;
+        }
+        let creator = item
+            .get("model_creator")
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(&key);
+        let mut family = infer_model_family(creator);
+        if family == "other" {
+            family = infer_model_family(&key);
+        }
+        let evals = item.get("evaluations");
+        let intel = evals
+            .and_then(|e| e.get("artificial_analysis_intelligence_index"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let coding = evals
+            .and_then(|e| e.get("artificial_analysis_coding_index"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let agentic = evals
+            .and_then(|e| e.get("artificial_analysis_agentic_index"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        let speed_tok_s = item
+            .get("performance")
+            .and_then(|p| p.get("median_output_tokens_per_second"))
+            .and_then(Value::as_f64)
+            .or_else(|| {
+                item.get("performance_v3")
+                    .and_then(|p| p.get("mean_output_tokens_per_second"))
+                    .and_then(Value::as_f64)
+            })
+            .or_else(|| {
+                item.get("median_output_tokens_per_second")
+                    .and_then(Value::as_f64)
+            })
+            .filter(|tps| tps.is_finite() && *tps > 0.0)
+            .map(|tps| (tps * 10.0).round() / 10.0);
+
+        let pricing = item.get("pricing");
+        let input_per_1m = pricing
+            .and_then(|p| p.get("price_1m_input_tokens"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let output_per_1m = pricing
+            .and_then(|p| p.get("price_1m_output_tokens"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+
+        records.push(ParsedAaRecord {
+            canonical_key: key,
+            display_name,
+            family,
+            effort,
+            intel,
+            coding,
+            agentic,
+            speed_tok_s,
+            input_per_1m,
+            output_per_1m,
+        });
+    }
+    records
+}
+
+fn merge_aa_records(
+    records: Vec<ParsedAaRecord>,
+    merged: &mut BTreeMap<String, MutableModelMerge>,
+) -> usize {
+    let intel_max = records
+        .iter()
+        .filter_map(|r| r.intel)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let coding_max = records
+        .iter()
+        .filter_map(|r| r.coding)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let agentic_max = records
+        .iter()
+        .filter_map(|r| r.agentic)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let mut count = 0usize;
+    for rec in records {
+        let entry = merged.entry(rec.canonical_key.clone()).or_default();
+        if entry.display_name.is_empty() {
+            entry.display_name = rec.display_name;
+        }
+        if entry.family.is_empty() || entry.family == "other" {
+            entry.family = rec.family;
+        }
+        if let Some(tps) = rec.speed_tok_s {
+            if let Some(ref eff) = rec.effort {
+                entry.effort_speeds.insert(eff.clone(), tps);
+            }
+            if entry.speed_tok_s.is_none() {
+                entry.speed_tok_s = Some(tps);
+            }
+        }
+        if entry.input_per_1m.is_none() {
+            entry.input_per_1m = rec.input_per_1m;
+        }
+        if entry.output_per_1m.is_none() {
+            entry.output_per_1m = rec.output_per_1m;
+        }
+
+        let norm_intel = rec
+            .intel
+            .filter(|_| intel_max.is_finite() && intel_max > 0.0)
+            .map(|v| ((v / intel_max) * 100.0).clamp(0.0, 100.0));
+        let norm_coding = rec
+            .coding
+            .filter(|_| coding_max.is_finite() && coding_max > 0.0)
+            .map(|v| ((v / coding_max) * 100.0).clamp(0.0, 100.0));
+        let norm_agentic = rec
+            .agentic
+            .filter(|_| agentic_max.is_finite() && agentic_max > 0.0)
+            .map(|v| ((v / agentic_max) * 100.0).clamp(0.0, 100.0));
+
+        if norm_intel.is_some() || norm_coding.is_some() || norm_agentic.is_some() {
+            let target = match rec.effort {
+                Some(eff) => entry.effort_scores.entry(eff).or_default(),
+                None => &mut entry.base_scores,
+            };
+            if let Some(v) = norm_intel {
+                merge_blended_score(&mut target.general, v);
+            }
+            if let Some(v) = norm_coding {
+                merge_blended_score(&mut target.coding, v);
+            }
+            if let Some(v) = norm_agentic {
+                merge_blended_score(&mut target.autonomy, v);
+            }
+        }
+
+        entry.sources.insert("artificial-analysis".to_string());
+        count += 1;
+    }
+    count
+}
+
 fn fetch_artificial_analysis(
     agent: &ureq::Agent,
     api_key: &str,
     merged: &mut BTreeMap<String, MutableModelMerge>,
 ) -> Result<usize, String> {
-    let mut resp = agent
-        .get(ARTIFICIAL_ANALYSIS_FREE_URL)
-        .header("x-api-key", api_key)
-        .call()
-        .map_err(|e| e.to_string())?;
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    let val: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let Some(arr) = val.get("data").and_then(Value::as_array) else {
-        return Err("artificial analysis response missing data array".to_string());
-    };
-    let mut count = 0usize;
-    for item in arr {
-        let raw_slug = item
-            .get("slug")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("name").and_then(Value::as_str))
-            .unwrap_or("");
-        let (key, eff) = normalize_model_key_and_effort(raw_slug);
-        if key.is_empty() {
-            continue;
-        }
-        let entry = merged.entry(key.clone()).or_default();
-        if entry.display_name.is_empty()
-            && let Some(n) = item.get("name").and_then(Value::as_str)
-        {
-            entry.display_name = n.to_string();
-        }
-        if entry.family.is_empty() || entry.family == "other" {
-            let creator = item
-                .get("model_creator")
-                .and_then(|c| c.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or(&key);
-            entry.family = infer_model_family(creator);
-            if entry.family == "other" {
-                entry.family = infer_model_family(&key);
+    let mut all_items: Vec<Value> = Vec::new();
+    for page in 1..=10 {
+        let url = format!("{ARTIFICIAL_ANALYSIS_FREE_URL}?page={page}&page_size=200");
+        let mut resp = agent
+            .get(&url)
+            .header("x-api-key", api_key)
+            .call()
+            .map_err(|e| e.to_string())?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let val: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let Some(arr) = val.get("data").and_then(Value::as_array) else {
+            if page == 1 {
+                return Err("artificial analysis response missing data array".to_string());
             }
+            break;
+        };
+        all_items.extend(arr.iter().cloned());
+        let has_more = val
+            .get("pagination")
+            .and_then(|p| p.get("has_more"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !has_more {
+            break;
         }
-        if let Some(evals) = item.get("evaluations") {
-            let intel = evals
-                .get("artificial_analysis_intelligence_index")
-                .and_then(Value::as_f64);
-            let coding = evals
-                .get("artificial_analysis_coding_index")
-                .and_then(Value::as_f64);
-            let agentic = evals
-                .get("artificial_analysis_agentic_index")
-                .and_then(Value::as_f64);
-            let target = match eff {
-                Some(e) => entry.effort_scores.entry(e).or_default(),
-                None => &mut entry.base_scores,
-            };
-            if let Some(v) = intel {
-                update_max(&mut target.general, v);
-            }
-            if let Some(v) = coding {
-                update_max(&mut target.coding, v);
-            }
-            if let Some(v) = agentic {
-                update_max(&mut target.autonomy, v);
-            }
-        }
-        if let Some(tps) = item
-            .get("performance")
-            .and_then(|p| p.get("median_output_tokens_per_second"))
-            .and_then(Value::as_f64)
-            .or_else(|| {
-                item.get("median_output_tokens_per_second")
-                    .and_then(Value::as_f64)
-            })
-            && tps > 0.0
-        {
-            entry.speed_tok_s = Some((tps * 10.0).round() / 10.0);
-        }
-        if let Some(pricing) = item.get("pricing") {
-            if entry.input_per_1m.is_none() {
-                entry.input_per_1m = pricing
-                    .get("price_1m_input_tokens")
-                    .and_then(Value::as_f64);
-            }
-            if entry.output_per_1m.is_none() {
-                entry.output_per_1m = pricing
-                    .get("price_1m_output_tokens")
-                    .and_then(Value::as_f64);
-            }
-        }
-        entry.sources.insert("artificial-analysis".to_string());
-        count += 1;
     }
-    Ok(count)
+    let records = parse_aa_items(&all_items);
+    Ok(merge_aa_records(records, merged))
 }
 
 fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<CatalogModelVariant> {
@@ -1326,13 +1543,14 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                     m.cache_read_per_1m,
                     &eff,
                 );
+                let eff_speed = m.effort_speeds.get(&eff).copied().or(m.speed_tok_s);
                 variants.push(CatalogModelVariant {
                     canonical_key: key.clone(),
                     display_name: display.clone(),
                     family: family.clone(),
                     effort: eff,
                     scores: es,
-                    speed_tok_s: m.speed_tok_s,
+                    speed_tok_s: eff_speed,
                     input_per_1m: m.input_per_1m,
                     output_per_1m: m.output_per_1m,
                     cache_read_per_1m: m.cache_read_per_1m,
@@ -1834,25 +2052,13 @@ pub fn load_or_refresh_model_bands(
     force_refresh: bool,
 ) -> Result<(ModelBandsCache, bool, bool), CliError> {
     let cfg = &config.model_routing;
-    let aa_key = resolve_secret(
-        "artificial-analysis",
-        home,
-        config.api_key_cmd_for("artificial-analysis"),
-    )
-    .ok()
-    .flatten()
-    .map(fc_core::ResolvedSecret::into_inner)
-    .or_else(|| {
-        env::var("ARTIFICIAL_ANALYSIS_API_KEY")
-            .ok()
-            .or_else(|| env::var("AA_API_KEY").ok())
-            .filter(|s| !s.trim().is_empty())
-    });
-    let has_aa_key = aa_key.is_some();
+    // Compute AA secret-source signature WITHOUT invoking `api_key_cmd` (e.g. `op read`) or Keychain
+    // so warm 4h cache hits stay completely zero-subprocess and never trigger password-manager prompts.
+    let aa_source_sig = aa_key_source_signature(config, home);
 
     // Cheap local binary probe first (no subprocesses yet) to compute cache fingerprint.
     let fast_clis = discover_local_clis(cfg, false);
-    let fingerprint = compute_config_fingerprint(cfg, &fast_clis, has_aa_key);
+    let fingerprint = compute_config_fingerprint(cfg, &fast_clis, &aa_source_sig);
     let cache_path = model_bands_cache_path(home);
     let now_s = jiff::Timestamp::now().as_second();
 
@@ -1866,6 +2072,22 @@ pub fn load_or_refresh_model_bands(
     {
         return Ok((cached.clone(), true, false));
     }
+
+    // Cache miss or explicit `--refresh`: resolve AA key lazily now.
+    let aa_cmd = config.api_key_cmd_for("artificial-analysis");
+    let mut aa_resolve_err: Option<String> = None;
+    let aa_key = match resolve_secret("artificial-analysis", home, aa_cmd) {
+        Ok(Some(secret)) => Some(secret.into_inner()),
+        Ok(None) => env::var("AA_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Err(e) => {
+            aa_resolve_err = Some(e.to_string());
+            env::var("AA_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        }
+    };
 
     // Perform full CLI model discovery + live external data fetch.
     let mut detected_clis = discover_local_clis(cfg, true);
@@ -1911,10 +2133,15 @@ pub fn load_or_refresh_model_bands(
                 sources_status.insert("artificial_analysis".to_string(), format!("error: {e}"));
             }
         }
+    } else if let Some(err) = aa_resolve_err {
+        sources_status.insert(
+            "artificial_analysis".to_string(),
+            format!("secret error: {err}"),
+        );
     } else {
         sources_status.insert(
             "artificial_analysis".to_string(),
-            "unconfigured (optional free key: fireclick auth set artificial-analysis)".to_string(),
+            "unconfigured (optional free key: fireclick auth set artificial-analysis or [provider_api_key_cmds])".to_string(),
         );
     }
 
@@ -2028,7 +2255,15 @@ pub fn format_bands_table(
     unscored_new.sort_by_key(|a| std::cmp::Reverse(a.created_epoch_s.unwrap_or(0)));
     unscored_new.truncate(8);
     if !unscored_new.is_empty() {
-        out.push_str("\nNew/unscored models available locally (add free Artificial Analysis key via `fireclick auth set artificial-analysis` for Day-0 scores & tok/s):\n");
+        let aa_ok = cache
+            .sources_status
+            .get("artificial_analysis")
+            .is_some_and(|s| s.starts_with("ok"));
+        if aa_ok {
+            out.push_str("\nNew/unscored models available locally:\n");
+        } else {
+            out.push_str("\nNew/unscored models available locally (add free Artificial Analysis key via `fireclick auth set artificial-analysis` for Day-0 scores & tok/s):\n");
+        }
         for u in unscored_new {
             let cost = u
                 .effective_cost_per_1m
@@ -2480,12 +2715,18 @@ mod tests {
         );
         assert!(critic_rec.cli_command.as_deref().unwrap_or("").contains("codex exec"));
 
-        // 4. Config fingerprint changes whenever allowlist changes (guaranteeing instant cache invalidation).
-        let fp1 = compute_config_fingerprint(&cfg, &cache.detected_clis, false);
+        // 4. Config fingerprint changes whenever allowlist or AA secret source changes (guaranteeing instant cache invalidation).
+        let fp1 = compute_config_fingerprint(&cfg, &cache.detected_clis, "cmd=|env=0|cred_mtime=0");
         let mut cfg2 = cfg.clone();
         cfg2.denied_clis.push("codex".to_string());
-        let fp2 = compute_config_fingerprint(&cfg2, &cache.detected_clis, false);
+        let fp2 = compute_config_fingerprint(&cfg2, &cache.detected_clis, "cmd=|env=0|cred_mtime=0");
+        let fp3 = compute_config_fingerprint(
+            &cfg,
+            &cache.detected_clis,
+            "cmd=op read 'op://Vault/item/credential'|env=0|cred_mtime=0",
+        );
         assert_ne!(fp1, fp2);
+        assert_ne!(fp1, fp3);
 
         // 5. 4-hour TTL and config-fingerprint invalidation checks.
         let mut fresh_cache = cache.clone();
@@ -2506,5 +2747,164 @@ mod tests {
             true,
         );
         assert!(filtered.iter().all(|c| c.canonical_key != "gemini-helium"));
+    }
+
+    #[test]
+    fn aa_v2_parsing_normalizes_scores_extracts_efforts_and_reads_performance_v3() {
+        assert_eq!(
+            parse_aa_model_key_and_effort("gemini-helium", Some("Gemini Helium (Xhigh)")),
+            ("gemini-helium".to_string(), "Gemini Helium".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            parse_aa_model_key_and_effort("gemini-helium-high", Some("Gemini Helium (High)")),
+            ("gemini-helium".to_string(), "Gemini Helium".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            parse_aa_model_key_and_effort(
+                "claude-opus-5-5",
+                Some("Claude Opus 5.5 (Max, Default Fallback)")
+            ),
+            ("claude-opus-5-5".to_string(), "Claude Opus 5.5".to_string(), Some("max".to_string()))
+        );
+        assert_eq!(
+            parse_aa_model_key_and_effort(
+                "claude-fable-5-2-medium",
+                Some("Claude Fable 5.2 (Medium, Default Fallback)")
+            ),
+            ("claude-fable-5-2".to_string(), "Claude Fable 5.2".to_string(), Some("medium".to_string()))
+        );
+        assert_eq!(
+            parse_aa_model_key_and_effort(
+                "gpt-6-1-terra-non-reasoning",
+                Some("GPT-6.1 Terra (Non-reasoning)")
+            ),
+            ("gpt-6-1-terra".to_string(), "GPT-6.1 Terra".to_string(), Some("none".to_string()))
+        );
+        assert_eq!(
+            parse_aa_model_key_and_effort("qwen3-max-preview", Some("Qwen3 Max (Preview)")),
+            ("qwen3-max".to_string(), "Qwen3 Max (Preview)".to_string(), None)
+        );
+
+        let items = vec![
+            json!({
+                "slug": "claude-fable-5-2",
+                "name": "Claude Fable 5.2 (Max, Default Fallback)",
+                "model_creator": { "name": "Anthropic" },
+                "evaluations": {
+                    "artificial_analysis_intelligence_index": 62.0,
+                    "artificial_analysis_coding_index": null,
+                    "artificial_analysis_agentic_index": null
+                },
+                "performance": { "median_output_tokens_per_second": null },
+                "performance_v3": { "mean_output_tokens_per_second": 108.0 },
+                "pricing": { "price_1m_input_tokens": 8.0, "price_1m_output_tokens": 40.0 }
+            }),
+            json!({
+                "slug": "gemini-helium-high",
+                "name": "Gemini Helium (High)",
+                "model_creator": { "name": "Google" },
+                "evaluations": { "artificial_analysis_intelligence_index": 50.0 },
+                "performance": { "median_output_tokens_per_second": null },
+                "performance_v3": { "mean_output_tokens_per_second": 249.4 },
+                "pricing": { "price_1m_input_tokens": 1.5, "price_1m_output_tokens": 7.5 }
+            }),
+            json!({
+                "slug": "gemini-helium-low",
+                "name": "Gemini Helium (Low)",
+                "model_creator": { "name": "Google" },
+                "evaluations": { "artificial_analysis_intelligence_index": 25.0 },
+                "performance": { "median_output_tokens_per_second": null },
+                "performance_v3": { "mean_output_tokens_per_second": 215.0 },
+                "pricing": { "price_1m_input_tokens": 1.5, "price_1m_output_tokens": 7.5 }
+            }),
+            json!({
+                "slug": "gpt-6-3-astra-persistent",
+                "name": "GPT-6.3 Astra (Persistent)",
+                "model_creator": { "name": "OpenAI" },
+                "evaluations": { "artificial_analysis_intelligence_index": null },
+                "performance_v3": { "mean_output_tokens_per_second": 55.0 },
+                "pricing": { "price_1m_input_tokens": 8.0, "price_1m_output_tokens": 40.0 }
+            }),
+        ];
+
+        let mut merged = BTreeMap::new();
+        let records = parse_aa_items(&items);
+        assert_eq!(merge_aa_records(records, &mut merged), 4);
+        let variants = materialize_variants(merged);
+
+        let fable = variants
+            .iter()
+            .find(|v| v.canonical_key == "claude-fable-5-2" && v.effort == "max");
+        assert!(fable.is_some());
+        if let Some(f) = fable {
+            assert_eq!(f.scores.general, Some(100.0));
+            assert_eq!(f.speed_tok_s, Some(108.0));
+        }
+
+        let helium_high = variants
+            .iter()
+            .find(|v| v.canonical_key == "gemini-helium" && v.effort == "high");
+        assert!(helium_high.is_some());
+        if let Some(h) = helium_high {
+            assert_eq!(h.speed_tok_s, Some(249.4));
+            assert!(h.scores.general.is_some_and(|s| (s - 80.65).abs() < 0.05));
+        }
+
+        let helium_low = variants
+            .iter()
+            .find(|v| v.canonical_key == "gemini-helium" && v.effort == "low");
+        assert!(helium_low.is_some());
+        if let Some(l) = helium_low {
+            assert_eq!(l.speed_tok_s, Some(215.0));
+        }
+
+        assert!(
+            variants.iter().all(|v| v.effort != "persistent"),
+            "null-evaluation AA records must not create phantom effort variants"
+        );
+    }
+
+    #[test]
+    fn warm_cache_hit_does_not_execute_api_key_cmd() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fireclick-aa-lazy-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("cache")).ok();
+        let sentinel = tmp.join("cmd-was-executed");
+        let cmd = format!("touch {} && echo secret", sentinel.display());
+        let config_toml = format!(
+            "[provider_api_key_cmds]\n\"artificial-analysis\" = \"{}\"\n",
+            cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        fs::write(tmp.join("config.toml"), config_toml).ok();
+
+        let home = FireclickHome::from_path(&tmp);
+        let resolved = ResolvedConfig::load_for_home(&tmp, &home, &|_| None);
+        assert!(resolved.is_ok());
+        if let Ok(cfg) = resolved {
+            let fast_clis = discover_local_clis(&cfg.model_routing, false);
+            let sig = aa_key_source_signature(&cfg, &home);
+            let fp = compute_config_fingerprint(&cfg.model_routing, &fast_clis, &sig);
+            let mut warm = sample_cache();
+            warm.config_fingerprint = fp;
+            warm.fetched_at_epoch_s = jiff::Timestamp::now().as_second();
+            let cache_path = model_bands_cache_path(&home);
+            let serialized = serde_json::to_string(&warm).unwrap_or_default();
+            fs::write(&cache_path, serialized).ok();
+
+            let loaded = load_or_refresh_model_bands(&cfg, &home, false);
+            assert!(loaded.is_ok());
+            if let Ok((_, hit, stale)) = loaded {
+                assert!(hit, "expected warm cache hit");
+                assert!(!stale);
+            }
+            assert!(
+                !sentinel.exists(),
+                "api_key_cmd must never run on a warm cache hit"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
