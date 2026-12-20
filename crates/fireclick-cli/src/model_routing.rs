@@ -957,17 +957,18 @@ fn merge_blended_score(slot: &mut Option<f64>, val: f64) {
 }
 
 fn fetch_openrouter_models(
-    agent: &ureq::Agent,
+    client: &reqwest::Client,
     merged: &mut BTreeMap<String, MutableModelMerge>,
 ) -> Result<usize, String> {
-    let mut resp = agent
-        .get(OPENROUTER_MODELS_URL)
-        .call()
-        .map_err(|e| e.to_string())?;
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
+    let req = client.get(OPENROUTER_MODELS_URL);
+    let body: String = fc_ai::block_on_io(async move {
+        let resp = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        resp.text().await.map_err(|e| e.to_string())
+    })?;
     let val: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let Some(arr) = val.get("data").and_then(Value::as_array) else {
         return Err("openrouter payload missing data array".to_string());
@@ -1057,18 +1058,21 @@ fn fetch_openrouter_models(
 }
 
 fn fetch_epoch_benchmarks(
-    agent: &ureq::Agent,
+    client: &reqwest::Client,
     merged: &mut BTreeMap<String, MutableModelMerge>,
 ) -> Result<usize, String> {
-    let mut resp = agent
-        .get(EPOCH_BENCHMARKS_ZIP_URL)
-        .call()
-        .map_err(|e| e.to_string())?;
-    let mut zip_bytes = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .read_to_end(&mut zip_bytes)
-        .map_err(|e| e.to_string())?;
+    let req = client.get(EPOCH_BENCHMARKS_ZIP_URL);
+    let zip_bytes: Vec<u8> = fc_ai::block_on_io(async move {
+        let resp = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| e.to_string())
+    })?;
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| e.to_string())?;
 
     let mut read_csv = |name: &str| -> Vec<BTreeMap<String, String>> {
@@ -1572,22 +1576,22 @@ fn merge_aa_records(
 }
 
 fn fetch_artificial_analysis(
-    agent: &ureq::Agent,
+    client: &reqwest::Client,
     api_key: &str,
     merged: &mut BTreeMap<String, MutableModelMerge>,
 ) -> Result<usize, String> {
     let mut all_items: Vec<Value> = Vec::new();
     for page in 1..=10 {
         let url = format!("{ARTIFICIAL_ANALYSIS_FREE_URL}?page={page}&page_size=200");
-        let mut resp = agent
-            .get(&url)
-            .header("x-api-key", api_key)
-            .call()
-            .map_err(|e| e.to_string())?;
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| e.to_string())?;
+        let req = client.get(&url).header("x-api-key", api_key);
+        let body: String = fc_ai::block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| e.to_string())?;
+            resp.text().await.map_err(|e| e.to_string())
+        })?;
         let val: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
         let Some(arr) = val.get("data").and_then(Value::as_array) else {
             if page == 1 {
@@ -2560,12 +2564,12 @@ pub fn load_or_refresh_model_bands(
     let mut sources_status: BTreeMap<String, String> = BTreeMap::new();
     let mut any_network_ok = false;
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(FETCH_TIMEOUT_SECS)))
-        .build()
-        .into();
+    let client = fc_ai::build_http_client(
+        Duration::from_secs(10),
+        Duration::from_secs(FETCH_TIMEOUT_SECS),
+    );
 
-    match fetch_openrouter_models(&agent, &mut merged) {
+    match fetch_openrouter_models(&client, &mut merged) {
         Ok(n) => {
             sources_status.insert("openrouter".to_string(), format!("ok ({n} models)"));
             any_network_ok = true;
@@ -2575,7 +2579,7 @@ pub fn load_or_refresh_model_bands(
         }
     }
 
-    match fetch_epoch_benchmarks(&agent, &mut merged) {
+    match fetch_epoch_benchmarks(&client, &mut merged) {
         Ok(n) => {
             sources_status.insert("epoch_ai".to_string(), format!("ok ({n} benchmark rows)"));
             any_network_ok = true;
@@ -2586,7 +2590,7 @@ pub fn load_or_refresh_model_bands(
     }
 
     if let Some(ref key) = aa_key {
-        match fetch_artificial_analysis(&agent, key, &mut merged) {
+        match fetch_artificial_analysis(&client, key, &mut merged) {
             Ok(n) => {
                 sources_status.insert(
                     "artificial_analysis".to_string(),

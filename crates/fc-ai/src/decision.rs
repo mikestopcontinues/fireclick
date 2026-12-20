@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 use fc_core::{DecisionAnswer, DecisionQuestion, Entry, RuleEffect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use ureq::Agent;
+use reqwest::Client;
 
 use crate::embed::{
     DeterministicHashEmbedder, cosine_similarity, deterministic_ai_enabled, simple_stem,
     tokenize_words,
 };
+use crate::http::{block_on_io, build_http_client, read_response_text_limited};
 use crate::{AiError, macos_fm_available, macos_fm_complete, redact_url_secrets, truncate_utf8};
 
 pub const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
@@ -56,7 +57,7 @@ pub struct HttpDecisionsEngine {
     api_key: Option<String>,
     auth_style: DecisionsAuthStyle,
     model: String,
-    agent: Agent,
+    client: Client,
 }
 
 #[derive(Serialize)]
@@ -149,12 +150,7 @@ impl HttpDecisionsEngine {
         auth_style: DecisionsAuthStyle,
         model: String,
     ) -> Self {
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
+        let client = build_http_client(Duration::from_secs(10), Duration::from_secs(30));
         Self {
             name,
             provider,
@@ -162,17 +158,12 @@ impl HttpDecisionsEngine {
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             auth_style,
             model,
-            agent,
+            client,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10).min(timeout)))
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
+        self.client = build_http_client(Duration::from_secs(10).min(timeout), timeout);
         self
     }
 
@@ -580,10 +571,10 @@ impl DecisionEngine for HttpDecisionsEngine {
         let url = self.build_request_url();
         let serialized_questions = serialize_decision_questions(questions);
 
-        let mut req = self.agent.post(&url);
+        let mut req = self.client.post(&url);
         match (&self.auth_style, &self.api_key) {
             (DecisionsAuthStyle::BearerHeader, Some(key)) => {
-                req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+                req = req.header("Authorization", format!("Bearer {}", key.trim()));
             }
             (DecisionsAuthStyle::GoogleApiKeyHeader, Some(key)) => {
                 req = req.header("x-goog-api-key", key.trim());
@@ -591,30 +582,34 @@ impl DecisionEngine for HttpDecisionsEngine {
             _ => {}
         }
 
-        let mut resp = if self.auth_style == DecisionsAuthStyle::GoogleApiKeyHeader {
+        req = if self.auth_style == DecisionsAuthStyle::GoogleApiKeyHeader {
             let payload = GoogleDecisionsWireRequest {
                 model: &self.model,
                 input: state,
                 questions: serialized_questions,
             };
-            req.send_json(&payload)
+            req.json(&payload)
         } else {
             let payload = OpenRouterDecisionsWireRequest {
                 model: &self.model,
                 state,
                 questions: serialized_questions,
             };
-            req.send_json(&payload)
-        }
-        .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+            req.json(&payload)
+        };
 
-        let status = resp.status().as_u16();
-        let body_str = resp
-            .body_mut()
-            .with_config()
-            .limit(8 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+        let (status, body_str): (u16, String) = block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            let status = resp.status().as_u16();
+            let body = read_response_text_limited(resp, 8 * 1024 * 1024)
+                .await
+                .map_err(|e| redact_url_secrets(&e))?;
+            Ok::<(u16, String), String>((status, body))
+        })
+        .map_err(AiError::Http)?;
 
         if !(200..300).contains(&status) {
             let snippet = truncate_utf8(&redact_url_secrets(&body_str), 400);

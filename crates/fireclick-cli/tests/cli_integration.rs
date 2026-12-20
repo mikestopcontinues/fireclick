@@ -3550,14 +3550,18 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
     let mut serve_guard = ChildGuard(serve_child);
 
     let health_url = format!("http://127.0.0.1:{port}/healthz");
-    let http_agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(2)))
-        .build()
-        .into();
+    let http_client = fc_ai::build_http_client(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(2),
+    );
     let mut ready = false;
     for _ in 0..40 {
-        if let Ok(resp) = http_agent.get(&health_url).call()
-            && resp.status().as_u16() == 200
+        let req = http_client.get(&health_url);
+        if fc_ai::block_on_io(async move {
+            let r = req.send().await.map_err(|e| e.to_string())?;
+            Ok::<u16, String>(r.status().as_u16())
+        })
+        .is_ok_and(|code| code == 200)
         {
             ready = true;
             break;
@@ -3774,30 +3778,45 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
     //     - `tools/list` exposes curated 11 tools with zero empty `"properties":{}` objects and hides InternalRpc tools.
     //     - First read call (`fc_kb_query`) prepends `[standing_brief]` in `result.content[0]` while keeping `structuredContent` 100% pure!
     //     - Second read call in the same `Mcp-Session-Id` does NOT repeat `[standing_brief]`.
-    let mut init_resp = http_agent
-        .post(&remote_mcp_url)
-        .header("Authorization", &format!("Bearer {test_bearer}"))
-        .header("Content-Type", "application/json")
-        .send(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": { "name": "claude-ai-connector", "version": "1.0" }
-                }
-            }))?
-            .as_slice(),
-        )?;
-    let mcp_sid = init_resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|h| h.to_str().ok())
-        .ok_or("missing mcp-session-id header")?
-        .to_string();
-    let init_json: Value = init_resp.body_mut().read_json()?;
+    let post_mcp = |sid: Option<&str>, payload: Value| -> Result<(Value, Option<String>), String> {
+        let mut req = http_client
+            .post(&remote_mcp_url)
+            .header("Authorization", format!("Bearer {test_bearer}"))
+            .header("Content-Type", "application/json")
+            .json(&payload);
+        if let Some(s) = sid {
+            req = req.header("Mcp-Session-Id", s);
+        }
+        fc_ai::block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| e.to_string())?;
+            let sid_hdr = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|h| h.to_str().ok())
+                .map(ToString::to_string);
+            let body = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+            Ok::<(Value, Option<String>), String>((body, sid_hdr))
+        })
+    };
+
+    let (init_json, mcp_sid_opt) = post_mcp(
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "claude-ai-connector", "version": "1.0" }
+            }
+        }),
+    )?;
+    let mcp_sid = mcp_sid_opt.ok_or("missing mcp-session-id header")?;
     assert!(
         init_json["result"]["instructions"]
             .as_str()
@@ -3806,21 +3825,15 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
         "Expected remote server instructions: {init_json}"
     );
 
-    let mut list_resp = http_agent
-        .post(&remote_mcp_url)
-        .header("Authorization", &format!("Bearer {test_bearer}"))
-        .header("Mcp-Session-Id", &mcp_sid)
-        .header("Content-Type", "application/json")
-        .send(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {}
-            }))?
-            .as_slice(),
-        )?;
-    let list_json: Value = list_resp.body_mut().read_json()?;
+    let (list_json, _) = post_mcp(
+        Some(&mcp_sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )?;
     let remote_tools = list_json["result"]["tools"]
         .as_array()
         .ok_or("missing tools array")?;
@@ -3841,24 +3854,18 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
         "Wire tool schemas must omit empty properties objects: {raw_list_str}"
     );
 
-    let mut first_read_resp = http_agent
-        .post(&remote_mcp_url)
-        .header("Authorization", &format!("Bearer {test_bearer}"))
-        .header("Mcp-Session-Id", &mcp_sid)
-        .header("Content-Type", "application/json")
-        .send(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "fc_kb_query",
-                    "arguments": { "query": "Canonical shared", "kind": "fact" }
-                }
-            }))?
-            .as_slice(),
-        )?;
-    let first_read_json: Value = first_read_resp.body_mut().read_json()?;
+    let (first_read_json, _) = post_mcp(
+        Some(&mcp_sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "fc_kb_query",
+                "arguments": { "query": "Canonical shared", "kind": "fact" }
+            }
+        }),
+    )?;
     let first_content = first_read_json["result"]["content"]
         .as_array()
         .ok_or("missing content array")?;
@@ -3883,24 +3890,18 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
         "structuredContent must remain 100% pure and schema-valid: {first_read_json}"
     );
 
-    let mut second_read_resp = http_agent
-        .post(&remote_mcp_url)
-        .header("Authorization", &format!("Bearer {test_bearer}"))
-        .header("Mcp-Session-Id", &mcp_sid)
-        .header("Content-Type", "application/json")
-        .send(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "fc_kb_query",
-                    "arguments": { "query": "Canonical shared", "kind": "fact" }
-                }
-            }))?
-            .as_slice(),
-        )?;
-    let second_read_json: Value = second_read_resp.body_mut().read_json()?;
+    let (second_read_json, _) = post_mcp(
+        Some(&mcp_sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "fc_kb_query",
+                "arguments": { "query": "Canonical shared", "kind": "fact" }
+            }
+        }),
+    )?;
     assert_eq!(
         second_read_json["result"]["content"]
             .as_array()
@@ -4282,11 +4283,15 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
             g.expected_challenge = Some(challenge);
         }
         let cb_target = format!("{redirect_uri}?code=loopback-code-42&state={csrf_state}");
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .into();
-        let _ = agent.get(&cb_target).call().map_err(|e| e.to_string())?;
+        let client = fc_ai::build_http_client(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(5),
+        );
+        let req = client.get(&cb_target);
+        fc_ai::block_on_io(async move {
+            let _ = req.send().await.map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        })?;
         Ok(())
     });
 

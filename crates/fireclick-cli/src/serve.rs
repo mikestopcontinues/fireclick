@@ -3,6 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -731,21 +732,9 @@ async fn handle_oauth_callback(
 
     let callback_uri = format!("{}/oauth/callback", state.public_base_url);
     let verifier = flow.upstream_code_verifier.clone();
-    let exchange = tokio::task::spawn_blocking(move || {
-        verify_upstream_oidc_code(&oidc, &upstream_code, &callback_uri, &verifier)
-    })
-    .await;
-
-    let subject = match exchange {
-        Ok(Ok(sub)) => sub,
-        Ok(Err((code, msg))) => return oauth_error(code, "access_denied", &msg),
-        Err(_) => {
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "OIDC worker failed",
-            );
-        }
+    let subject = match verify_upstream_oidc_code(&oidc, &upstream_code, &callback_uri, &verifier).await {
+        Ok(sub) => sub,
+        Err((code, msg)) => return oauth_error(code, "access_denied", &msg),
     };
 
     let Ok(downstream_code) = random_token_url_safe(32) else {
@@ -1755,10 +1744,19 @@ fn resolve_oidc_config(args: &ServeArgs) -> Result<Option<OidcUpstreamConfig>, C
     })?;
 
     let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-    let discovered: Option<OidcDiscoveryDoc> = ureq::get(&discovery_url)
-        .call()
-        .ok()
-        .and_then(|mut resp| resp.body_mut().read_json::<OidcDiscoveryDoc>().ok());
+    let http_client = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
+    let disc_req = http_client.get(&discovery_url);
+    let discovered: Option<OidcDiscoveryDoc> = fc_ai::block_on_io(async move {
+        let resp = disc_req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        resp.json::<OidcDiscoveryDoc>()
+            .await
+            .map_err(|e| e.to_string())
+    })
+    .ok();
 
     let (authorization_endpoint, token_endpoint, userinfo_endpoint) = match discovered {
         Some(doc) => (
@@ -1796,7 +1794,7 @@ fn resolve_oidc_config(args: &ServeArgs) -> Result<Option<OidcUpstreamConfig>, C
     }))
 }
 
-fn verify_upstream_oidc_code(
+async fn verify_upstream_oidc_code(
     oidc: &OidcUpstreamConfig,
     code: &str,
     callback_uri: &str,
@@ -1816,10 +1814,15 @@ fn verify_upstream_oidc_code(
     let encoded_secret: String =
         url::form_urlencoded::byte_serialize(oidc.client_secret.as_bytes()).collect();
     let basic = BASE64_STD.encode(format!("{encoded_id}:{encoded_secret}"));
-    let mut token_resp = ureq::post(&oidc.token_endpoint)
+    let client = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(15));
+    let token_resp = client
+        .post(&oidc.token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Authorization", &format!("Basic {basic}"))
-        .send(form_body.as_bytes())
+        .header("Authorization", format!("Basic {basic}"))
+        .body(form_body.into_bytes())
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|_| {
             (
                 StatusCode::BAD_GATEWAY,
@@ -1827,7 +1830,7 @@ fn verify_upstream_oidc_code(
             )
         })?;
 
-    let token_json: Value = token_resp.body_mut().read_json().map_err(|_| {
+    let token_json: Value = token_resp.json().await.map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
             "invalid upstream OIDC token JSON".to_string(),
@@ -1844,9 +1847,12 @@ fn verify_upstream_oidc_code(
             )
         })?;
 
-    let mut userinfo_resp = ureq::get(&oidc.userinfo_endpoint)
-        .header("Authorization", &format!("Bearer {access_token}"))
-        .call()
+    let userinfo_resp = client
+        .get(&oidc.userinfo_endpoint)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|_| {
             (
                 StatusCode::BAD_GATEWAY,
@@ -1854,7 +1860,7 @@ fn verify_upstream_oidc_code(
             )
         })?;
 
-    let userinfo: Value = userinfo_resp.body_mut().read_json().map_err(|_| {
+    let userinfo: Value = userinfo_resp.json().await.map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
             "invalid upstream OIDC userinfo JSON".to_string(),
@@ -2301,272 +2307,252 @@ mod tests {
             let _ = axum::serve(mcp_listener, build_router(state)).await;
         });
 
+        let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
+
         // 3. Unauthenticated POST /mcp returns 401 + RFC 9728 WWW-Authenticate resource_metadata
-        let unauth_status = tokio::task::spawn_blocking({
-            let base = public_base.clone();
-            move || -> Result<(u16, String), String> {
-                match ureq::post(&format!("{base}/mcp"))
-                    .header("Content-Type", "application/json")
-                    .send(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
-                {
-                    Ok(r) => Ok((r.status().as_u16(), String::new())),
-                    Err(ureq::Error::StatusCode(code)) => Ok((code, "challenged".to_string())),
-                    Err(e) => Err(e.to_string()),
-                }
-            }
-        })
-        .await??;
-        assert_eq!(unauth_status.0, 401);
+        let unauth_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await?;
+        assert_eq!(unauth_resp.status().as_u16(), 401);
 
         // 4. Dynamic Client Registration rejects evil redirect_uri and accepts Gemini's redirect_uri
-        let client_id = tokio::task::spawn_blocking({
-            let base = public_base.clone();
-            move || -> Result<String, String> {
-                let bad = ureq::post(&format!("{base}/oauth/register"))
-                    .header("Content-Type", "application/json")
-                    .send(br#"{"redirect_uris":["https://evil.example/cb"]}"#);
-                assert!(matches!(bad, Err(ureq::Error::StatusCode(400))));
+        let bad = http
+            .post(format!("{public_base}/oauth/register"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"redirect_uris":["https://evil.example/cb"]}"#)
+            .send()
+            .await?;
+        assert_eq!(bad.status().as_u16(), 400);
 
-                let mut good = ureq::post(&format!("{base}/oauth/register"))
-                    .header("Content-Type", "application/json")
-                    .send(br#"{"client_name":"Gemini","redirect_uris":["https://vertexaisearch.cloud.google.com/oauth-redirect"],"token_endpoint_auth_method":"none"}"#)
-                    .map_err(|e| e.to_string())?;
-                assert_eq!(good.status().as_u16(), 201);
-                let body: Value = good.body_mut().read_json().map_err(|e| e.to_string())?;
-                Ok(body["client_id"].as_str().unwrap_or("").to_string())
-            }
-        })
-        .await??;
+        let good = http
+            .post(format!("{public_base}/oauth/register"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"client_name":"Gemini","redirect_uris":["https://vertexaisearch.cloud.google.com/oauth-redirect"],"token_endpoint_auth_method":"none"}"#)
+            .send()
+            .await?;
+        assert_eq!(good.status().as_u16(), 201);
+        let reg_body: Value = good.json().await?;
+        let client_id = reg_body["client_id"].as_str().unwrap_or("").to_string();
         assert!(!client_id.is_empty());
 
         // 5. Full PKCE S256 authorize -> callback -> token exchange (+ non-admin group rejection check)
         let verifier = "gemini-pkce-verifier-0123456789abcdef0123456789abcdef";
         let challenge = pkce_s256_challenge(verifier);
 
-        let access_token = tokio::task::spawn_blocking({
-            let base = public_base.clone();
-            let cid = client_id.clone();
-            let grp_ref = Arc::clone(&active_oidc_groups);
-            move || -> Result<String, String> {
-                let no_redir_agent: ureq::Agent = ureq::Agent::config_builder()
-                    .max_redirects(0)
-                    .build()
-                    .into();
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?;
 
-                let auth_url = format!(
-                    "{base}/oauth/authorize?response_type=code&client_id={cid}&redirect_uri={}&state=gem-state-1&code_challenge={challenge}&code_challenge_method=S256",
-                    "https%3A%2F%2Fvertexaisearch.cloud.google.com%2Foauth-redirect"
-                );
-                let auth_resp = no_redir_agent.get(&auth_url).call().map_err(|e| e.to_string())?;
-                assert_eq!(auth_resp.status().as_u16(), 307);
-                let loc = auth_resp
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let parsed_up = url::Url::parse(loc).map_err(|e| e.to_string())?;
-                let upstream_state = parsed_up
-                    .query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default();
+        let auth_url = format!(
+            "{public_base}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&state=gem-state-1&code_challenge={challenge}&code_challenge_method=S256",
+            "https%3A%2F%2Fvertexaisearch.cloud.google.com%2Foauth-redirect"
+        );
+        let auth_resp = no_redir_client.get(&auth_url).send().await?;
+        assert_eq!(auth_resp.status().as_u16(), 307);
+        let loc = auth_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let parsed_up = url::Url::parse(loc)?;
+        let upstream_state = parsed_up
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
 
-                // Negative control: non-admin user (e.g. `users`) is denied with 403
-                if let Ok(mut g) = grp_ref.lock() {
-                    *g = vec!["users".to_string()];
-                }
-                let denied_cb = no_redir_agent
-                    .get(&format!(
-                        "{base}/oauth/callback?code=up-code-1&state={upstream_state}"
-                    ))
-                    .call();
-                assert!(matches!(denied_cb, Err(ureq::Error::StatusCode(403))));
+        // Negative control: non-admin user (e.g. `users`) is denied with 403
+        if let Ok(mut g) = active_oidc_groups.lock() {
+            *g = vec!["users".to_string()];
+        }
+        let denied_cb = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/callback?code=up-code-1&state={upstream_state}"
+            ))
+            .send()
+            .await?;
+        assert_eq!(denied_cb.status().as_u16(), 403);
 
-                // Restore `admins` group and run a fresh authorization flow
-                if let Ok(mut g) = grp_ref.lock() {
-                    *g = vec!["admins".to_string()];
-                }
-                let auth_resp2 = no_redir_agent.get(&auth_url).call().map_err(|e| e.to_string())?;
-                let loc2 = auth_resp2
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let upstream_state2 = url::Url::parse(loc2)
-                    .map_err(|e| e.to_string())?
-                    .query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default();
+        // Restore `admins` group and run a fresh authorization flow
+        if let Ok(mut g) = active_oidc_groups.lock() {
+            *g = vec!["admins".to_string()];
+        }
+        let auth_resp2 = no_redir_client.get(&auth_url).send().await?;
+        let loc2 = auth_resp2
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let upstream_state2 = url::Url::parse(loc2)?
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
 
-                let cb_resp = no_redir_agent
-                    .get(&format!(
-                        "{base}/oauth/callback?code=up-code-2&state={upstream_state2}"
-                    ))
-                    .call()
-                    .map_err(|e| e.to_string())?;
-                assert_eq!(cb_resp.status().as_u16(), 307);
-                let gem_redir = cb_resp
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let downstream_code = url::Url::parse(gem_redir)
-                    .map_err(|e| e.to_string())?
-                    .query_pairs()
-                    .find(|(k, _)| k == "code")
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default();
+        let cb_resp = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/callback?code=up-code-2&state={upstream_state2}"
+            ))
+            .send()
+            .await?;
+        assert_eq!(cb_resp.status().as_u16(), 307);
+        let gem_redir = cb_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let downstream_code = url::Url::parse(gem_redir)?
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
 
-                let form = url::form_urlencoded::Serializer::new(String::new())
-                    .append_pair("grant_type", "authorization_code")
-                    .append_pair("code", &downstream_code)
-                    .append_pair("client_id", &cid)
-                    .append_pair("redirect_uri", "https://vertexaisearch.cloud.google.com/oauth-redirect")
-                    .append_pair("code_verifier", verifier)
-                    .finish();
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", &downstream_code)
+            .append_pair("client_id", &client_id)
+            .append_pair(
+                "redirect_uri",
+                "https://vertexaisearch.cloud.google.com/oauth-redirect",
+            )
+            .append_pair("code_verifier", verifier)
+            .finish();
 
-                let mut tok_resp = ureq::post(&format!("{base}/oauth/token"))
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .send(form.as_bytes())
-                    .map_err(|e| e.to_string())?;
-                let tok_json: Value = tok_resp.body_mut().read_json().map_err(|e| e.to_string())?;
-                Ok(tok_json["access_token"].as_str().unwrap_or("").to_string())
-            }
-        })
-        .await??;
+        let tok_resp = http
+            .post(format!("{public_base}/oauth/token"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(form.into_bytes())
+            .send()
+            .await?;
+        let tok_json: Value = tok_resp.json().await?;
+        let access_token = tok_json["access_token"].as_str().unwrap_or("").to_string();
         assert!(!access_token.is_empty());
 
         // 6. Authenticated Streamable HTTP MCP: initialize (workspace-locked), tools/list (annotations), tools/call (vault search)
-        let search_excerpt = tokio::task::spawn_blocking({
-            let base = public_base;
-            let tok = access_token;
-            move || -> Result<String, String> {
-                let auth_hdr = format!("Bearer {tok}");
-                let mut init_resp = ureq::post(&format!("{base}/mcp"))
-                    .header("Authorization", &auth_hdr)
-                    .header("Content-Type", "application/json")
-                    .send(
-                        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","rootUri":"file:///tmp"}}"#,
-                    )
-                    .map_err(|e| e.to_string())?;
-                assert!(init_resp.headers().get("mcp-session-id").is_some());
-                let init_json: Value = init_resp.body_mut().read_json().map_err(|e| e.to_string())?;
-                assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
-                let instructions = init_json["result"]["instructions"]
-                    .as_str()
-                    .unwrap_or("");
-                assert!(
-                    instructions.contains("Markdown notes vault"),
-                    "expected remote server instructions, got: {instructions}"
-                );
-                assert_eq!(
-                    init_json["result"]["capabilities"]["tools"]["listChanged"],
-                    false
-                );
+        let auth_hdr = format!("Bearer {access_token}");
+        let init_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","rootUri":"file:///tmp"}}"#)
+            .send()
+            .await?;
+        assert!(init_resp.headers().get("mcp-session-id").is_some());
+        let init_json: Value = init_resp.json().await?;
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+        let instructions = init_json["result"]["instructions"].as_str().unwrap_or("");
+        assert!(
+            instructions.contains("Markdown notes vault"),
+            "expected remote server instructions, got: {instructions}"
+        );
+        assert_eq!(
+            init_json["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
 
-                // Notification returns 202 Accepted
-                let notif_resp = ureq::post(&format!("{base}/mcp"))
-                    .header("Authorization", &auth_hdr)
-                    .header("Content-Type", "application/json")
-                    .send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-                    .map_err(|e| e.to_string())?;
-                assert_eq!(notif_resp.status().as_u16(), 202);
+        // Notification returns 202 Accepted
+        let notif_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await?;
+        assert_eq!(notif_resp.status().as_u16(), 202);
 
-                // tools/list conforms strictly to Google Connected Apps MCP schema rules:
-                // - omits internal meta/coding tools (`fc_doctor`, `fc_kb_check`)
-                // - every tool has `type == "object"` and non-empty `properties`
-                // - read tools carry `readOnlyHint: true, destructiveHint: false`
-                // - write tools carry `readOnlyHint: false, destructiveHint: true`
-                let mut list_resp = ureq::post(&format!("{base}/mcp"))
-                    .header("Authorization", &auth_hdr)
-                    .header("Content-Type", "application/json")
-                    .send(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
-                    .map_err(|e| e.to_string())?;
-                let list_json: Value = list_resp.body_mut().read_json().map_err(|e| e.to_string())?;
-                let tools = list_json["result"]["tools"]
-                    .as_array()
-                    .ok_or("missing tools array")?;
-                assert!(
-                    !tools.iter().any(|t| t["name"] == "fc_doctor" || t["name"] == "fc_kb_check"),
-                    "remote tools/list must omit internal/meta tools"
-                );
-                for tool in tools {
-                    let tname = tool["name"].as_str().unwrap_or("<unnamed>");
-                    assert_eq!(
-                        tool["inputSchema"]["type"], "object",
-                        "tool {tname} inputSchema must be type=object"
-                    );
-                    let props = tool["inputSchema"]["properties"]
-                        .as_object()
-                        .ok_or_else(|| format!("tool {tname} missing properties object"))?;
-                    assert!(
-                        !props.is_empty(),
-                        "tool {tname} must not have empty properties object"
-                    );
-                }
-                let vault_search_tool = tools
-                    .iter()
-                    .find(|t| t["name"] == "fc_vault_search")
-                    .ok_or("missing fc_vault_search")?;
-                assert_eq!(vault_search_tool["annotations"]["readOnlyHint"], true);
-                assert_eq!(vault_search_tool["annotations"]["destructiveHint"], false);
-                let vault_write_tool = tools
-                    .iter()
-                    .find(|t| t["name"] == "fc_vault_inbox_write")
-                    .ok_or("missing fc_vault_inbox_write")?;
-                assert_eq!(vault_write_tool["annotations"]["readOnlyHint"], false);
-                assert_eq!(vault_write_tool["annotations"]["destructiveHint"], true);
-                let kb_record_tool = tools
-                    .iter()
-                    .find(|t| t["name"] == "fc_kb_record")
-                    .ok_or("missing fc_kb_record")?;
-                assert_eq!(kb_record_tool["annotations"]["readOnlyHint"], false);
-                assert_eq!(kb_record_tool["annotations"]["destructiveHint"], true);
+        // tools/list conforms strictly to Google Connected Apps MCP schema rules
+        let list_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .send()
+            .await?;
+        let list_json: Value = list_resp.json().await?;
+        let tools = list_json["result"]["tools"]
+            .as_array()
+            .ok_or("missing tools array")?;
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t["name"] == "fc_doctor" || t["name"] == "fc_kb_check"),
+            "remote tools/list must omit internal/meta tools"
+        );
+        for tool in tools {
+            let tname = tool["name"].as_str().unwrap_or("<unnamed>");
+            assert_eq!(
+                tool["inputSchema"]["type"], "object",
+                "tool {tname} inputSchema must be type=object"
+            );
+            let props = tool["inputSchema"]["properties"]
+                .as_object()
+                .ok_or_else(|| format!("tool {tname} missing properties object"))?;
+            assert!(
+                !props.is_empty(),
+                "tool {tname} must not have empty properties object"
+            );
+        }
+        let vault_search_tool = tools
+            .iter()
+            .find(|t| t["name"] == "fc_vault_search")
+            .ok_or("missing fc_vault_search")?;
+        assert_eq!(vault_search_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(vault_search_tool["annotations"]["destructiveHint"], false);
+        let vault_write_tool = tools
+            .iter()
+            .find(|t| t["name"] == "fc_vault_inbox_write")
+            .ok_or("missing fc_vault_inbox_write")?;
+        assert_eq!(vault_write_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(vault_write_tool["annotations"]["destructiveHint"], true);
+        let kb_record_tool = tools
+            .iter()
+            .find(|t| t["name"] == "fc_kb_record")
+            .ok_or("missing fc_kb_record")?;
+        assert_eq!(kb_record_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(kb_record_tool["annotations"]["destructiveHint"], true);
 
-                // tools/call searches the pinned vault (proving /tmp rootUri rebind was ignored!)
-                let mut call_resp = ureq::post(&format!("{base}/mcp"))
-                    .header("Authorization", &auth_hdr)
-                    .header("Content-Type", "application/json")
-                    .send(
-                        br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fc_vault_search","arguments":{"query":"sourdough ferment"}}}"#,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let call_json: Value = call_resp.body_mut().read_json().map_err(|e| e.to_string())?;
+        // tools/call searches the pinned vault (proving /tmp rootUri rebind was ignored!)
+        let call_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fc_vault_search","arguments":{"query":"sourdough ferment"}}}"#)
+            .send()
+            .await?;
+        let call_json: Value = call_resp.json().await?;
 
-                // Large (>4 KB) remote vault reads must never be truncated by local `fc_code` CAS compression
-                let mut read_resp = ureq::post(&format!("{base}/mcp"))
-                    .header("Authorization", &auth_hdr)
-                    .header("Content-Type", "application/json")
-                    .send(
-                        br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_vault_read","arguments":{"path":"recipes/sourdough.md"}}}"#,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let read_json: Value = read_resp.body_mut().read_json().map_err(|e| e.to_string())?;
-                assert!(
-                    read_json["result"]["structuredContent"]
-                        .get("_compressed")
-                        .is_none(),
-                    "remote /mcp responses must not emit local fc_code CAS compression"
-                );
-                let full_body = read_json["result"]["structuredContent"]["content"]
-                    .as_str()
-                    .unwrap_or("");
-                assert!(
-                    full_body.len() > 5_000,
-                    "expected full >5 KB vault note body, got {} bytes",
-                    full_body.len()
-                );
+        // Large (>4 KB) remote vault reads must never be truncated by local `fc_code` CAS compression
+        let read_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_vault_read","arguments":{"path":"recipes/sourdough.md"}}}"#)
+            .send()
+            .await?;
+        let read_json: Value = read_resp.json().await?;
+        assert!(
+            read_json["result"]["structuredContent"]
+                .get("_compressed")
+                .is_none(),
+            "remote /mcp responses must not emit local fc_code CAS compression"
+        );
+        let full_body = read_json["result"]["structuredContent"]["content"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            full_body.len() > 5_000,
+            "expected full >5 KB vault note body, got {} bytes",
+            full_body.len()
+        );
 
-                Ok(
-                    call_json["result"]["structuredContent"]["vault_hits"][0]["rel_path"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string(),
-                )
-            }
-        })
-        .await??;
+        let search_excerpt = call_json["result"]["structuredContent"]["vault_hits"][0]["rel_path"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         assert_eq!(search_excerpt, "recipes/sourdough.md");
 
         Ok(())

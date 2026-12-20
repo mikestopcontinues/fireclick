@@ -12,8 +12,9 @@ use tokenizers::{
     PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationDirection,
     TruncationParams, TruncationStrategy,
 };
-use ureq::Agent;
+use reqwest::Client;
 
+use crate::http::{block_on_io, build_http_client, read_response_bytes_limited};
 use crate::{AiError, redact_url_secrets};
 
 pub const BGE_SMALL_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
@@ -142,23 +143,19 @@ pub fn ensure_bge_small_cached_with_base_url(
         return Ok(files);
     }
 
-    let agent: Agent = Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(240)))
-        .build()
-        .into();
+    let client = build_http_client(Duration::from_secs(15), Duration::from_secs(240));
 
     let trimmed = base_url.trim_end_matches('/');
     for (file_name, dest_path) in missing {
         let url = format!("{trimmed}/{file_name}");
-        download_file_atomic(&agent, &url, &model_dir, file_name, dest_path)?;
+        download_file_atomic(&client, &url, &model_dir, file_name, dest_path)?;
     }
 
     Ok(files)
 }
 
 fn download_file_atomic(
-    agent: &Agent,
+    client: &Client,
     url: &str,
     dir: &Path,
     file_name: &str,
@@ -169,23 +166,33 @@ fn download_file_atomic(
     let tmp_path = dir.join(tmp_name);
 
     let result = (|| -> Result<(), AiError> {
-        let mut resp = agent
-            .get(url)
-            .call()
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+        let req = client.get(url);
+        let bytes: Vec<u8> = block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            let data = resp
+                .bytes()
+                .await
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            Ok::<Vec<u8>, String>(data.to_vec())
+        })
+        .map_err(AiError::Http)?;
+
+        if bytes.is_empty() {
+            return Err(AiError::InvalidResponse(format!(
+                "downloaded 0 bytes for {file_name}"
+            )));
+        }
 
         let mut tmp_file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
 
-        let mut reader = resp.body_mut().as_reader();
-        let written = std::io::copy(&mut reader, &mut tmp_file)?;
-        if written == 0 {
-            return Err(AiError::InvalidResponse(format!(
-                "downloaded 0 bytes for {file_name}"
-            )));
-        }
+        tmp_file.write_all(&bytes)?;
         tmp_file.flush()?;
         tmp_file.sync_all()?;
         drop(tmp_file);
@@ -360,7 +367,7 @@ pub struct HttpEmbedder {
     api_key: Option<String>,
     model: String,
     dim: usize,
-    agent: Agent,
+    client: Client,
 }
 
 #[derive(Serialize)]
@@ -388,26 +395,18 @@ impl HttpEmbedder {
         model: impl Into<String>,
         dim: usize,
     ) -> Self {
-        let agent: Agent = Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
+        let client = build_http_client(Duration::from_secs(10), Duration::from_secs(30));
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             model: model.into(),
             dim,
-            agent,
+            client,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.agent = Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10).min(timeout)))
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
+        self.client = build_http_client(Duration::from_secs(10).min(timeout), timeout);
         self
     }
 }
@@ -431,20 +430,25 @@ impl Embedder for HttpEmbedder {
             input: texts,
         };
 
-        let mut req = self.agent.post(&url);
+        let mut req = self.client.post(&url);
         if let Some(key) = &self.api_key {
-            req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+            req = req.header("Authorization", format!("Bearer {}", key.trim()));
         }
+        req = req.json(&req_body);
 
-        let mut resp = req
-            .send_json(&req_body)
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+        let raw_bytes: Vec<u8> = block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            read_response_bytes_limited(resp, 64 * 1024 * 1024)
+                .await
+                .map_err(|e| redact_url_secrets(&e))
+        })
+        .map_err(AiError::Http)?;
 
-        let parsed: EmbeddingsResponse = resp
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_json()
+        let parsed: EmbeddingsResponse = serde_json::from_slice(&raw_bytes)
             .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
 
         if parsed.data.len() != texts.len() {

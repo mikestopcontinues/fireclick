@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use fc_core::{Authority, EntryKind, RuleEffect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use ureq::Agent;
+use reqwest::Client;
 
 use crate::decision::extract_balanced_json;
+use crate::http::{block_on_io, build_http_client, read_response_text_limited};
 use crate::{AiError, macos_fm_available, macos_fm_complete, redact_url_secrets, truncate_utf8};
 
 pub const DEFAULT_HARNESS_TIMEOUT_SECS: u64 = 25;
@@ -259,7 +260,7 @@ pub struct HttpChatExtractor {
     base_url: String,
     api_key: Option<String>,
     model: String,
-    agent: Agent,
+    client: Client,
 }
 
 impl HttpChatExtractor {
@@ -270,28 +271,18 @@ impl HttpChatExtractor {
     ) -> Self {
         let base_str = base_url.into().trim_end_matches('/').to_string();
         let model_str = model.into();
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
+        let client = build_http_client(Duration::from_secs(10), Duration::from_secs(30));
         Self {
             name: format!("http-chat:{model_str}"),
             base_url: base_str,
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             model: model_str,
-            agent,
+            client,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10).min(timeout)))
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
+        self.client = build_http_client(Duration::from_secs(10).min(timeout), timeout);
         self
     }
 }
@@ -316,22 +307,24 @@ impl HttpChatExtractor {
             ]
         });
 
-        let mut req = self.agent.post(&url);
+        let mut req = self.client.post(&url);
         if let Some(key) = &self.api_key {
-            req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+            req = req.header("Authorization", format!("Bearer {}", key.trim()));
         }
+        req = req.json(&body);
 
-        let mut resp = req
-            .send_json(&body)
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
-
-        let status = resp.status().as_u16();
-        let raw_body = resp
-            .body_mut()
-            .with_config()
-            .limit(8 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+        let (status, raw_body): (u16, String) = block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            let status = resp.status().as_u16();
+            let raw = read_response_text_limited(resp, 8 * 1024 * 1024)
+                .await
+                .map_err(|e| redact_url_secrets(&e))?;
+            Ok::<(u16, String), String>((status, raw))
+        })
+        .map_err(AiError::Http)?;
 
         if !(200..300).contains(&status) {
             return Err(AiError::Http(format!(

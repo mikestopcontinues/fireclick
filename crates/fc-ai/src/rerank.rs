@@ -15,10 +15,11 @@ use tokenizers::{
     PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationDirection,
     TruncationParams, TruncationStrategy,
 };
-use ureq::Agent;
+use reqwest::Client;
 
 use crate::decision::DecisionCallStats;
 use crate::embed::ModelFiles;
+use crate::http::{block_on_io, build_http_client};
 use crate::{AiError, redact_url_secrets};
 
 pub const BGE_RERANKER_BASE_MODEL_ID: &str = "BAAI/bge-reranker-base";
@@ -161,16 +162,12 @@ pub fn ensure_bge_reranker_base_cached_with_base_url(
         .collect();
 
     if !missing.is_empty() {
-        let agent: Agent = Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build()
-            .into();
+        let client = build_http_client(Duration::from_secs(15), Duration::from_secs(600));
 
         let trimmed = base_url.trim_end_matches('/');
         for (file_name, dest_path) in missing {
             let url = format!("{trimmed}/{file_name}");
-            download_file_atomic(&agent, &url, &model_dir, file_name, dest_path)?;
+            download_file_atomic(&client, &url, &model_dir, file_name, dest_path)?;
         }
     }
 
@@ -181,7 +178,7 @@ pub fn ensure_bge_reranker_base_cached_with_base_url(
 }
 
 fn download_file_atomic(
-    agent: &Agent,
+    client: &Client,
     url: &str,
     dir: &Path,
     file_name: &str,
@@ -192,23 +189,33 @@ fn download_file_atomic(
     let tmp_path = dir.join(tmp_name);
 
     let result = (|| -> Result<(), AiError> {
-        let mut resp = agent
-            .get(url)
-            .call()
-            .map_err(|e| AiError::Http(redact_url_secrets(&e.to_string())))?;
+        let req = client.get(url);
+        let bytes: Vec<u8> = block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            let data = resp
+                .bytes()
+                .await
+                .map_err(|e| redact_url_secrets(&e.to_string()))?;
+            Ok::<Vec<u8>, String>(data.to_vec())
+        })
+        .map_err(AiError::Http)?;
+
+        if bytes.is_empty() {
+            return Err(AiError::InvalidResponse(format!(
+                "downloaded 0 bytes for {file_name}"
+            )));
+        }
 
         let mut tmp_file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
 
-        let mut reader = resp.body_mut().as_reader();
-        let written = std::io::copy(&mut reader, &mut tmp_file)?;
-        if written == 0 {
-            return Err(AiError::InvalidResponse(format!(
-                "downloaded 0 bytes for {file_name}"
-            )));
-        }
+        tmp_file.write_all(&bytes)?;
         tmp_file.flush()?;
         tmp_file.sync_all()?;
         drop(tmp_file);

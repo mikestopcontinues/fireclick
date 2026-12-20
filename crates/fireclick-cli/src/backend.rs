@@ -1289,7 +1289,7 @@ pub struct RemoteMcpBackend {
     mcp_url: String,
     origin_key: String,
     descriptor: BackendDescriptor,
-    agent: ureq::Agent,
+    client: reqwest::Client,
     session_id: Option<String>,
     next_rpc_id: u64,
 }
@@ -1303,10 +1303,7 @@ impl RemoteMcpBackend {
         timeout: Duration,
     ) -> Result<Self, CliError> {
         let (canonical_mcp_url, origin_key) = validate_and_normalize_remote_mcp_url(raw_url)?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
+        let client = fc_ai::build_http_client(Duration::from_secs(10).min(timeout), timeout);
         let descriptor = BackendDescriptor {
             mode: BackendMode::Remote,
             target: canonical_mcp_url.clone(),
@@ -1318,7 +1315,7 @@ impl RemoteMcpBackend {
             mcp_url: canonical_mcp_url,
             origin_key,
             descriptor,
-            agent,
+            client,
             session_id: None,
             next_rpc_id: 1,
         })
@@ -1378,22 +1375,34 @@ impl RemoteMcpBackend {
             .append_pair("client_id", &bundle.client_id)
             .finish();
 
-        let mut resp = self
-            .agent
+        let req = self
+            .client
             .post(&bundle.token_endpoint)
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .send(form.as_bytes())
-            .map_err(|e| {
+            .body(form.into_bytes());
+
+        let tok_json: Value = fc_ai::block_on_io(async move {
+            let resp = req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| format!("send:{e}"))?;
+            resp.json::<Value>()
+                .await
+                .map_err(|e| format!("json:{e}"))
+        })
+        .map_err(|e| {
+            if let Some(rest) = e.strip_prefix("json:") {
                 CliError::Usage(format!(
-                    "Remote backend OAuth token refresh failed ({}): {e}; run `fireclick auth login --remote {}` or pass `--backend local` to use local store.",
+                    "Remote backend OAuth refresh returned malformed JSON: {rest}"
+                ))
+            } else {
+                let rest = e.strip_prefix("send:").unwrap_or(&e);
+                CliError::Usage(format!(
+                    "Remote backend OAuth token refresh failed ({}): {rest}; run `fireclick auth login --remote {}` or pass `--backend local` to use local store.",
                     bundle.token_endpoint, self.mcp_url
                 ))
-            })?;
-
-        let tok_json: Value = resp.body_mut().read_json().map_err(|e| {
-            CliError::Usage(format!(
-                "Remote backend OAuth refresh returned malformed JSON: {e}"
-            ))
+            }
         })?;
         let access_token = tok_json["access_token"]
             .as_str()
@@ -1476,38 +1485,48 @@ impl RemoteMcpBackend {
         let body_bytes =
             serde_json::to_vec(payload).map_err(|e| RemoteHttpErr::Other(e.to_string()))?;
         let mut req = self
-            .agent
+            .client
             .post(&self.mcp_url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header("X-Fireclick-Client", "cli");
         if let Some(tok) = bearer {
-            req = req.header("Authorization", &format!("Bearer {tok}"));
+            req = req.header("Authorization", format!("Bearer {tok}"));
         }
         if let Some(ref sid) = self.session_id
             && sid != "stateless"
         {
             req = req.header("Mcp-Session-Id", sid);
         }
+        req = req.body(body_bytes);
 
-        let mut resp = match req.send(&body_bytes) {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(401 | 403)) => return Err(RemoteHttpErr::Unauthorized),
-            Err(ureq::Error::StatusCode(code)) => {
-                return Err(RemoteHttpErr::Other(format!("HTTP status {code}")));
-            }
-            Err(e) => return Err(RemoteHttpErr::Unreachable(e.to_string())),
-        };
-        let sid_hdr = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        let json_val: Value = resp
-            .body_mut()
-            .read_json()
-            .map_err(|e| RemoteHttpErr::Other(format!("invalid JSON-RPC response: {e}")))?;
-        Ok((json_val, sid_hdr))
+        let res: Result<(Value, Option<String>), RemoteHttpErr> =
+            fc_ai::block_on_io(async move {
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Err(RemoteHttpErr::Unreachable(e.to_string()))),
+                };
+                let status = resp.status().as_u16();
+                if status == 401 || status == 403 {
+                    return Ok(Err(RemoteHttpErr::Unauthorized));
+                }
+                if !(200..300).contains(&status) {
+                    return Ok(Err(RemoteHttpErr::Other(format!("HTTP status {status}"))));
+                }
+                let sid_hdr = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                match resp.json::<Value>().await {
+                    Ok(json_val) => Ok(Ok((json_val, sid_hdr))),
+                    Err(e) => Ok(Err(RemoteHttpErr::Other(format!(
+                        "invalid JSON-RPC response: {e}"
+                    )))),
+                }
+            })
+            .unwrap_or_else(|e| Err(RemoteHttpErr::Unreachable(e)));
+        res
     }
 
     fn map_remote_err(&self, err: RemoteHttpErr) -> CliError {
@@ -1712,36 +1731,48 @@ pub fn run_remote_oauth_login(
         }));
     }
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+    let client = fc_ai::build_http_client(Duration::from_secs(10), Duration::from_secs(15));
 
     // 1. Discover Protected Resource -> Authorization Server metadata (falling back cleanly to origin/.well-known/oauth-authorization-server).
     let prm_url = format!("{origin_key}/.well-known/oauth-protected-resource");
-    let auth_server_base = match agent.get(&prm_url).call() {
-        Ok(mut r) => {
-            let doc: Value = r.body_mut().read_json().unwrap_or(Value::Null);
-            doc["authorization_servers"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(|s| s.trim_end_matches('/').to_string())
-                .unwrap_or_else(|| origin_key.clone())
-        }
+    let prm_req = client.get(&prm_url);
+    let auth_server_base = match fc_ai::block_on_io(async move {
+        let r = prm_req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        Ok::<Value, String>(r.json::<Value>().await.unwrap_or(Value::Null))
+    }) {
+        Ok(doc) => doc["authorization_servers"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| origin_key.clone()),
         Err(_) => origin_key.clone(),
     };
 
     let as_meta_url = format!("{auth_server_base}/.well-known/oauth-authorization-server");
-    let mut meta_resp = agent.get(&as_meta_url).call().map_err(|e| {
-        CliError::Usage(format!(
-            "failed to discover OAuth 2.1 metadata at {as_meta_url}: {e}"
-        ))
+    let meta_req = client.get(&as_meta_url);
+    let meta: Value = fc_ai::block_on_io(async move {
+        let r = meta_req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("send:{e}"))?;
+        r.json::<Value>().await.map_err(|e| format!("json:{e}"))
+    })
+    .map_err(|e| {
+        if let Some(rest) = e.strip_prefix("json:") {
+            CliError::Usage(format!("invalid OAuth metadata JSON: {rest}"))
+        } else {
+            let rest = e.strip_prefix("send:").unwrap_or(&e);
+            CliError::Usage(format!(
+                "failed to discover OAuth 2.1 metadata at {as_meta_url}: {rest}"
+            ))
+        }
     })?;
-    let meta: Value = meta_resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| CliError::Usage(format!("invalid OAuth metadata JSON: {e}")))?;
 
     let registration_endpoint = meta["registration_endpoint"]
         .as_str()
@@ -1767,15 +1798,26 @@ pub fn run_remote_oauth_login(
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     }))?;
-    let mut reg_resp = agent
+    let reg_req = client
         .post(registration_endpoint)
         .header("Content-Type", "application/json")
-        .send(&reg_body)
-        .map_err(|e| CliError::Usage(format!("OAuth dynamic client registration failed: {e}")))?;
-    let reg_json: Value = reg_resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| CliError::Usage(format!("invalid registration response JSON: {e}")))?;
+        .body(reg_body);
+    let reg_json: Value = fc_ai::block_on_io(async move {
+        let r = reg_req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("send:{e}"))?;
+        r.json::<Value>().await.map_err(|e| format!("json:{e}"))
+    })
+    .map_err(|e| {
+        if let Some(rest) = e.strip_prefix("json:") {
+            CliError::Usage(format!("invalid registration response JSON: {rest}"))
+        } else {
+            let rest = e.strip_prefix("send:").unwrap_or(&e);
+            CliError::Usage(format!("OAuth dynamic client registration failed: {rest}"))
+        }
+    })?;
     let client_id = reg_json["client_id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1864,15 +1906,26 @@ pub fn run_remote_oauth_login(
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("code_verifier", &verifier)
         .finish();
-    let mut tok_resp = agent
+    let tok_req = client
         .post(&token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(form.as_bytes())
-        .map_err(|e| CliError::Usage(format!("OAuth token exchange failed: {e}")))?;
-    let tok_json: Value = tok_resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| CliError::Usage(format!("invalid OAuth token JSON: {e}")))?;
+        .body(form.into_bytes());
+    let tok_json: Value = fc_ai::block_on_io(async move {
+        let r = tok_req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("send:{e}"))?;
+        r.json::<Value>().await.map_err(|e| format!("json:{e}"))
+    })
+    .map_err(|e| {
+        if let Some(rest) = e.strip_prefix("json:") {
+            CliError::Usage(format!("invalid OAuth token JSON: {rest}"))
+        } else {
+            let rest = e.strip_prefix("send:").unwrap_or(&e);
+            CliError::Usage(format!("OAuth token exchange failed: {rest}"))
+        }
+    })?;
     let access_token = tok_json["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
