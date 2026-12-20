@@ -26,7 +26,7 @@ fireclick models bands --axis coding
 fireclick models available
 ```
 
-Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`), `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#overview`.
+Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`), `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#commands` or `director-fleet#pi-integration`.
 
 ## System-1 Classification & Batch Decisions (`#system1-classify`)
 
