@@ -13,7 +13,7 @@ use crate::runtime::{
     AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode, detect_active_harness_id,
     exp_knowledge_v2_enabled, exp_output_compress_enabled, exp_r1_consensus_enabled,
     exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled, is_plugin_install_dir,
-    knowledge_v2_default_enabled, resolve_effective_cwd,
+    is_plugin_install_dir_path, knowledge_v2_default_enabled, resolve_effective_cwd,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +184,7 @@ const MAX_CACHED_WORKSPACE_RUNTIMES: usize = 16;
 struct McpSessionState<'a> {
     default_runtime: &'a mut AppRuntime,
     default_is_plugin_dir: bool,
+    workspace_roots: Vec<PathBuf>,
     cached_runtimes: BTreeMap<PathBuf, AppRuntime>,
     cache_order: VecDeque<PathBuf>,
     client_supports_roots: bool,
@@ -197,12 +198,62 @@ impl<'a> McpSessionState<'a> {
         Self {
             default_runtime,
             default_is_plugin_dir,
+            workspace_roots: Vec::new(),
             cached_runtimes: BTreeMap::new(),
             cache_order: VecDeque::new(),
             client_supports_roots: false,
             pending_roots_req_id: None,
             next_server_req_id: 1,
         }
+    }
+
+    fn is_ambiguous_multi_root(&self) -> bool {
+        self.workspace_roots.len() > 1
+    }
+
+    fn set_workspace_roots(&mut self, dirs: Vec<PathBuf>) {
+        let mut unique = Vec::new();
+        for dir in dirs {
+            if is_plugin_install_dir_path(&dir) {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+            if !unique.contains(&canon) {
+                unique.push(canon);
+            }
+        }
+        self.workspace_roots = unique;
+        if self.workspace_roots.len() == 1 {
+            let only = self.workspace_roots[0].clone();
+            self.try_rebind_default(&only);
+        }
+    }
+
+    /// When multiple workspaces are attached to one MCP session and the caller omitted `cwd`,
+    /// inspect absolute file paths in tool arguments (such as `anchors`, `path`, `file_path`,
+    /// `paths`, or `soft_claim_paths`). Returns `Some(root)` only when every matched absolute
+    /// path unambiguously belongs to the same single workspace root.
+    fn infer_root_from_tool_args(&self, args: &Value) -> Option<PathBuf> {
+        if self.workspace_roots.len() <= 1 {
+            return None;
+        }
+        let mut raw_paths = Vec::new();
+        collect_abs_paths_from_mcp_args(args, &mut raw_paths);
+        if raw_paths.is_empty() {
+            return None;
+        }
+        let mut matched_root: Option<PathBuf> = None;
+        for raw in raw_paths {
+            let Some(root) = match_path_to_workspace_root(&raw, &self.workspace_roots) else {
+                continue;
+            };
+            match &matched_root {
+                None => matched_root = Some(root),
+                Some(prev) if prev == &root => {}
+                Some(_) => return None,
+            }
+        }
+        matched_root
     }
 
     fn try_rebind_default(&mut self, ws_root: &Path) {
@@ -251,9 +302,7 @@ impl<'a> McpSessionState<'a> {
             .filter_map(|r| r.get("uri").and_then(Value::as_str))
             .filter_map(parse_file_uri_dir)
             .collect();
-        if dirs.len() == 1 {
-            self.try_rebind_default(&dirs[0]);
-        }
+        self.set_workspace_roots(dirs);
     }
 
     fn runtime_for_cwd(&mut self, raw_cwd: &str) -> Result<&mut AppRuntime, CliError> {
@@ -384,6 +433,7 @@ pub fn serve_mcp_stream<R: Read, W: Write>(
             && parsed.get("method").and_then(Value::as_str) == Some("tools/call");
         let track_list_change = is_tool_call
             && !state.default_is_plugin_dir
+            && !state.is_ambiguous_multi_root()
             && !crate::runtime::exp_subtractive_diet_enabled()
             && matches!(
                 state.default_runtime.effective_tool_arch_mode(),
@@ -552,21 +602,130 @@ fn parse_file_uri_dir(raw_uri: &str) -> Option<PathBuf> {
     pb.is_dir().then_some(pb)
 }
 
-fn extract_init_workspace_root(params: &Value) -> Option<PathBuf> {
-    let raw_uri = params
-        .get("rootUri")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            params
-                .get("workspaceFolders")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|f| f.get("uri"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| params.get("rootPath").and_then(Value::as_str))?;
+fn collect_abs_paths_from_mcp_args(val: &Value, out: &mut Vec<PathBuf>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key_l = k.to_ascii_lowercase();
+                if matches!(
+                    key_l.as_str(),
+                    "path"
+                        | "file_path"
+                        | "filepath"
+                        | "paths"
+                        | "anchors"
+                        | "anchor"
+                        | "files"
+                        | "touched_files"
+                        | "soft_claim_paths"
+                        | "claim_paths"
+                ) {
+                    collect_abs_path_values(v, out);
+                } else if matches!(
+                    key_l.as_str(),
+                    "entries" | "tasks" | "decisions" | "items" | "rules" | "facts"
+                ) {
+                    collect_abs_paths_from_mcp_args(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_abs_paths_from_mcp_args(item, out);
+            }
+        }
+        _ => {}
+    }
+}
 
-    parse_file_uri_dir(raw_uri)
+fn collect_abs_path_values(val: &Value, out: &mut Vec<PathBuf>) {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let stripped = trimmed
+                .strip_prefix("file:")
+                .or_else(|| trimmed.strip_prefix("symbol:"))
+                .unwrap_or(trimmed);
+            let path_part = stripped.split('#').next().unwrap_or(stripped).trim();
+            let pb = PathBuf::from(path_part);
+            if pb.is_absolute() {
+                out.push(pb);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_abs_path_values(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["path", "file", "target_ref", "ref"] {
+                if let Some(v) = map.get(key) {
+                    collect_abs_path_values(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonicalize_or_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            let mut out = c;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if let Some(name) = p.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        cursor = p.parent();
+    }
+    path.to_path_buf()
+}
+
+fn match_path_to_workspace_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let norm = canonicalize_or_existing_ancestor(path);
+    let mut best: Option<(usize, PathBuf)> = None;
+    for root in roots {
+        if norm == *root || norm.starts_with(root) {
+            let depth = root.components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((depth, root.clone()));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+fn extract_init_workspace_roots(params: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(arr) = params.get("workspaceFolders").and_then(Value::as_array) {
+        for folder in arr {
+            if let Some(uri) = folder.get("uri").and_then(Value::as_str)
+                && let Some(dir) = parse_file_uri_dir(uri)
+                && !roots.contains(&dir)
+            {
+                roots.push(dir);
+            }
+        }
+    }
+    if roots.is_empty()
+        && let Some(raw_uri) = params
+            .get("rootUri")
+            .and_then(Value::as_str)
+            .or_else(|| params.get("rootPath").and_then(Value::as_str))
+        && let Some(dir) = parse_file_uri_dir(raw_uri)
+    {
+        roots.push(dir);
+    }
+    roots
 }
 
 fn dispatch_rpc_request_session(
@@ -588,8 +747,9 @@ fn dispatch_rpc_request_session(
                 if params.pointer("/capabilities/roots").is_some_and(Value::is_object) {
                     state.client_supports_roots = true;
                 }
-                if let Some(ws_root) = extract_init_workspace_root(params) {
-                    state.try_rebind_default(&ws_root);
+                let init_roots = extract_init_workspace_roots(params);
+                if !init_roots.is_empty() {
+                    state.set_workspace_roots(init_roots);
                 }
             }
             let client_ver = params
@@ -602,6 +762,7 @@ fn dispatch_rpc_request_session(
             };
             let list_changed = !remote_mode
                 && !state.default_is_plugin_dir
+                && !state.is_ambiguous_multi_root()
                 && !crate::runtime::exp_subtractive_diet_enabled()
                 && matches!(
                     state.default_runtime.effective_tool_arch_mode(),
@@ -643,7 +804,7 @@ fn dispatch_rpc_request_session(
             let include_vault = state.default_runtime.vault_is_active();
             let mut tools = if remote_mode {
                 build_remote_tool_schemas(&state.default_runtime.config.layers, include_vault)
-            } else if state.default_is_plugin_dir {
+            } else if state.default_is_plugin_dir || state.is_ambiguous_multi_root() {
                 let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
                 let mut base = build_enabled_tool_schemas(&all_layers);
                 attach_local_cwd_property(&mut base);
@@ -686,6 +847,28 @@ fn dispatch_rpc_request_session(
                 explicit_cwd
             {
                 state.runtime_for_cwd(raw_cwd)
+            } else if !remote_mode
+                && state.is_ambiguous_multi_root()
+                && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
+            {
+                if let Some(inferred) = state.infer_root_from_tool_args(args) {
+                    state.runtime_for_cwd(&inferred.to_string_lossy())
+                } else {
+                    let roots_list = state
+                        .workspace_roots
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let example_root = state
+                        .workspace_roots
+                        .first()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "/path/to/repo".to_string());
+                    Err(CliError::Usage(format!(
+                        "Multiple workspaces are active ([{roots_list}]); pass `cwd` set to the target workspace path (e.g. {{\"cwd\": \"{example_root}\", ...}}) so knowledge, tasks, and sessions never cross-contaminate across repositories."
+                    )))
+                }
             } else if !remote_mode
                 && state.default_is_plugin_dir
                 && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)

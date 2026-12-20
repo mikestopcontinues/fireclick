@@ -4812,3 +4812,333 @@ fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fc_home = tmp.path().join("fc-home");
+
+    let repo_a = tmp.path().join("fireclick-repo");
+    init_git_repo(&repo_a)?;
+    std::fs::create_dir_all(repo_a.join(".fireclick"))?;
+    std::fs::write(
+        repo_a.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+    )?;
+    std::fs::create_dir_all(repo_a.join("src"))?;
+    std::fs::write(repo_a.join("src/main.rs"), "fn main() {}\n")?;
+    git_commit_all(&repo_a, "init repo_a")?;
+
+    let repo_b = tmp.path().join("pi-extensions-repo");
+    init_git_repo(&repo_b)?;
+    std::fs::create_dir_all(repo_b.join(".fireclick"))?;
+    std::fs::write(
+        repo_b.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+    )?;
+    std::fs::create_dir_all(repo_b.join("src"))?;
+    std::fs::write(repo_b.join("src/widget.ts"), "export const x = 1;\n")?;
+    git_commit_all(&repo_b, "init repo_b")?;
+
+    let canon_a = std::fs::canonicalize(&repo_a)?;
+    let canon_b = std::fs::canonicalize(&repo_b)?;
+
+    // 1. Multi-root MCP session:
+    //    - `workspaceFolders` has BOTH repo_a and repo_b
+    //    - `fc_kb_record` without `cwd` or unambiguous path MUST fail closed (never silently write to repo_a!)
+    //    - `fc_kb_record` without `cwd` but with absolute anchor inside repo_b auto-routes cleanly to repo_b
+    //    - `fc_kb_record` with explicit `cwd: repo_a` writes strictly to repo_a
+    let rpc_session = [
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{
+                "protocolVersion":"2025-03-26",
+                "workspaceFolders":[
+                    {"uri": format!("file://{}", canon_a.display()), "name":"fireclick-repo"},
+                    {"uri": format!("file://{}", canon_b.display()), "name":"pi-extensions-repo"}
+                ]
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "kind":"fact",
+                    "id":"fact-ambiguous-must-block",
+                    "title":"Ambiguous multi-root fact",
+                    "body":"Must fail closed when cwd is omitted across multiple roots"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "kind":"fact",
+                    "id":"fact-inferred-repo-b",
+                    "title":"Pi widget selection hook",
+                    "body":"Inferred from absolute anchor inside repo_b",
+                    "anchors":[format!("file:{}/src/widget.ts", canon_b.display())]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{
+                "name":"fc_kb_record",
+                "arguments":{
+                    "cwd": canon_a,
+                    "kind":"fact",
+                    "id":"fact-explicit-repo-a",
+                    "title":"Fireclick core fact",
+                    "body":"Written with explicit cwd to repo_a"
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = run_cli(
+        &repo_a,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_HARNESS", "antigravity")],
+        Some(&rpc_session),
+    )?;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let responses: Vec<Value> = out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(responses.len(), 4, "expected 4 JSON-RPC responses: {responses:?}");
+
+    assert_eq!(
+        responses[1]["result"]["isError"],
+        json!(true),
+        "Ambiguous multi-root write without cwd must fail closed: {:?}",
+        responses[1]
+    );
+    let err_text = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_text.contains("Multiple workspaces are active")
+            && err_text.contains(&canon_a.display().to_string())
+            && err_text.contains(&canon_b.display().to_string()),
+        "Multi-root error must list all active workspace roots: {err_text}"
+    );
+    assert_eq!(
+        responses[2]["result"]["isError"],
+        json!(false),
+        "Write with unambiguous absolute anchor in repo_b must succeed: {:?}",
+        responses[2]
+    );
+    assert_eq!(
+        responses[3]["result"]["isError"],
+        json!(false),
+        "Write with explicit cwd=repo_a must succeed: {:?}",
+        responses[3]
+    );
+
+    let jsonl_a = std::fs::read_to_string(repo_a.join(".fireclick/entries.jsonl"))?;
+    let jsonl_b = std::fs::read_to_string(repo_b.join(".fireclick/entries.jsonl"))?;
+    assert!(jsonl_a.contains("fact-explicit-repo-a"));
+    assert!(!jsonl_a.contains("fact-inferred-repo-b"));
+    assert!(!jsonl_a.contains("fact-ambiguous-must-block"));
+    assert!(jsonl_b.contains("fact-inferred-repo-b"));
+    assert!(!jsonl_b.contains("fact-explicit-repo-a"));
+    assert!(!jsonl_b.contains("fact-ambiguous-must-block"));
+
+    // 2. Multi-root hooks:
+    //    - PostToolUse editing a file inside repo_b routes ONLY to repo_b
+    //    - Stop routes L2 archival ONLY to repo_b (zero sessions in repo_a)
+    let sid_b_only = "sess-multiws-b-only";
+    let post_b = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": sid_b_only,
+        "workspacePaths": [canon_a, canon_b],
+        "tool_name": "edit_file",
+        "tool_input": {
+            "Path": format!("{}/src/widget.ts", canon_b.display())
+        }
+    });
+    let hook_post = run_cli(
+        &repo_a,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[("FIRECLICK_DETERMINISTIC_AI", "1")],
+        Some(&post_b.to_string()),
+    )?;
+    assert_eq!(hook_post.code, 0, "stderr: {}", hook_post.stderr);
+
+    let stop_b = json!({
+        "hook_event_name": "Stop",
+        "session_id": sid_b_only,
+        "workspacePaths": [canon_a, canon_b],
+        "messages": [
+            {"role": "user", "content": "Always use ref-counted selection hooks in widget.ts"},
+            {"role": "assistant", "content": "Updated widget.ts with ref-counted selection hook."}
+        ]
+    });
+    let hook_stop = run_cli(
+        &repo_a,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[("FIRECLICK_DETERMINISTIC_AI", "1"), ("FIRECLICK_SYNC_STOP", "1")],
+        Some(&stop_b.to_string()),
+    )?;
+    assert_eq!(hook_stop.code, 0, "stderr: {}", hook_stop.stderr);
+
+    let sess_a = run_cli(&repo_a, &fc_home, &["sessions", "list", "--json"], &[], None)?;
+    let sess_b = run_cli(&repo_b, &fc_home, &["sessions", "list", "--json"], &[], None)?;
+    assert!(
+        !sess_a.stdout.contains(sid_b_only),
+        "repo_a must NOT receive L2 session from repo_b-only work: {}",
+        sess_a.stdout
+    );
+    assert!(
+        sess_b.stdout.contains(sid_b_only),
+        "repo_b MUST receive L2 session from repo_b-only work: {}",
+        sess_b.stdout
+    );
+
+    // 3. Cross-repo multi-workspace Stop (both repo_a and repo_b edited):
+    //    - Must skip speculative L1 auto-extraction so memories do not bleed across repos.
+    let sid_both = "sess-multiws-both";
+    for touched_file in [
+        format!("{}/src/main.rs", canon_a.display()),
+        format!("{}/src/widget.ts", canon_b.display()),
+    ] {
+        let p = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": sid_both,
+            "workspacePaths": [canon_a, canon_b],
+            "tool_name": "edit_file",
+            "tool_input": { "Path": touched_file }
+        });
+        let res = run_cli(
+            &repo_a,
+            &fc_home,
+            &["hook", "antigravity"],
+            &[("FIRECLICK_DETERMINISTIC_AI", "1")],
+            Some(&p.to_string()),
+        )?;
+        assert_eq!(res.code, 0, "stderr: {}", res.stderr);
+    }
+    let before_a_count = run_cli(&repo_a, &fc_home, &["doctor", "--json"], &[], None)?;
+    let before_b_count = run_cli(&repo_b, &fc_home, &["doctor", "--json"], &[], None)?;
+    let stop_both = json!({
+        "hook_event_name": "Stop",
+        "session_id": sid_both,
+        "workspacePaths": [canon_a, canon_b],
+        "messages": [
+            {"role": "user", "content": "Rule: always pin cross-repo sentinel alpha-beta-999"},
+            {"role": "assistant", "content": "Decision: cross-repo sentinel alpha-beta-999 applied."}
+        ]
+    });
+    let res_stop_both = run_cli(
+        &repo_a,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[("FIRECLICK_DETERMINISTIC_AI", "1"), ("FIRECLICK_SYNC_STOP", "1")],
+        Some(&stop_both.to_string()),
+    )?;
+    assert_eq!(res_stop_both.code, 0, "stderr: {}", res_stop_both.stderr);
+    let after_a_count = run_cli(&repo_a, &fc_home, &["doctor", "--json"], &[], None)?;
+    let after_b_count = run_cli(&repo_b, &fc_home, &["doctor", "--json"], &[], None)?;
+    let v_ba: Value = serde_json::from_str(&before_a_count.stdout)?;
+    let v_aa: Value = serde_json::from_str(&after_a_count.stdout)?;
+    let v_bb: Value = serde_json::from_str(&before_b_count.stdout)?;
+    let v_ab: Value = serde_json::from_str(&after_b_count.stdout)?;
+    assert_eq!(
+        v_ba["counts"]["active_entries"], v_aa["counts"]["active_entries"],
+        "Cross-repo Stop must not speculatively extract L1 entries into repo_a"
+    );
+    assert_eq!(
+        v_bb["counts"]["active_entries"], v_ab["counts"]["active_entries"],
+        "Cross-repo Stop must not speculatively extract L1 entries into repo_b"
+    );
+
+    // 4. Global plugin install dir guard on hooks:
+    //    Running a hook with cwd = plugin install dir must be a strict no-op and create ZERO store dir.
+    let plugin_dir = tmp.path().join("global-plugin-fireclick");
+    std::fs::create_dir_all(&plugin_dir)?;
+    std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"fireclick"}"#)?;
+    std::fs::write(plugin_dir.join("hooks.json"), r#"{"hooks":{}}"#)?;
+    let stores_before: Vec<String> = std::fs::read_dir(fc_home.join("stores"))?
+        .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().to_string()))
+        .collect();
+    let plugin_stop = json!({
+        "hook_event_name": "Stop",
+        "session_id": "sess-plugin-dir",
+        "messages": [
+            {"role": "user", "content": "Rule: must never write into global plugin store"}
+        ]
+    });
+    let plugin_res = run_cli(
+        &plugin_dir,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[("FIRECLICK_DETERMINISTIC_AI", "1"), ("FIRECLICK_SYNC_STOP", "1")],
+        Some(&plugin_stop.to_string()),
+    )?;
+    assert_eq!(plugin_res.code, 0, "stderr: {}", plugin_res.stderr);
+    let stores_after: Vec<String> = std::fs::read_dir(fc_home.join("stores"))?
+        .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().to_string()))
+        .collect();
+    assert_eq!(
+        stores_before, stores_after,
+        "Hook invoked from a global plugin install dir must never create a store directory"
+    );
+
+    // 5. Non-Git parent directory (e.g. `$HOME`) editing a file inside a child Git repo
+    //    routes PostToolUse directly to the child Git repo rather than creating a parent store.
+    let fake_home = tmp.path().join("fake-home");
+    let child_repo = fake_home.join("Code").join("child-pi-ext");
+    std::fs::create_dir_all(&child_repo)?;
+    init_git_repo(&child_repo)?;
+    std::fs::create_dir_all(child_repo.join("src"))?;
+    std::fs::write(child_repo.join("src/ext.ts"), "export const ok = true;\n")?;
+    git_commit_all(&child_repo, "init child repo")?;
+    let canon_child = std::fs::canonicalize(&child_repo)?;
+
+    let parent_post = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-from-home",
+        "cwd": fake_home,
+        "tool_name": "edit_file",
+        "tool_input": {
+            "Path": format!("{}/src/ext.ts", canon_child.display())
+        }
+    });
+    let parent_res = run_cli(
+        &fake_home,
+        &fc_home,
+        &["hook", "pi"],
+        &[("FIRECLICK_DETERMINISTIC_AI", "1")],
+        Some(&parent_post.to_string()),
+    )?;
+    assert_eq!(parent_res.code, 0, "stderr: {}", parent_res.stderr);
+    let stores_final: Vec<String> = std::fs::read_dir(fc_home.join("stores"))?
+        .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().to_string()))
+        .collect();
+    assert!(
+        stores_final.iter().any(|s| s.starts_with("child-pi-ext-")),
+        "Child Git repo must receive the routed hook state: {stores_final:?}"
+    );
+    assert!(
+        !stores_final.iter().any(|s| s.starts_with("fake-home-")),
+        "Non-Git parent home dir must NOT accumulate a store when editing a child Git repo: {stores_final:?}"
+    );
+
+    Ok(())
+}

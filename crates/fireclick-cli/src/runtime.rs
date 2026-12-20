@@ -319,14 +319,17 @@ pub fn detect_active_harness_id() -> &'static str {
     "generic"
 }
 
-/// Detects whether a non-Git workspace resolution points at a global plugin installation directory
+/// Lightweight path-level check for whether a directory is a global plugin installation root
 /// (such as `~/.gemini/config/plugins/fireclick`) rather than a user project directory.
-pub fn is_plugin_install_dir(workspace: &fc_core::WorkspaceResolution) -> bool {
-    if workspace.is_git_repo {
+/// Checked before opening a SQLite store so global plugin installs never create or pollute a store.
+pub fn is_plugin_install_dir_path(dir: &Path) -> bool {
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // If the directory (or any ancestor) is a real Git repository (e.g. developing fireclick itself
+    // inside `plugins/antigravity`), treat it as a normal project workspace rather than an installed
+    // global plugin cache.
+    if root.ancestors().any(|anc| anc.join(".git").exists()) {
         return false;
     }
-    let root = std::fs::canonicalize(&workspace.workspace_root)
-        .unwrap_or_else(|_| workspace.workspace_root.clone());
 
     for var in ["FIRECLICK_PLUGIN_ROOT", "PLUGIN_ROOT"] {
         if let Some(raw) = env::var_os(var)
@@ -342,6 +345,15 @@ pub fn is_plugin_install_dir(workspace: &fc_core::WorkspaceResolution) -> bool {
 
     root.join("plugin.json").is_file()
         && (root.join("mcp_config.json").is_file() || root.join("hooks.json").is_file())
+}
+
+/// Detects whether a non-Git workspace resolution points at a global plugin installation directory
+/// (such as `~/.gemini/config/plugins/fireclick`) rather than a user project directory.
+pub fn is_plugin_install_dir(workspace: &fc_core::WorkspaceResolution) -> bool {
+    if workspace.is_git_repo {
+        return false;
+    }
+    is_plugin_install_dir_path(&workspace.workspace_root)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

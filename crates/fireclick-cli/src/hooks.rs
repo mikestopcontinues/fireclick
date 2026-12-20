@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use crate::runtime::{
     AppRuntime, CliError, StopWorkerJob, decision_dag_and_roles_default_enabled, delta_l0_enabled,
     env_flag_truthy, exp_overlap_leases_lenses_enabled, exp_r1_consensus_enabled,
-    exp_subtractive_diet_enabled, infer_risk_review_lens, is_subprocess_guarded,
-    knowledge_v2_default_enabled, lease_guard_default_enabled, resolve_effective_cwd,
+    exp_subtractive_diet_enabled, infer_risk_review_lens, is_plugin_install_dir,
+    is_plugin_install_dir_path, is_subprocess_guarded, knowledge_v2_default_enabled,
+    lease_guard_default_enabled, resolve_effective_cwd,
 };
 
 const GROK_ADDITIONAL_CONTEXT_CAP: usize = 9_500;
@@ -156,14 +157,167 @@ pub fn handle_hook_with_stdin(
         }
     };
 
-    let hook_cwd = extract_hook_cwd(&payload);
-    let cwd = resolve_effective_cwd(explicit_cwd, hook_cwd.as_deref());
+    let (event_kind, _) = classify_hook_event(&payload);
+    let workspace_paths = extract_hook_workspace_paths(&payload);
+    let session_id = extract_session_id(&payload);
+
+    // Multi-workspace routing: when a harness attaches >=2 workspace roots (e.g. Antigravity
+    // multi-folder project), route tool hooks by touched file path, annotate Turn/Session briefs
+    // with all active roots, and never dump ambiguous cross-repo Stop extractions into root[0].
+    if explicit_cwd.is_none() && workspace_paths.len() > 1 {
+        return handle_multi_workspace_hook(
+            target,
+            event_kind,
+            &session_id,
+            &payload,
+            &workspace_paths,
+        );
+    }
+
+    let hook_cwd = workspace_paths
+        .first()
+        .cloned()
+        .or_else(|| extract_hook_cwd(&payload));
+    let mut cwd = resolve_effective_cwd(explicit_cwd, hook_cwd.as_deref());
+
+    // Never open or create a SQLite store inside a global plugin install directory
+    // (such as `~/.gemini/config/plugins/fireclick`).
+    if is_plugin_install_dir_path(&cwd) {
+        return Ok(neutral_allow_output(target, event_kind));
+    }
+
+    // When a single non-Git parent directory (e.g. `$HOME` or `~/Code`) runs file hooks against
+    // an absolute path inside a single child Git repository, route directly to that child repo so
+    // repo memories/guardrails do not accumulate in the parent home store.
+    if explicit_cwd.is_none()
+        && matches!(event_kind, HookEventKind::PreToolUse | HookEventKind::PostToolUse)
+        && !is_inside_git_repo(&cwd)
+        && let Some(child_repo) = infer_child_git_repo_from_payload(&cwd, &payload)
+    {
+        cwd = child_repo;
+    }
 
     let Ok(mut runtime) = AppRuntime::open(&cwd) else {
         return Ok(neutral_allow_output(target, HookEventKind::Unknown));
     };
+    if is_plugin_install_dir(&runtime.config.workspace) {
+        return Ok(neutral_allow_output(target, event_kind));
+    }
 
-    handle_hook_with_runtime(&mut runtime, target, &payload)
+    handle_hook_with_runtime_opts(&mut runtime, target, &payload, None, false)
+}
+
+fn handle_multi_workspace_hook(
+    target: HookTarget,
+    event_kind: HookEventKind,
+    session_id: &str,
+    payload: &Value,
+    workspace_paths: &[PathBuf],
+) -> Result<Option<String>, CliError> {
+    match event_kind {
+        HookEventKind::PreToolUse | HookEventKind::PostToolUse => {
+            let target_root = match infer_workspace_from_tool_payload(payload, workspace_paths) {
+                MultiRootMatch::Unique(root) => Some(root),
+                MultiRootMatch::Ambiguous => {
+                    return Ok(neutral_allow_output(target, event_kind));
+                }
+                MultiRootMatch::None => {
+                    let (edited, touched) =
+                        inspect_multi_workspace_session_activity(workspace_paths, session_id);
+                    if edited.len() == 1 {
+                        Some(edited[0].clone())
+                    } else if edited.is_empty() && touched.len() == 1 {
+                        Some(touched[0].clone())
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(root) = target_root else {
+                return Ok(neutral_allow_output(target, event_kind));
+            };
+            let Ok(mut runtime) = AppRuntime::open(&root) else {
+                return Ok(neutral_allow_output(target, event_kind));
+            };
+            if is_plugin_install_dir(&runtime.config.workspace) {
+                return Ok(neutral_allow_output(target, event_kind));
+            }
+            handle_hook_with_runtime_opts(
+                &mut runtime,
+                target,
+                payload,
+                Some(workspace_paths),
+                false,
+            )
+        }
+        HookEventKind::SessionStart | HookEventKind::TurnStart => {
+            let chosen = pick_turn_workspace_root(payload, workspace_paths, session_id);
+            let Ok(mut runtime) = AppRuntime::open(&chosen) else {
+                return Ok(neutral_allow_output(target, event_kind));
+            };
+            if is_plugin_install_dir(&runtime.config.workspace) {
+                return Ok(neutral_allow_output(target, event_kind));
+            }
+            handle_hook_with_runtime_opts(
+                &mut runtime,
+                target,
+                payload,
+                Some(workspace_paths),
+                false,
+            )
+        }
+        HookEventKind::Stop => {
+            let (edited, touched) =
+                inspect_multi_workspace_session_activity(workspace_paths, session_id);
+            if edited.len() == 1 {
+                if let Ok(mut runtime) = AppRuntime::open(&edited[0])
+                    && !is_plugin_install_dir(&runtime.config.workspace)
+                {
+                    return handle_hook_with_runtime_opts(
+                        &mut runtime,
+                        target,
+                        payload,
+                        Some(workspace_paths),
+                        false,
+                    );
+                }
+                return Ok(neutral_allow_output(target, event_kind));
+            }
+            if edited.is_empty() && touched.len() == 1 {
+                if let Ok(mut runtime) = AppRuntime::open(&touched[0])
+                    && !is_plugin_install_dir(&runtime.config.workspace)
+                {
+                    return handle_hook_with_runtime_opts(
+                        &mut runtime,
+                        target,
+                        payload,
+                        Some(workspace_paths),
+                        false,
+                    );
+                }
+                return Ok(neutral_allow_output(target, event_kind));
+            }
+            // Cross-repo or untargeted multi-workspace session: archive L2 only for actually
+            // touched roots and skip speculative L1 auto-extraction so memories from one repo
+            // never contaminate another repo's store.
+            let active_roots = if !edited.is_empty() { edited } else { touched };
+            for root in active_roots {
+                if let Ok(mut runtime) = AppRuntime::open(&root)
+                    && !is_plugin_install_dir(&runtime.config.workspace)
+                {
+                    let _ = handle_hook_with_runtime_opts(
+                        &mut runtime,
+                        target,
+                        payload,
+                        Some(workspace_paths),
+                        true,
+                    );
+                }
+            }
+            Ok(neutral_allow_output(target, event_kind))
+        }
+        HookEventKind::Unknown => Ok(neutral_allow_output(target, event_kind)),
+    }
 }
 
 /// Dispatches a parsed hook JSON payload against an already-open `AppRuntime`.
@@ -172,6 +326,16 @@ pub fn handle_hook_with_runtime(
     runtime: &mut AppRuntime,
     target: HookTarget,
     payload: &Value,
+) -> Result<Option<String>, CliError> {
+    handle_hook_with_runtime_opts(runtime, target, payload, None, false)
+}
+
+fn handle_hook_with_runtime_opts(
+    runtime: &mut AppRuntime,
+    target: HookTarget,
+    payload: &Value,
+    multi_workspace_roots: Option<&[PathBuf]>,
+    skip_l1_extract: bool,
 ) -> Result<Option<String>, CliError> {
     let has_knowledge = runtime.config.layers.contains(&Layer::Knowledge);
     let has_tasks = runtime.config.layers.contains(&Layer::Tasks);
@@ -194,6 +358,7 @@ pub fn handle_hook_with_runtime(
             payload,
             true,
             &raw_event_name,
+            multi_workspace_roots,
         ),
         HookEventKind::TurnStart => handle_turn_or_session_start(
             runtime,
@@ -203,6 +368,7 @@ pub fn handle_hook_with_runtime(
             payload,
             false,
             &raw_event_name,
+            multi_workspace_roots,
         ),
         HookEventKind::PreToolUse => {
             handle_pre_tool_use(runtime, &mut state, target, &session_id, payload)
@@ -210,11 +376,19 @@ pub fn handle_hook_with_runtime(
         HookEventKind::PostToolUse => {
             handle_post_tool_use(runtime, &mut state, target, &session_id, payload)
         }
-        HookEventKind::Stop => handle_stop(runtime, &mut state, target, &session_id, payload),
+        HookEventKind::Stop => handle_stop(
+            runtime,
+            &mut state,
+            target,
+            &session_id,
+            payload,
+            skip_l1_extract,
+        ),
         HookEventKind::Unknown => Ok(neutral_allow_output(target, event_kind)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_turn_or_session_start(
     runtime: &mut AppRuntime,
     state: &mut SessionHookState,
@@ -223,6 +397,7 @@ fn handle_turn_or_session_start(
     payload: &Value,
     is_session_start: bool,
     raw_event_name: &str,
+    multi_workspace_roots: Option<&[PathBuf]>,
 ) -> Result<Option<String>, CliError> {
     if !runtime.config.layers.contains(&Layer::Knowledge)
         && !runtime.config.layers.contains(&Layer::Tasks)
@@ -486,6 +661,21 @@ fn handle_turn_or_session_start(
 
     if delta_l0_enabled() {
         state.last_brief_digest = Some(runtime.compute_state_fingerprint());
+    }
+
+    if let Some(roots) = multi_workspace_roots
+        && roots.len() > 1
+    {
+        let root_list = roots
+            .iter()
+            .map(|r| r.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let notice = format!(
+            "[fc_multi_workspace] Multiple workspaces attached ([{root_list}]). Brief below is scoped to `{}`; always pass explicit `cwd` on fireclick MCP calls so memories and tasks stay strictly isolated per repo.\n\n",
+            runtime.config.workspace.workspace_root.display()
+        );
+        brief = format!("{notice}{brief}");
     }
 
     if target == HookTarget::Antigravity && !state.staged_antigravity_updates.is_empty() {
@@ -1008,6 +1198,7 @@ fn handle_stop(
     target: HookTarget,
     session_id: &str,
     payload: &Value,
+    skip_l1_extract: bool,
 ) -> Result<Option<String>, CliError> {
     let stop_active = payload
         .get("stop_hook_active")
@@ -1281,7 +1472,7 @@ fn handle_stop(
             && runtime.config.backend.url.is_some();
 
         // Trigger L1 passive extraction (and/or async remote L2 push) without blocking Stop (<5ms).
-        if runtime.config.llm.mode != LlmMode::Off || should_push_remote {
+        if (!skip_l1_extract && runtime.config.llm.mode != LlmMode::Off) || should_push_remote {
             let excerpt = format_turns_excerpt(&new_turns, STOP_EXCERPT_MAX_CHARS);
             if !excerpt.trim().is_empty() || should_push_remote {
                 let job = StopWorkerJob {
@@ -1311,7 +1502,7 @@ fn handle_stop(
         }
     }
 
-    if knowledge_v2_default_enabled() {
+    if !skip_l1_extract && knowledge_v2_default_enabled() {
         let prev_defer = runtime.defer_jsonl_sync;
         runtime.defer_jsonl_sync = true;
         let _ = runtime.consolidate_agent_entries();
@@ -1592,6 +1783,244 @@ fn find_foreign_dirty_git_paths(
         }
     }
     foreign
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MultiRootMatch {
+    None,
+    Unique(PathBuf),
+    Ambiguous,
+}
+
+fn canonicalize_or_existing_ancestor_hook(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        if let Ok(c) = fs::canonicalize(p) {
+            let mut out = c;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if let Some(name) = p.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        cursor = p.parent();
+    }
+    path.to_path_buf()
+}
+
+fn is_inside_git_repo(dir: &Path) -> bool {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    canon.ancestors().any(|anc| anc.join(".git").exists())
+}
+
+fn extract_hook_workspace_paths(payload: &Value) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let pb = PathBuf::from(trimmed);
+        if !pb.is_dir() || is_plugin_install_dir_path(&pb) {
+            return;
+        }
+        let canon = fs::canonicalize(&pb).unwrap_or(pb);
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    };
+
+    if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_dir(s);
+            }
+        }
+    }
+    for key in ["cwd", "workspaceRoot"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            push_dir(s);
+        }
+    }
+    out
+}
+
+fn match_path_to_workspace_roots(raw: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let pb = PathBuf::from(raw.trim());
+    if !pb.is_absolute() {
+        return None;
+    }
+    let norm = canonicalize_or_existing_ancestor_hook(&pb);
+    let mut best: Option<(usize, PathBuf)> = None;
+    for root in roots {
+        if norm == *root || norm.starts_with(root) {
+            let depth = root.components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((depth, root.clone()));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+fn infer_workspace_from_tool_payload(payload: &Value, roots: &[PathBuf]) -> MultiRootMatch {
+    let tool_args = extract_tool_args(payload);
+    let mut raw_paths = Vec::new();
+    collect_raw_paths(tool_args, &mut raw_paths);
+
+    let mut matched: Option<PathBuf> = None;
+    for raw in &raw_paths {
+        if let Some(root) = match_path_to_workspace_roots(raw, roots) {
+            match &matched {
+                None => matched = Some(root),
+                Some(prev) if prev == &root => {}
+                Some(_) => return MultiRootMatch::Ambiguous,
+            }
+        }
+    }
+    if let Some(root) = matched {
+        return MultiRootMatch::Unique(root);
+    }
+
+    // Also inspect shell command strings (`CommandLine` / `command`) for explicit workspace root paths.
+    if let Some(cmd_str) = tool_args
+        .get("CommandLine")
+        .or_else(|| tool_args.get("command"))
+        .or_else(|| tool_args.get("cmd"))
+        .and_then(Value::as_str)
+    {
+        let mut cmd_hits = Vec::new();
+        for root in roots {
+            let root_s = root.to_string_lossy();
+            if !root_s.is_empty() && cmd_str.contains(root_s.as_ref()) {
+                cmd_hits.push(root.clone());
+            }
+        }
+        if cmd_hits.len() == 1 {
+            return MultiRootMatch::Unique(cmd_hits.remove(0));
+        }
+        if cmd_hits.len() > 1 {
+            return MultiRootMatch::Ambiguous;
+        }
+    }
+
+    MultiRootMatch::None
+}
+
+fn infer_child_git_repo_from_payload(parent_cwd: &Path, payload: &Value) -> Option<PathBuf> {
+    let parent_canon = fs::canonicalize(parent_cwd).unwrap_or_else(|_| parent_cwd.to_path_buf());
+    let tool_args = extract_tool_args(payload);
+    let mut raw_paths = Vec::new();
+    collect_raw_paths(tool_args, &mut raw_paths);
+
+    let mut matched_repo: Option<PathBuf> = None;
+    for raw in raw_paths {
+        let pb = PathBuf::from(raw.trim());
+        if !pb.is_absolute() {
+            continue;
+        }
+        let norm = canonicalize_or_existing_ancestor_hook(&pb);
+        if !norm.starts_with(&parent_canon) || norm == parent_canon {
+            continue;
+        }
+        let mut cursor = norm.parent();
+        let mut found = None;
+        while let Some(dir) = cursor {
+            if dir == parent_canon || !dir.starts_with(&parent_canon) {
+                break;
+            }
+            if dir.join(".git").exists() {
+                found = Some(dir.to_path_buf());
+                break;
+            }
+            cursor = dir.parent();
+        }
+        if let Some(repo) = found {
+            match &matched_repo {
+                None => matched_repo = Some(repo),
+                Some(prev) if prev == &repo => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    matched_repo
+}
+
+fn inspect_multi_workspace_session_activity(
+    roots: &[PathBuf],
+    session_id: &str,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Ok(home) = fc_core::FireclickHome::resolve() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut edited = Vec::new();
+    let mut touched = Vec::new();
+    for root in roots {
+        let ws = fc_core::WorkspaceResolution::resolve(root, &home);
+        let state = SessionHookState::load(&ws.store_dir, session_id);
+        if !state.edited_files.is_empty() {
+            edited.push(root.clone());
+            touched.push(root.clone());
+        } else if !state.surfaced_files.is_empty() {
+            touched.push(root.clone());
+        }
+    }
+    (edited, touched)
+}
+
+fn pick_turn_workspace_root(payload: &Value, roots: &[PathBuf], session_id: &str) -> PathBuf {
+    if let Some(prompt) = extract_prompt_text(payload) {
+        let lower = prompt.to_ascii_lowercase();
+        let mut prompt_hits = Vec::new();
+        for root in roots {
+            let full = root.to_string_lossy().to_ascii_lowercase();
+            let base = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let full_hit = !full.is_empty() && lower.contains(&full);
+            let base_hit = base.len() >= 3 && contains_ascii_word(&lower, &base);
+            if full_hit || base_hit {
+                prompt_hits.push(root.clone());
+            }
+        }
+        if prompt_hits.len() == 1 {
+            return prompt_hits.remove(0);
+        }
+    }
+
+    let (edited, touched) = inspect_multi_workspace_session_activity(roots, session_id);
+    if edited.len() == 1 {
+        return edited[0].clone();
+    }
+    if edited.is_empty() && touched.len() == 1 {
+        return touched[0].clone();
+    }
+    roots[0].clone()
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_idx = abs + nlen;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 fn extract_hook_cwd(payload: &Value) -> Option<PathBuf> {
