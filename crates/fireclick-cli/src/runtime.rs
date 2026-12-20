@@ -392,9 +392,9 @@ pub fn is_non_project_ambient_dir(dir: &Path) -> bool {
         return false;
     }
     let tmp_canon = fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| env::temp_dir());
-    if canon == tmp_canon
-        || canon == Path::new("/tmp")
-        || canon == Path::new("/private/tmp")
+    if canon.starts_with(&tmp_canon)
+        || canon.starts_with("/tmp")
+        || canon.starts_with("/private/tmp")
         || canon.starts_with("/var/folders")
         || canon.starts_with("/private/var/folders")
     {
