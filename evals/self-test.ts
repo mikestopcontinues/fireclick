@@ -6,7 +6,7 @@
 //   4. evals/parity-runner.ts (--cache-s1 snapshot replay, confidence-sequence math, sign test, suite loader)
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -543,6 +543,173 @@ exit 2
       const compressedText = compressedRes.content?.[0]?.text ?? "";
       assert.match(compressedText, /\[Pi Harness Output Compressed:/);
       assert.match(compressedText, /ERROR shard-137 drift detected/);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-routes model on Turn 0 and post-compaction while respecting manual pins, and wires Director + Peer fleet", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "as-pi-autoroute-director-"));
+    try {
+      const logFile = join(sandbox, "calls.log");
+      const mockLauncher = join(sandbox, "mock-launcher.sh");
+      writeFileSync(
+        mockLauncher,
+        `#!/bin/sh
+echo "$*" >> "${logFile}"
+if [ "$1" = "hook" ]; then
+  cat >/dev/null
+  printf '%s\\n' '{}'
+  exit 0
+fi
+if [ "$1" = "models" ] && [ "$2" = "route" ]; then
+  printf '%s\\n' '{"target_band":"band1-workhorse","recommended":{"canonical_key":"gemini-helium","display_name":"Gemini Helium","effort":"xhigh","available_via":[{"cli":"pi","model_arg":"google/gemini-helium"}]}}'
+  exit 0
+fi
+if [ "$1" = "fleet" ] && [ "$2" = "poll" ]; then
+  case "$*" in
+    *--director*)
+      printf '%s\\n' '{"subscriber":"director","cursor":1,"messages":[{"seq":1,"from_peer":"auth-refactor","to_peer":"director","kind":"needs_user","body":"Choose JWT vs opaque tokens"}]}'
+      ;;
+    *)
+      printf '%s\\n' '{"subscriber":"auth-refactor","cursor":2,"messages":[{"seq":2,"from_peer":"director","to_peer":"auth-refactor","kind":"steer","body":"Use opaque session tokens"}]}'
+      ;;
+  esac
+  exit 0
+fi
+printf '%s\\n' '{"ok":true}'
+`,
+        { mode: 0o755 },
+      );
+
+      // 1. Auto-route on Turn 0 -> skips Turn 1 -> re-routes after session_compact -> respects manual pin
+      const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const switchedModels: string[] = [];
+      const switchedThinking: string[] = [];
+      let activeModel = { provider: "google", id: "gemini-4-neon" };
+      let activeThinking = "high";
+      const registry = {
+        find(provider: string, id: string) {
+          if (provider === "google" && id === "gemini-helium") {
+            return { provider: "google", id: "gemini-helium" };
+          }
+          return undefined;
+        },
+        getAvailable() {
+          return [
+            { provider: "google", id: "gemini-4-neon" },
+            { provider: "google", id: "gemini-helium" },
+          ];
+        },
+      };
+
+      createFireclickPiExtension({
+        launcherPath: mockLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: unknown, ctx: unknown) => unknown) {
+          handlers.set(event, handler);
+        },
+        async setModel(m) {
+          activeModel = { provider: m.provider ?? "google", id: m.id };
+          switchedModels.push(`${activeModel.provider}/${activeModel.id}`);
+          return true;
+        },
+        setThinkingLevel(level) {
+          activeThinking = level;
+          switchedThinking.push(level);
+        },
+        getThinkingLevel() {
+          return activeThinking;
+        },
+      });
+
+      const mkCtx = () => ({ cwd: sandbox, model: activeModel, modelRegistry: registry, thinkingLevel: activeThinking });
+      // Turn 0 triggers auto-route
+      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "Refactor CLI flags", systemPrompt: "sys" }, mkCtx());
+      assert.deepEqual(switchedModels, ["google/gemini-helium"]);
+      assert.deepEqual(switchedThinking, ["xhigh"]);
+
+      // Turn 1 skips auto-route (preserves KV cache!)
+      activeModel = { provider: "google", id: "gemini-4-neon" };
+      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "Follow-up edit", systemPrompt: "sys" }, mkCtx());
+      assert.equal(switchedModels.length, 1);
+
+      // Compaction re-arms auto-route
+      await handlers.get("session_compact")!({ type: "session_compact", reason: "threshold" }, mkCtx());
+      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "Post-compact turn", systemPrompt: "sys" }, mkCtx());
+      assert.equal(switchedModels.length, 2);
+
+      // Manual model selection pins model so post-pin turn does not override
+      await handlers.get("session_compact")!({ type: "session_compact", reason: "manual" }, mkCtx());
+      await handlers.get("model_select")!({ type: "model_select", model: { provider: "google", id: "gemini-4-neon" }, source: "set" }, mkCtx());
+      activeModel = { provider: "google", id: "gemini-4-neon" };
+      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "User pinned turn", systemPrompt: "sys" }, mkCtx());
+      assert.equal(switchedModels.length, 2);
+
+      // 2. Director mode registers 5 fc_fleet_* tools, injects Director prompt block, and wakes via sendMessage
+      const dirTools = new Map<string, PiToolDefinition>();
+      const dirHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const dirMessages: { content: string; triggerTurn?: boolean }[] = [];
+      createFireclickPiExtension({
+        launcherPath: mockLauncher,
+        director: true,
+        autoRoute: false,
+        fleetPollMs: 40,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: unknown, ctx: unknown) => unknown) {
+          dirHandlers.set(event, handler);
+        },
+        registerTool(def) {
+          dirTools.set(def.name, def);
+        },
+        sendMessage(msg, opts) {
+          dirMessages.push({ content: String(msg.content), triggerTurn: opts?.triggerTurn });
+        },
+      });
+      for (const name of ["fc_fleet_spawn", "fc_fleet_list", "fc_fleet_send", "fc_fleet_inspect", "fc_fleet_kill"]) {
+        assert.ok(dirTools.has(name), `missing Director tool ${name}`);
+      }
+      const dirStart = (await dirHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Coordinate auth work", systemPrompt: "sys" },
+        { cwd: sandbox },
+      )) as { systemPrompt?: string };
+      assert.match(dirStart.systemPrompt ?? "", /<!-- fireclick-director -->/);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(dirMessages.length >= 1, "director poller should emit fleet wake message");
+      assert.equal(dirMessages[0]?.triggerTurn, true);
+      assert.match(dirMessages[0]?.content ?? "", /auth-refactor/);
+
+      // 3. Managed peer reports Needs you -> waiting_user and receives Director steer via sendUserMessage
+      const peerHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const steered: string[] = [];
+      createFireclickPiExtension({
+        launcherPath: mockLauncher,
+        autoRoute: false,
+        fleetPollMs: 40,
+        env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_PEER_ID: "auth-refactor" },
+      })({
+        on(event: string, handler: (e: unknown, ctx: unknown) => unknown) {
+          peerHandlers.set(event, handler);
+        },
+        sendUserMessage(content) {
+          steered.push(content);
+        },
+      });
+      await peerHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Start auth work", systemPrompt: "sys" },
+        { cwd: sandbox },
+      );
+      await peerHandlers.get("agent_end")!(
+        { type: "agent_end", messages: [{ role: "assistant", content: "### Summary\nBlocked.\n\n### Needs you\n1. Pick token format." }] },
+        { cwd: sandbox },
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(steered.some((s) => s.includes("Use opaque session tokens")), "peer should receive Director steer via sendUserMessage");
+      const logged = readFileSync(logFile, "utf8");
+      assert.match(logged, /fleet report --peer auth-refactor --status waiting_user .*--needs-user/);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

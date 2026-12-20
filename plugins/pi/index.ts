@@ -28,12 +28,34 @@ export interface PiModelLike {
   readonly provider?: string | undefined;
 }
 
+export interface PiModelRegistryLike {
+  find?(provider: string, id: string): PiModelLike | undefined;
+  getAvailable?(): readonly PiModelLike[];
+  getAll?(): readonly PiModelLike[];
+}
+
+export interface PiScopedModelLike {
+  readonly model: PiModelLike;
+  readonly thinkingLevel?: string | undefined;
+}
+
+export interface PiExtensionUIContextLike {
+  notify?(message: string, level?: "info" | "warning" | "error"): void;
+  setStatus?(id: string, text: string | undefined): void;
+}
+
 export interface PiExtensionContext {
   readonly cwd: string;
   readonly mode?: "tui" | "rpc" | "json" | "print" | undefined;
   readonly hasUI?: boolean | undefined;
   readonly sessionManager?: PiSessionManagerLike | undefined;
   readonly model?: PiModelLike | undefined;
+  readonly modelRegistry?: PiModelRegistryLike | undefined;
+  readonly scopedModels?: readonly PiScopedModelLike[] | undefined;
+  readonly thinkingLevel?: string | undefined;
+  readonly ui?: PiExtensionUIContextLike | undefined;
+  isIdle?(): boolean;
+  shutdown?(): void;
 }
 
 export interface PiBeforeAgentStartEvent {
@@ -121,12 +143,55 @@ export interface PiToolDefinition<TParams = Record<string, unknown>, TDetails = 
 
 export type PiExtensionHandler<E, R = undefined> = (event: E, ctx: PiExtensionContext) => Promise<R | void> | R | void;
 
+export interface PiSessionCompactEvent {
+  readonly type: "session_compact";
+  readonly reason?: "manual" | "threshold" | "overflow" | undefined;
+}
+
+export interface PiModelSelectEvent {
+  readonly type: "model_select";
+  readonly model: PiModelLike;
+  readonly previousModel?: PiModelLike | undefined;
+  readonly source: "set" | "cycle" | "restore" | string;
+}
+
 export interface PiExtensionAPI {
   on(event: "before_agent_start", handler: PiExtensionHandler<PiBeforeAgentStartEvent, PiBeforeAgentStartResult>): void;
   on(event: "tool_call", handler: PiExtensionHandler<PiToolCallEvent, PiToolCallResult>): void;
   on(event: "tool_result", handler: PiExtensionHandler<PiToolResultEvent, PiToolResultResult>): void;
   on(event: "agent_end", handler: PiExtensionHandler<PiAgentEndEvent>): void;
+  on?(event: "session_compact", handler: PiExtensionHandler<PiSessionCompactEvent>): void;
+  on?(event: "model_select", handler: PiExtensionHandler<PiModelSelectEvent>): void;
   registerTool?(definition: PiToolDefinition): void;
+  registerCommand?(
+    name: string,
+    options: {
+      readonly description?: string | undefined;
+      handler(args: string, ctx: PiExtensionContext): Promise<void> | void;
+    },
+  ): void;
+  setModel?(model: PiModelLike): Promise<boolean>;
+  setThinkingLevel?(level: string): void;
+  getThinkingLevel?(): string;
+  sendMessage?(
+    message: {
+      readonly customType: string;
+      readonly content: string | PiContentBlock[];
+      readonly display: boolean;
+      readonly details?: unknown;
+    },
+    options?: {
+      readonly triggerTurn?: boolean | undefined;
+      readonly deliverAs?: "steer" | "followUp" | "nextTurn" | undefined;
+    },
+  ): void;
+  sendUserMessage?(
+    content: string,
+    options?: {
+      readonly deliverAs?: "steer" | "followUp" | undefined;
+      readonly expandPromptTemplates?: boolean | undefined;
+    },
+  ): void;
 }
 
 export interface FireclickPiOptions {
@@ -134,6 +199,9 @@ export interface FireclickPiOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
   readonly role?: "director" | "worker" | "critic" | undefined;
+  readonly director?: boolean | undefined;
+  readonly autoRoute?: boolean | undefined;
+  readonly fleetPollMs?: number | undefined;
   readonly taskId?: string | undefined;
   readonly reviewLens?: "security" | "skeptic" | "verifier" | undefined;
   readonly toolArch?: string | undefined;
@@ -1560,11 +1628,572 @@ export function createFireclickPiExtension(options: FireclickPiOptions = {}): (p
         : []),
     ].join("\n");
 
-    pi.on("before_agent_start", (event, ctx) => {
-      const nextSystemPrompt =
-        tier0SystemPromptEnabled && !event.systemPrompt.includes(piStaticTier0Marker)
-          ? `${event.systemPrompt.trimEnd()}\n\n${piStaticTier0Block}\n`
-          : undefined;
+    const directorEnv =
+      options.director === true ||
+      isTruthyFlag(baseEnv["FIRECLICK_DIRECTOR"]) ||
+      baseEnv["FIRECLICK_PEER_ROLE"]?.trim().toLowerCase() === "director";
+    const managedPeerId = baseEnv["FIRECLICK_PEER_ID"]?.trim() || undefined;
+    const isDirectorInitial = directorEnv;
+    let directorModeActive = isDirectorInitial;
+    let autoRouteEnabled =
+      options.autoRoute !== undefined
+        ? options.autoRoute
+        : !isFalsyFlag(baseEnv["FIRECLICK_PI_AUTOROUTE"]) && !evalSandboxEnabled;
+    // Skip Turn-0 auto-route if a Director already spawned this peer with a routed `--model` (still re-routes after compaction).
+    let routeBoundaryReason: "turn0" | "post-compaction" | "cache-expired" | "manual" | null =
+      managedPeerId !== undefined && !isDirectorInitial ? null : "turn0";
+    let userPinnedModel = false;
+    let internalModelSwitchInFlight = false;
+    let lastAgentEndMs = 0;
+    let lastRouteSummary = "not routed yet";
+    let fleetRegistered = false;
+    let fleetPollTimer: ReturnType<typeof setInterval> | null = null;
+    let fleetPollInFlight = false;
+    let latestCtx: PiExtensionContext | null = null;
+    const KV_CACHE_TTL_MS = 5 * 60 * 1000;
+    const fleetPollIntervalMs = options.fleetPollMs ?? 2_500;
+
+    const normalizePiThinking = (effort: string | undefined): string => {
+      switch ((effort ?? "").trim().toLowerCase()) {
+        case "off":
+        case "none":
+          return "off";
+        case "minimal":
+          return "minimal";
+        case "low":
+          return "low";
+        case "high":
+          return "high";
+        case "xhigh":
+          return "xhigh";
+        case "max":
+        case "ultra":
+          return "max";
+        default:
+          return "medium";
+      }
+    };
+
+    const normalizeKey = (raw: string): string => {
+      const tail = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+      return tail
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+    };
+
+    const resolvePiModelFromRoute = (
+      ctx: PiExtensionContext,
+      rec: Record<string, unknown>,
+    ): { model: PiModelLike; thinking: string; label: string; band: string } | null => {
+      const recommended = isRecord(rec["recommended"]) ? rec["recommended"] : null;
+      if (recommended === null) return null;
+      const band = typeof rec["target_band"] === "string" ? rec["target_band"] : "band1-workhorse";
+      const effort = typeof recommended["effort"] === "string" ? recommended["effort"] : "medium";
+      const thinking = normalizePiThinking(effort);
+      const displayName =
+        typeof recommended["display_name"] === "string" ? recommended["display_name"] : "routed-model";
+      const canonical = typeof recommended["canonical_key"] === "string" ? recommended["canonical_key"] : "";
+      const avail = Array.isArray(recommended["available_via"]) ? recommended["available_via"] : [];
+      const piOpt = avail.find((o) => isRecord(o) && o["cli"] === "pi");
+      const targetModelArg =
+        isRecord(piOpt) && typeof piOpt["model_arg"] === "string" ? piOpt["model_arg"] : canonical;
+      if (targetModelArg.length === 0) return null;
+
+      const scoped = Array.isArray(ctx.scopedModels) && ctx.scopedModels.length > 0
+        ? ctx.scopedModels.map((s) => s.model)
+        : undefined;
+      const pool: readonly PiModelLike[] =
+        scoped ??
+        ctx.modelRegistry?.getAvailable?.() ??
+        ctx.modelRegistry?.getAll?.() ??
+        [];
+
+      const matchInPool = (candidateArg: string): PiModelLike | undefined => {
+        const slashIdx = candidateArg.indexOf("/");
+        if (slashIdx > 0) {
+          const prov = candidateArg.slice(0, slashIdx);
+          const id = candidateArg.slice(slashIdx + 1);
+          if (scoped === undefined) {
+            const direct = ctx.modelRegistry?.find?.(prov, id);
+            if (direct !== undefined) return direct;
+          }
+          const exact = pool.find(
+            (m) =>
+              m.id.toLowerCase() === id.toLowerCase() &&
+              (m.provider === undefined || m.provider.toLowerCase() === prov.toLowerCase()),
+          );
+          if (exact !== undefined) return exact;
+        }
+        const targetNorm = normalizeKey(candidateArg);
+        return pool.find((m) => normalizeKey(m.id) === targetNorm);
+      };
+
+      const matched = matchInPool(targetModelArg) ?? (canonical.length > 0 ? matchInPool(canonical) : undefined);
+      if (matched === undefined) return null;
+      return { model: matched, thinking, label: `${displayName} (${thinking})`, band };
+    };
+
+    const runAutoRoute = async (
+      prompt: string,
+      ctx: PiExtensionContext,
+      reason: "turn0" | "post-compaction" | "cache-expired" | "manual",
+    ): Promise<void> => {
+      if (typeof pi.setModel !== "function") return;
+      if (prompt.trim().length === 0) return;
+      const meta = extractSessionMeta(ctx, fallbackSessionId);
+      const args = ["models", "route", "--prompt", prompt, "--cli", "pi", "--json"];
+      if (meta.model !== undefined) {
+        args.push("--current-model", meta.model);
+      }
+      const outcome = await runAsyncLauncher(launcher, args, ctx.cwd, baseEnv, undefined, 12_000);
+      if (outcome.exitCode !== 0) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(outcome.stdout.trim());
+      } catch {
+        return;
+      }
+      if (!isRecord(parsed)) return;
+      const resolved = resolvePiModelFromRoute(ctx, parsed);
+      if (resolved === null) return;
+
+      const sameModel =
+        ctx.model !== undefined &&
+        ctx.model.id === resolved.model.id &&
+        (ctx.model.provider ?? "") === (resolved.model.provider ?? "");
+      const currentThinking = pi.getThinkingLevel?.() ?? ctx.thinkingLevel;
+      const sameThinking = currentThinking === resolved.thinking;
+
+      if (!sameModel) {
+        internalModelSwitchInFlight = true;
+        try {
+          const ok = await pi.setModel(resolved.model);
+          if (!ok) return;
+        } finally {
+          internalModelSwitchInFlight = false;
+        }
+      }
+      if (!sameThinking && typeof pi.setThinkingLevel === "function") {
+        pi.setThinkingLevel(resolved.thinking);
+      }
+      lastRouteSummary = `${resolved.label} [${resolved.band}, ${reason}]`;
+      ctx.ui?.setStatus?.("fireclick-route", `route: ${resolved.label}`);
+      if (!sameModel || !sameThinking) {
+        ctx.ui?.notify?.(`[fireclick] Auto-routed (${reason}) → ${resolved.label} [${resolved.band}]`, "info");
+      }
+    };
+
+    const runFleetPollOnce = async (ctx: PiExtensionContext): Promise<void> => {
+      if (fleetPollInFlight) return;
+      const subId = directorModeActive ? (managedPeerId ?? "director") : managedPeerId;
+      if (subId === undefined) return;
+      fleetPollInFlight = true;
+      try {
+        const args = ["fleet", "poll", "--subscriber", subId, "--mark-read", "--json"];
+        if (directorModeActive) args.push("--director");
+        const out = await runAsyncLauncher(launcher, args, ctx.cwd, baseEnv, undefined, 8_000);
+        if (out.exitCode !== 0) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(out.stdout.trim());
+        } catch {
+          return;
+        }
+        if (!isRecord(parsed) || !Array.isArray(parsed["messages"]) || parsed["messages"].length === 0) {
+          return;
+        }
+        const messages = parsed["messages"].filter(isRecord);
+        if (messages.length === 0) return;
+
+        if (directorModeActive) {
+          const lines = messages.map((m) => {
+            const seq = String(m["seq"] ?? "?");
+            const kind = typeof m["kind"] === "string" ? m["kind"] : "status";
+            const from = typeof m["from_peer"] === "string" ? m["from_peer"] : "peer";
+            const body = typeof m["body"] === "string" ? m["body"] : "";
+            return `- [#${seq} ${kind}] **${from}**: ${body}`;
+          });
+          const hasActionable = messages.some((m) => {
+            const k = typeof m["kind"] === "string" ? m["kind"] : "";
+            return k === "needs_user" || k === "done" || k === "status" || k === "killed" || k === "chat";
+          });
+          pi.sendMessage?.(
+            {
+              customType: "fireclick-fleet",
+              content: `[Fireclick Fleet Update]\n${lines.join("\n")}\n\nReview peer updates above. Steer/assign/retire peers via \`fc_fleet_*\` or \`fireclick fleet\`, or escalate unresolved \`needs_user\` items to the user.`,
+              display: true,
+              details: { messages },
+            },
+            { triggerTurn: hasActionable, deliverAs: "followUp" },
+          );
+        } else {
+          for (const m of messages) {
+            const kind = typeof m["kind"] === "string" ? m["kind"] : "steer";
+            const from = typeof m["from_peer"] === "string" ? m["from_peer"] : "director";
+            const body = typeof m["body"] === "string" ? m["body"] : "";
+            if (kind === "shutdown") {
+              ctx.ui?.notify?.(`[fireclick fleet] Shutdown requested by ${from}: ${body}`, "warning");
+              ctx.shutdown?.();
+              return;
+            }
+            if (body.trim().length > 0) {
+              const deliverAs = ctx.isIdle?.() === false ? "steer" : "followUp";
+              pi.sendUserMessage?.(`[Director (${from}) — ${kind}]: ${body}`, { deliverAs });
+            }
+          }
+        }
+      } finally {
+        fleetPollInFlight = false;
+      }
+    };
+
+    const ensureFleetPoller = (ctx: PiExtensionContext): void => {
+      latestCtx = ctx;
+      if (!directorModeActive && managedPeerId === undefined) return;
+      if (fleetPollTimer !== null) return;
+      if (fleetPollIntervalMs <= 0) return;
+      fleetPollTimer = setInterval(() => {
+        if (latestCtx !== null) {
+          void runFleetPollOnce(latestCtx);
+        }
+      }, fleetPollIntervalMs);
+      if (typeof fleetPollTimer.unref === "function") {
+        fleetPollTimer.unref();
+      }
+    };
+
+    if (isDirectorInitial && typeof pi.registerTool === "function") {
+      const registerFleetTool = (
+        name: string,
+        label: string,
+        description: string,
+        parameters: Record<string, unknown>,
+        buildArgs: (params: Record<string, unknown>, ctx: PiExtensionContext) => string[],
+      ): void => {
+        pi.registerTool?.({
+          name,
+          label,
+          description,
+          parameters,
+          async execute(_id, params, signal, _onUpdate, ctx) {
+            const args = buildArgs(params, ctx);
+            const outcome = await runAsyncLauncher(launcher, args, ctx.cwd, baseEnv, undefined, 25_000, signal);
+            const text =
+              outcome.exitCode === 0
+                ? outcome.stdout.trim() || "{}"
+                : `Error (${String(outcome.exitCode)}): ${outcome.stderr.trim() || outcome.stdout.trim()}`;
+            return { content: [{ type: "text", text }] };
+          },
+        });
+      };
+
+      registerFleetTool(
+        "fc_fleet_spawn",
+        "Spawn Peer Orchestrator",
+        "Spawn a right-sized top-level peer orchestrator (auto-routed via System-1 --prompt) in a new Rex tab or split.",
+        {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Short kebab-case peer name (e.g. auth-refactor)." },
+            prompt: { type: "string", description: "Goal and acceptance criteria for the peer orchestrator." },
+            role: { type: "string", description: "Optional role hint (orchestrator, executor, critic, scout, researcher, writer)." },
+            harness: { type: "string", description: "Target CLI harness: auto (default), pi, claude, codex, grok." },
+            model: { type: "string", description: "Optional explicit model override." },
+            effort: { type: "string", description: "Optional explicit thinking/effort override." },
+            worktree: { type: "boolean", description: "Create an isolated sibling Git worktree before launching." },
+            split: { type: "string", description: "Optional Rex split direction (right, left, above, below) instead of a new tab." },
+            need_alt: { type: "boolean", description: "Force a cross-family alt model (e.g. for adversarial review/audit)." },
+            same_family: { type: "boolean", description: "Force staying in the Director's model family." },
+          },
+          required: ["name", "prompt"],
+        },
+        (p, ctx) => {
+          const meta = extractSessionMeta(ctx, fallbackSessionId);
+          const args = [
+            "fleet",
+            "spawn",
+            "--name",
+            strParam(p, "name") ?? "peer",
+            "--prompt",
+            strParam(p, "prompt") ?? "",
+            "--json",
+          ];
+          const roleVal = strParam(p, "role");
+          if (roleVal !== undefined) args.push("--role", roleVal);
+          const harnessVal = strParam(p, "harness");
+          if (harnessVal !== undefined) args.push("--harness", harnessVal);
+          const modelVal = strParam(p, "model");
+          if (modelVal !== undefined) args.push("--model", modelVal);
+          const effortVal = strParam(p, "effort");
+          if (effortVal !== undefined) args.push("--effort", effortVal);
+          if (boolParam(p, "worktree") === true) args.push("--worktree");
+          const splitVal = strParam(p, "split");
+          if (splitVal !== undefined) args.push("--split", splitVal);
+          if (boolParam(p, "need_alt", "needAlt") === true) args.push("--need-alt");
+          if (boolParam(p, "same_family", "sameFamily") === true) args.push("--same-family");
+          if (meta.model !== undefined) args.push("--current-model", meta.model);
+          return args;
+        },
+      );
+
+      registerFleetTool(
+        "fc_fleet_list",
+        "List Fleet Peers",
+        "List all active (or all) top-level peer orchestrators, their models, Rex blocks, and latest status summaries.",
+        {
+          type: "object",
+          properties: { all: { type: "boolean", description: "Include retired/killed peers." } },
+        },
+        (p) => (boolParam(p, "all") === true ? ["fleet", "list", "--all", "--json"] : ["fleet", "list", "--json"]),
+      );
+
+      registerFleetTool(
+        "fc_fleet_send",
+        "Steer Fleet Peer",
+        "Send a steer, assignment, or chat message to a peer orchestrator (clean SDK steer in Pi; PTY send in non-Pi Rex panes).",
+        {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Target peer name or '*' for broadcast." },
+            message: { type: "string", description: "Message or steering instruction." },
+            kind: { type: "string", description: "Message kind: steer (default), assign, chat." },
+          },
+          required: ["to", "message"],
+        },
+        (p) => [
+          "fleet",
+          "send",
+          "--to",
+          strParam(p, "to") ?? "",
+          "--kind",
+          strParam(p, "kind") ?? "steer",
+          "--json",
+          strParam(p, "message") ?? "",
+        ],
+      );
+
+      registerFleetTool(
+        "fc_fleet_inspect",
+        "Inspect Fleet Peer",
+        "Inspect a peer's metadata, recent fleet messages, and live Rex terminal capture.",
+        {
+          type: "object",
+          properties: {
+            peer: { type: "string", description: "Peer name." },
+            capture: { type: "boolean", description: "Include live Rex terminal capture tail (default true)." },
+            lines: { type: "number", description: "Max terminal lines to capture (default 60)." },
+          },
+          required: ["peer"],
+        },
+        (p) => {
+          const args = ["fleet", "inspect", strParam(p, "peer") ?? "", "--json"];
+          if (boolParam(p, "capture") !== false) args.push("--capture");
+          const lines = numParam(p, "lines");
+          if (lines !== undefined) args.push("--lines", String(Math.round(lines)));
+          return args;
+        },
+      );
+
+      registerFleetTool(
+        "fc_fleet_kill",
+        "Retire Fleet Peer",
+        "Gracefully shut down a peer orchestrator, close its Rex block, and optionally remove its Git worktree.",
+        {
+          type: "object",
+          properties: {
+            peer: { type: "string", description: "Peer name to retire." },
+            reason: { type: "string", description: "Closure reason." },
+            remove_worktree: { type: "boolean", description: "Remove the peer's isolated Git worktree." },
+          },
+          required: ["peer"],
+        },
+        (p) => {
+          const args = [
+            "fleet",
+            "kill",
+            strParam(p, "peer") ?? "",
+            "--reason",
+            strParam(p, "reason") ?? "Retired by director",
+            "--json",
+          ];
+          if (boolParam(p, "remove_worktree", "removeWorktree") === true) args.push("--remove-worktree");
+          return args;
+        },
+      );
+    }
+
+    pi.on?.("session_compact", (_event, ctx) => {
+      userPinnedModel = false;
+      routeBoundaryReason = "post-compaction";
+      ctx.ui?.notify?.("[fireclick] Compaction complete — auto-routing armed for next turn.", "info");
+    });
+
+    pi.on?.("model_select", (event) => {
+      if (!internalModelSwitchInFlight && (event.source === "set" || event.source === "cycle")) {
+        userPinnedModel = true;
+      }
+    });
+
+    pi.registerCommand?.("autoroute", {
+      description: "Control KV-cache-safe System-1 model auto-routing (on | off | now | status)",
+      async handler(args, ctx) {
+        const sub = args.trim().toLowerCase();
+        if (sub === "off") {
+          autoRouteEnabled = false;
+          ctx.ui?.setStatus?.("fireclick-route", undefined);
+          ctx.ui?.notify?.("[fireclick] Auto-routing disabled for this session.", "info");
+          return;
+        }
+        if (sub === "on") {
+          autoRouteEnabled = true;
+          userPinnedModel = false;
+          routeBoundaryReason = "manual";
+          ctx.ui?.notify?.("[fireclick] Auto-routing enabled (will route on next turn).", "info");
+          return;
+        }
+        if (sub === "now") {
+          userPinnedModel = false;
+          routeBoundaryReason = "manual";
+          ctx.ui?.notify?.("[fireclick] Auto-routing armed for your next message.", "info");
+          return;
+        }
+        ctx.ui?.notify?.(
+          `[fireclick] Auto-route: enabled=${String(autoRouteEnabled)}, pinned=${String(userPinnedModel)}, pending=${String(routeBoundaryReason ?? "none")}, last=${lastRouteSummary}`,
+          "info",
+        );
+      },
+    });
+
+    pi.registerCommand?.("director", {
+      description: "Toggle Fireclick Fleet Director mode (on | off | status) to spawn and subscribe to peer top-level agents",
+      async handler(args, ctx) {
+        const sub = args.trim().toLowerCase();
+        if (sub === "off") {
+          directorModeActive = false;
+          if (fleetPollTimer !== null) {
+            clearInterval(fleetPollTimer);
+            fleetPollTimer = null;
+          }
+          ctx.ui?.setStatus?.("fireclick-director", undefined);
+          ctx.ui?.notify?.("[fireclick] Director fleet subscription paused.", "info");
+          return;
+        }
+        if (sub === "status") {
+          const out = await runAsyncLauncher(launcher, ["fleet", "list"], ctx.cwd, baseEnv, undefined, 8_000);
+          ctx.ui?.notify?.(
+            `[fireclick] Director active=${String(directorModeActive)}\n${out.stdout.trim()}`,
+            "info",
+          );
+          return;
+        }
+        directorModeActive = true;
+        const meta = extractSessionMeta(ctx, fallbackSessionId);
+        await runAsyncLauncher(
+          launcher,
+          [
+            "fleet",
+            "register",
+            "--peer-id",
+            managedPeerId ?? "director",
+            "--role",
+            "director",
+            "--harness",
+            "pi",
+            "--model",
+            meta.model ?? "",
+            "--effort",
+            pi.getThinkingLevel?.() ?? ctx.thinkingLevel ?? "",
+            "--status",
+            "idle",
+            "--summary",
+            "Director subscribed to fleet",
+            "--json",
+          ],
+          ctx.cwd,
+          baseEnv,
+          undefined,
+          8_000,
+        );
+        fleetRegistered = true;
+        ensureFleetPoller(ctx);
+        ctx.ui?.setStatus?.("fireclick-director", "director: subscribed");
+        ctx.ui?.notify?.(
+          "[fireclick] Director mode active — subscribed to all peer orchestrators. Tell me what to build/assign/steer/kill.",
+          "info",
+        );
+      },
+    });
+
+    const directorSystemPromptMarker = "<!-- fireclick-director -->";
+    const directorSystemPromptBlock = [
+      directorSystemPromptMarker,
+      "## Fireclick Director Mode (Peer Fleet Intermediary)",
+      "- You are the top-level **Director** overseeing peer top-level orchestrators across Rex tabs/panes via `fireclick fleet` (and `fc_fleet_*` tools when registered).",
+      "- When the user states an objective: check `fireclick fleet list` first; steer an existing idle peer owning that subsystem (`fleet send`), or spawn a new right-sized peer (`fleet spawn --name <slug> --prompt \"<goal>\" --worktree`) which auto-selects the optimal top-level `(model, effort)` via System-1 prompt routing.",
+      "- You are subscribed to all managed peers: `[Fireclick Fleet Update]` messages arrive automatically when peers finish, block on `Needs you`, or exit. Act as the user's intermediary — resolve coordination details directly, escalate real human decisions cleanly under numbered `Needs you`, and retire finished tabs via `fleet kill`.",
+    ].join("\n");
+
+    pi.on("before_agent_start", async (event, ctx) => {
+      latestCtx = ctx;
+      if (autoRouteEnabled && !userPinnedModel) {
+        if (
+          routeBoundaryReason === null &&
+          lastAgentEndMs > 0 &&
+          Date.now() - lastAgentEndMs >= KV_CACHE_TTL_MS
+        ) {
+          routeBoundaryReason = "cache-expired";
+        }
+        if (routeBoundaryReason !== null) {
+          const reason = routeBoundaryReason;
+          routeBoundaryReason = null;
+          await runAutoRoute(event.prompt, ctx, reason);
+        }
+      }
+
+      if ((directorModeActive || managedPeerId !== undefined) && !fleetRegistered) {
+        fleetRegistered = true;
+        const meta = extractSessionMeta(ctx, fallbackSessionId);
+        void runAsyncLauncher(
+          launcher,
+          [
+            "fleet",
+            "register",
+            "--peer-id",
+            managedPeerId ?? "director",
+            "--role",
+            directorModeActive ? "director" : (baseEnv["FIRECLICK_PEER_ROLE"] ?? "orchestrator"),
+            "--harness",
+            "pi",
+            "--model",
+            meta.model ?? "",
+            "--effort",
+            pi.getThinkingLevel?.() ?? ctx.thinkingLevel ?? "",
+            "--status",
+            "working",
+            "--json",
+          ],
+          ctx.cwd,
+          baseEnv,
+          undefined,
+          8_000,
+        );
+        ensureFleetPoller(ctx);
+      }
+
+      let composedSystemPrompt: string | undefined;
+      if (tier0SystemPromptEnabled && !event.systemPrompt.includes(piStaticTier0Marker)) {
+        composedSystemPrompt = `${event.systemPrompt.trimEnd()}\n\n${piStaticTier0Block}\n`;
+      }
+      if (
+        directorModeActive &&
+        !(composedSystemPrompt ?? event.systemPrompt).includes(directorSystemPromptMarker)
+      ) {
+        const baseSys = composedSystemPrompt ?? event.systemPrompt;
+        composedSystemPrompt = `${baseSys.trimEnd()}\n\n${directorSystemPromptBlock}\n`;
+      }
+      const nextSystemPrompt = composedSystemPrompt;
       const meta = extractSessionMeta(ctx, fallbackSessionId);
       const out = runSyncHook(
         launcher,
@@ -1800,7 +2429,9 @@ export function createFireclickPiExtension(options: FireclickPiOptions = {}): (p
     });
 
     pi.on("agent_end", async (event, ctx) => {
+      lastAgentEndMs = Date.now();
       const meta = extractSessionMeta(ctx, fallbackSessionId);
+      const lastAssistant = extractLastAssistantMessage(event.messages);
       const payload = JSON.stringify({
         hook_event_name: "agent_end",
         hookEventName: "Stop",
@@ -1809,9 +2440,30 @@ export function createFireclickPiExtension(options: FireclickPiOptions = {}): (p
         ...(meta.model !== undefined ? { model: meta.model } : {}),
         ...(meta.title !== undefined ? { title: meta.title } : {}),
         messages: event.messages,
-        last_assistant_message: extractLastAssistantMessage(event.messages),
+        last_assistant_message: lastAssistant,
       });
       await runAsyncLauncher(launcher, ["hook", "pi"], ctx.cwd, baseEnv, payload, 25_000);
+
+      if (managedPeerId !== undefined && !directorModeActive && lastAssistant.trim().length > 0) {
+        const hasNeedsYou = /^#{1,4}\s*Needs you\b/im.test(lastAssistant);
+        const condensed = lastAssistant.replace(/\s+/g, " ").trim().slice(0, 360);
+        const repArgs = [
+          "fleet",
+          "report",
+          "--peer",
+          managedPeerId,
+          "--status",
+          hasNeedsYou ? "waiting_user" : "idle",
+          "--summary",
+          condensed,
+          "--json",
+        ];
+        if (hasNeedsYou) repArgs.push("--needs-user");
+        if (meta.model !== undefined) repArgs.push("--model", meta.model);
+        const curThink = pi.getThinkingLevel?.() ?? ctx.thinkingLevel;
+        if (curThink !== undefined && curThink.length > 0) repArgs.push("--effort", curThink);
+        await runAsyncLauncher(launcher, repArgs, ctx.cwd, baseEnv, undefined, 8_000);
+      }
     });
   };
 }

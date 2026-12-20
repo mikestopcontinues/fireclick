@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod capfs;
 pub mod code_mode;
+pub mod fleet;
 pub mod hooks;
 pub mod mcp;
 pub mod model_routing;

@@ -12,6 +12,7 @@ const BUILTIN_DAG_AND_PEERS: &str = include_str!("../../../references/dag-and-pe
 const BUILTIN_LOOP_CONTRACT: &str = include_str!("../../../references/loop-contract.md");
 const BUILTIN_DOCUMENT_TEMPLATES: &str = include_str!("../../../references/document-templates.md");
 const BUILTIN_MODEL_ROUTING: &str = include_str!("../../../references/model-routing.md");
+const BUILTIN_DIRECTOR_FLEET: &str = include_str!("../../../references/director-fleet.md");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReferenceHeading {
@@ -214,6 +215,7 @@ fn builtin_reference_docs() -> Vec<(&'static str, &'static str)> {
         ("loop-contract", BUILTIN_LOOP_CONTRACT),
         ("document-templates", BUILTIN_DOCUMENT_TEMPLATES),
         ("model-routing", BUILTIN_MODEL_ROUTING),
+        ("director-fleet", BUILTIN_DIRECTOR_FLEET),
     ]
 }
 

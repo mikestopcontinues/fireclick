@@ -7,6 +7,9 @@ Dynamic model routing built into `fireclick` (`fireclick models route`, `firecli
 Run `fireclick models route` before spawning a subagent, starting a fresh-context Critic, escaping a stuck debugging loop, or picking an orchestrator/executor pairing:
 
 ```bash
+# Let the System-1 decision model classify a raw prompt and pick the right Pareto (cli, model, effort)
+fireclick models route --prompt "Debug subtle SQLite WAL deadlock under concurrent readers" --cli pi --json
+
 # Pick the right executor under a planner (stays in-family, prefers Band-1 Pareto workhorse)
 fireclick models route --role executor --task bugfix --current-model <current>
 
@@ -23,7 +26,7 @@ fireclick models bands --axis coding
 fireclick models available
 ```
 
-Pass `--json` for structured output and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache.
+Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`), `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#overview`.
 
 ## System-1 Classification & Batch Decisions (`#system1-classify`)
 

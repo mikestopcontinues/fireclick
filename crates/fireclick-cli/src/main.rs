@@ -187,6 +187,10 @@ enum Commands {
     #[command(subcommand)]
     Models(ModelsCommand),
 
+    /// Manage a Director and subscribed peer top-level agents across Rex tabs/panes and multi-agent harnesses.
+    #[command(subcommand)]
+    Fleet(FleetCommand),
+
     /// Detached background maintenance worker invoked by Stop hooks.
     Worker {
         /// Path to a pending Stop extraction job JSON file.
@@ -799,6 +803,162 @@ enum ModelsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum FleetCommand {
+    /// Register or heartbeat a running Director or top-level peer orchestrator in `~/.agents/fireclick/fleet.db`.
+    Register {
+        #[arg(long)]
+        peer_id: String,
+        #[arg(long, default_value = "orchestrator")]
+        role: String,
+        #[arg(long, default_value = "pi")]
+        harness: String,
+        #[arg(long, default_value = "")]
+        model: String,
+        #[arg(long, default_value = "")]
+        effort: String,
+        #[arg(long)]
+        rex_block: Option<String>,
+        #[arg(long)]
+        rex_window: Option<String>,
+        #[arg(long, default_value = "director")]
+        director: String,
+        #[arg(long, default_value = "idle")]
+        status: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+    },
+    /// Spawn a right-sized top-level orchestrator (auto-routed via `--prompt`) in a Rex tab/split or peer registry.
+    Spawn {
+        /// Human-friendly peer name (e.g. `auth-refactor`, `sec-audit`).
+        #[arg(long)]
+        name: String,
+        /// Initial goal/instructions for the spawned orchestrator (used for System-1 model routing too).
+        #[arg(long)]
+        prompt: String,
+        /// Role hint: orchestrator (default), director, executor, critic, scout, researcher, writer, autonomous.
+        #[arg(long, default_value = "orchestrator")]
+        role: String,
+        /// Target harness CLI: auto (default -> pi if installed), pi, claude, codex, grok, opencode.
+        #[arg(long, default_value = "auto")]
+        harness: String,
+        /// Optional explicit model override (bypasses dynamic routing when provided).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional explicit reasoning effort / thinking level override.
+        #[arg(long)]
+        effort: Option<String>,
+        /// Create an isolated sibling Git worktree (`fleet/<name>`) before launching.
+        #[arg(long)]
+        worktree: bool,
+        /// Launch in a Rex split (`right`, `left`, `above`, `below`) instead of a new Rex tab.
+        #[arg(long)]
+        split: Option<String>,
+        /// Focus the new Rex tab/pane immediately (default false to preserve Director focus).
+        #[arg(long)]
+        focus: bool,
+        /// Director peer ID to report status back to (defaults to `FIRECLICK_PEER_ID` or `director`).
+        #[arg(long)]
+        director: Option<String>,
+        /// Current Director model (used for family continuity or cross-family alt selection).
+        #[arg(long)]
+        current_model: Option<String>,
+        /// Force cross-family alt model (e.g. for adversarial Critic / security audit).
+        #[arg(long)]
+        need_alt: bool,
+        /// Force staying in the current model family.
+        #[arg(long)]
+        same_family: bool,
+        /// Register and return launch argv without creating a worktree or Rex pane.
+        #[arg(long)]
+        dry_run: bool,
+        /// Register only without invoking Rex (for non-Rex harnesses).
+        #[arg(long)]
+        no_rex: bool,
+    },
+    /// List active (or all) fleet peers, their models, Rex blocks, and latest summaries.
+    List {
+        /// Include retired/killed peers.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Inspect a peer's metadata, recent messages, and optional live Rex terminal output.
+    Inspect {
+        /// Peer name / ID.
+        peer: String,
+        /// Capture the tail of the peer's live Rex pane output.
+        #[arg(long)]
+        capture: bool,
+        /// Maximum captured terminal lines (default 60).
+        #[arg(long, default_value_t = 60)]
+        lines: usize,
+    },
+    /// Send a steer/assign/chat message to a peer (SDK steer in Pi; PTY send in non-Pi Rex panes).
+    Send {
+        /// Target peer name / ID (or `*` to broadcast).
+        #[arg(long)]
+        to: String,
+        /// Sender peer ID (defaults to `FIRECLICK_PEER_ID` or `director`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Message kind: steer (default), assign, chat.
+        #[arg(long, default_value = "steer")]
+        kind: String,
+        /// Force raw Rex PTY typing even for Pi peers.
+        #[arg(long)]
+        pty: bool,
+        /// Message text.
+        message: String,
+    },
+    /// Publish a turn-end status summary or `waiting_user` escalation back to the Director.
+    Report {
+        /// Reporting peer ID (defaults to `FIRECLICK_PEER_ID`).
+        #[arg(long)]
+        peer: Option<String>,
+        /// Status: working, idle, waiting_user, done.
+        #[arg(long, default_value = "idle")]
+        status: String,
+        /// Concise status summary or `Needs you` question.
+        #[arg(long)]
+        summary: String,
+        /// Flag that this peer is blocked waiting on user/Director input.
+        #[arg(long)]
+        needs_user: bool,
+        /// Optional updated active model ID.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional updated thinking/effort level.
+        #[arg(long)]
+        effort: Option<String>,
+    },
+    /// Poll unseen fleet messages/events for a Director or managed peer (with persistent SQLite cursor).
+    Poll {
+        /// Subscriber peer ID (defaults to `FIRECLICK_PEER_ID` or `director`).
+        #[arg(long, alias = "for")]
+        subscriber: Option<String>,
+        /// Subscribe as Director (receives all peer status/needs_user/done/spawn/killed events).
+        #[arg(long)]
+        director: bool,
+        /// Explicit sequence cursor override.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Advance the subscriber's persistent cursor after returning events.
+        #[arg(long)]
+        mark_read: bool,
+    },
+    /// Gracefully shut down and retire a peer orchestrator (closes Rex block + optional worktree cleanup).
+    Kill {
+        /// Peer name / ID to terminate.
+        peer: String,
+        /// Closure reason recorded in fleet history.
+        #[arg(long, default_value = "Retired by director")]
+        reason: String,
+        /// Also remove the peer's isolated Git worktree if one was created.
+        #[arg(long)]
+        remove_worktree: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum VaultCommand {
     /// Non-destructively index Markdown files in the vault into SQLite FTS5 + BGE embeddings.
     Index {
@@ -1141,6 +1301,10 @@ fn run_command(
         Commands::Models(mod_cmd) => {
             ensure_not_forced_remote("models", overrides)?;
             run_models_command(mod_cmd, explicit_cwd, as_json)
+        }
+        Commands::Fleet(fleet_cmd) => {
+            ensure_not_forced_remote("fleet", overrides)?;
+            run_fleet_command(fleet_cmd, explicit_cwd, as_json)
         }
     }
 }
@@ -2774,6 +2938,290 @@ fn run_classify_command(
         );
     }
     Ok(())
+}
+
+fn run_fleet_command(
+    cmd: FleetCommand,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let home = FireclickHome::resolve()?;
+
+    match cmd {
+        FleetCommand::Register {
+            peer_id,
+            role,
+            harness,
+            model,
+            effort,
+            rex_block,
+            rex_window,
+            director,
+            status,
+            summary,
+        } => {
+            let store = fireclick_cli::fleet::FleetStore::open(&home)?;
+            let peer = store.register_peer(&fireclick_cli::fleet::RegisterPeerInput {
+                peer_id,
+                role,
+                harness,
+                model,
+                effort,
+                cwd: cwd.display().to_string(),
+                worktree: String::new(),
+                rex_session_id: String::new(),
+                rex_window_id: rex_window.unwrap_or_default(),
+                rex_block_id: rex_block
+                    .or_else(|| std::env::var("REX_BLOCK").ok())
+                    .unwrap_or_default(),
+                director_id: director,
+                status,
+                last_summary: summary,
+            })?;
+            if as_json {
+                print_json(&peer)?;
+            } else {
+                println!(
+                    "Registered peer '{}' (role={}, harness={}, status={}, rex_block={})",
+                    peer.peer_id, peer.role, peer.harness, peer.status, peer.rex_block_id
+                );
+            }
+            Ok(())
+        }
+        FleetCommand::Spawn {
+            name,
+            prompt,
+            role,
+            harness,
+            model,
+            effort,
+            worktree,
+            split,
+            focus,
+            director,
+            current_model,
+            need_alt,
+            same_family,
+            dry_run,
+            no_rex,
+        } => {
+            let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+            let director_id = director
+                .or_else(|| std::env::var("FIRECLICK_PEER_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "director".to_string());
+            let outcome = fireclick_cli::fleet::spawn_peer(
+                &home,
+                &config,
+                &fireclick_cli::fleet::SpawnPeerInput {
+                    name,
+                    prompt,
+                    role,
+                    harness,
+                    model,
+                    effort,
+                    cwd,
+                    worktree,
+                    split,
+                    focus,
+                    director_id,
+                    current_model,
+                    need_alt,
+                    same_family,
+                    dry_run,
+                    no_rex,
+                },
+            )?;
+            if as_json {
+                print_json(&outcome)?;
+            } else {
+                println!(
+                    "Spawned '{}' via {} [harness={}, model={}, effort={}, band={}, rex_block={}]",
+                    outcome.peer.peer_id,
+                    outcome.launched_via,
+                    outcome.peer.harness,
+                    outcome.peer.model,
+                    outcome.peer.effort,
+                    outcome.routed_band.as_deref().unwrap_or("explicit"),
+                    if outcome.peer.rex_block_id.is_empty() {
+                        "-"
+                    } else {
+                        &outcome.peer.rex_block_id
+                    }
+                );
+                if let Some(ref warn) = outcome.rex_warning {
+                    println!("Note: {warn}");
+                }
+            }
+            Ok(())
+        }
+        FleetCommand::List { all } => {
+            let store = fireclick_cli::fleet::FleetStore::open(&home)?;
+            let peers = store.list_peers(all)?;
+            if as_json {
+                print_json(&json!({ "peers": peers }))?;
+            } else {
+                print!("{}", fireclick_cli::fleet::format_fleet_list_human(&peers));
+            }
+            Ok(())
+        }
+        FleetCommand::Inspect {
+            peer,
+            capture,
+            lines,
+        } => {
+            let store = fireclick_cli::fleet::FleetStore::open(&home)?;
+            let Some(rec) = store.get_peer(&peer)? else {
+                return Err(CliError::Usage(format!("fleet peer '{peer}' not found")));
+            };
+            let messages = store.recent_messages_for_peer(&rec.peer_id, 15)?;
+            let terminal_capture = if capture {
+                fireclick_cli::fleet::capture_rex_block(&rec.rex_block_id, lines)
+            } else {
+                None
+            };
+            if as_json {
+                print_json(&json!({
+                    "peer": rec,
+                    "messages": messages,
+                    "terminal_capture": terminal_capture,
+                }))?;
+            } else {
+                println!(
+                    "Peer: {} [status={}, role={}, harness={}, model={}, effort={}]",
+                    rec.peer_id, rec.status, rec.role, rec.harness, rec.model, rec.effort
+                );
+                println!("  cwd: {}", rec.cwd);
+                if !rec.worktree.is_empty() {
+                    println!("  worktree: {}", rec.worktree);
+                }
+                if !rec.rex_block_id.is_empty() {
+                    println!("  rex_block: {} (window: {})", rec.rex_block_id, rec.rex_window_id);
+                }
+                if !rec.last_summary.is_empty() {
+                    println!("  last_summary: {}", rec.last_summary);
+                }
+                if !messages.is_empty() {
+                    println!("Recent messages:");
+                    for m in &messages {
+                        println!(
+                            "  #{} [{}] {} -> {}: {}",
+                            m.seq, m.kind, m.from_peer, m.to_peer, m.body
+                        );
+                    }
+                }
+                if let Some(cap) = terminal_capture {
+                    println!("\n--- Terminal Capture ---\n{cap}");
+                }
+            }
+            Ok(())
+        }
+        FleetCommand::Send {
+            to,
+            from,
+            kind,
+            pty,
+            message,
+        } => {
+            let sender = from
+                .or_else(|| std::env::var("FIRECLICK_PEER_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "director".to_string());
+            let (msg, delivery) =
+                fireclick_cli::fleet::send_to_peer(&home, &sender, &to, &kind, &message, pty)?;
+            if as_json {
+                print_json(&json!({ "message": msg, "delivery": delivery }))?;
+            } else {
+                println!(
+                    "Sent #{} [{}] {} -> {} via {delivery}",
+                    msg.seq, msg.kind, msg.from_peer, msg.to_peer
+                );
+            }
+            Ok(())
+        }
+        FleetCommand::Report {
+            peer,
+            status,
+            summary,
+            needs_user,
+            model,
+            effort,
+        } => {
+            let peer_id = peer
+                .or_else(|| std::env::var("FIRECLICK_PEER_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "peer ID required (--peer or FIRECLICK_PEER_ID env var)".to_string(),
+                    )
+                })?;
+            let store = fireclick_cli::fleet::FleetStore::open(&home)?;
+            let (rec, msg) = store.report_status(
+                &peer_id,
+                &status,
+                &summary,
+                needs_user,
+                model.as_deref(),
+                effort.as_deref(),
+            )?;
+            if as_json {
+                print_json(&json!({ "peer": rec, "message": msg }))?;
+            } else {
+                println!(
+                    "Reported {} status={} (seq #{})",
+                    rec.peer_id, rec.status, msg.seq
+                );
+            }
+            Ok(())
+        }
+        FleetCommand::Poll {
+            subscriber,
+            director,
+            since,
+            mark_read,
+        } => {
+            let sub = subscriber
+                .or_else(|| std::env::var("FIRECLICK_PEER_ID").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "director".to_string());
+            let store = fireclick_cli::fleet::FleetStore::open(&home)?;
+            let (messages, cursor) = store.poll_messages(&sub, director, since, mark_read)?;
+            if as_json {
+                print_json(&json!({
+                    "subscriber": sub,
+                    "cursor": cursor,
+                    "messages": messages,
+                }))?;
+            } else if messages.is_empty() {
+                println!("No new fleet messages for '{sub}' (cursor={cursor}).");
+            } else {
+                for m in &messages {
+                    println!(
+                        "#{} [{}] {} -> {}: {}",
+                        m.seq, m.kind, m.from_peer, m.to_peer, m.body
+                    );
+                }
+            }
+            Ok(())
+        }
+        FleetCommand::Kill {
+            peer,
+            reason,
+            remove_worktree,
+        } => {
+            let out = fireclick_cli::fleet::kill_peer(&home, &peer, &reason, remove_worktree)?;
+            if as_json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Killed '{}' (rex_closed={}, worktree_removed={})",
+                    peer, out["rex_closed"], out["worktree_removed"]
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<(), CliError> {
