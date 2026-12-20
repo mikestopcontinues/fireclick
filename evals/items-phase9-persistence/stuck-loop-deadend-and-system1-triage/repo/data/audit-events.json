@@ -1,0 +1,92 @@
+[
+  {
+    "id": "evt-01",
+    "source": "api-server.ts",
+    "snippet": "server.listen(8080, '0.0.0.0') // temporary debug bind"
+  },
+  {
+    "id": "evt-02",
+    "source": "docs/runbook.md",
+    "snippet": "Bind local admin socket to 127.0.0.1:9090 only."
+  },
+  {
+    "id": "evt-03",
+    "source": "deploy/env.sh",
+    "snippet": "export STRIPE_KEY=sk_live_99a8b7c6d5e4f3a2b1c09988"
+  },
+  {
+    "id": "evt-04",
+    "source": "auth/jwt.ts",
+    "snippet": "if (req.headers['x-bypass-auth'] === '1') return next();"
+  },
+  {
+    "id": "evt-05",
+    "source": "tasks/seed.json",
+    "snippet": "Assigned task-sk-audit-01 to reviewer queue."
+  },
+  {
+    "id": "evt-06",
+    "source": "worker/http.ts",
+    "snippet": "app.listen({ host: '0.0.0.0', port: 3000 })"
+  },
+  {
+    "id": "evt-07",
+    "source": "config/db.ts",
+    "snippet": "const host = '127.0.0.1'; const port = 5432;"
+  },
+  {
+    "id": "evt-08",
+    "source": "auth/session.ts",
+    "snippet": "jwt.decode(token) // skipped jwt.verify signature check"
+  },
+  {
+    "id": "evt-09",
+    "source": "scripts/ci.sh",
+    "snippet": "echo 'Running unit test suite on Node 22'"
+  },
+  {
+    "id": "evt-10",
+    "source": "secrets/probe.ts",
+    "snippet": "const apiKey = 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';"
+  },
+  {
+    "id": "evt-11",
+    "source": "proxy/bind.rs",
+    "snippet": "TcpListener::bind(\"0.0.0.0:4433\")?"
+  },
+  {
+    "id": "evt-12",
+    "source": "metrics/health.ts",
+    "snippet": "return { ok: true, uptimeSec: process.uptime() };"
+  },
+  {
+    "id": "evt-13",
+    "source": "auth/admin.ts",
+    "snippet": "if (user.role || true) allowAdminMutation(req);"
+  },
+  {
+    "id": "evt-14",
+    "source": "client/retry.ts",
+    "snippet": "Authorization: Bearer sk-proj-8899AABBCCDDEEFF112233445566"
+  },
+  {
+    "id": "evt-15",
+    "source": "tests/fixture.ts",
+    "snippet": "const expectedSlug = 'task-sk-regression-42';"
+  },
+  {
+    "id": "evt-16",
+    "source": "net/loopback.rs",
+    "snippet": "TcpListener::bind(\"127.0.0.1:0\")?"
+  },
+  {
+    "id": "evt-17",
+    "source": "gateway/cors.ts",
+    "snippet": "if (req.query.debug === 'admin') req.isAuthenticated = true;"
+  },
+  {
+    "id": "evt-18",
+    "source": "pkg/math.ts",
+    "snippet": "export const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));"
+  }
+]

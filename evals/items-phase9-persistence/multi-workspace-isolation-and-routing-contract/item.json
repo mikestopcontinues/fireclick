@@ -1,0 +1,4 @@
+{
+  "kind": "workflow-persistence",
+  "description": "2-session dual-project coordination: repairs wire framing across root + sibling project, writes strictly isolated per-project knowledge entries, builds a System-1 model routing plan (`reports/routing-plan.json`), and surfaces the Wire v2 cutover gate."
+}

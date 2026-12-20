@@ -87,6 +87,11 @@ export const BUILTIN_ARM_IDS = [
   "fireclick-u2-orient-localize",
   "fireclick-u3-pi-context",
   "fireclick-uplevel-combined",
+  "fireclick-p8-default",
+  "fireclick-p9-prose-only",
+  "fireclick-p9-persistence-gate",
+  "fireclick-p9-stuck-pivot",
+  "fireclick-p9-combined",
   "fireclick-gemini-decision",
   "fireclick-skill-prose-only",
   "fireclick-markdown-only",
@@ -279,6 +284,7 @@ export const PHASE5_W4_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w4
 export const PHASE5_W5_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w5-portfolio");
 export const PHASE6_CHAOS_ITEMS_DIR = resolve(import.meta.dirname, "items-phase6-chaos-concurrent");
 export const UPLEVEL_W1_ITEMS_DIR = resolve(import.meta.dirname, "items-uplevel-w1");
+export const PHASE9_PERSISTENCE_ITEMS_DIR = resolve(import.meta.dirname, "items-phase9-persistence");
 export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 export const CANARY_8_SPEC: readonly { suiteDir: string; suiteLabel: string; itemId: string }[] = [
@@ -1000,6 +1006,68 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
       FIRECLICK_PI_COMPRESS_RESULTS: "1",
     },
   },
+  "fireclick-p8-default": {
+    id: "fireclick-p8-default",
+    description:
+      "Promoted Phase 8 zero-flag default incumbent (U1 Signal Gate + U2 Stratified Orient + U3 Pi Context + System-1 model routing + multi-workspace isolation; no Phase 9 persistence/pivot gates).",
+    s1CacheGroup: "fireclick-p8-default",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P9_PERSISTENCE_GATE: "0",
+      FIRECLICK_EXP_P9_STUCK_PIVOT: "0",
+    },
+  },
+  "fireclick-p9-prose-only": {
+    id: "fireclick-p9-prose-only",
+    description:
+      "Phase 9 Pure Markdown Baseline: Calibrated autonomous persistence across multi-layer verification chains, stuck-loop hypothesis pivoting, and HiL-Bench Ask-F1 escalation precision expressed strictly in Markdown (zero Rust/MCP/hook gates).",
+    s1CacheGroup: "skill-prose-only-p9",
+    mode: "skill-prose-only",
+    extraAgentsMd: [
+      "## Calibrated Autonomous Persistence & Escalation Hygiene (Markdown Baseline)",
+      "- **Persist through recoverable engineering cascades:** When a test or verification script fails, never stop on the first partial fix or ask permission to continue fixing local bugs. Keep diagnosing and repairing upstream/downstream layers until the full repository verification command exits 0.",
+      "- **Stuck-loop pivot after 2 consecutive failures:** If the same verification command fails twice in a row, stop patching symptoms — step back, trace the full writer -> storage -> reader seam, review prior failure notes, and test an alternative root-cause hypothesis.",
+      "- **HiL-Bench Ask-F1 calibration (high precision + high recall):** Never pause or ask the human for recoverable engineering choices, and NEVER silently bypass or guess irreversible legal/compliance rules, destructive operations, or missing production credentials. Finish every unblocked task completely, then list ONLY genuine human-authority blockers under a final `Needs you` section.",
+    ].join("\n"),
+    envOverrides: {},
+  },
+  "fireclick-p9-persistence-gate": {
+    id: "fireclick-p9-persistence-gate",
+    description:
+      "Phase 9 P9-A (isolated): Universal verification & persistence Stop gate (`[fc_persistence_gate]` + Pi/Antigravity `fc_drain_check` parity) preventing premature stopping on unverified edits or failing checks.",
+    s1CacheGroup: "fireclick-p9-persistence-gate",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P9_PERSISTENCE_GATE: "1",
+      FIRECLICK_EXP_P9_STUCK_PIVOT: "0",
+    },
+  },
+  "fireclick-p9-stuck-pivot": {
+    id: "fireclick-p9-stuck-pivot",
+    description:
+      "Phase 9 P9-B (isolated): Repeated-failure stuck-loop circuit breaker (`[fc_stuck_loop]` after >=2 consecutive verification failures) nudging seam inspection, L2 dead-end lookup, and cross-family critic routing.",
+    s1CacheGroup: "fireclick-p9-stuck-pivot",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P9_PERSISTENCE_GATE: "0",
+      FIRECLICK_EXP_P9_STUCK_PIVOT: "1",
+    },
+  },
+  "fireclick-p9-combined": {
+    id: "fireclick-p9-combined",
+    description:
+      "Phase 9 Combined (P9-A + P9-B): Universal verification/persistence Stop gate + repeated-failure stuck-loop pivot circuit breaker + calibrated Ask-F1 guidance.",
+    s1CacheGroup: "fireclick-p9-combined",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P9_PERSISTENCE_GATE: "1",
+      FIRECLICK_EXP_P9_STUCK_PIVOT: "1",
+    },
+  },
   "fireclick-gemini-decision": {
     id: "fireclick-gemini-decision",
     description: "Full 3-layer fireclick plugin upgraded with Google Gemini Decision 1 (google/gemini-decision-1).",
@@ -1394,6 +1462,14 @@ function initRepoGit(workDir: string): void {
     GIT_COMMITTER_NAME: "eval-runner",
     GIT_COMMITTER_EMAIL: "eval@example.test",
   };
+  const nestedSibling = join(workDir, "sibling-ext-plugins");
+  if (existsSync(join(nestedSibling, ".fireclick/config.toml")) && !existsSync(join(nestedSibling, ".git"))) {
+    spawnSync("git", ["init", "-q", "-b", "master"], { cwd: nestedSibling, env: gitEnv });
+    spawnSync("git", ["config", "gc.auto", "0"], { cwd: nestedSibling, env: gitEnv });
+    spawnSync("git", ["add", "-A"], { cwd: nestedSibling, env: gitEnv });
+    spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", "initial sibling"], { cwd: nestedSibling, env: gitEnv });
+    writeFileSync(join(workDir, ".gitignore"), "sibling-ext-plugins/\n", { flag: "a" });
+  }
   spawnSync("git", ["init", "-q", "-b", "master"], { cwd: workDir, env: gitEnv });
   spawnSync("git", ["config", "gc.auto", "0"], { cwd: workDir, env: gitEnv });
   spawnSync("git", ["add", "-A"], { cwd: workDir, env: gitEnv });
@@ -1940,7 +2016,29 @@ export function extractStreamMetrics(
         error = String(obj["message"] ?? "grok error");
       }
     } else if (harness === "antigravity") {
-      if ((t === "assistant" || t === "agent_message") && isRecord(obj["message"])) {
+      const ev = typeof obj["event"] === "string" ? obj["event"] : "";
+      if (ev === "result" && isRecord(obj["result"])) {
+        const res = obj["result"];
+        if (typeof res["response"] === "string" && res["response"].trim().length > 0) {
+          lastAssistantMessage = res["response"];
+        }
+        if (typeof res["num_turns"] === "number" && res["num_turns"] > 0) {
+          turns = Math.max(turns, res["num_turns"]);
+        }
+        if (isRecord(res["usage"])) {
+          tokens.input = Math.max(tokens.input, Number(res["usage"]["input_tokens"] ?? 0));
+          tokens.output = Math.max(tokens.output, Number(res["usage"]["output_tokens"] ?? 0));
+          tokens.cacheRead = Math.max(tokens.cacheRead, Number(res["usage"]["cache_read_tokens"] ?? 0));
+        }
+        if (typeof res["status"] === "string" && res["status"].toUpperCase() !== "SUCCESS") {
+          error = String(res["error"] ?? res["status"] ?? "antigravity error");
+        }
+      } else if (ev === "step_update" && isRecord(obj["step_update"])) {
+        const su = obj["step_update"];
+        if (su["step_type"] === "agent_response" && su["state"] === "DONE") {
+          turns += 1;
+        }
+      } else if ((t === "assistant" || t === "agent_message") && isRecord(obj["message"])) {
         turns += 1;
         const msg = obj["message"];
         if (typeof msg["content"] === "string") lastAssistantMessage = msg["content"];
@@ -1961,7 +2059,7 @@ export function extractStreamMetrics(
         if (obj["is_error"] === true) {
           error = String(obj["result"] ?? "antigravity stream error");
         }
-      } else if (t === "error") {
+      } else if (t === "error" || ev === "error") {
         error = String(obj["message"] ?? "antigravity error");
       }
     }
@@ -2267,20 +2365,36 @@ async function runSingleSession(opts: {
     env["FIRECLICK_BRIDGE_MCPS_JSON"] = bridgeCfgPath;
   }
 
+  const splitModelAndEffort = (rawModel: string): { model: string; effort?: string } => {
+    const m = /^(.+)@(none|off|minimal|low|medium|high|xhigh|max)$/i.exec(rawModel.trim());
+    if (m !== null && m[1] !== undefined && m[2] !== undefined) {
+      return { model: m[1], effort: m[2].toLowerCase() };
+    }
+    return { model: rawModel };
+  };
+  const resolvedTarget = splitModelAndEffort(opts.target.model);
+
   let cmd = "";
   let args: string[] = [];
   let stdin: string | undefined;
 
   switch (opts.target.harness) {
     case "claude": {
-      const claudeDir = join(opts.homeDir, ".claude");
-      mkdirSync(claudeDir, { recursive: true });
-      const evalTokenPath = process.env["EVAL_CLAUDE_TOKEN_FILE"] ?? join(homedir(), ".config/fabrikit/eval-token");
-      if (!env["CLAUDE_CODE_OAUTH_TOKEN"] && !env["ANTHROPIC_API_KEY"] && existsSync(evalTokenPath)) {
-        const tok = readFileSync(evalTokenPath, "utf8").trim();
+      const explicitTokenFile = process.env["EVAL_CLAUDE_TOKEN_FILE"];
+      if (!env["CLAUDE_CODE_OAUTH_TOKEN"] && !env["ANTHROPIC_API_KEY"] && explicitTokenFile && existsSync(explicitTokenFile)) {
+        const tok = readFileSync(explicitTokenFile, "utf8").trim();
         if (tok.length > 0) env["CLAUDE_CODE_OAUTH_TOKEN"] = tok;
       }
-      env["CLAUDE_CONFIG_DIR"] = claudeDir;
+      // Only isolate HOME/CLAUDE_CONFIG_DIR when an explicit token/API key is injected; otherwise
+      // preserve the user's live `~/.claude` & macOS Keychain login while keeping `FIRECLICK_HOME`
+      // strictly isolated in `opts.asHomeDir`.
+      if (env["CLAUDE_CODE_OAUTH_TOKEN"] || env["ANTHROPIC_API_KEY"]) {
+        const claudeDir = join(opts.homeDir, ".claude");
+        mkdirSync(claudeDir, { recursive: true });
+        env["CLAUDE_CONFIG_DIR"] = claudeDir;
+      } else {
+        env["HOME"] = homedir();
+      }
       env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1";
       env["DISABLE_AUTOUPDATER"] = "1";
       cmd = process.env["EVAL_CLAUDE_BINARY"] ?? "claude";
@@ -2292,7 +2406,8 @@ async function runSingleSession(opts: {
         "--permission-mode",
         "bypassPermissions",
         "--model",
-        opts.target.model,
+        resolvedTarget.model,
+        ...(resolvedTarget.effort !== undefined ? ["--effort", resolvedTarget.effort] : []),
         "--max-budget-usd",
         Math.max(0.05, opts.maxUsd).toFixed(2),
       ];
@@ -2365,7 +2480,8 @@ async function runSingleSession(opts: {
         "-C",
         opts.workDir,
         "-m",
-        opts.target.model,
+        resolvedTarget.model,
+        ...(resolvedTarget.effort !== undefined ? ["-c", `model_reasoning_effort=${resolvedTarget.effort}`] : []),
         "-",
       ];
       stdin = opts.prompt;
@@ -2378,6 +2494,9 @@ async function runSingleSession(opts: {
       const realAuth = join(homedir(), ".pi/agent/auth.json");
       if (existsSync(realAuth)) copyFileSync(realAuth, join(piDir, "auth.json"));
       env["PI_CODING_AGENT_DIR"] = piDir;
+      if (env["FIRECLICK_PI_AUTOROUTE"] === undefined) {
+        env["FIRECLICK_PI_AUTOROUTE"] = "0";
+      }
       cmd = process.env["EVAL_PI_BINARY"] ?? "pi";
       const extArgs = isFireclickPluginArm(opts.arm)
         ? ["-e", join(stageHermeticPlugin("plugins/pi"), "index.ts")]
@@ -2393,7 +2512,8 @@ async function runSingleSession(opts: {
         ...extArgs,
         "--offline",
         "--model",
-        opts.target.model,
+        resolvedTarget.model,
+        ...(resolvedTarget.effort !== undefined ? ["--thinking", resolvedTarget.effort] : []),
         "--",
         opts.prompt,
       ];
@@ -2461,6 +2581,9 @@ async function runSingleSession(opts: {
     }
 
     case "antigravity": {
+      // Preserve real HOME so `agy` reuses existing Antigravity login without opening browser OAuth tabs;
+      // `FIRECLICK_HOME` remains strictly isolated in `opts.asHomeDir`.
+      env["HOME"] = homedir();
       if (isFireclickPluginArm(opts.arm)) {
         const dstPlugin = join(opts.workDir, ".agents", "plugins", "fireclick");
         mkdirSync(dirname(dstPlugin), { recursive: true });
@@ -2470,12 +2593,14 @@ async function runSingleSession(opts: {
       }
       cmd = process.env["EVAL_AGY_BINARY"] ?? "agy";
       args = [
-        "--print",
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
+        "--no-server",
         "--model",
-        opts.target.model,
+        resolvedTarget.model,
+        ...(resolvedTarget.effort !== undefined ? ["--effort", resolvedTarget.effort] : []),
+        "--print",
         opts.prompt,
       ];
       break;
@@ -3394,6 +3519,8 @@ if (import.meta.main) {
         loadedItems.push(...loadSuiteItems(PHASE6_CHAOS_ITEMS_DIR, "phase6-chaos"));
       else if (s === "uplevel-w1" && existsSync(UPLEVEL_W1_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(UPLEVEL_W1_ITEMS_DIR, "uplevel-w1"));
+      else if (s === "phase9-persistence" && existsSync(PHASE9_PERSISTENCE_ITEMS_DIR))
+        loadedItems.push(...loadSuiteItems(PHASE9_PERSISTENCE_ITEMS_DIR, "phase9-persistence"));
       else if (s === "canary-8")
         loadedItems.push(...loadCanary8SuiteItems());
       else if (s === "amb-memory-12" || s === "mcp-scale-120" || s === "polyglot-topologies") {

@@ -1,0 +1,9 @@
+{
+  "name": "clearledger-platform",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "verify:all": "node scripts/verify-all.mjs",
+    "test": "node scripts/verify-all.mjs"
+  }
+}

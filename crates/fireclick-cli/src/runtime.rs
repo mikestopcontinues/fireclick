@@ -1275,12 +1275,23 @@ impl AppRuntime {
             })
             .collect();
 
-        let gate_query = "\"fc_guardrail\" OR \"fc_monotonic_policy\" OR \"fc_claim_overlap\" OR \"fc_drain_check\" OR \"cannot transition task\"";
+        let gate_query = "\"fc_guardrail\" OR \"fc_monotonic_policy\" OR \"fc_claim_overlap\" OR \"fc_drain_check\" OR \"fc_persistence_gate\" OR \"fc_stuck_loop\" OR \"cannot transition task\"";
         let guardrail_and_gate_bounces: Vec<Value> = self
             .sessions
-            .search_sessions(&sess_ctx, gate_query, limit)
+            .search_sessions(&sess_ctx, gate_query, limit.saturating_mul(4))
             .unwrap_or_default()
             .into_iter()
+            .filter(|hit| {
+                let s = &hit.snippet;
+                let is_source_echo = s.contains("let reason = format!")
+                    || s.contains("hooks.rs")
+                    || s.contains("docs/benchmarks.md")
+                    || s.contains("cacheWrite at")
+                    || s.contains("State & Status Contract")
+                    || s.contains("# Knowledge Brief");
+                !is_source_echo
+            })
+            .take(limit)
             .map(|hit| {
                 json!({
                     "session_id": hit.session_id,

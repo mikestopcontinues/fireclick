@@ -1048,7 +1048,17 @@ impl KnowledgeStore {
                 .is_some_and(|(me_sid, l_sid)| !me_sid.is_empty() && me_sid == l_sid);
             let same_tree =
                 current_owner.is_some_and(|me_own| same_owner_tree(me_own, &lease.owner));
-            same_sid || same_tree
+            // Workspace-scoped MCP servers (e.g. Antigravity, Claude Code) may acquire a default
+            // `owner="agent", session_id=None` lease without inheriting per-conversation env IDs.
+            // Never self-block a solo caller (`current_owner=None`) on its own unattributed lease,
+            // while still hard-blocking any named peer (`owner != "agent"`) or distinct `session_id`.
+            let unattributed_solo_mcp_lease = current_owner.is_none()
+                && lease.owner.eq_ignore_ascii_case("agent")
+                && lease
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty());
+            same_sid || same_tree || unattributed_solo_mcp_lease
         };
 
         // Find our own earliest acquired_at covering `norm_file`, if any, for earlier-claim-leads precedence.

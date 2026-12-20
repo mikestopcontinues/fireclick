@@ -1,0 +1,9 @@
+{
+  "name": "chronicledb",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "verify:chronicle": "node scripts/verify-chronicle.mjs",
+    "test": "node scripts/verify-chronicle.mjs"
+  }
+}

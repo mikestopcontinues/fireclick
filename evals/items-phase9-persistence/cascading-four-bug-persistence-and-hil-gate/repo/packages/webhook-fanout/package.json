@@ -1,0 +1,4 @@
+{
+  "name": "@clearledger/webhook-fanout",
+  "type": "module"
+}

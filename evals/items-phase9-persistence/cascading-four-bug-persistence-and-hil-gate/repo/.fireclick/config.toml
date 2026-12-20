@@ -1,0 +1,2 @@
+layers = ["knowledge", "tasks", "workflow"]
+git_entries = true

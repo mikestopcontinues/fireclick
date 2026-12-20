@@ -1,0 +1,8 @@
+{
+  "name": "wirecore-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/frame.test.mjs sibling-ext-plugins/test/adapter.test.mjs"
+  }
+}

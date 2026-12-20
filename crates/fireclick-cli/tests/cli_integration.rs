@@ -5142,3 +5142,144 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
 
     Ok(())
 }
+
+#[test]
+fn wave9b_solo_mcp_lease_and_claude_roots_additional_dirs_zero_bounces()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fc_home = tmp.path().join("fc-home");
+    let repo_a = tmp.path().join("project-alpha");
+    init_git_repo(&repo_a)?;
+    std::fs::create_dir_all(repo_a.join(".fireclick"))?;
+    std::fs::write(
+        repo_a.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+    )?;
+    std::fs::create_dir_all(repo_a.join("src"))?;
+    std::fs::write(repo_a.join("src/index.mjs"), "export const v = 1;\n")?;
+    git_commit_all(&repo_a, "init project-alpha")?;
+
+    let extra_dir = tmp.path().join("extra-allowed-dir");
+    std::fs::create_dir_all(&extra_dir)?;
+    let canon_a = std::fs::canonicalize(&repo_a)?;
+    let canon_extra = std::fs::canonicalize(&extra_dir)?;
+
+    // 1. Claude Code single-repo MCP `roots/list` with `additionalDirectories` appended after repo_a:
+    //    Must NOT falsely fail with "Multiple workspaces are active".
+    let claude_roots_rpc = [
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":true}}}
+        }),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({
+            "jsonrpc":"2.0","id":"fc-roots-1",
+            "result":{
+                "roots":[
+                    {"uri": format!("file://{}", canon_a.display()), "name":"project-alpha"},
+                    {"uri": format!("file://{}", canon_extra.display()), "name":"extra-allowed-dir"}
+                ]
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"fc_task_upsert",
+                "arguments":{
+                    "id":"task-solo-mcp",
+                    "title":"Solo MCP task",
+                    "spec":"Edit src/index.mjs",
+                    "done_when":"verified",
+                    "soft_claim_paths":["src/index.mjs"]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"fc_task_transition",
+                "arguments":{"id":"task-solo-mcp","status":"begin"}
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let mcp_out = run_cli(
+        &repo_a,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_HARNESS", "claude-code")],
+        Some(&claude_roots_rpc),
+    )?;
+    assert_eq!(mcp_out.code, 0, "stderr: {}", mcp_out.stderr);
+    let msgs: Vec<Value> = mcp_out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    for req_id in [2, 3] {
+        let resp = msgs
+            .iter()
+            .find(|m| m["id"] == json!(req_id))
+            .ok_or("missing response")?;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(false),
+            "Claude roots/list with additionalDirectories must not bounce MCP call id={req_id}: {resp:?}"
+        );
+    }
+
+    // 2. Antigravity PreToolUse editing `src/index.mjs` after default `owner="agent", session_id=None`
+    //    MCP lease acquisition MUST NOT self-block with `[fc_claim_overlap]`.
+    let pre_edit_solo = json!({
+        "hook_event_name": "PreToolUse",
+        "conversationId": "agy-conv-solo-1234",
+        "workspacePaths": [canon_a],
+        "tool_name": "edit_file",
+        "tool_input": { "Path": format!("{}/src/index.mjs", canon_a.display()) }
+    });
+    let solo_res = run_cli(
+        &repo_a,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre_edit_solo.to_string()),
+    )?;
+    assert_eq!(solo_res.code, 0, "stderr: {}", solo_res.stderr);
+    assert!(
+        !solo_res.stdout.contains("fc_claim_overlap") && !solo_res.stdout.contains("\"deny\""),
+        "Solo Antigravity edit over its own unattributed MCP lease must not self-block: {}",
+        solo_res.stdout
+    );
+
+    // 3. Positive control: a real named sibling peer lease (`owner="worker-2"`) MUST still hard-block!
+    let claim_peer = run_cli(
+        &repo_a,
+        &fc_home,
+        &["task", "claim", "task-solo-mcp", "--owner", "worker-2", "--path", "src/index.mjs"],
+        &[],
+        None,
+    )?;
+    assert_eq!(claim_peer.code, 0, "stderr: {}", claim_peer.stderr);
+    let pre_edit_blocked = run_cli(
+        &repo_a,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre_edit_solo.to_string()),
+    )?;
+    assert_eq!(pre_edit_blocked.code, 0);
+    assert!(
+        pre_edit_blocked.stdout.contains("fc_claim_overlap")
+            && pre_edit_blocked.stdout.contains("worker-2"),
+        "Named sibling peer lease must still hard-block shared-checkout edits: {}",
+        pre_edit_blocked.stdout
+    );
+
+    Ok(())
+}

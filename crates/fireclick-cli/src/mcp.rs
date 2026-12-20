@@ -302,6 +302,23 @@ impl<'a> McpSessionState<'a> {
             .filter_map(|r| r.get("uri").and_then(Value::as_str))
             .filter_map(parse_file_uri_dir)
             .collect();
+        // When `fireclick mcp` was already launched inside a real project workspace (not a global
+        // plugin install dir) and the client's `roots/list` places that exact project root first
+        // followed by global `additionalDirectories` (e.g. Claude Code's `~/.claude/settings.json`
+        // extra dirs like `/private/tmp`), keep the project root cleanly bound instead of falsely
+        // triggering multi-workspace ambiguity.
+        if !self.default_is_plugin_dir && dirs.len() > 1 {
+            let default_canon =
+                std::fs::canonicalize(&self.default_runtime.config.workspace.workspace_root)
+                    .unwrap_or_else(|_| {
+                        self.default_runtime.config.workspace.workspace_root.clone()
+                    });
+            let first_canon = std::fs::canonicalize(&dirs[0]).unwrap_or_else(|_| dirs[0].clone());
+            if first_canon == default_canon {
+                self.workspace_roots = vec![default_canon];
+                return;
+            }
+        }
         self.set_workspace_roots(dirs);
     }
 
