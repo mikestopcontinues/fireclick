@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
+use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1498,7 +1499,7 @@ impl SessionArchive {
                        AND (lineage_root_id = ?2 OR session_id = ?3 OR parent_session_id = ?3)",
                 )?;
                 let rows = stmt.query_map(params![ctx.project_id, root_id, caller_id], |r| {
-                    r.get::<_, String>(0)
+                    r.get::<String>(0)
                 })?;
                 for r in rows {
                     visible.insert(r?);
@@ -1510,7 +1511,7 @@ impl SessionArchive {
                      FROM sessions
                      WHERE project_id = ?1 AND signal_class = 'work'",
                 )?;
-                let rows = stmt.query_map(params![ctx.project_id], |r| r.get::<_, String>(0))?;
+                let rows = stmt.query_map(params![ctx.project_id], |r| r.get::<String>(0))?;
                 for r in rows {
                     visible.insert(r?);
                 }
@@ -1529,7 +1530,7 @@ impl SessionArchive {
                            AND (project_id = ?1 OR org_id = ?2)",
                     )?;
                     let rows =
-                        stmt.query_map(params![ctx.project_id, org_id], |r| r.get::<_, String>(0))?;
+                        stmt.query_map(params![ctx.project_id, org_id], |r| r.get::<String>(0))?;
                     for r in rows {
                         visible.insert(r?);
                     }
@@ -1540,7 +1541,7 @@ impl SessionArchive {
                          WHERE project_id = ?1 AND signal_class = 'work'",
                     )?;
                     let rows =
-                        stmt.query_map(params![ctx.project_id], |r| r.get::<_, String>(0))?;
+                        stmt.query_map(params![ctx.project_id], |r| r.get::<String>(0))?;
                     for r in rows {
                         visible.insert(r?);
                     }
@@ -1551,7 +1552,7 @@ impl SessionArchive {
     }
 }
 
-fn row_to_session_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMetadata> {
+fn row_to_session_meta(row: &DbRow) -> DbResult<SessionMetadata> {
     let count_i64: i64 = row.get(10)?;
     Ok(SessionMetadata {
         session_id: row.get(0)?,

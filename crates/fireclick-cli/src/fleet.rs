@@ -2,10 +2,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use fc_core::{FireclickHome, ResolvedConfig, sanitize_slug};
-use rusqlite::{Connection, OptionalExtension, params};
+use fc_core::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
+use fc_core::fc_params as params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -116,11 +116,10 @@ impl FleetStore {
         }
         let conn = Connection::open(path)
             .map_err(|e| CliError::Usage(format!("failed to open fleet db '{}': {e}", path.display())))?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|e| CliError::Usage(format!("fleet db busy_timeout failed: {e}")))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS fleet_peers (
                  peer_id TEXT PRIMARY KEY,
                  role TEXT NOT NULL,
@@ -401,7 +400,7 @@ impl FleetStore {
                 .query_row(
                     "SELECT last_seq FROM fleet_cursors WHERE subscriber_id = ?1",
                     params![sub],
-                    |row| row.get::<_, i64>(0),
+                    |row| row.get::<i64>(0),
                 )
                 .optional()
                 .map_err(|e| CliError::Usage(format!("fleet cursor read failed: {e}")))?
@@ -474,7 +473,7 @@ impl FleetStore {
     }
 }
 
-fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<FleetPeer> {
+fn row_to_peer(row: &DbRow) -> DbResult<FleetPeer> {
     Ok(FleetPeer {
         peer_id: row.get(0)?,
         role: row.get(1)?,
@@ -494,7 +493,7 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<FleetPeer> {
     })
 }
 
-fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<FleetMessage> {
+fn row_to_message(row: &DbRow) -> DbResult<FleetMessage> {
     Ok(FleetMessage {
         seq: row.get(0)?,
         from_peer: row.get(1)?,

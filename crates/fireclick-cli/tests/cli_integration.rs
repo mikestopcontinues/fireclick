@@ -3125,7 +3125,7 @@ fn research_loop_v2_l0_token_budget_gate_and_l2_doctor_friction_miner() -> TestR
     let store_db = doc_plain["workspace"]["store_db_path"]
         .as_str()
         .ok_or("missing store_db_path")?;
-    let conn = rusqlite::Connection::open(store_db)?;
+    let conn = fc_core::db::DbConn::open(store_db)?;
     conn.execute(
         "UPDATE tasks SET updated_at = '2020-01-01T00:00:00Z' WHERE id = 'task-stalled-prorate'",
         [],

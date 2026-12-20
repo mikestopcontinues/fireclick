@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, params};
+use crate::db::OptionalRowExt as _;
+use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -278,7 +279,7 @@ impl KnowledgeStore {
         let mut stmt = self
             .conn
             .prepare("SELECT rel_path, file_sha256 FROM vault_files")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)))?;
         let mut out = HashMap::new();
         for row in rows {
             let (p, h) = row?;
@@ -372,7 +373,7 @@ impl KnowledgeStore {
 
         let mut folders = BTreeMap::new();
         let mut stmt = self.conn.prepare("SELECT rel_path FROM vault_files")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |r| r.get::<String>(0))?;
         for row in rows {
             let rel = row?;
             let top = rel
@@ -435,12 +436,12 @@ impl KnowledgeStore {
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+                r.get::<String>(3)?,
+                r.get::<String>(4)?,
+                r.get::<String>(5)?,
             ))
         })?;
 
@@ -522,7 +523,7 @@ impl KnowledgeStore {
              ORDER BY bm25(vault_chunks_fts, 2.5, 2.5, 1.0, 2.0) ASC, chunk_id ASC
              LIMIT 250",
         )?;
-        let rows = stmt.query_map(params![match_expr], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![match_expr], |r| r.get::<String>(0))?;
         let mut ranks = HashMap::new();
         for (idx, row) in rows.enumerate() {
             ranks.insert(row?, idx);
@@ -645,7 +646,7 @@ impl KnowledgeStore {
             .conn
             .prepare("SELECT rel_path, links_json FROM vault_files WHERE rel_path != ?1")?;
         let rows = stmt.query_map(params![target_rel_path], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<String>(0)?, r.get::<String>(1)?))
         })?;
 
         let mut backlinks = Vec::new();

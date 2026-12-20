@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use rusqlite::params;
+use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

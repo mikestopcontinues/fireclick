@@ -14,7 +14,8 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use clap::Args;
-use rusqlite::{Connection, OptionalExtension, params};
+use fc_core::db::{DbConn as Connection, DbError, OptionalRowExt as _};
+use fc_core::fc_params as params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1448,7 +1449,7 @@ impl OAuthStore {
         redirect_uris: &[String],
         client_name: Option<&str>,
         now: i64,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), DbError> {
         let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
             "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, created_at)
@@ -1476,7 +1477,7 @@ impl OAuthStore {
         &self,
         client_id: &str,
         redirect_uri: &str,
-    ) -> Result<Option<bool>, rusqlite::Error> {
+    ) -> Result<Option<bool>, DbError> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -1491,7 +1492,7 @@ impl OAuthStore {
         }))
     }
 
-    fn client_has_secret(&self, client_id: &str) -> Result<bool, rusqlite::Error> {
+    fn client_has_secret(&self, client_id: &str) -> Result<bool, DbError> {
         let stored: Option<Option<String>> = self
             .conn
             .query_row(
@@ -1507,7 +1508,7 @@ impl OAuthStore {
         &self,
         client_id: &str,
         provided_secret: Option<&str>,
-    ) -> Result<bool, rusqlite::Error> {
+    ) -> Result<bool, DbError> {
         let stored: Option<Option<String>> = self
             .conn
             .query_row(
@@ -1543,7 +1544,7 @@ impl OAuthStore {
         upstream_state: &str,
         upstream_code_verifier: &str,
         expires_at: i64,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), DbError> {
         let _ = self.conn.execute(
             "DELETE FROM oauth_pending_flows WHERE expires_at < ?1",
             params![unix_now()],
@@ -1570,7 +1571,7 @@ impl OAuthStore {
     fn consume_pending_flow(
         &self,
         upstream_state: &str,
-    ) -> Result<Option<PendingFlowRow>, rusqlite::Error> {
+    ) -> Result<Option<PendingFlowRow>, DbError> {
         let row = self
             .conn
             .query_row(
@@ -1607,7 +1608,7 @@ impl OAuthStore {
         code_challenge: &str,
         subject: &str,
         expires_at: i64,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), DbError> {
         let _ = self.conn.execute(
             "DELETE FROM oauth_auth_codes WHERE expires_at < ?1",
             params![unix_now()],
@@ -1628,7 +1629,7 @@ impl OAuthStore {
         Ok(())
     }
 
-    fn consume_auth_code(&self, code_sha256: &str) -> Result<Option<AuthCodeRow>, rusqlite::Error> {
+    fn consume_auth_code(&self, code_sha256: &str) -> Result<Option<AuthCodeRow>, DbError> {
         let row = self
             .conn
             .query_row(
@@ -1663,7 +1664,7 @@ impl OAuthStore {
         subject: &str,
         expires_at: i64,
         now: i64,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), DbError> {
         let _ = self.conn.execute(
             "DELETE FROM oauth_tokens WHERE expires_at < ?1",
             params![now],
@@ -1676,7 +1677,7 @@ impl OAuthStore {
         Ok(())
     }
 
-    fn validate_access_token(&self, token_sha256: &str, now: i64) -> Result<bool, rusqlite::Error> {
+    fn validate_access_token(&self, token_sha256: &str, now: i64) -> Result<bool, DbError> {
         let found: Option<i64> = self
             .conn
             .query_row(
@@ -1693,7 +1694,7 @@ impl OAuthStore {
         &self,
         token_sha256: &str,
         now: i64,
-    ) -> Result<Option<(String, String)>, rusqlite::Error> {
+    ) -> Result<Option<(String, String)>, DbError> {
         let row: Option<(String, String)> = self
             .conn
             .query_row(

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, params};
+use crate::db::{DbConn, DbResult, DbRow, OptionalRowExt as _};
+use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult, TaskGateError};
@@ -1020,7 +1021,7 @@ impl KnowledgeStore {
                    WHERE a.task_id = w.task_id AND a.expires_at > ?1
                )",
         )?;
-        let rows = stmt.query_map(params![now_str], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![now_str], |row| row.get::<String>(0))?;
         let mut set = HashSet::new();
         for r in rows {
             set.insert(r?);
@@ -1536,7 +1537,7 @@ fn find_path_to(
 }
 
 pub(crate) fn upsert_task_in_tx(
-    tx: &rusqlite::Connection,
+    tx: &DbConn,
     task: &TaskRecord,
     explicit_rechecked_at: Option<&str>,
 ) -> CoreResult<()> {
@@ -1632,9 +1633,7 @@ pub(crate) fn upsert_task_in_tx(
     Ok(())
 }
 
-fn row_to_task_with_recheck(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(TaskRecord, Option<String>)> {
+fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, Option<String>)> {
     let scope_kind_raw: String = row.get(1)?;
     let scope_id: String = row.get(2)?;
     let status_raw: String = row.get(6)?;

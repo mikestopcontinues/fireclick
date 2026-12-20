@@ -1,5 +1,6 @@
 pub mod anchors;
 pub mod config;
+pub mod db;
 pub mod error;
 pub mod glob;
 pub mod import_claude;

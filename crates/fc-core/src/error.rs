@@ -5,7 +5,7 @@ use crate::types::TaskStatus;
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] sqlx::Error),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

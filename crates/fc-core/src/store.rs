@@ -3,7 +3,8 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
+use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -21,8 +22,8 @@ use crate::types::{
 static LAST_TIMESTAMP_MICROS: AtomicI64 = AtomicI64::new(0);
 static NEXT_SAVEPOINT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Deterministic SQLite statement and read/write counter driven by `sqlite3_trace_v2`.
-/// Zero runtime overhead unless explicitly attached via `attach_sql_counter`.
+/// Deterministic SQLite statement and read/write counter recorded by `DbConn`.
+/// Zero runtime overhead unless explicitly enabled via `enable_sql_tracing`.
 #[derive(Debug, Default)]
 pub struct SqlCounter {
     stmts: AtomicUsize,
@@ -84,17 +85,8 @@ impl SqlCounter {
     }
 }
 
-fn trace_sql_stmt(ev: rusqlite::trace::TraceEvent<'_>) {
-    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = ev {
-        GLOBAL_SQL_COUNTER.record_sql(sql);
-    }
-}
-
 pub(crate) fn enable_sql_tracing_on_conn(conn: &Connection) {
-    conn.trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(trace_sql_stmt),
-    );
+    conn.enable_sql_tracing();
 }
 
 /// Nestable SQLite `SAVEPOINT` guard that dereferences to `Connection` and rolls back automatically on drop
@@ -107,7 +99,7 @@ pub struct StoreSavepoint<'a> {
 }
 
 impl<'a> StoreSavepoint<'a> {
-    pub(crate) fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn new(conn: &'a Connection) -> DbResult<Self> {
         let id = NEXT_SAVEPOINT_ID.fetch_add(1, Ordering::Relaxed);
         let name = format!("fc_sp_{id}");
         conn.execute_batch(&format!("SAVEPOINT {name};"))?;
@@ -118,7 +110,7 @@ impl<'a> StoreSavepoint<'a> {
         })
     }
 
-    pub fn commit(mut self) -> rusqlite::Result<()> {
+    pub fn commit(mut self) -> DbResult<()> {
         self.conn
             .execute_batch(&format!("RELEASE SAVEPOINT {};", self.name))?;
         self.committed = true;
@@ -442,7 +434,7 @@ impl KnowledgeStore {
         &self.configured_lenses
     }
 
-    pub fn savepoint(&self) -> rusqlite::Result<StoreSavepoint<'_>> {
+    pub fn savepoint(&self) -> DbResult<StoreSavepoint<'_>> {
         StoreSavepoint::new(&self.conn)
     }
 
@@ -632,7 +624,7 @@ impl KnowledgeStore {
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
                 params![key],
-                |row| row.get::<_, String>(0),
+                |row| row.get::<String>(0),
             )
             .optional()?;
         Ok(val)
@@ -757,7 +749,7 @@ impl KnowledgeStore {
             .query_row(
                 "SELECT dim, vec_blob FROM embeddings WHERE entry_id = ?1 AND model_id = ?2",
                 params![entry_id, model_id],
-                |r| Ok((r.get::<_, usize>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                |r| Ok((r.get::<usize>(0)?, r.get::<Vec<u8>>(1)?)),
             )
             .optional()?;
 
@@ -1277,7 +1269,7 @@ impl KnowledgeStore {
              ORDER BY bm25(entry_fts, 3.0, 1.0, 2.0) ASC, f.id ASC
              LIMIT 200",
         )?;
-        let rows = stmt.query_map(params![match_expr], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![match_expr], |r| r.get::<String>(0))?;
         let mut ranks = HashMap::new();
         for (idx, row) in rows.enumerate() {
             ranks.insert(row?, idx);
@@ -2084,7 +2076,7 @@ pub(crate) fn upsert_entry_in_tx(
     Ok(content_unchanged)
 }
 
-fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+fn row_to_entry(row: &DbRow) -> DbResult<Entry> {
     let scope_kind_raw: String = row.get(1)?;
     let scope_id: String = row.get(2)?;
     let kind_raw: String = row.get(3)?;

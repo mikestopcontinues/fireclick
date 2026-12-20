@@ -1445,7 +1445,7 @@ fn session_archive_redacts_before_write_and_on_egress() -> TestResult {
     )?;
 
     // Inspect raw SQLite storage directly to prove secrets never touched disk
-    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    let raw_conn = fc_core::db::DbConn::open(&db_path)?;
     let stored_inline: String = raw_conn.query_row(
         "SELECT inline_content FROM session_turns WHERE session_id = 's-sec' AND turn_index = 0",
         [],
