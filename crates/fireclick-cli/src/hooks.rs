@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use fc_ai::{evaluate_diff_guardrails, should_extract_turn};
 use fc_core::{
@@ -14,15 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::runtime::{
-    AppRuntime, CliError, StopWorkerJob, decision_dag_and_roles_default_enabled, delta_l0_enabled,
+    AppRuntime, CliError, StopWorkerJob, canonical_git_repo_root_if_worktree_container,
+    collapse_worktree_container_roots, decision_dag_and_roles_default_enabled, delta_l0_enabled,
     env_flag_truthy, exp_overlap_leases_lenses_enabled, exp_r1_consensus_enabled,
-    exp_subtractive_diet_enabled, infer_risk_review_lens, is_plugin_install_dir,
-    is_plugin_install_dir_path, is_subprocess_guarded, knowledge_v2_default_enabled,
-    lease_guard_default_enabled, resolve_effective_cwd,
+    exp_subtractive_diet_enabled, infer_risk_review_lens, is_non_project_ambient_dir,
+    is_plugin_install_dir, is_plugin_install_dir_path, is_subprocess_guarded,
+    knowledge_v2_default_enabled, lease_guard_default_enabled, resolve_effective_cwd,
+    resolve_git_repo_root_for_path,
 };
 
 const GROK_ADDITIONAL_CONTEXT_CAP: usize = 9_500;
 const STOP_EXCERPT_MAX_CHARS: usize = 12_000;
+const HOOK_STATE_PRUNE_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookTarget {
@@ -92,6 +96,71 @@ struct SessionHookState {
     known_task_ids: BTreeSet<String>,
     #[serde(default)]
     active_streams: BTreeSet<String>,
+    #[serde(default)]
+    initial_brief_delivered: bool,
+    #[serde(default)]
+    surfaced_entry_fps: BTreeMap<String, String>,
+    #[serde(default)]
+    surfaced_task_fps: BTreeMap<String, String>,
+    #[serde(default)]
+    surfaced_drifted_ids: BTreeSet<String>,
+    #[serde(default)]
+    surfaced_claim_overlaps: BTreeSet<String>,
+}
+
+fn prune_stale_hook_states(store_dir: &Path, active_session_id: &str) {
+    let active_slug = sanitize_slug(active_session_id);
+    let active_hook = format!("hook-state-{active_slug}.json");
+    let active_shown = format!("shown-digests-{active_slug}.json");
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(HOOK_STATE_PRUNE_AGE_SECS))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let Ok(entries) = fs::read_dir(store_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if name_s == active_hook || name_s == active_shown {
+            continue;
+        }
+        let is_ephemeral_state = (name_s.starts_with("hook-state-")
+            || name_s.starts_with("shown-digests-"))
+            && name_s.ends_with(".json");
+        if !is_ephemeral_state {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+            && mtime < cutoff
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_ephemeral_subagent_stop(payload: &Value) -> bool {
+    for key in [
+        "parent_session_id",
+        "parentSessionId",
+        "parentConversationId",
+        "parent_conversation_id",
+        "agent_type",
+        "subagent_type",
+    ] {
+        if payload
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    env::var("FIRECLICK_ROLE")
+        .ok()
+        .is_some_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "worker" | "critic"))
 }
 
 impl SessionHookState {
@@ -186,15 +255,35 @@ pub fn handle_hook_with_stdin(
         return Ok(neutral_allow_output(target, event_kind));
     }
 
-    // When a single non-Git parent directory (e.g. `$HOME` or `~/Code`) runs file hooks against
-    // an absolute path inside a single child Git repository, route directly to that child repo so
-    // repo memories/guardrails do not accumulate in the parent home store.
+    // If single cwd is a non-Git worktree container (e.g. `~/Code/cosmo-worktrees`), route directly
+    // to its canonical Git repository root.
     if explicit_cwd.is_none()
-        && matches!(event_kind, HookEventKind::PreToolUse | HookEventKind::PostToolUse)
-        && !is_inside_git_repo(&cwd)
-        && let Some(child_repo) = infer_child_git_repo_from_payload(&cwd, &payload)
+        && let Some(canon_repo) = canonical_git_repo_root_if_worktree_container(&cwd)
     {
-        cwd = child_repo;
+        cwd = canon_repo;
+    }
+
+    // When a single non-Git parent or ambient scratch directory (e.g. `$HOME`, `~/Code`, or
+    // Antigravity `outside-of-project` scratch dir) runs hooks against a single real Git repo,
+    // route directly to that repo so briefs, tasks, guardrails, and L2 archive stay on the repo.
+    if explicit_cwd.is_none() && !is_inside_git_repo(&cwd) {
+        let ambient = is_non_project_ambient_dir(&cwd);
+        if matches!(event_kind, HookEventKind::PreToolUse | HookEventKind::PostToolUse)
+            && let Some(target_repo) = infer_git_repo_from_payload(&cwd, &payload, ambient)
+        {
+            if ambient {
+                record_ambient_session_repo_redirect(&cwd, &session_id, &target_repo);
+            }
+            cwd = target_repo;
+        } else if ambient
+            && matches!(
+                event_kind,
+                HookEventKind::SessionStart | HookEventKind::TurnStart | HookEventKind::Stop
+            )
+            && let Some(redirected) = lookup_ambient_session_repo_redirect(&cwd, &session_id)
+        {
+            cwd = redirected;
+        }
     }
 
     let Ok(mut runtime) = AppRuntime::open(&cwd) else {
@@ -492,11 +581,20 @@ fn handle_turn_or_session_start(
         state.onboarding_shown = true;
     }
 
+    if is_session_start {
+        prune_stale_hook_states(&runtime.config.workspace.store_dir, session_id);
+    }
+
     let is_compaction_or_resume = is_compaction_or_resume_event(payload, raw_event_name);
     if is_compaction_or_resume
         && (decision_dag_and_roles_default_enabled() || knowledge_v2_default_enabled())
     {
         state.last_brief_digest = None;
+        state.initial_brief_delivered = false;
+        state.surfaced_entry_fps.clear();
+        state.surfaced_task_fps.clear();
+        state.surfaced_drifted_ids.clear();
+        state.surfaced_claim_overlaps.clear();
         state.surfaced_files.clear();
         state.prompt_l2_scouted = false;
         let shown_path = runtime
@@ -513,13 +611,15 @@ fn handle_turn_or_session_start(
         && prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
 
     // Delta-only intra-session L0 re-delivery (`M2` / `K2`): on non-SessionStart, non-compaction turns
-    // where project state (HEAD commit, active entries, anchor drift, leases, and task statuses) has not
-    // changed since the last surfaced brief in this session, skip re-injecting the full 1,200-token brief.
+    // after the initial full brief has already been delivered in this session:
+    // - If project state has not changed, skip re-injecting completely (0 bytes).
+    // - If project state changed (e.g. sibling session entry, task status, or newly drifted anchor),
+    //   emit ONLY a compact `# Knowledge Brief Delta` instead of re-dumping the entire L0 brief +
+    //   static contract on every turn or subagent wakeup.
     if delta_l0_enabled()
         && runtime.config.backend.mode != fc_core::BackendMode::Remote
         && !is_session_start
         && !is_compaction_or_resume
-        && state.staged_antigravity_updates.is_empty()
     {
         if runtime.config.workspace.is_git_repo {
             let drifted = runtime
@@ -532,7 +632,16 @@ fn handle_turn_or_session_start(
             }
         }
         let current_fp = runtime.compute_state_fingerprint();
+        let staged_updates = if target == HookTarget::Antigravity {
+            std::mem::take(&mut state.staged_antigravity_updates)
+        } else {
+            Vec::new()
+        };
         if state.last_brief_digest.as_deref() == Some(current_fp.as_str()) {
+            if !staged_updates.is_empty() {
+                state.save(&runtime.config.workspace.store_dir, session_id);
+                return Ok(Some(format_antigravity_inject(&staged_updates.join("\n\n"))));
+            }
             if needs_first_prompt_l2_scout {
                 state.prompt_l2_scouted = true;
                 state.save(&runtime.config.workspace.store_dir, session_id);
@@ -555,6 +664,40 @@ fn handle_turn_or_session_start(
             }
             state.save(&runtime.config.workspace.store_dir, session_id);
             return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
+        }
+
+        if state.initial_brief_delivered {
+            let mut delta_parts: Vec<String> = Vec::new();
+            if let Some(delta) = runtime.render_mid_session_delta_brief(
+                &state.surfaced_entry_fps,
+                &state.surfaced_task_fps,
+                &state.surfaced_drifted_ids,
+            ) {
+                delta_parts.push(delta);
+            }
+            if !staged_updates.is_empty() {
+                delta_parts.extend(staged_updates);
+            }
+            let (e_fps, t_fps, d_ids) = runtime.snapshot_brief_state();
+            state.surfaced_entry_fps = e_fps;
+            state.surfaced_task_fps = t_fps;
+            state.surfaced_drifted_ids = d_ids;
+            state.last_brief_digest = Some(current_fp);
+            state.save(&runtime.config.workspace.store_dir, session_id);
+            if delta_parts.is_empty() {
+                return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
+            }
+            let combined = delta_parts.join("\n\n");
+            let event_label = if raw_event_name.is_empty() {
+                "UserPromptSubmit"
+            } else {
+                raw_event_name
+            };
+            return Ok(format_context_output(target, event_label, combined.trim()));
+        }
+
+        if !staged_updates.is_empty() {
+            state.staged_antigravity_updates = staged_updates;
         }
     }
 
@@ -660,6 +803,11 @@ fn handle_turn_or_session_start(
     };
 
     if delta_l0_enabled() {
+        let (e_fps, t_fps, d_ids) = runtime.snapshot_brief_state();
+        state.surfaced_entry_fps = e_fps;
+        state.surfaced_task_fps = t_fps;
+        state.surfaced_drifted_ids = d_ids;
+        state.initial_brief_delivered = true;
         state.last_brief_digest = Some(runtime.compute_state_fingerprint());
     }
 
@@ -890,6 +1038,16 @@ fn handle_pre_tool_use(
                 .store
                 .check_path_overlap(Some(owner_for_soft), rel_path)?;
             for c in conflicts {
+                // Skip unattributed default `owner="agent"` soft-claim self-collisions in solo
+                // sessions (matching `check_lease_overlap`), and surface any peer soft-claim
+                // advisory at most once per `(task_id, file_path)` in a session.
+                if current_owner.is_none() && c.owner.eq_ignore_ascii_case("agent") {
+                    continue;
+                }
+                let dedupe_key = format!("{}:{}", c.task_id, c.file_path);
+                if !state.surfaced_claim_overlaps.insert(dedupe_key) {
+                    continue;
+                }
                 advisories.push(format!(
                     "[fc_claim_overlap] `{}` is soft-claimed by in-progress task `{}` ({}) owned by `{}` (pattern `{}`). Coordinate before overwriting.",
                     c.file_path, c.task_id, c.task_title, c.owner, c.matched_pattern
@@ -1466,13 +1624,26 @@ fn handle_stop(
         }
     }
 
+    prune_stale_hook_states(&runtime.config.workspace.store_dir, session_id);
+
     if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
         let should_push_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
             && runtime.config.backend.url_trusted
             && runtime.config.backend.url.is_some();
 
+        // Never run speculative passive L1 extraction in ambient non-project dirs (`$HOME`, `/tmp`,
+        // scratch dirs) or ephemeral subagent/worker stops, which otherwise accumulate noisy
+        // `agent_inferred` observations. Explicit MCP/CLI `fc_kb_record` still works everywhere.
+        let suppress_ambient_extract = (!runtime.config.workspace.is_git_repo
+            && is_non_project_ambient_dir(&runtime.config.workspace.workspace_root))
+            || is_ephemeral_subagent_stop(payload);
+
         // Trigger L1 passive extraction (and/or async remote L2 push) without blocking Stop (<5ms).
-        if (!skip_l1_extract && runtime.config.llm.mode != LlmMode::Off) || should_push_remote {
+        if (!skip_l1_extract
+            && !suppress_ambient_extract
+            && runtime.config.llm.mode != LlmMode::Off)
+            || should_push_remote
+        {
             let excerpt = format_turns_excerpt(&new_turns, STOP_EXCERPT_MAX_CHARS);
             if !excerpt.trim().is_empty() || should_push_remote {
                 let job = StopWorkerJob {
@@ -1848,7 +2019,7 @@ fn extract_hook_workspace_paths(payload: &Value) -> Vec<PathBuf> {
             push_dir(s);
         }
     }
-    out
+    collapse_worktree_container_roots(out)
 }
 
 fn match_path_to_workspace_roots(raw: &str, roots: &[PathBuf]) -> Option<PathBuf> {
@@ -1866,7 +2037,17 @@ fn match_path_to_workspace_roots(raw: &str, roots: &[PathBuf]) -> Option<PathBuf
             }
         }
     }
-    best.map(|(_, r)| r)
+    if best.is_some() {
+        return best.map(|(_, r)| r);
+    }
+    // If `norm` lies inside a linked Git worktree (e.g. `~/Code/cosmo-worktrees/<branch>/...`),
+    // match its canonical main repository root against attached `roots`.
+    if let Some(canon_repo) = resolve_git_repo_root_for_path(&norm)
+        && roots.contains(&canon_repo)
+    {
+        return Some(canon_repo);
+    }
+    None
 }
 
 fn infer_workspace_from_tool_payload(payload: &Value, roots: &[PathBuf]) -> MultiRootMatch {
@@ -1913,7 +2094,11 @@ fn infer_workspace_from_tool_payload(payload: &Value, roots: &[PathBuf]) -> Mult
     MultiRootMatch::None
 }
 
-fn infer_child_git_repo_from_payload(parent_cwd: &Path, payload: &Value) -> Option<PathBuf> {
+fn infer_git_repo_from_payload(
+    parent_cwd: &Path,
+    payload: &Value,
+    allow_external_repo: bool,
+) -> Option<PathBuf> {
     let parent_canon = fs::canonicalize(parent_cwd).unwrap_or_else(|_| parent_cwd.to_path_buf());
     let tool_args = extract_tool_args(payload);
     let mut raw_paths = Vec::new();
@@ -1926,30 +2111,70 @@ fn infer_child_git_repo_from_payload(parent_cwd: &Path, payload: &Value) -> Opti
             continue;
         }
         let norm = canonicalize_or_existing_ancestor_hook(&pb);
-        if !norm.starts_with(&parent_canon) || norm == parent_canon {
+        if !allow_external_repo && (!norm.starts_with(&parent_canon) || norm == parent_canon) {
             continue;
         }
-        let mut cursor = norm.parent();
-        let mut found = None;
-        while let Some(dir) = cursor {
-            if dir == parent_canon || !dir.starts_with(&parent_canon) {
-                break;
-            }
-            if dir.join(".git").exists() {
-                found = Some(dir.to_path_buf());
-                break;
-            }
-            cursor = dir.parent();
+        let Some(repo) = resolve_git_repo_root_for_path(&norm) else {
+            continue;
+        };
+        if !allow_external_repo && (repo == parent_canon || !repo.starts_with(&parent_canon)) {
+            continue;
         }
-        if let Some(repo) = found {
-            match &matched_repo {
-                None => matched_repo = Some(repo),
-                Some(prev) if prev == &repo => {}
-                Some(_) => return None,
-            }
+        if is_plugin_install_dir_path(&repo) {
+            continue;
+        }
+        match &matched_repo {
+            None => matched_repo = Some(repo),
+            Some(prev) if prev == &repo => {}
+            Some(_) => return None,
         }
     }
     matched_repo
+}
+
+fn ambient_redirect_file(session_id: &str) -> Option<PathBuf> {
+    let home = fc_core::FireclickHome::resolve().ok()?;
+    let slug = sanitize_slug(session_id);
+    if slug.is_empty() {
+        return None;
+    }
+    Some(
+        home.as_path()
+            .join("session-redirects")
+            .join(format!("{slug}.txt")),
+    )
+}
+
+fn record_ambient_session_repo_redirect(_ambient_cwd: &Path, session_id: &str, repo: &Path) {
+    let Some(path) = ambient_redirect_file(session_id) else {
+        return;
+    };
+    let repo_str = repo.to_string_lossy().to_string();
+    let existing = fs::read_to_string(&path).ok();
+    let existing_trim = existing.as_deref().map(str::trim);
+    match existing_trim {
+        None | Some("") => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, repo_str);
+        }
+        Some(prev) if prev == repo_str || prev == "AMBIGUOUS" => {}
+        Some(_) => {
+            let _ = fs::write(&path, "AMBIGUOUS");
+        }
+    }
+}
+
+fn lookup_ambient_session_repo_redirect(_ambient_cwd: &Path, session_id: &str) -> Option<PathBuf> {
+    let path = ambient_redirect_file(session_id)?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "AMBIGUOUS" {
+        return None;
+    }
+    let pb = PathBuf::from(trimmed);
+    (pb.is_dir() && is_inside_git_repo(&pb) && !is_plugin_install_dir_path(&pb)).then_some(pb)
 }
 
 fn inspect_multi_workspace_session_activity(

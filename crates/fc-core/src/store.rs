@@ -1612,29 +1612,58 @@ impl KnowledgeStore {
         }
 
         if !drifted_entries.is_empty() {
-            out.push_str("\n## Verify before relying on (anchor drifted)\n");
+            const MAX_DRIFTED_IN_BRIEF: usize = 3;
+            const DRIFTED_SECTION_MAX_TOKENS: usize = 350;
+            let mut sorted_drifted: Vec<&Entry> = drifted_entries.clone();
+            sorted_drifted.sort_by(|a, b| {
+                let rank = |e: &Entry| -> (u8, u8) {
+                    let kind_rank = match e.kind {
+                        EntryKind::Rule => 0,
+                        EntryKind::Decision => 1,
+                        EntryKind::Fact => 2,
+                    };
+                    let auth_rank = match e.authority {
+                        Authority::HumanDecided | Authority::HumanStated => 0,
+                        Authority::AgentObserved => 1,
+                        Authority::AgentInferred => 2,
+                    };
+                    (kind_rank, auth_rank)
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             for entry in &drifted_entries {
                 rendered_ids.insert(entry.id.clone());
+            }
+            out.push_str("\n## Verify before relying on (anchor drifted)\n");
+            let mut shown_drifted = 0usize;
+            let mut drifted_tokens = 0usize;
+            for entry in &sorted_drifted {
+                if shown_drifted >= MAX_DRIFTED_IN_BRIEF {
+                    break;
+                }
                 let drifted_specs: Vec<String> = entry
                     .anchors
                     .iter()
                     .filter(|a| a.drifted)
                     .map(Anchor::display_spec)
                     .collect();
-                out.push_str(&format!(
+                let mut block = format!(
                     "- [{}:{}] {} (drifted: {})\n",
                     entry.kind.as_str(),
                     entry.id,
                     entry.title,
                     drifted_specs.join(", ")
-                ));
+                );
 
                 for link in &entry.links {
                     if link.relation == LinkRelation::Evidence
                         && link.target_kind == TargetKind::SessionTurn
                     {
                         let link_spec = format!("evidence:session_turn:{}", link.target_ref);
-                        out.push_str(&format!("  Evidence: `{link_spec}`\n"));
+                        block.push_str(&format!("  Evidence: `{link_spec}`\n"));
 
                         let excerpt = req
                             .session_archive_summary
@@ -1655,11 +1684,29 @@ impl KnowledgeStore {
 
                         if let Some(ex) = excerpt {
                             for line in ex.lines().take(2) {
-                                out.push_str(&format!("  > {}\n", redact_secrets(line)));
+                                let redacted = redact_secrets(line);
+                                let clipped: String = redacted.chars().take(160).collect();
+                                block.push_str(&format!("  > {clipped}\n"));
                             }
                         }
+                        break;
                     }
                 }
+
+                let block_cost = estimate_tokens(&block);
+                if shown_drifted > 0 && drifted_tokens + block_cost > DRIFTED_SECTION_MAX_TOKENS {
+                    break;
+                }
+                drifted_tokens += block_cost;
+                shown_drifted += 1;
+                rendered_ids.insert(entry.id.clone());
+                out.push_str(&block);
+            }
+            let remaining_drifted = drifted_entries.len().saturating_sub(shown_drifted);
+            if remaining_drifted > 0 {
+                out.push_str(&format!(
+                    "- ... (+{remaining_drifted} more drifted entries; run `fc_kb_check` to inspect or re-anchor)\n"
+                ));
             }
         }
 

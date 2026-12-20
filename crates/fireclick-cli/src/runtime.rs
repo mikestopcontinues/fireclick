@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -147,7 +147,10 @@ pub fn exp_subtractive_diet_enabled() -> bool {
                     .as_deref(),
                 Some("lazy-cache" | "lazy" | "l1-cache" | "default" | "legacy" | "0" | "off")
             )
-            && matches!(detect_active_harness_id(), "claude-code" | "codex" | "grok"))
+            && matches!(
+                detect_active_harness_id(),
+                "claude-code" | "codex" | "grok" | "antigravity"
+            ))
 }
 
 pub fn exp_r1_consensus_enabled() -> bool {
@@ -354,6 +357,154 @@ pub fn is_plugin_install_dir(workspace: &fc_core::WorkspaceResolution) -> bool {
         return false;
     }
     is_plugin_install_dir_path(&workspace.workspace_root)
+}
+
+/// Returns `true` when `dir` is an ambient non-project directory (`$HOME`, `/tmp`, `/var/folders`,
+/// `~/.gemini/antigravity/scratch`, or `~/.agents/fireclick`) that should never accumulate passive
+/// `Stop` L1 extractions or hijack an active Git repo session.
+pub fn is_non_project_ambient_dir(dir: &Path) -> bool {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if canon.ancestors().any(|anc| anc.join(".git").exists()) {
+        return false;
+    }
+    let tmp_canon = fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| env::temp_dir());
+    if canon == tmp_canon
+        || canon == Path::new("/tmp")
+        || canon == Path::new("/private/tmp")
+        || canon.starts_with("/var/folders")
+        || canon.starts_with("/private/var/folders")
+    {
+        return true;
+    }
+    if let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_pb = PathBuf::from(home);
+        let home_canon = fs::canonicalize(&home_pb).unwrap_or(home_pb);
+        if canon == home_canon {
+            return true;
+        }
+        let agy_scratch = home_canon.join(".gemini/antigravity/scratch");
+        if canon == agy_scratch || canon.starts_with(&agy_scratch) {
+            return true;
+        }
+        let fc_home = home_canon.join(".agents/fireclick");
+        if canon == fc_home || canon.starts_with(&fc_home) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the canonical main Git repository root for any file or directory path inside a
+/// normal Git checkout or a linked Git worktree, in pure Rust without spawning `git`.
+pub fn resolve_git_repo_root_for_path(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let canon = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    for anc in canon.ancestors() {
+        let dot_git = anc.join(".git");
+        if dot_git.is_dir() {
+            return Some(anc.to_path_buf());
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) = fs::read_to_string(&dot_git)
+                && let Some(line) = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))
+            {
+                let raw_gd = PathBuf::from(line.trim());
+                let resolved_gd = if raw_gd.is_absolute() {
+                    raw_gd
+                } else {
+                    anc.join(raw_gd)
+                };
+                let gd_canon = fs::canonicalize(&resolved_gd).unwrap_or(resolved_gd);
+                // Linked worktree gitdir is `<main_repo>/.git/worktrees/<name>`.
+                if let Some(wt_parent) = gd_canon.parent()
+                    && wt_parent.file_name().is_some_and(|n| n == "worktrees")
+                    && let Some(common_git) = wt_parent.parent()
+                    && common_git.file_name().is_some_and(|n| n == ".git")
+                    && let Some(main_repo) = common_git.parent()
+                    && main_repo.is_dir()
+                {
+                    return Some(
+                        fs::canonicalize(main_repo).unwrap_or_else(|_| main_repo.to_path_buf()),
+                    );
+                }
+            }
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+/// If `dir` is a non-Git container directory whose immediate Git-worktree subdirectories all belong
+/// to the same single canonical Git repository (e.g. `~/Code/cosmo-worktrees/` holding linked
+/// worktrees of `~/Code/cosmo`), returns that canonical repository root.
+pub fn canonical_git_repo_root_if_worktree_container(dir: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !canon.is_dir() || canon.ancestors().any(|anc| anc.join(".git").exists()) {
+        return None;
+    }
+    let entries = fs::read_dir(&canon).ok()?;
+    let mut linked_wt_count = 0usize;
+    let mut common_repo: Option<PathBuf> = None;
+    for entry in entries.flatten().take(64) {
+        let child = entry.path();
+        if !child.is_dir() {
+            continue;
+        }
+        let dot_git = child.join(".git");
+        if !dot_git.exists() {
+            continue;
+        }
+        if dot_git.is_file() {
+            linked_wt_count += 1;
+        }
+        let repo = resolve_git_repo_root_for_path(&child)?;
+        match &common_repo {
+            None => common_repo = Some(repo),
+            Some(prev) if prev == &repo => {}
+            Some(_) => return None,
+        }
+    }
+    if linked_wt_count > 0 {
+        common_repo
+    } else {
+        None
+    }
+}
+
+/// Collapses non-Git worktree-container directories (such as `~/Code/cosmo-worktrees`) into their
+/// canonical Git repository root when either that repo is already attached or the container's
+/// basename names a worktree folder, deduplicating the resulting workspace list.
+pub fn collapse_worktree_container_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let canon_roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|r| fs::canonicalize(&r).unwrap_or(r))
+        .collect();
+    let mut out = Vec::with_capacity(canon_roots.len());
+    for root in &canon_roots {
+        let effective = if let Some(target_repo) =
+            canonical_git_repo_root_if_worktree_container(root)
+        {
+            let name_is_wt = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("worktree"));
+            if name_is_wt || canon_roots.contains(&target_repo) {
+                target_repo
+            } else {
+                root.clone()
+            }
+        } else {
+            root.clone()
+        };
+        if !out.contains(&effective) {
+            out.push(effective);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2778,12 +2929,6 @@ impl AppRuntime {
 
     pub fn compute_state_fingerprint(&self) -> String {
         let mut buf = String::new();
-        if self.config.workspace.is_git_repo
-            && let Some(sha) = current_head_sha(&self.config.workspace.workspace_root)
-        {
-            buf.push_str(&sha);
-            buf.push('|');
-        }
         if let Ok(entries) = self.store.list_active_entries() {
             for e in entries {
                 let drifted = e.anchors.iter().any(|a| a.drifted);
@@ -2817,6 +2962,132 @@ impl AppRuntime {
             }
         }
         short_sha256_hex(&buf)
+    }
+
+    pub fn snapshot_brief_state(
+        &self,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, String>, BTreeSet<String>) {
+        let mut entry_fps = BTreeMap::new();
+        let mut drifted_ids = BTreeSet::new();
+        if let Ok(entries) = self.store.list_active_entries() {
+            for e in entries {
+                let is_drifted = e.anchors.iter().any(|a| a.drifted);
+                if is_drifted {
+                    drifted_ids.insert(e.id.clone());
+                }
+                entry_fps.insert(
+                    e.id.clone(),
+                    format!("{}:{}:{}", e.updated_at, e.open_decision, is_drifted),
+                );
+            }
+        }
+        let mut task_fps = BTreeMap::new();
+        if let Ok(tasks) = self.store.list_all_tasks() {
+            for t in tasks {
+                let eff = self
+                    .store
+                    .effective_task_status(&t)
+                    .unwrap_or(t.status)
+                    .as_str();
+                task_fps.insert(t.id.clone(), eff.to_string());
+            }
+        }
+        (entry_fps, task_fps, drifted_ids)
+    }
+
+    /// Renders a compact mid-session delta brief containing only entries, drifted anchors, or task
+    /// status transitions that changed since the previous surfaced snapshot — avoiding repeated
+    /// full L0 brief + static contract re-injection on routine turns and subagent wakeups.
+    pub fn render_mid_session_delta_brief(
+        &self,
+        prev_entries: &BTreeMap<String, String>,
+        prev_tasks: &BTreeMap<String, String>,
+        prev_drifted: &BTreeSet<String>,
+    ) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+        if let Ok(entries) = self.store.list_active_entries() {
+            let mut new_or_updated = Vec::new();
+            let mut newly_drifted = Vec::new();
+            for e in entries {
+                let is_drifted = e.anchors.iter().any(|a| a.drifted);
+                let fp = format!("{}:{}:{}", e.updated_at, e.open_decision, is_drifted);
+                if is_drifted && !prev_drifted.contains(&e.id) {
+                    newly_drifted.push(e);
+                } else if !is_drifted && prev_entries.get(&e.id).map(String::as_str) != Some(fp.as_str()) {
+                    new_or_updated.push(e);
+                }
+            }
+            for e in new_or_updated.iter().take(5) {
+                let tag = if prev_entries.contains_key(&e.id) {
+                    "updated"
+                } else {
+                    "new"
+                };
+                lines.push(format!(
+                    "- [{tag} {}:{}] ({}) {}",
+                    e.kind.as_str(),
+                    e.id,
+                    e.authority.as_str(),
+                    e.title
+                ));
+            }
+            if new_or_updated.len() > 5 {
+                lines.push(format!(
+                    "- ... (+{} more new/updated entries; run `fc_kb_query` to inspect)",
+                    new_or_updated.len() - 5
+                ));
+            }
+            for e in newly_drifted.iter().take(3) {
+                let drifted_specs: Vec<String> = e
+                    .anchors
+                    .iter()
+                    .filter(|a| a.drifted)
+                    .map(Anchor::display_spec)
+                    .collect();
+                lines.push(format!(
+                    "- [drifted {}:{}] {} ({})",
+                    e.kind.as_str(),
+                    e.id,
+                    e.title,
+                    drifted_specs.join(", ")
+                ));
+            }
+            if newly_drifted.len() > 3 {
+                lines.push(format!(
+                    "- ... (+{} more newly drifted entries; run `fc_kb_check`)",
+                    newly_drifted.len() - 3
+                ));
+            }
+        }
+        if self.config.layers.contains(&Layer::Tasks)
+            && let Ok(tasks) = self.store.list_all_tasks()
+        {
+            let mut task_changes = Vec::new();
+            for t in tasks {
+                let eff = self
+                    .store
+                    .effective_task_status(&t)
+                    .unwrap_or(t.status)
+                    .as_str();
+                if prev_tasks.get(&t.id).map(String::as_str) != Some(eff) {
+                    task_changes.push((t, eff.to_string()));
+                }
+            }
+            for (t, eff) in task_changes.iter().take(5) {
+                lines.push(format!("- [task:{}] -> `{eff}`: {}", t.id, t.title));
+            }
+            if task_changes.len() > 5 {
+                lines.push(format!(
+                    "- ... (+{} more task changes; run `fc_status`)",
+                    task_changes.len() - 5
+                ));
+            }
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(format!("# Knowledge Brief Delta\n{}", lines.join("\n")))
+        }
     }
 
     pub fn supersede_command(

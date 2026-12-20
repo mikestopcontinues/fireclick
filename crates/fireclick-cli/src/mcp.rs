@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 
 use crate::code_mode::{build_code_mode_tool_schemas, build_code_mode_tool_schemas_for_runtime};
 use crate::runtime::{
-    AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode, detect_active_harness_id,
-    exp_knowledge_v2_enabled, exp_output_compress_enabled, exp_r1_consensus_enabled,
-    exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled, is_plugin_install_dir,
-    is_plugin_install_dir_path, knowledge_v2_default_enabled, resolve_effective_cwd,
+    AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode,
+    canonical_git_repo_root_if_worktree_container, collapse_worktree_container_roots,
+    detect_active_harness_id, exp_knowledge_v2_enabled, exp_output_compress_enabled,
+    exp_r1_consensus_enabled, exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled,
+    is_plugin_install_dir, is_plugin_install_dir_path, knowledge_v2_default_enabled,
+    resolve_effective_cwd, resolve_git_repo_root_for_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,13 +36,25 @@ pub fn run_mcp_stdio_with_overrides(
     overrides: &crate::backend::BackendSelectionOverrides,
 ) -> Result<(), CliError> {
     let cwd = resolve_effective_cwd(explicit_cwd, None);
-    let backend =
-        crate::backend::open_backend(&cwd, overrides, std::time::Duration::from_secs(15))?;
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
+
+    // Never open or create a SQLite store inside a global plugin install directory
+    // (such as `~/.gemini/config/plugins/fireclick`) before a real project root arrives via
+    // `roots/list` or an explicit tool `cwd`.
+    if explicit_cwd.is_none()
+        && overrides.mode.is_none()
+        && overrides.remote_url.is_none()
+        && is_plugin_install_dir_path(&cwd)
+    {
+        return serve_mcp_stream_unbound_plugin(&cwd, &mut reader, &mut writer);
+    }
+
+    let backend =
+        crate::backend::open_backend(&cwd, overrides, std::time::Duration::from_secs(15))?;
 
     match backend {
         crate::backend::AnyBackend::Local(mut lb) => {
@@ -181,8 +195,40 @@ fn serve_remote_proxy_mcp_stream<R: Read, W: Write>(
 
 const MAX_CACHED_WORKSPACE_RUNTIMES: usize = 16;
 
+enum DefaultRuntimeSlot<'a> {
+    Borrowed(&'a mut AppRuntime),
+    Owned(Box<AppRuntime>),
+    UnboundPluginDir(PathBuf),
+}
+
+impl<'a> DefaultRuntimeSlot<'a> {
+    fn as_ref(&self) -> Option<&AppRuntime> {
+        match self {
+            Self::Borrowed(rt) => Some(rt),
+            Self::Owned(rt) => Some(rt),
+            Self::UnboundPluginDir(_) => None,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut AppRuntime> {
+        match self {
+            Self::Borrowed(rt) => Some(rt),
+            Self::Owned(rt) => Some(rt),
+            Self::UnboundPluginDir(_) => None,
+        }
+    }
+
+    fn display_root(&self) -> PathBuf {
+        match self {
+            Self::Borrowed(rt) => rt.config.workspace.workspace_root.clone(),
+            Self::Owned(rt) => rt.config.workspace.workspace_root.clone(),
+            Self::UnboundPluginDir(p) => p.clone(),
+        }
+    }
+}
+
 struct McpSessionState<'a> {
-    default_runtime: &'a mut AppRuntime,
+    default_slot: DefaultRuntimeSlot<'a>,
     default_is_plugin_dir: bool,
     workspace_roots: Vec<PathBuf>,
     cached_runtimes: BTreeMap<PathBuf, AppRuntime>,
@@ -196,8 +242,21 @@ impl<'a> McpSessionState<'a> {
     fn new(default_runtime: &'a mut AppRuntime) -> Self {
         let default_is_plugin_dir = is_plugin_install_dir(&default_runtime.config.workspace);
         Self {
-            default_runtime,
+            default_slot: DefaultRuntimeSlot::Borrowed(default_runtime),
             default_is_plugin_dir,
+            workspace_roots: Vec::new(),
+            cached_runtimes: BTreeMap::new(),
+            cache_order: VecDeque::new(),
+            client_supports_roots: false,
+            pending_roots_req_id: None,
+            next_server_req_id: 1,
+        }
+    }
+
+    fn new_unbound_plugin(plugin_dir: PathBuf) -> Self {
+        Self {
+            default_slot: DefaultRuntimeSlot::UnboundPluginDir(plugin_dir),
+            default_is_plugin_dir: true,
             workspace_roots: Vec::new(),
             cached_runtimes: BTreeMap::new(),
             cache_order: VecDeque::new(),
@@ -222,7 +281,7 @@ impl<'a> McpSessionState<'a> {
                 unique.push(canon);
             }
         }
-        self.workspace_roots = unique;
+        self.workspace_roots = collapse_worktree_container_roots(unique);
         if self.workspace_roots.len() == 1 {
             let only = self.workspace_roots[0].clone();
             self.try_rebind_default(&only);
@@ -257,8 +316,10 @@ impl<'a> McpSessionState<'a> {
     }
 
     fn try_rebind_default(&mut self, ws_root: &Path) {
-        if ws_root == self.default_runtime.config.workspace.workspace_root {
-            if !is_plugin_install_dir(&self.default_runtime.config.workspace) {
+        if let Some(rt) = self.default_slot.as_ref()
+            && ws_root == rt.config.workspace.workspace_root
+        {
+            if !is_plugin_install_dir(&rt.config.workspace) {
                 self.default_is_plugin_dir = false;
             }
             return;
@@ -266,7 +327,14 @@ impl<'a> McpSessionState<'a> {
         if let Ok(rebound) = AppRuntime::open(ws_root)
             && !is_plugin_install_dir(&rebound.config.workspace)
         {
-            *self.default_runtime = rebound;
+            match &mut self.default_slot {
+                DefaultRuntimeSlot::Borrowed(rt) => {
+                    **rt = rebound;
+                }
+                DefaultRuntimeSlot::Owned(_) | DefaultRuntimeSlot::UnboundPluginDir(_) => {
+                    self.default_slot = DefaultRuntimeSlot::Owned(Box::new(rebound));
+                }
+            }
             self.default_is_plugin_dir = false;
         }
     }
@@ -307,12 +375,12 @@ impl<'a> McpSessionState<'a> {
         // followed by global `additionalDirectories` (e.g. Claude Code's `~/.claude/settings.json`
         // extra dirs like `/private/tmp`), keep the project root cleanly bound instead of falsely
         // triggering multi-workspace ambiguity.
-        if !self.default_is_plugin_dir && dirs.len() > 1 {
-            let default_canon =
-                std::fs::canonicalize(&self.default_runtime.config.workspace.workspace_root)
-                    .unwrap_or_else(|_| {
-                        self.default_runtime.config.workspace.workspace_root.clone()
-                    });
+        if !self.default_is_plugin_dir
+            && dirs.len() > 1
+            && let Some(rt) = self.default_slot.as_ref()
+        {
+            let default_canon = std::fs::canonicalize(&rt.config.workspace.workspace_root)
+                .unwrap_or_else(|_| rt.config.workspace.workspace_root.clone());
             let first_canon = std::fs::canonicalize(&dirs[0]).unwrap_or_else(|_| dirs[0].clone());
             if first_canon == default_canon {
                 self.workspace_roots = vec![default_canon];
@@ -336,15 +404,17 @@ impl<'a> McpSessionState<'a> {
                 pb.display()
             )));
         }
-        let canon = std::fs::canonicalize(&pb).unwrap_or(pb);
-        if !self.default_is_plugin_dir {
-            let default_canon =
-                std::fs::canonicalize(&self.default_runtime.config.workspace.workspace_root)
-                    .unwrap_or_else(|_| {
-                        self.default_runtime.config.workspace.workspace_root.clone()
-                    });
-            if canon == default_canon {
-                return Ok(self.default_runtime);
+        let canon_raw = std::fs::canonicalize(&pb).unwrap_or(pb);
+        let canon = canonical_git_repo_root_if_worktree_container(&canon_raw).unwrap_or(canon_raw);
+        if !self.default_is_plugin_dir
+            && let Some(rt) = self.default_slot.as_ref()
+        {
+            let default_canon = std::fs::canonicalize(&rt.config.workspace.workspace_root)
+                .unwrap_or_else(|_| rt.config.workspace.workspace_root.clone());
+            if canon == default_canon
+                && let Some(rt_mut) = self.default_slot.as_mut()
+            {
+                return Ok(rt_mut);
             }
         }
         if !self.cached_runtimes.contains_key(&canon) {
@@ -405,6 +475,23 @@ pub fn serve_mcp_stream<R: Read, W: Write>(
     writer: &mut W,
 ) -> Result<(), CliError> {
     let mut state = McpSessionState::new(runtime);
+    serve_mcp_stream_with_state(&mut state, reader, writer)
+}
+
+fn serve_mcp_stream_unbound_plugin<R: Read, W: Write>(
+    plugin_dir: &Path,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    let mut state = McpSessionState::new_unbound_plugin(plugin_dir.to_path_buf());
+    serve_mcp_stream_with_state(&mut state, reader, writer)
+}
+
+fn serve_mcp_stream_with_state<R: Read, W: Write>(
+    state: &mut McpSessionState<'_>,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+) -> Result<(), CliError> {
     while let Some((msg_str, framing)) = read_rpc_message(reader)? {
         let parsed: Value = match serde_json::from_str(&msg_str) {
             Ok(v) => v,
@@ -452,18 +539,24 @@ pub fn serve_mcp_stream<R: Read, W: Write>(
             && !state.default_is_plugin_dir
             && !state.is_ambiguous_multi_root()
             && !crate::runtime::exp_subtractive_diet_enabled()
-            && matches!(
-                state.default_runtime.effective_tool_arch_mode(),
-                ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
-            );
-        let before_names = track_list_change.then(|| active_tool_names(state.default_runtime));
+            && state.default_slot.as_ref().is_some_and(|rt| {
+                matches!(
+                    rt.effective_tool_arch_mode(),
+                    ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
+                )
+            });
+        let before_names = track_list_change
+            .then(|| state.default_slot.as_ref().map(active_tool_names))
+            .flatten();
 
-        if let Some(resp) = dispatch_mcp_payload_with_session(&mut state, &parsed, true, false) {
+        if let Some(resp) = dispatch_mcp_payload_with_session(state, &parsed, true, false) {
             write_rpc_message(writer, &resp, framing)?;
         }
 
-        if let Some(prev) = before_names {
-            let after = active_tool_names(state.default_runtime);
+        if let Some(prev) = before_names
+            && let Some(rt) = state.default_slot.as_ref()
+        {
+            let after = active_tool_names(rt);
             if prev != after {
                 let notif = json!({
                     "jsonrpc": "2.0",
@@ -718,7 +811,15 @@ fn match_path_to_workspace_root(path: &Path, roots: &[PathBuf]) -> Option<PathBu
             }
         }
     }
-    best.map(|(_, r)| r)
+    if best.is_some() {
+        return best.map(|(_, r)| r);
+    }
+    if let Some(canon_repo) = resolve_git_repo_root_for_path(&norm)
+        && roots.contains(&canon_repo)
+    {
+        return Some(canon_repo);
+    }
+    None
 }
 
 fn extract_init_workspace_roots(params: &Value) -> Vec<PathBuf> {
@@ -781,10 +882,12 @@ fn dispatch_rpc_request_session(
                 && !state.default_is_plugin_dir
                 && !state.is_ambiguous_multi_root()
                 && !crate::runtime::exp_subtractive_diet_enabled()
-                && matches!(
-                    state.default_runtime.effective_tool_arch_mode(),
-                    ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
-                );
+                && state.default_slot.as_ref().is_some_and(|rt| {
+                    matches!(
+                        rt.effective_tool_arch_mode(),
+                        ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
+                    )
+                });
             let mut result_obj = json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
@@ -797,12 +900,15 @@ fn dispatch_rpc_request_session(
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             });
-            if remote_mode && let Some(obj) = result_obj.as_object_mut() {
+            if remote_mode
+                && let Some(rt) = state.default_slot.as_ref()
+                && let Some(obj) = result_obj.as_object_mut()
+            {
                 obj.insert(
                     "instructions".to_string(),
                     Value::String(remote_server_instructions(
-                        &state.default_runtime.config.layers,
-                        state.default_runtime.vault_is_active(),
+                        &rt.config.layers,
+                        rt.vault_is_active(),
                     )),
                 );
             }
@@ -818,20 +924,28 @@ fn dispatch_rpc_request_session(
             "result": {}
         })),
         "tools/list" => {
-            let include_vault = state.default_runtime.vault_is_active();
+            let include_vault = state
+                .default_slot
+                .as_ref()
+                .is_some_and(AppRuntime::vault_is_active);
             let mut tools = if remote_mode {
-                build_remote_tool_schemas(&state.default_runtime.config.layers, include_vault)
+                let layers = state
+                    .default_slot
+                    .as_ref()
+                    .map(|rt| rt.config.layers.as_slice())
+                    .unwrap_or(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow]);
+                build_remote_tool_schemas(layers, include_vault)
             } else if state.default_is_plugin_dir || state.is_ambiguous_multi_root() {
                 let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
                 let mut base = build_enabled_tool_schemas(&all_layers);
                 attach_local_cwd_property(&mut base);
                 base
-            } else {
-                let mut base = build_enabled_tool_schemas_for_runtime(state.default_runtime);
+            } else if let Some(rt) = state.default_slot.as_ref() {
+                let mut base = build_enabled_tool_schemas_for_runtime(rt);
                 if include_vault
-                    && state.default_runtime.config.layers.contains(&Layer::Knowledge)
+                    && rt.config.layers.contains(&Layer::Knowledge)
                     && !matches!(
-                        state.default_runtime.effective_tool_arch_mode(),
+                        rt.effective_tool_arch_mode(),
                         ToolArchMode::CapFs | ToolArchMode::CodeModePure
                     )
                 {
@@ -840,6 +954,11 @@ fn dispatch_rpc_request_session(
                 if allow_workspace_rebind {
                     attach_local_cwd_property(&mut base);
                 }
+                base
+            } else {
+                let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
+                let mut base = build_enabled_tool_schemas(&all_layers);
+                attach_local_cwd_property(&mut base);
                 base
             };
             attach_mcp_tool_annotations(&mut tools);
@@ -892,10 +1011,46 @@ fn dispatch_rpc_request_session(
             {
                 Err(CliError::Usage(format!(
                     "fireclick mcp is running globally from its plugin directory ({}); pass `cwd` set to the active workspace path (e.g. {{\"cwd\": \"/path/to/repo\", ...}}) so knowledge, tasks, and sessions target the right project.",
-                    state.default_runtime.config.workspace.workspace_root.display()
+                    state.default_slot.display_root().display()
                 )))
+            } else if let Some(rt) = state.default_slot.as_mut() {
+                Ok(rt)
             } else {
-                Ok(state.default_runtime)
+                // Global unbound plugin-dir mode calling `fc_doctor` or `fc_status(mode='portfolio')`
+                // without `cwd`: answer read-only diagnostics directly without opening/creating a
+                // store for the plugin install directory.
+                let plugin_dir = state.default_slot.display_root();
+                let global_val = if tool_name == "fc_doctor" {
+                    let home = fc_core::FireclickHome::resolve()
+                        .map(|h| h.as_path().display().to_string())
+                        .unwrap_or_default();
+                    json!({
+                        "ok": true,
+                        "mode": "global_plugin_unbound",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "harness": detect_active_harness_id(),
+                        "plugin_dir": plugin_dir.display().to_string(),
+                        "fireclick_home": home,
+                        "hint": "Pass `cwd` set to an active repository path for workspace-scoped checks, entries, and tasks.",
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "mode": "global_plugin_unbound",
+                        "hint": "Pass `cwd` (or `scan_dir`) to inspect a project or portfolio.",
+                    })
+                };
+                let compact =
+                    serde_json::to_string(&global_val).unwrap_or_else(|_| global_val.to_string());
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": compact }],
+                        "structuredContent": global_val,
+                        "isError": false,
+                    }
+                }));
             };
 
             let call_res = match target_runtime {

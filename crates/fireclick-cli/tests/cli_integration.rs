@@ -5283,3 +5283,333 @@ fn wave9b_solo_mcp_lease_and_claude_roots_additional_dirs_zero_bounces()
 
     Ok(())
 }
+
+#[test]
+fn agy_audit_1a_delta_brief_worktree_collapse_plugin_lazy_and_dedupe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let fc_home = tmp.path().join("fc-home");
+
+    // 1. Global plugin install dir MUST NOT create any `stores/*` directory when `fireclick mcp`
+    //    boots and serves `fc_doctor` without `cwd`.
+    let plugin_dir = tmp.path().join("global-plugin-fc");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(plugin_dir.join("plugin.json"), r#"{"name":"fireclick"}"#)?;
+    fs::write(plugin_dir.join("hooks.json"), r#"{"fireclick":{}}"#)?;
+    let init_and_doc = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"agy","version":"1.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fc_doctor","arguments":{}}}"#,
+        "\n"
+    );
+    let mcp_doc = run_cli(&plugin_dir, &fc_home, &["mcp"], &[], Some(init_and_doc))?;
+    assert_eq!(mcp_doc.code, 0, "stderr: {}", mcp_doc.stderr);
+    assert!(
+        mcp_doc.stdout.contains("global_plugin_unbound"),
+        "expected unbound global doctor output: {}",
+        mcp_doc.stdout
+    );
+    let stores_dir = fc_home.join("stores");
+    let created_stores: Vec<String> = if stores_dir.is_dir() {
+        fs::read_dir(&stores_dir)?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        created_stores.is_empty(),
+        "launching fireclick mcp from global plugin dir must NOT create a store: {created_stores:?}"
+    );
+
+    // 2. Repo + sibling `*-worktrees` container collapses to single canonical repo (zero
+    //    `[fc_multi_workspace]` and zero duplicate `*-worktrees-*` store).
+    let repo = tmp.path().join("cosmo-app");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n")?;
+    init_git_repo(&repo)?;
+    git_commit_all(&repo, "init")?;
+
+    let wt_container = tmp.path().join("cosmo-app-worktrees");
+    fs::create_dir_all(&wt_container)?;
+    let wt_branch = wt_container.join("feat-router");
+    let wt_status = Command::new("git")
+        .args(["worktree", "add", "-b", "feat/router"])
+        .arg(&wt_branch)
+        .current_dir(&repo)
+        .status()?;
+    assert!(wt_status.success(), "git worktree add failed");
+
+    // Seed 6 entries anchored to src/lib.rs, then modify src/lib.rs to cause drift on all 6.
+    for i in 1..=6 {
+        let rec = run_cli(
+            &repo,
+            &fc_home,
+            &[
+                "kb",
+                "record",
+                "--kind",
+                "fact",
+                "--title",
+                &format!("Drifted invariant #{i}"),
+                "--body",
+                &format!("Must stay verified #{i}"),
+                "--anchor",
+                "file:src/lib.rs",
+            ],
+            &[],
+            None,
+        )?;
+        assert_eq!(rec.code, 0, "stderr: {}", rec.stderr);
+    }
+    fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n")?;
+    git_commit_all(&repo, "bump v")?;
+    let chk = run_cli(&repo, &fc_home, &["kb", "check"], &[], None)?;
+    assert_eq!(chk.code, 0, "stderr: {}", chk.stderr);
+
+    let canon_repo = fs::canonicalize(&repo)?.to_string_lossy().to_string();
+    let canon_wt_container = fs::canonicalize(&wt_container)?
+        .to_string_lossy()
+        .to_string();
+
+    // SessionStart with BOTH [repo, repo-worktrees] -> zero `[fc_multi_workspace]` + capped drifted (3 + "+3 more").
+    let start_payload = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "agy-1a-conv-1",
+        "workspacePaths": [canon_repo, canon_wt_container],
+        "prompt": "Continue refactor"
+    });
+    let start_res = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&start_payload.to_string()),
+    )?;
+    assert_eq!(start_res.code, 0, "stderr: {}", start_res.stderr);
+    assert!(
+        !start_res.stdout.contains("[fc_multi_workspace]"),
+        "worktree container sibling must collapse without [fc_multi_workspace]: {}",
+        start_res.stdout
+    );
+    assert!(
+        start_res.stdout.contains("+3 more drifted entries"),
+        "drifted anchor section must be capped at 3 + overflow summary: {}",
+        start_res.stdout
+    );
+    let store_names: Vec<String> = fs::read_dir(&stores_dir)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !store_names.iter().any(|n| n.contains("worktrees")),
+        "must NOT create duplicate *-worktrees-* store: {store_names:?}"
+    );
+
+    // 3. Clean git commit with zero new drift -> mid-session PreInvocation emits 0 bytes (`{}`).
+    fs::write(repo.join("README.md"), "# Cosmo App\n")?;
+    git_commit_all(&repo, "add readme")?;
+    let pre_clean = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "conversationId": "agy-1a-conv-1",
+        "workspacePaths": [canon_repo, canon_wt_container],
+        "prompt": "Next step"
+    });
+    let pre_clean_res = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre_clean.to_string()),
+    )?;
+    assert_eq!(pre_clean_res.code, 0, "stderr: {}", pre_clean_res.stderr);
+    assert_eq!(
+        pre_clean_res.stdout.trim(),
+        "{}",
+        "clean git commit with no KB/task/drift change must emit 0-byte no-op on PreInvocation"
+    );
+
+    // 4. Adding ONE new entry -> mid-session PreInvocation emits compact `# Knowledge Brief Delta`
+    //    (NOT full `## State & Status Contract`!).
+    let rec_new = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--kind",
+            "decision",
+            "--title",
+            "Use typed router",
+            "--body",
+            "Switch to typed Solid router.",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(rec_new.code, 0, "stderr: {}", rec_new.stderr);
+    let pre_delta_res = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre_clean.to_string()),
+    )?;
+    assert_eq!(pre_delta_res.code, 0, "stderr: {}", pre_delta_res.stderr);
+    assert!(
+        pre_delta_res.stdout.contains("# Knowledge Brief Delta")
+            && pre_delta_res.stdout.contains("Use typed router")
+            && !pre_delta_res.stdout.contains("## State & Status Contract"),
+        "mid-session PreInvocation must emit compact delta without re-dumping static contract: {}",
+        pre_delta_res.stdout
+    );
+
+    // 5. Soft-claim overlap dedupe: named peer task emits advisory ONCE, not twice on repeated edits.
+    let add_peer = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "task",
+            "upsert",
+            "--id",
+            "t-handoff",
+            "--title",
+            "Handoff refactor",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(add_peer.code, 0, "stderr: {}", add_peer.stderr);
+    let start_peer = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "task",
+            "start",
+            "t-handoff",
+            "--owner",
+            "long-run-agent",
+            "--claim-path",
+            "src/lib.rs",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(start_peer.code, 0, "stderr: {}", start_peer.stderr);
+    // Note: task start acquires a hard lease too; release hard lease so we specifically exercise
+    // the soft-claim `check_path_overlap` dedupe path (exact Tabletoss repro!).
+    let rel = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "mcp",
+        ],
+        &[],
+        Some(&format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "fc_code",
+                    "arguments": {
+                        "cwd": canon_repo,
+                        "code": "fc.leases.release('lease:t-handoff'); return { ok: true };"
+                    }
+                }
+            })
+        )),
+    )?;
+    assert_eq!(rel.code, 0, "stderr: {}", rel.stderr);
+    let pre_edit = json!({
+        "hook_event_name": "PreToolUse",
+        "conversationId": "agy-1a-conv-1",
+        "workspacePaths": [canon_repo],
+        "tool_name": "edit_file",
+        "tool_input": { "Path": repo.join("src/lib.rs").to_string_lossy() }
+    });
+    let edit1 = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre_edit.to_string()),
+    )?;
+    assert_eq!(edit1.code, 0);
+    let edit2 = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre_edit.to_string()),
+    )?;
+    assert_eq!(edit2.code, 0);
+    let drain_payload = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 2,
+        "conversationId": "agy-1a-conv-1",
+        "workspacePaths": [canon_repo],
+        "prompt": "Continue"
+    });
+    let drained = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&drain_payload.to_string()),
+    )?;
+    assert_eq!(drained.code, 0);
+    assert_eq!(
+        drained.stdout.matches("[fc_claim_overlap]").count(),
+        1,
+        "soft-claim advisory must fire at most once per (task, path) in a session: {}",
+        drained.stdout
+    );
+
+    // 6. Outside-of-project ambient scratch dir editing a real Git repo redirects PreInvocation to that repo.
+    let scratch_dir = tmp.path().join("scratch-workspace");
+    fs::create_dir_all(&scratch_dir)?;
+    let canon_scratch = fs::canonicalize(&scratch_dir)?
+        .to_string_lossy()
+        .to_string();
+    let scratch_edit = json!({
+        "hook_event_name": "PostToolUse",
+        "conversationId": "agy-scratch-conv-9",
+        "workspacePaths": [canon_scratch],
+        "tool_name": "edit_file",
+        "tool_input": { "Path": repo.join("src/lib.rs").to_string_lossy() }
+    });
+    let _ = run_cli(
+        &scratch_dir,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&scratch_edit.to_string()),
+    )?;
+    let scratch_pre = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "conversationId": "agy-scratch-conv-9",
+        "workspacePaths": [canon_scratch],
+        "prompt": "Check router decision"
+    });
+    let scratch_brief = run_cli(
+        &scratch_dir,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&scratch_pre.to_string()),
+    )?;
+    assert_eq!(scratch_brief.code, 0, "stderr: {}", scratch_brief.stderr);
+    assert!(
+        scratch_brief.stdout.contains("Use typed router"),
+        "scratch session that edited a single Git repo must surface that repo's brief: {}",
+        scratch_brief.stdout
+    );
+
+    Ok(())
+}
