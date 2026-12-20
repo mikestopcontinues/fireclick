@@ -14,9 +14,9 @@ const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
 const DEFAULT_RECURSION_LIMIT: usize = 128;
 const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
 
-pub const CODE_MODE_CORE_DTS: &str = r#"// Global `as` SDK in capability-isolated sandbox (no fs/net/env; atomic SQLite SAVEPOINT rollback on error).
+pub const CODE_MODE_CORE_DTS: &str = r#"// Global `fc` SDK in capability-isolated sandbox (no fs/net/env; atomic SQLite SAVEPOINT rollback on error).
 // Supports JS/TS, `await`, `console.log(...)`, `return value`, or trailing expression.
-declare const as: {
+declare const fc: {
   status(taskIdOrOpts?: string | { task_id?: string; stream?: string; orient?: boolean; mode?: "wake" | "validate" | "portfolio" }): FrontierStatus;
   validate(): { ok: boolean; files_scanned: number; issue_count: number; issues: Array<{ file: string; line: number; link: string; reason: string; detail: string }> };
   portfolio(opts?: { scan_dir?: string; stall_hours?: number; live?: boolean }): any;
@@ -405,7 +405,7 @@ fn build_code_mode_tool_schemas_with_servers(
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "TypeScript or JavaScript body using the global `as` object. Return a compact summary via `return ...` or a trailing expression."
+                    "description": "TypeScript or JavaScript body using the global `fc` object. Return a compact summary via `return ...` or a trailing expression."
                 }
             }
         }
