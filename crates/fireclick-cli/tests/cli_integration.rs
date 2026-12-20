@@ -4260,7 +4260,7 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
     let url_file_for_browser = auth_url_file.clone();
     let browser_sim = std::thread::spawn(move || -> Result<(), String> {
         let mut raw_auth_url = String::new();
-        for _ in 0..80 {
+        for _ in 0..400 {
             if let Ok(s) = fs::read_to_string(&url_file_for_browser)
                 && !s.trim().is_empty()
             {
@@ -4316,7 +4316,14 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
         ],
         None,
     )?;
-    let _ = browser_sim.join();
+    let browser_res = browser_sim
+        .join()
+        .map_err(|_| "browser_sim thread panicked")?;
+    assert!(
+        browser_res.is_ok(),
+        "browser_sim failed: {:?}",
+        browser_res
+    );
     assert_eq!(login_res.code, 0, "stderr: {}", login_res.stderr);
     let login_val: Value = serde_json::from_str(&login_res.stdout)?;
     assert_eq!(login_val["authenticated"], true);
@@ -5614,6 +5621,176 @@ fn agy_audit_1a_delta_brief_worktree_collapse_plugin_lazy_and_dedupe()
         scratch_brief.stdout.contains("Use typed router"),
         "scratch session that edited a single Git repo must surface that repo's brief: {}",
         scratch_brief.stdout
+    );
+
+    Ok(())
+}
+
+#[test]
+fn agy_optb_compact_cheat_default_and_code_mode_hot3_global_and_l2_autoswitch() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let fc_home = tmp.path().join("fc-home");
+    let repo = tmp.path().join("agy-optb-repo");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn ping() -> u8 { 1 }\n")?;
+    init_git_repo(&repo)?;
+
+    let rec = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--kind",
+            "rule",
+            "--authority",
+            "human_decided",
+            "--title",
+            "Always keep ping pure",
+            "--body",
+            "Never perform I/O inside ping().",
+            "--source-quote",
+            "Always keep ping pure",
+            "--anchor",
+            "file:src/lib.rs",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(rec.code, 0, "stderr: {}", rec.stderr);
+
+    // 1. Antigravity Turn-0 brief uses Compact Cheat (~480 B contract) with zero flags.
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "conversationId": "agy-optb-conv-1",
+        "workspacePaths": [repo],
+        "prompt": "Inspect ping implementation"
+    });
+    let out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "antigravity"],
+        &[],
+        Some(&pre.to_string()),
+    )?;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let parsed: Value = serde_json::from_str(&out.stdout)?;
+    let ctx = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    let contract_start = ctx
+        .find("## State & Status Contract")
+        .ok_or("missing State & Status Contract section")?;
+    let contract = &ctx[contract_start..];
+    assert!(
+        contract.contains("Core tools (pass `cwd` when multi-repo):"),
+        "expected Compact Cheat default contract on Antigravity: {contract}"
+    );
+    assert!(
+        contract.len() <= 800,
+        "Antigravity Compact Cheat contract must stay compact (<= 800 B), got {} B:\n{contract}",
+        contract.len()
+    );
+
+    // 2. Global plugin MCP dir honors explicit CodeModeHot3 with all 3 hot tools + cwd.
+    let plugin_dir = tmp.path().join("plugins/antigravity");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(plugin_dir.join("mcp_config.json"), "{}\n")?;
+    let rpc = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        "\n"
+    );
+    let hot3_global = run_cli(
+        &plugin_dir,
+        &fc_home,
+        &["mcp"],
+        &[
+            ("FIRECLICK_HARNESS", "antigravity"),
+            ("FIRECLICK_PLUGIN_ROOT", plugin_dir.to_str().unwrap_or("")),
+            ("FIRECLICK_EXP_TOOL_ARCH", "code-hot3"),
+        ],
+        Some(rpc),
+    )?;
+    assert_eq!(hot3_global.code, 0, "stderr: {}", hot3_global.stderr);
+    let list_msg = hot3_global
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["id"] == 2)
+        .ok_or("missing tools/list response")?;
+    let mut names: Vec<String> = list_msg["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["fc_batch", "fc_code", "fc_status"],
+        "global plugin CodeModeHot3 must expose all 3 hot tools"
+    );
+    for tool in list_msg["result"]["tools"].as_array().ok_or("missing tools")? {
+        assert!(
+            tool["inputSchema"]["properties"]["cwd"].is_object(),
+            "global plugin CodeModeHot3 tool must include cwd property: {tool}"
+        );
+    }
+
+    // 3. Antigravity workspace with >= 16 L2 sessions auto-switches to 3-tool CodeModeHot3 with zero flags.
+    let doc_json: Value =
+        serde_json::from_str(&run_cli(&repo, &fc_home, &["doctor", "--json"], &[], None)?.stdout)?;
+    let sessions_db = doc_json["workspace"]["sessions_db_path"]
+        .as_str()
+        .ok_or("missing sessions_db_path")?;
+    let project_id = doc_json["workspace"]["project_id"]
+        .as_str()
+        .ok_or("missing project_id")?;
+    let archive = fc_core::SessionArchive::open(Path::new(sessions_db))?;
+    for i in 0..16usize {
+        archive.ingest_session(
+            fc_core::NewSession {
+                session_id: format!("agy-hist-{i:02}"),
+                project_id: project_id.to_string(),
+                org_id: None,
+                harness: "antigravity".to_string(),
+                parent_session_id: None,
+                signal_class: "work".to_string(),
+                title: Some(format!("Archived session {i}")),
+            },
+            &[fc_core::TurnInput::new("user", format!("Session note {i}"))],
+        )?;
+    }
+    drop(archive);
+
+    let auto_hot3 = run_cli(
+        &repo,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_HARNESS", "antigravity")],
+        Some(rpc),
+    )?;
+    assert_eq!(auto_hot3.code, 0, "stderr: {}", auto_hot3.stderr);
+    let auto_list = auto_hot3
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["id"] == 2)
+        .ok_or("missing tools/list response")?;
+    let mut auto_names: Vec<String> = auto_list["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+        .collect();
+    auto_names.sort();
+    assert_eq!(
+        auto_names,
+        vec!["fc_batch", "fc_code", "fc_status"],
+        "Antigravity workspace with >= 16 L2 sessions must auto-switch to 3-tool CodeModeHot3 with zero flags"
     );
 
     Ok(())

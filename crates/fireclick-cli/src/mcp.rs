@@ -8,7 +8,10 @@ use fc_core::{
 };
 use serde_json::{Value, json};
 
-use crate::code_mode::{build_code_mode_tool_schemas, build_code_mode_tool_schemas_for_runtime};
+use crate::code_mode::{
+    build_code_mode_hot3_tool_schemas, build_code_mode_tool_schemas,
+    build_code_mode_tool_schemas_for_runtime,
+};
 use crate::runtime::{
     AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode,
     canonical_git_repo_root_if_worktree_container, collapse_worktree_container_roots,
@@ -1262,9 +1265,8 @@ pub fn build_enabled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
     let mut tools = match ToolArchMode::resolve() {
         ToolArchMode::CapFs => Vec::new(),
         ToolArchMode::CodeModePure => build_code_mode_tool_schemas(layers, false),
-        ToolArchMode::CodeModeHybrid | ToolArchMode::CodeModeHot3 => {
-            build_code_mode_tool_schemas(layers, true)
-        }
+        ToolArchMode::CodeModeHybrid => build_code_mode_tool_schemas(layers, true),
+        ToolArchMode::CodeModeHot3 => build_code_mode_hot3_tool_schemas(layers),
         ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel | ToolArchMode::DefaultAdaptive => {
             if exp_unhobbled_batch_enabled() {
                 build_unhobbled_tool_schemas(layers)

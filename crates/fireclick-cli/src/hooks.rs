@@ -426,6 +426,13 @@ fn handle_hook_with_runtime_opts(
     multi_workspace_roots: Option<&[PathBuf]>,
     skip_l1_extract: bool,
 ) -> Result<Option<String>, CliError> {
+    let _harness_guard = crate::runtime::push_active_harness_override(match target {
+        HookTarget::ClaudeCode => "claude-code",
+        HookTarget::Codex => "codex",
+        HookTarget::Grok => "grok",
+        HookTarget::Antigravity => "antigravity",
+        HookTarget::Pi => "pi",
+    });
     let has_knowledge = runtime.config.layers.contains(&Layer::Knowledge);
     let has_tasks = runtime.config.layers.contains(&Layer::Tasks);
     let has_workflow = runtime.config.layers.contains(&Layer::Workflow);

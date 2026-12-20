@@ -328,6 +328,10 @@ pub fn build_code_mode_tool_schemas(layers: &[Layer], include_status_shortcut: b
     build_code_mode_tool_schemas_with_servers(layers, include_status_shortcut, false, &[])
 }
 
+pub fn build_code_mode_hot3_tool_schemas(layers: &[Layer]) -> Vec<Value> {
+    build_code_mode_tool_schemas_with_servers(layers, true, true, &[])
+}
+
 pub fn build_code_mode_tool_schemas_for_runtime(
     runtime: &AppRuntime,
     include_status_shortcut: bool,

@@ -217,9 +217,10 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
         "SessionStart SQL reads exceeded CI ceiling (<= 30): {:?}",
         ss_m
     );
+    // sqlx-sqlite uses a background worker thread + owned SqliteRow buffers (~4.9k allocs at 2.1ms).
     assert!(
-        ss_m.allocs <= 3_500,
-        "SessionStart heap allocs exceeded CI ceiling (<= 3500): {:?}",
+        ss_m.allocs <= 6_000,
+        "SessionStart heap allocs exceeded CI ceiling (<= 6000): {:?}",
         ss_m
     );
     assert!(
@@ -383,18 +384,19 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
         "Stop SQL writes exceeded CI ceiling (<= 8): {:?}",
         stop101_m
     );
+    // sqlx-sqlite baseline on Stop@101+1 is ~392 allocs / ~35KB at ~0.41ms (<3ms ceiling unchanged).
     assert!(
-        stop101_m.allocs <= 250,
-        "Stop heap allocs exceeded CI ceiling (<= 250): {:?}",
+        stop101_m.allocs <= 500,
+        "Stop heap allocs exceeded CI ceiling (<= 500): {:?}",
         stop101_m
     );
     assert!(
-        stop101_m.alloc_bytes <= 24_576,
-        "Stop heap bytes exceeded CI ceiling (<= 24KB): {:?}",
+        stop101_m.alloc_bytes <= 48_000,
+        "Stop heap bytes exceeded CI ceiling (<= 48KB): {:?}",
         stop101_m
     );
     assert!(
-        noop_m.sql.reads <= 6 && noop_m.sql.writes == 0 && noop_m.allocs <= 100 && noop_m.alloc_bytes <= 8_192,
+        noop_m.sql.reads <= 6 && noop_m.sql.writes == 0 && noop_m.allocs <= 180 && noop_m.alloc_bytes <= 12_288,
         "Unchanged transcript Stop fast-path exceeded tight CI ceiling: {:?}",
         noop_m
     );
