@@ -492,7 +492,6 @@ pub fn compute_effective_agentic_cost_per_1m(
     let effort_output_mult = match effort {
         "none" | "minimal" => 0.60,
         "low" => 0.80,
-        "medium" | "default" => 1.00,
         "high" => 1.35,
         "xhigh" => 1.75,
         "max" | "ultra" => 2.20,
@@ -511,7 +510,7 @@ fn provider_secret_source_sig(
     let cmd = config.api_key_cmd_for(provider).unwrap_or("").trim();
     let env_present = env_vars
         .iter()
-        .any(|k| env::var(k).ok().is_some_and(|s| !s.trim().is_empty()));
+        .any(|k| env::var(k).is_ok_and(|s| !s.trim().is_empty()));
     let cred_file = home.credentials_dir().join(provider);
     let cred_mtime = fs::metadata(&cred_file)
         .ok()
@@ -535,7 +534,7 @@ fn provider_secret_configured(
         .is_some_and(|c| !c.trim().is_empty())
         || env_vars
             .iter()
-            .any(|k| env::var(k).ok().is_some_and(|s| !s.trim().is_empty()))
+            .any(|k| env::var(k).is_ok_and(|s| !s.trim().is_empty()))
         || home.credentials_dir().join(provider).is_file()
 }
 
@@ -698,16 +697,14 @@ fn discover_codex_models() -> (String, Vec<CliModelAccess>) {
             };
             let efforts: Vec<String> = m
                 .get("supported_reasoning_levels")
-                .and_then(Value::as_array)
-                .map(|levels| {
+                .and_then(Value::as_array).map_or_else(|| {
+                    vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+                }, |levels| {
                     levels
                         .iter()
                         .filter_map(|l| l.get("effort").and_then(Value::as_str))
                         .map(ToString::to_string)
                         .collect()
-                })
-                .unwrap_or_else(|| {
-                    vec!["low".to_string(), "medium".to_string(), "high".to_string()]
                 });
             out.push(CliModelAccess {
                 cli: "codex".to_string(),
@@ -770,12 +767,10 @@ pub fn discover_local_clis(cfg: &ModelRoutingConfig, probe_subprocesses: bool) -
         let allowed = cfg.allows_cli(name);
         let (source, models) = match name {
             "pi" if probe_subprocesses => ("pi --list-models".to_string(), discover_pi_models(&path)),
-            "pi" => ("path-only".to_string(), Vec::new()),
             "codex" => discover_codex_models(),
             "opencode" if probe_subprocesses => {
                 ("opencode models".to_string(), discover_opencode_models(&path))
             }
-            "opencode" => ("path-only".to_string(), Vec::new()),
             "claude" => ("catalog-family:anthropic".to_string(), Vec::new()),
             "grok" => ("catalog-family:xai".to_string(), Vec::new()),
             "agy" => ("catalog-family:google".to_string(), Vec::new()),
@@ -950,7 +945,7 @@ fn merge_blended_score(slot: &mut Option<f64>, val: f64) {
     let rounded = (val * 100.0).round() / 100.0;
     match slot {
         Some(prev) => {
-            *slot = Some((((*prev + rounded) / 2.0) * 100.0).round() / 100.0);
+            *slot = Some((f64::midpoint(*prev, rounded) * 100.0).round() / 100.0);
         }
         None => *slot = Some(rounded),
     }
@@ -1005,9 +1000,7 @@ fn fetch_openrouter_models(
         if entry.display_name.is_empty() {
             entry.display_name = item
                 .get("name")
-                .and_then(Value::as_str)
-                .map(|n| n.split_once(": ").map_or(n, |(_, rest)| rest).to_string())
-                .unwrap_or_else(|| key.clone());
+                .and_then(Value::as_str).map_or_else(|| key.clone(), |n| n.split_once(": ").map_or(n, |(_, rest)| rest).to_string());
         }
         if entry.family.is_empty() || entry.family == "other" {
             entry.family = infer_model_family(raw_id);
@@ -1041,7 +1034,7 @@ fn fetch_openrouter_models(
                 let parsed: Vec<String> = effs
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(|s| s.to_ascii_lowercase())
+                    .map(str::to_ascii_lowercase)
                     .collect();
                 if !parsed.is_empty() {
                     entry.supported_efforts = parsed;
@@ -1280,7 +1273,7 @@ fn fetch_epoch_benchmarks(
         let score_100 = ((1.0 + mins).log10() * 30.0).clamp(0.0, 100.0);
         let entry = merged.entry(key.clone()).or_default();
         if entry.display_name.is_empty() {
-            entry.display_name = key.clone();
+            entry.display_name.clone_from(&key);
         }
         if entry.family.is_empty() || entry.family == "other" {
             entry.family = infer_model_family(&key);
@@ -1311,7 +1304,7 @@ fn fetch_epoch_benchmarks(
         let score_100 = (score_10 * 10.0).clamp(0.0, 100.0);
         let entry = merged.entry(key.clone()).or_default();
         if entry.display_name.is_empty() {
-            entry.display_name = key.clone();
+            entry.display_name.clone_from(&key);
         }
         if entry.family.is_empty() || entry.family == "other" {
             entry.family = infer_model_family(&key);
@@ -1354,12 +1347,11 @@ pub fn parse_aa_model_key_and_effort(slug: &str, name: Option<&str>) -> (String,
         let mapped = match first_tok.as_str() {
             "max" => Some("max"),
             "xhigh" | "extra high" | "extra-high" => Some("xhigh"),
-            "high" => Some("high"),
+            "high" | "adaptive reasoning" | "reasoning" => Some("high"),
             "medium" => Some("medium"),
             "low" => Some("low"),
             "minimal" => Some("minimal"),
             "none" | "non-reasoning" | "no reasoning" => Some("none"),
-            "adaptive reasoning" | "reasoning" => Some("high"),
             "persistent" => Some("persistent"),
             _ => None,
         };
@@ -1376,7 +1368,7 @@ pub fn parse_aa_model_key_and_effort(slug: &str, name: Option<&str>) -> (String,
     };
     let (mut key, mut effort) = normalize_model_key_and_effort(raw_slug);
     if effort.is_none() {
-        effort = name_effort.clone();
+        effort.clone_from(&name_effort);
     }
 
     // Strip hyphenated effort suffixes from AA slugs safely:
@@ -1407,7 +1399,7 @@ pub fn parse_aa_model_key_and_effort(slug: &str, name: Option<&str>) -> (String,
     }
 
     if clean_name.is_empty() {
-        clean_name = key.clone();
+        clean_name.clone_from(&key);
     }
     (key, clean_name, effort)
 }
@@ -1748,6 +1740,14 @@ fn cli_priority_for_family(cli: &str, family: &str) -> u8 {
     }
 }
 
+struct ParetoSnapshot {
+    family: String,
+    label: String,
+    score: Option<f64>,
+    cost: Option<f64>,
+    speed: Option<f64>,
+}
+
 /// Pure-core Pareto clustering and band assignment across `(model, effort)` variants for a given axis.
 pub fn cluster_variants_into_bands(
     variants: &[CatalogModelVariant],
@@ -1775,7 +1775,7 @@ pub fn cluster_variants_into_bands(
         let model_allowed = cfg.allows_family(&v.family) && cfg.allows_model(&v.canonical_key);
         let mut cli_options: Vec<CliLaunchOption> = launch_map
             .get(&v.canonical_key)
-            .map(|list| {
+            .map_or_default(|list| {
                 list.iter()
                     .filter(|m| cfg.allows_model(&m.cli_model_id))
                     .map(|m| CliLaunchOption {
@@ -1785,8 +1785,7 @@ pub fn cluster_variants_into_bands(
                         command_hint: build_cli_command(&m.cli, &m.cli_model_id, &v.effort),
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         cli_options.sort_by(|a, b| {
             cli_priority_for_family(&a.cli, &v.family)
                 .cmp(&cli_priority_for_family(&b.cli, &v.family))
@@ -1836,7 +1835,7 @@ pub fn cluster_variants_into_bands(
             .filter(|c| c.score.is_some_and(|s| s >= s_max - 3.0))
             .filter_map(|c| c.effective_cost_per_1m)
             .collect();
-        band0_costs.sort_by(|a, b| a.total_cmp(b));
+        band0_costs.sort_by(f64::total_cmp);
         let band0_median_cost = if band0_costs.is_empty() {
             None
         } else {
@@ -1873,13 +1872,6 @@ pub fn cluster_variants_into_bands(
             }
         }
 
-        struct ParetoSnapshot {
-            family: String,
-            label: String,
-            score: Option<f64>,
-            cost: Option<f64>,
-            speed: Option<f64>,
-        }
         // Intra-family Pareto dominance check (`Score ↑`, `Effective Cost ↓`, `Speed ↑`).
         let snapshot: Vec<ParetoSnapshot> = raw_candidates
             .iter()
@@ -1979,22 +1971,26 @@ fn axis_and_band_for_request(req: &RouteRequest) -> (RoutingAxis, ModelBand, &'s
     let (band, preferred_effort) = match (req.role, req.task) {
         (_, Some(RoutingTask::Extraction)) => (ModelBand::Band3Micro, "low"),
         (_, Some(RoutingTask::Lookup)) | (RoutingRole::Scout, _) => (ModelBand::Band2Scout, "low"),
-        (RoutingRole::Architect | RoutingRole::Autonomous, _)
-        | (_, Some(RoutingTask::Architecture | RoutingTask::Concurrency | RoutingTask::Overnight)) => {
-            (ModelBand::Band0Apex, "high")
-        }
-        (RoutingRole::Critic, _) | (_, Some(RoutingTask::Security)) => {
-            (ModelBand::Band0Apex, "high")
-        }
+        (RoutingRole::Architect | RoutingRole::Autonomous | RoutingRole::Critic, _)
+        | (
+            _,
+            Some(
+                RoutingTask::Architecture
+                | RoutingTask::Concurrency
+                | RoutingTask::Overnight
+                | RoutingTask::Security,
+            ),
+        ) => (ModelBand::Band0Apex, "high"),
         (RoutingRole::Writer, _) | (_, Some(RoutingTask::Writing)) => {
             (ModelBand::Band1Workhorse, "medium")
         }
-        (RoutingRole::Executor | RoutingRole::Verifier, _) => {
-            (ModelBand::Band1Workhorse, "high")
-        }
-        (RoutingRole::Director | RoutingRole::Researcher, _) => {
-            (ModelBand::Band1Workhorse, "high")
-        }
+        (
+            RoutingRole::Executor
+            | RoutingRole::Verifier
+            | RoutingRole::Director
+            | RoutingRole::Researcher,
+            _,
+        ) => (ModelBand::Band1Workhorse, "high"),
     };
 
     (axis, band, preferred_effort)
@@ -2018,7 +2014,6 @@ pub fn normalize_pi_thinking_level(effort: &str) -> &'static str {
         "off" | "none" => "off",
         "minimal" => "minimal",
         "low" => "low",
-        "medium" | "default" => "medium",
         "high" => "high",
         "xhigh" => "xhigh",
         "max" | "ultra" => "max",
@@ -2237,13 +2232,17 @@ pub fn derive_route_from_signals(
             ModelBand::Band3Micro | ModelBand::Band2Scout => RoutingRole::Scout,
             ModelBand::Band0Apex => match axis {
                 RoutingAxis::Autonomy => RoutingRole::Autonomous,
-                _ => RoutingRole::Architect,
+                RoutingAxis::Coding | RoutingAxis::General | RoutingAxis::Writing => {
+                    RoutingRole::Architect
+                }
             },
-            _ => match axis {
-                RoutingAxis::Writing => RoutingRole::Writer,
-                RoutingAxis::Coding => RoutingRole::Executor,
-                RoutingAxis::General | RoutingAxis::Autonomy => RoutingRole::Director,
-            },
+            ModelBand::Band1Workhorse | ModelBand::BelowFloor | ModelBand::UnscoredNew => {
+                match axis {
+                    RoutingAxis::Writing => RoutingRole::Writer,
+                    RoutingAxis::Coding => RoutingRole::Executor,
+                    RoutingAxis::General | RoutingAxis::Autonomy => RoutingRole::Director,
+                }
+            }
         }
     };
 
@@ -2259,12 +2258,9 @@ pub fn recommend_route(
     stale_fallback: bool,
     now_epoch_s: i64,
 ) -> RouteRecommendation {
-    let (axis, target_band, effective_role, signal_alt) = match &req.prompt_signals {
-        Some(sig) => derive_route_from_signals(sig, req),
-        None => {
-            let (ax, band, _) = axis_and_band_for_request(req);
-            (ax, band, req.role, false)
-        }
+    let (axis, target_band, effective_role, signal_alt) = if let Some(sig) = &req.prompt_signals { derive_route_from_signals(sig, req) } else {
+        let (ax, band, _) = axis_and_band_for_request(req);
+        (ax, band, req.role, false)
     };
     let mut candidates =
         cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true);
@@ -2408,7 +2404,11 @@ pub fn recommend_route(
                                     .total_cmp(&a.score.unwrap_or(-1.0))
                             })
                     }
-                    _ => b
+                    ModelBand::Band0Apex
+                    | ModelBand::Band1Workhorse
+                    | ModelBand::Band2Scout
+                    | ModelBand::BelowFloor
+                    | ModelBand::UnscoredNew => b
                         .score
                         .unwrap_or(-1.0)
                         .total_cmp(&a.score.unwrap_or(-1.0))

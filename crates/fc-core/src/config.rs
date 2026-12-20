@@ -126,7 +126,7 @@ impl WorkspaceResolution {
             };
         }
 
-        let canonical_root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let canonical_root = fs_err::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let raw_name = canonical_root
             .file_name()
             .and_then(|s| s.to_str())
@@ -175,7 +175,7 @@ fn resolve_git_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     }
 
     let toplevel_raw = PathBuf::from(toplevel_str);
-    let toplevel = std::fs::canonicalize(&toplevel_raw).unwrap_or(toplevel_raw);
+    let toplevel = fs_err::canonicalize(&toplevel_raw).unwrap_or(toplevel_raw);
 
     let common_raw = PathBuf::from(common_str);
     let common_joined = if common_raw.is_absolute() {
@@ -183,7 +183,7 @@ fn resolve_git_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     } else {
         cwd.join(common_raw)
     };
-    let common_canonical = std::fs::canonicalize(&common_joined).unwrap_or(common_joined);
+    let common_canonical = fs_err::canonicalize(&common_joined).unwrap_or(common_joined);
 
     Some((toplevel, common_canonical))
 }
@@ -484,7 +484,7 @@ pub struct ModelRoutingConfig {
     /// Explicitly denied model IDs or `*` glob patterns.
     #[serde(default)]
     pub denied_models: Vec<String>,
-    /// Allowed model creator families (empty = all; e.g. ["google", "anthropic", "openai", "xai"]).
+    /// Allowed model creator families (empty = all; e.g. `["google", "anthropic", "openai", "xai"]`).
     #[serde(default)]
     pub allowed_families: Vec<String>,
     /// Optional preferred primary family for in-family continuity.
@@ -728,7 +728,7 @@ impl ResolvedConfig {
             if !exists {
                 continue;
             }
-            let raw = std::fs::read_to_string(path)?;
+            let raw = fs_err::read_to_string(path)?;
             let parsed: PartialConfigFile = toml::from_str(&raw)?;
             if let Some(v) = parsed.default_layers {
                 default_layers = v;
@@ -1009,8 +1009,8 @@ impl ResolvedConfig {
             ));
         };
         let digest = full_sha256_hex(cmd);
-        std::fs::create_dir_all(&self.workspace.store_dir)?;
-        std::fs::write(
+        fs_err::create_dir_all(&self.workspace.store_dir)?;
+        fs_err::write(
             trusted_verify_cmd_path(&self.workspace.store_dir),
             format!("{digest}\n"),
         )?;
@@ -1033,8 +1033,8 @@ impl ResolvedConfig {
             ));
         };
         let digest = full_sha256_hex(url);
-        std::fs::create_dir_all(&self.workspace.store_dir)?;
-        std::fs::write(
+        fs_err::create_dir_all(&self.workspace.store_dir)?;
+        fs_err::write(
             trusted_remote_url_path(&self.workspace.store_dir),
             format!("{digest}\n"),
         )?;
@@ -1065,16 +1065,14 @@ fn full_sha256_hex(input: &str) -> String {
 
 fn is_repo_verify_cmd_trusted(store_dir: &Path, cmd: &str) -> bool {
     let expected = full_sha256_hex(cmd);
-    std::fs::read_to_string(trusted_verify_cmd_path(store_dir))
-        .ok()
-        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(&expected))
+    fs_err::read_to_string(trusted_verify_cmd_path(store_dir))
+        .is_ok_and(|raw| raw.trim().eq_ignore_ascii_case(&expected))
 }
 
 pub fn is_repo_remote_url_trusted(store_dir: &Path, url: &str) -> bool {
     let expected = full_sha256_hex(url);
-    std::fs::read_to_string(trusted_remote_url_path(store_dir))
-        .ok()
-        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(&expected))
+    fs_err::read_to_string(trusted_remote_url_path(store_dir))
+        .is_ok_and(|raw| raw.trim().eq_ignore_ascii_case(&expected))
 }
 
 fn env_non_empty(env_fn: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
@@ -1223,7 +1221,7 @@ pub fn resolve_secret_with_options(
 
     let cred_path = home.credentials_dir().join(&account);
     if cred_path.is_file() {
-        let content = std::fs::read_to_string(&cred_path)?;
+        let content = fs_err::read_to_string(&cred_path)?;
         let trimmed = content.trim();
         if !trimmed.is_empty() {
             return Ok(Some(ResolvedSecret {
@@ -1335,27 +1333,28 @@ pub fn store_file_secret(
     }
 
     let dir = home.credentials_dir();
-    std::fs::create_dir_all(&dir)?;
+    fs_err::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        fs_err::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
     let dest = dir.join(&account);
     let tmp = dir.join(format!(".{account}.tmp.{}", std::process::id()));
     {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = fs_err::File::create(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         file.write_all(trimmed.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, &dest)?;
+    fs_err::rename(&tmp, &dest)?;
     Ok(dest)
 }
 

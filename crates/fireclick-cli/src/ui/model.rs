@@ -269,7 +269,7 @@ impl InspectorData {
             rt.config.workspace.is_git_repo,
             raw_entries,
             raw_tasks,
-            effective_by_task,
+            &effective_by_task,
             frontier,
             sessions,
         ))
@@ -283,7 +283,7 @@ impl InspectorData {
         is_git_repo: bool,
         raw_entries: Vec<Entry>,
         raw_tasks: Vec<TaskRecord>,
-        effective_by_task: HashMap<String, TaskStatus>,
+        effective_by_task: &HashMap<String, TaskStatus>,
         frontier: FrontierSummary,
         sessions: Vec<SessionMetadata>,
     ) -> Self {
@@ -309,7 +309,7 @@ impl InspectorData {
         let mut bucket_by_task: HashMap<String, FrontierBucket> = HashMap::new();
         for t in &raw_tasks {
             let eff = effective_by_task.get(&t.id).copied().unwrap_or(t.status);
-            let bucket = classify_task_bucket(t, eff, &effective_by_task, &entries_by_id);
+            let bucket = classify_task_bucket(t, eff, effective_by_task, &entries_by_id);
             bucket_by_task.insert(t.id.clone(), bucket);
         }
 
@@ -375,14 +375,14 @@ impl InspectorData {
                         link,
                         &entries_by_id,
                         &tasks_by_id,
-                        &effective_by_task,
+                        effective_by_task,
                     ));
                 } else {
                     upstream_uses.push(resolve_uses_edge(
                         link,
                         &entries_by_id,
                         &tasks_by_id,
-                        &effective_by_task,
+                        effective_by_task,
                         workspace_root,
                         is_git_repo,
                     ));
@@ -809,13 +809,13 @@ fn parse_session_turn_jump(raw: &str) -> Option<JumpTarget> {
             });
         }
     }
-    if !stripped.trim().is_empty() {
+    if stripped.trim().is_empty() {
+        None
+    } else {
         Some(JumpTarget::Session {
             session_id: stripped.trim().to_string(),
             turn_index: None,
         })
-    } else {
-        None
     }
 }
 
@@ -1047,7 +1047,7 @@ impl InspectorSource for RemoteInspectorSource {
             false,
             entries,
             tasks,
-            effective_by_task,
+            &effective_by_task,
             frontier,
             sessions,
         ))

@@ -55,7 +55,13 @@ impl CliError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Usage(_) => 2,
-            _ => 1,
+            Self::Core(_)
+            | Self::TaskGate(_)
+            | Self::Ai(_)
+            | Self::Io(_)
+            | Self::Json(_)
+            | Self::TomlDe(_)
+            | Self::TomlSer(_) => 1,
         }
     }
 }
@@ -71,7 +77,7 @@ pub fn is_subprocess_guarded() -> bool {
 }
 
 pub fn env_flag_truthy(key: &str) -> bool {
-    env::var(key).ok().is_some_and(|v| {
+    env::var(key).is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
@@ -80,7 +86,7 @@ pub fn env_flag_truthy(key: &str) -> bool {
 }
 
 pub fn env_flag_disabled(key: &str) -> bool {
-    env::var(key).ok().is_some_and(|v| {
+    env::var(key).is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off"
@@ -1689,12 +1695,9 @@ impl AppRuntime {
         }
 
         let mode_label = if use_local_reranker && !query.trim().is_empty() && !hits.is_empty() {
-            let loaded_reranker = match reranker_prefetch {
-                Some(handle) => handle.join().ok().and_then(Result::ok),
-                None => {
-                    let reranker_dir = resolve_reranker_cache_dir(&self.home);
-                    cached_local_reranker(&reranker_dir, false).ok()
-                }
+            let loaded_reranker = if let Some(handle) = reranker_prefetch { handle.join().ok().and_then(Result::ok) } else {
+                let reranker_dir = resolve_reranker_cache_dir(&self.home);
+                cached_local_reranker(&reranker_dir, false).ok()
             };
             if let Some(reranker) = loaded_reranker {
                 let candidates: Vec<Entry> = hits
@@ -1813,10 +1816,10 @@ impl AppRuntime {
             return self.render_critic_role_brief(touched_files, explicit_task_id, explicit_lens);
         }
 
-        let query_embedding = if !prompt.trim().is_empty() {
-            self.embed_query_with_sync(prompt)
-        } else {
+        let query_embedding = if prompt.trim().is_empty() {
             None
+        } else {
+            self.embed_query_with_sync(prompt)
         };
 
         let ret_mode_env = env::var("FIRECLICK_RETRIEVAL_MODE")
@@ -1988,8 +1991,7 @@ impl AppRuntime {
                 let streams_and_epistemic_line =
                     if !dag_and_peers_hint.is_empty() || !epistemic_and_loops_hint.is_empty() {
                         format!(
-                            "\n- Streams, slices & verification:{}{}",
-                            dag_and_peers_hint, epistemic_and_loops_hint
+                            "\n- Streams, slices & verification:{dag_and_peers_hint}{epistemic_and_loops_hint}"
                         )
                     } else {
                         String::new()
@@ -2012,7 +2014,10 @@ impl AppRuntime {
                                 )
                             }
                         }
-                        _ => {
+                        ToolArchMode::DefaultAdaptive
+                        | ToolArchMode::LazyL1Cache
+                        | ToolArchMode::AdaptiveModel
+                        | ToolArchMode::CapFs => {
                             "- Core tools (pass `cwd` when multi-repo): `fc_status({ cwd, orient:true })`, `fc_batch({ cwd, entries, tasks, transitions })`, `fc_task_transition({ cwd, id, status:'begin'|'finish', verified_by })`, or atomic JS via `fc_code({ cwd, code: \"fc.tasks.list(); fc.kb.record({...});\" })`.".to_string()
                         }
                     };
@@ -2233,7 +2238,7 @@ impl AppRuntime {
     pub fn record_proposed_entries(
         &mut self,
         proposed: Vec<ProposedEntry>,
-        evidence_link: Option<Link>,
+        evidence_link: Option<&Link>,
     ) -> Result<Vec<Entry>, CliError> {
         let mut recorded = Vec::new();
         let existing = self.store.list_active_entries()?;
@@ -2278,7 +2283,7 @@ impl AppRuntime {
                 .filter(|a| self.config.workspace.workspace_root.join(&a.path).is_file())
                 .collect();
             let mut links = Vec::new();
-            if let Some(ref ev) = evidence_link {
+            if let Some(ev) = evidence_link {
                 links.push(ev.clone());
             }
 
@@ -2513,7 +2518,7 @@ impl AppRuntime {
             if exp_task_slices_verify_enabled() {
                 opts.require_verified_by = Some(true);
             }
-            let candidate_vb = opts.verified_by.as_deref().map(str::trim).unwrap_or("");
+            let candidate_vb = opts.verified_by.as_deref().map_or("", str::trim);
             if !candidate_vb.is_empty()
                 && (candidate_vb.len() < 6
                     || matches!(
@@ -3332,24 +3337,21 @@ impl AppRuntime {
         if self
             .store
             .list_active_entries()
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
+            .is_ok_and(|v| !v.is_empty())
         {
             return true;
         }
         if self
             .store
             .list_all_tasks()
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
+            .is_ok_and(|v| !v.is_empty())
         {
             return true;
         }
         if self
             .store
             .list_active_workstream_leases()
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
+            .is_ok_and(|v| !v.is_empty())
         {
             return true;
         }
@@ -3358,16 +3360,14 @@ impl AppRuntime {
             && self
                 .sessions
                 .summary(&sess_ctx)
-                .map(|s| s.session_count > 0)
-                .unwrap_or(false)
+                .is_ok_and(|s| s.session_count > 0)
         {
             return true;
         }
         if self
             .sessions
             .list_episodes(&sess_ctx, None, Some("failure"), true, 1)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
+            .is_ok_and(|v| !v.is_empty())
         {
             return true;
         }
@@ -3608,7 +3608,9 @@ impl AppRuntime {
             }
         }
 
-        let lease_val = if !lease_paths.is_empty() {
+        let lease_val = if lease_paths.is_empty() {
+            None
+        } else {
             self.store
                 .acquire_workstream_lease(
                     None,
@@ -3619,8 +3621,6 @@ impl AppRuntime {
                     lease_ttl_secs.unwrap_or(3_600),
                 )
                 .ok()
-        } else {
-            None
         };
 
         let mut premises = Vec::new();
@@ -4371,8 +4371,7 @@ impl AppRuntime {
                 let l2_count = self
                     .sessions
                     .summary(&sess_ctx)
-                    .map(|s| s.session_count)
-                    .unwrap_or(0);
+                    .map_or(0, |s| s.session_count);
                 if l2_count >= 16 {
                     return ToolArchMode::CodeModeHot3;
                 }
@@ -4384,9 +4383,7 @@ impl AppRuntime {
         if !self.bridged_mcp_servers_config().is_empty() {
             return ToolArchMode::CodeModeHot3;
         }
-        let is_fusion = env::var("FIRECLICK_EXP_TOOL_ARCH")
-            .ok()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("adaptive-fusion"));
+        let is_fusion = env::var("FIRECLICK_EXP_TOOL_ARCH").is_ok_and(|s| s.trim().eq_ignore_ascii_case("adaptive-fusion"));
         if is_fusion {
             return ToolArchMode::LazyL1Cache;
         }
@@ -4394,8 +4391,7 @@ impl AppRuntime {
         let l2_count = self
             .sessions
             .summary(&sess_ctx)
-            .map(|s| s.session_count)
-            .unwrap_or(0);
+            .map_or(0, |s| s.session_count);
         if l2_count >= 16 {
             return ToolArchMode::CodeModeHot3;
         }
@@ -4410,16 +4406,14 @@ impl AppRuntime {
         let l1_count = self
             .store
             .list_active_entries()
-            .map(|v| v.len())
-            .unwrap_or(0);
+            .map_or(0, |v| v.len());
         if l1_count > 2 {
             return None;
         }
         let sess_count = self
             .sessions
             .summary(sess_ctx)
-            .map(|s| s.session_count)
-            .unwrap_or(0);
+            .map_or(0, |s| s.session_count);
         if sess_count == 0 {
             return None;
         }
@@ -4439,17 +4433,21 @@ impl AppRuntime {
                     continue;
                 }
                 let name = ent.file_name().to_string_lossy().to_string();
-                let lower = name.to_ascii_lowercase();
-                let priority = if lower.ends_with(".ini")
-                    || lower.ends_with(".toml")
-                    || lower.ends_with(".yaml")
-                    || lower.ends_with(".yml")
-                    || lower == "readme.md"
-                    || lower == "package.json"
+                let ext = p.extension().and_then(|s| s.to_str());
+                let priority = if ext.is_some_and(|e| {
+                    e.eq_ignore_ascii_case("ini")
+                        || e.eq_ignore_ascii_case("toml")
+                        || e.eq_ignore_ascii_case("yaml")
+                        || e.eq_ignore_ascii_case("yml")
+                }) || name.eq_ignore_ascii_case("readme.md")
+                    || name.eq_ignore_ascii_case("package.json")
                 {
                     Some(0u8)
-                } else if lower.ends_with(".py") || lower.ends_with(".ts") || lower.ends_with(".js")
-                {
+                } else if ext.is_some_and(|e| {
+                    e.eq_ignore_ascii_case("py")
+                        || e.eq_ignore_ascii_case("ts")
+                        || e.eq_ignore_ascii_case("js")
+                }) {
                     Some(1u8)
                 } else {
                     None
@@ -4588,8 +4586,7 @@ impl AppRuntime {
             let ts_label = env
                 .timestamp
                 .as_deref()
-                .map(|s| s.get(..10).unwrap_or(s))
-                .unwrap_or("undated");
+                .map_or("undated", |s| s.get(..10).unwrap_or(s));
             out.push_str(&format!(
                 "- **[L2 {ts_label} @ `{}`]** (matched `#t{}`)\n  - Scope (`#t0`): {}\n  - Settled outcome: {}\n",
                 env.session_id, env.matched_turn_index, env.opening_scope, env.closing_outcome
@@ -4777,8 +4774,7 @@ impl AppRuntime {
             let sess_count = self
                 .sessions
                 .summary(sess_ctx)
-                .map(|s| s.session_count)
-                .unwrap_or(0);
+                .map_or(0, |s| s.session_count);
             if sess_count >= 8 {
                 let ws = &self.config.workspace.workspace_root;
                 episodes.retain(|ep| {
@@ -5082,7 +5078,7 @@ fn collect_non_hidden_files_bounded(root: &Path, dir: &Path, out: &mut Vec<Strin
         return;
     };
     let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     for ent in entries {
         if out.len() >= cap {
             break;
@@ -5494,12 +5490,12 @@ fn discover_workspace_manifest_commands(ws_root: &Path) -> Value {
 fn token_jaccard_similarity(a: &str, b: &str) -> f64 {
     let tok_a: std::collections::BTreeSet<String> = a
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter(|s| s.len() >= 3)
         .collect();
     let tok_b: std::collections::BTreeSet<String> = b
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter(|s| s.len() >= 3)
         .collect();
     if tok_a.is_empty() || tok_b.is_empty() {
@@ -5721,8 +5717,7 @@ impl AppRuntime {
             || self
                 .store
                 .vault_stats()
-                .map(|s| s.file_count > 0)
-                .unwrap_or(false)
+                .is_ok_and(|s| s.file_count > 0)
     }
 
     pub fn vault_index_command(
@@ -5780,7 +5775,7 @@ impl AppRuntime {
         &mut self,
         query: &str,
         folder_prefix: Option<&str>,
-        tags: Vec<String>,
+        tags: &[String],
         limit: usize,
         include_l1: bool,
     ) -> Result<Value, CliError> {
@@ -5791,7 +5786,7 @@ impl AppRuntime {
             query: query.to_string(),
             query_embedding: q_vec.clone(),
             folder_prefix: folder_prefix.map(ToString::to_string),
-            tags: tags.clone(),
+            tags: tags.to_vec(),
             limit: cap,
         })?;
 
@@ -6029,12 +6024,9 @@ impl AppRuntime {
                 extractor.extract(&transcript)
             };
 
-            let proposed = match extracted_res {
-                Ok(list) => list,
-                Err(_) => {
-                    errors += 1;
-                    continue;
-                }
+            let Ok(proposed) = extracted_res else {
+                errors += 1;
+                continue;
             };
 
             for p in proposed {
@@ -6364,14 +6356,13 @@ pub fn parse_decision_questions_json(
                 let criteria: Vec<String> = qobj
                     .get("criteria")
                     .and_then(Value::as_array)
-                    .map(|arr| {
+                    .map_or_default(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 if criteria.len() < 2 {
                     return Err(CliError::Usage(format!(
                         "score question '{key}' requires a 'criteria' array of at least 2 ordered levels"
@@ -6541,8 +6532,7 @@ pub fn format_decision_answers_human(
                 let label = match questions.get(qid) {
                     Some(DecisionQuestion::Score { criteria, .. }) => criteria
                         .get(*index)
-                        .map(|s| format!(" — {s}"))
-                        .unwrap_or_default(),
+                        .map_or_default(|s| format!(" — {s}")),
                     _ => String::new(),
                 };
                 out.push_str(&format!(

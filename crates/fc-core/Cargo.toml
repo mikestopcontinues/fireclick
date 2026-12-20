@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 flate2.workspace = true
+fs-err.workspace = true
 jiff.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -21,4 +22,5 @@ toml.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true

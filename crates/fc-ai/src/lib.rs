@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::expect_used, clippy::panic))]
+
 pub mod decision;
 pub mod embed;
 pub mod extract;

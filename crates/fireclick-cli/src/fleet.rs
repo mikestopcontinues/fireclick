@@ -705,10 +705,10 @@ pub fn spawn_peer(
 
     if chosen_model.trim().is_empty() {
         let engine = resolve_decision_engine_from_config(config, home, false, None, None);
-        let prompt_signals = if !input.prompt.trim().is_empty() {
-            classify_prompt_for_routing(&input.prompt, &*engine).ok()
-        } else {
+        let prompt_signals = if input.prompt.trim().is_empty() {
             None
+        } else {
+            classify_prompt_for_routing(&input.prompt, &*engine).ok()
         };
         if let Ok((cache, cache_hit, stale_fallback)) =
             load_or_refresh_model_bands(config, home, false)
@@ -742,12 +742,12 @@ pub fn spawn_peer(
                     .find(|o| o.cli.eq_ignore_ascii_case(&desired_harness))
                     .or_else(|| cand.available_via.first())
                 {
-                    chosen_model = opt.model_arg.clone();
+                    chosen_model.clone_from(&opt.model_arg);
                 } else {
-                    chosen_model = cand.canonical_key.clone();
+                    chosen_model.clone_from(&cand.canonical_key);
                 }
                 if chosen_effort.trim().is_empty() {
-                    chosen_effort = cand.effort.clone();
+                    chosen_effort.clone_from(&cand.effort);
                 }
             }
         }

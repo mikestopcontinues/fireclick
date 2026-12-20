@@ -299,9 +299,10 @@ pub fn build_tool_schema_entry(
 }
 
 fn props_from_json(val: Value) -> Map<String, Value> {
-    match val {
-        Value::Object(m) => m,
-        _ => Map::new(),
+    if let Value::Object(m) = val {
+        m
+    } else {
+        Map::new()
     }
 }
 

@@ -2730,8 +2730,7 @@ fn phase5_wave2_symbolic_batch_stream_isolation_and_live_peer_intake() -> TestRe
     assert_eq!(
         batch_val["frontier"]["needs_you"]
             .as_array()
-            .map(Vec::len)
-            .unwrap_or(99),
+            .map_or(99, Vec::len),
         0,
         "Decision depending on unfinished research task must stay held out of needs_you: {batch_val}"
     );
@@ -2794,8 +2793,7 @@ fn phase5_wave2_symbolic_batch_stream_isolation_and_live_peer_intake() -> TestRe
     assert_eq!(
         finish_val["frontier"]["needs_you"]
             .as_array()
-            .map(Vec::len)
-            .unwrap_or(0),
+            .map_or(0, Vec::len),
         1,
         "Completed research task must promote dependent decision into needs_you: {finish_val}"
     );
@@ -2940,8 +2938,7 @@ fn phase5_wave2_symbolic_batch_stream_isolation_and_live_peer_intake() -> TestRe
         port_val["scanned_count"].as_u64().unwrap_or(0) >= 1
             && !port_val["waiting_on_you_projects"]
                 .as_array()
-                .map(Vec::is_empty)
-                .unwrap_or(true),
+                .is_none_or(Vec::is_empty),
         "portfolio scan must detect open root decision in waiting_on_you_projects: {port_val}"
     );
 
@@ -4105,7 +4102,7 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
                 .route(
                     "/.well-known/oauth-protected-resource",
                     get(|State(st): State<Arc<Mutex<MockOAuthState>>>| async move {
-                        let b = st.lock().map(|g| g.base_url.clone()).unwrap_or_default();
+                        let b = st.lock().map_or_default(|g| g.base_url.clone());
                         Json(json!({
                             "resource": format!("{b}/mcp"),
                             "authorization_servers": [b],
@@ -4115,7 +4112,7 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
                 .route(
                     "/.well-known/oauth-authorization-server",
                     get(|State(st): State<Arc<Mutex<MockOAuthState>>>| async move {
-                        let b = st.lock().map(|g| g.base_url.clone()).unwrap_or_default();
+                        let b = st.lock().map_or_default(|g| g.base_url.clone());
                         Json(json!({
                             "issuer": b,
                             "authorization_endpoint": format!("{b}/oauth/authorize"),
@@ -4321,8 +4318,7 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
         .map_err(|_| "browser_sim thread panicked")?;
     assert!(
         browser_res.is_ok(),
-        "browser_sim failed: {:?}",
-        browser_res
+        "browser_sim failed: {browser_res:?}"
     );
     assert_eq!(login_res.code, 0, "stderr: {}", login_res.stderr);
     let login_val: Value = serde_json::from_str(&login_res.stdout)?;
@@ -4346,7 +4342,7 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
         None,
     )?;
     assert_eq!(query_res.code, 0, "stderr: {}", query_res.stderr);
-    let refreshed_times = shared.lock().map(|g| g.refresh_count).unwrap_or(0);
+    let refreshed_times = shared.lock().map_or(0, |g| g.refresh_count);
     assert_eq!(
         refreshed_times, 1,
         "Expected proactive OAuth 2.1 refresh_token exchange before calling /mcp"

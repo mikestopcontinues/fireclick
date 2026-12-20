@@ -787,15 +787,12 @@ impl DecisionEngine for MacOsFoundationDecisionEngine {
             for (k, v) in slice {
                 sub.insert((*k).clone(), (*v).clone());
             }
-            match self.decide_chunk(&bounded_state, &sub) {
-                Ok(ans_map) => {
-                    used_apple = true;
-                    combined.extend(ans_map);
-                }
-                Err(_) => {
-                    let (fb_map, _) = self.fallback.decide(state, &sub)?;
-                    combined.extend(fb_map);
-                }
+            if let Ok(ans_map) = self.decide_chunk(&bounded_state, &sub) {
+                used_apple = true;
+                combined.extend(ans_map);
+            } else {
+                let (fb_map, _) = self.fallback.decide(state, &sub)?;
+                combined.extend(fb_map);
             }
         }
 
@@ -900,17 +897,17 @@ impl LexicalCosineDecisionEngine {
 
         // 1. Guardrail violation check: "Does the proposed edit ... VIOLATE this rule ..."
         if inst_lower.contains("violate") && inst_lower.contains("rule") {
-            return self.eval_guardrail_violation(state, instructions);
+            return Self::eval_guardrail_violation(state, instructions);
         }
 
         // 2. Drifted entry anchor check: "... STILL hold ..."
         if inst_lower.contains("still hold") {
-            return self.eval_drift_still_holds(state, instructions);
+            return Self::eval_drift_still_holds(state, instructions);
         }
 
         // 3. Turn extraction gate: "durable project fact, architectural decision..."
         if inst_lower.contains("durable") && inst_lower.contains("knowledge") {
-            return self.eval_should_extract(state);
+            return Self::eval_should_extract(state);
         }
 
         // 4. Relevance reranking / general Noul question.
@@ -918,7 +915,7 @@ impl LexicalCosineDecisionEngine {
         self.compute_relevance_prob(state, focus_text)
     }
 
-    fn eval_guardrail_violation(&self, state: &str, instructions: &str) -> f64 {
+    fn eval_guardrail_violation(state: &str, instructions: &str) -> f64 {
         let rule_text = instructions
             .split_once("rule:")
             .or_else(|| instructions.split_once("RULE:"))
@@ -975,7 +972,7 @@ impl LexicalCosineDecisionEngine {
         0.08
     }
 
-    fn eval_drift_still_holds(&self, state: &str, instructions: &str) -> f64 {
+    fn eval_drift_still_holds(state: &str, instructions: &str) -> f64 {
         let (removed_lines, added_lines) = extract_removed_and_added_lines(state);
         if removed_lines.is_empty() {
             return 0.82;
@@ -1011,7 +1008,7 @@ impl LexicalCosineDecisionEngine {
         }
     }
 
-    fn eval_should_extract(&self, state: &str) -> f64 {
+    fn eval_should_extract(state: &str) -> f64 {
         let trimmed = state.trim();
         if trimmed.len() < 40 {
             return 0.08;

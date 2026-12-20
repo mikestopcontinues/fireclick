@@ -151,7 +151,7 @@ pub fn parse_proposed_entries(
                 Vec::new()
             }
         }
-        _ => {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
             return Err(AiError::InvalidResponse(
                 "extractor JSON was neither array nor object".into(),
             ));
@@ -613,9 +613,7 @@ pub fn is_extraction_subprocess() -> bool {
     ]
     .into_iter()
     .any(|var| {
-        env::var(var)
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
     })
 }
 
@@ -631,7 +629,7 @@ fn find_executable_on_path(bin_name: &str) -> Option<PathBuf> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = fs_err::metadata(path) else {
         return false;
     };
     if !meta.is_file() {

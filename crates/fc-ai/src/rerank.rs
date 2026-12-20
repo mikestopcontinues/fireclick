@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use fs_err::{self as fs, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -816,6 +816,7 @@ fn view_f32_tensor<'a>(
     #[cfg(target_endian = "little")]
     if (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
         // SAFETY: `bytes` is verified little-endian F32, 4-byte aligned, and tied to lifetime `'a` of `MmapedSafetensors`.
+        #[allow(clippy::cast_ptr_alignment)]
         let slice =
             unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), expected_elems) };
         return Ok(F32View::Borrowed(slice));
@@ -970,7 +971,7 @@ fn self_attention_multihead(
                     // SAFETY: `row` is a valid contiguous buffer of `sl_i32` (`seq_len`) `f32` values;
                     // Accelerate `vvexpf` supports in-place (`y == x`) vectorized exponentiation.
                     unsafe {
-                        vvexpf(row.as_mut_ptr(), row.as_ptr(), &sl_i32);
+                        vvexpf(row.as_mut_ptr(), row.as_ptr(), std::ptr::from_ref(&sl_i32));
                     }
                     let sum_exp: f32 = row.iter().sum();
                     let inv_sum = 1.0 / sum_exp;
@@ -1054,6 +1055,7 @@ fn self_attention_multihead(
 }
 
 /// Computes `out = x * w^T + bias` for row-major `x: (m, k)`, `w: (n, k)`, `bias: (n,)`, `out: (m, n)`.
+#[allow(clippy::many_single_char_names)]
 fn linear_nt(
     m: usize,
     n: usize,
@@ -1435,6 +1437,7 @@ impl CandleCrossEncoderReranker {
         for (layer_idx, lw) in layers.iter().enumerate() {
             let is_last = layer_idx == last_layer_idx;
 
+            #[allow(clippy::if_not_else)]
             if !is_last {
                 linear_nt(
                     total_tokens,

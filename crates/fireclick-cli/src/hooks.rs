@@ -128,7 +128,9 @@ fn prune_stale_hook_states(store_dir: &Path, active_session_id: &str) {
         }
         let is_ephemeral_state = (name_s.starts_with("hook-state-")
             || name_s.starts_with("shown-digests-"))
-            && name_s.ends_with(".json");
+            && Path::new(name_s)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         if !is_ephemeral_state {
             continue;
         }
@@ -158,9 +160,7 @@ fn is_ephemeral_subagent_stop(payload: &Value) -> bool {
             return true;
         }
     }
-    env::var("FIRECLICK_ROLE")
-        .ok()
-        .is_some_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "worker" | "critic"))
+    env::var("FIRECLICK_ROLE").is_ok_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "worker" | "critic"))
 }
 
 impl SessionHookState {
@@ -389,7 +389,7 @@ fn handle_multi_workspace_hook(
             // Cross-repo or untargeted multi-workspace session: archive L2 only for actually
             // touched roots and skip speculative L1 auto-extraction so memories from one repo
             // never contaminate another repo's store.
-            let active_roots = if !edited.is_empty() { edited } else { touched };
+            let active_roots = if edited.is_empty() { touched } else { edited };
             for root in active_roots {
                 if let Ok(mut runtime) = AppRuntime::open(&root)
                     && !is_plugin_install_dir(&runtime.config.workspace)
@@ -472,14 +472,14 @@ fn handle_hook_with_runtime_opts(
         HookEventKind::PostToolUse => {
             handle_post_tool_use(runtime, &mut state, target, &session_id, payload)
         }
-        HookEventKind::Stop => handle_stop(
+        HookEventKind::Stop => Ok(handle_stop(
             runtime,
             &mut state,
             target,
             &session_id,
             payload,
             skip_l1_extract,
-        ),
+        )),
         HookEventKind::Unknown => Ok(neutral_allow_output(target, event_kind)),
     }
 }
@@ -746,30 +746,27 @@ fn handle_turn_or_session_start(
                     },
                 )
             });
-            match remote_attempt {
-                Ok(out) => {
-                    let rb_text = out.as_json()["brief"].as_str().unwrap_or("").to_string();
-                    let rb_fp = format!("remote:{}", fc_core::short_sha256_hex(&rb_text));
-                    if delta_l0_enabled()
-                        && !is_session_start
-                        && !is_compaction_or_resume
-                        && state.staged_antigravity_updates.is_empty()
-                        && state.last_brief_digest.as_deref() == Some(rb_fp.as_str())
-                    {
-                        state.save(&runtime.config.workspace.store_dir, session_id);
-                        return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
-                    }
-                    state.last_brief_digest = Some(rb_fp);
-                    rb_text
+            if let Ok(out) = remote_attempt {
+                let rb_text = out.as_json()["brief"].as_str().unwrap_or("").to_string();
+                let rb_fp = format!("remote:{}", fc_core::short_sha256_hex(&rb_text));
+                if delta_l0_enabled()
+                    && !is_session_start
+                    && !is_compaction_or_resume
+                    && state.staged_antigravity_updates.is_empty()
+                    && state.last_brief_digest.as_deref() == Some(rb_fp.as_str())
+                {
+                    state.save(&runtime.config.workspace.store_dir, session_id);
+                    return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
                 }
-                Err(_) => {
-                    let mut fallback =
-                        runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?;
-                    fallback.push_str(
-                        "\n\n[fc_remote_warning] Remote backend unreachable within 450ms hook budget; served local brief.\n",
-                    );
-                    fallback
-                }
+                state.last_brief_digest = Some(rb_fp);
+                rb_text
+            } else {
+                let mut fallback =
+                    runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?;
+                fallback.push_str(
+                    "\n\n[fc_remote_warning] Remote backend unreachable within 450ms hook budget; served local brief.\n",
+                );
+                fallback
             }
         } else {
             runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?
@@ -1086,9 +1083,7 @@ fn handle_pre_tool_use(
             .into_iter()
             .filter(|l| {
                 l.session_id.as_deref() == Some(session_id)
-                    || env::var("FIRECLICK_OWNER")
-                        .ok()
-                        .is_some_and(|me| fc_core::same_owner_tree(&me, &l.owner))
+                    || env::var("FIRECLICK_OWNER").is_ok_and(|me| fc_core::same_owner_tree(&me, &l.owner))
             })
             .flat_map(|l| l.path_globs)
             .collect();
@@ -1126,7 +1121,7 @@ fn handle_pre_tool_use(
     } else {
         joined
     };
-    Ok(format_pre_tool_advisory_output(target, &capped))
+    Ok(Some(format_pre_tool_advisory_output(target, &capped)))
 }
 
 fn handle_post_tool_use(
@@ -1364,14 +1359,14 @@ fn handle_stop(
     session_id: &str,
     payload: &Value,
     skip_l1_extract: bool,
-) -> Result<Option<String>, CliError> {
+) -> Option<String> {
     let stop_active = payload
         .get("stop_hook_active")
         .or_else(|| payload.get("stopHookActive"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if stop_active {
-        return Ok(neutral_allow_output(target, HookEventKind::Stop));
+        return neutral_allow_output(target, HookEventKind::Stop);
     }
 
     // One-shot scope-bound ready-task drain & unclosed-task reminder (`scope-bound-ready-drain`):
@@ -1546,18 +1541,18 @@ fn handle_stop(
                 scoped_ready.join(", "),
                 scoped_prog.join(", ")
             );
-            return Ok(Some(
+            return Some(
                 json!({
                     "decision": "block",
                     "reason": reason,
                 })
                 .to_string(),
-            ));
+            );
         }
     }
 
     if !runtime.config.layers.contains(&Layer::Knowledge) {
-        return Ok(neutral_allow_output(target, HookEventKind::Stop));
+        return neutral_allow_output(target, HookEventKind::Stop);
     }
 
     let sess_title = payload
@@ -1687,7 +1682,7 @@ fn handle_stop(
         runtime.defer_jsonl_sync = prev_defer;
     }
 
-    Ok(neutral_allow_output(target, HookEventKind::Stop))
+    neutral_allow_output(target, HookEventKind::Stop)
 }
 
 pub fn run_after_stop_worker_file(job_path: &Path) -> Result<(), CliError> {
@@ -1760,7 +1755,7 @@ pub fn execute_stop_job(runtime: &mut AppRuntime, job: &StopWorkerJob) -> Result
         target_kind: TargetKind::SessionTurn,
         target_ref: format!("{}:{}-{}", job.session_id, job.from_turn, job.to_turn),
     };
-    let _ = runtime.record_proposed_entries(proposed, Some(evidence))?;
+    let _ = runtime.record_proposed_entries(proposed, Some(&evidence))?;
     if knowledge_v2_default_enabled() {
         let _ = runtime.consolidate_agent_entries();
     }
@@ -1780,7 +1775,7 @@ fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
     };
     if fs::write(&job_path, serialized).is_err() {
         return;
-    };
+    }
     let Ok(exe) = env::current_exe() else {
         let _ = fs::remove_file(&job_path);
         return;
@@ -2433,7 +2428,7 @@ fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
                 collect_raw_paths(item, out);
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -2758,7 +2753,7 @@ fn flatten_json_text(val: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        _ => String::new(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => String::new(),
     }
 }
 
@@ -2849,19 +2844,17 @@ fn format_context_output(target: HookTarget, event_name: &str, content: &str) ->
     }
 }
 
-fn format_pre_tool_advisory_output(target: HookTarget, content: &str) -> Option<String> {
+fn format_pre_tool_advisory_output(target: HookTarget, content: &str) -> String {
     match target {
-        HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok => Some(
-            json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "additionalContext": content,
-                }
-            })
-            .to_string(),
-        ),
-        HookTarget::Antigravity => Some("{\"decision\":\"allow\"}".to_string()),
-        HookTarget::Pi => Some(json!({ "additionalContext": content }).to_string()),
+        HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": content,
+            }
+        })
+        .to_string(),
+        HookTarget::Antigravity => "{\"decision\":\"allow\"}".to_string(),
+        HookTarget::Pi => json!({ "additionalContext": content }).to_string(),
     }
 }
 
@@ -2901,7 +2894,10 @@ fn neutral_allow_output(target: HookTarget, event: HookEventKind) -> Option<Stri
             HookEventKind::PreToolUse | HookEventKind::Stop => {
                 Some("{\"decision\":\"allow\"}".to_string())
             }
-            _ => Some("{}".to_string()),
+            HookEventKind::SessionStart
+            | HookEventKind::TurnStart
+            | HookEventKind::PostToolUse
+            | HookEventKind::Unknown => Some("{}".to_string()),
         },
     }
 }

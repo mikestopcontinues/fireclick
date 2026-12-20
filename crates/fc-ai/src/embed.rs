@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use fs_err::{self as fs, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -685,8 +685,7 @@ pub(crate) fn simple_stem(word: &str) -> &str {
 
 pub fn deterministic_ai_enabled() -> bool {
     std::env::var("FIRECLICK_DETERMINISTIC_AI")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
 
 pub fn resolve_local_embedder(cache_dir: &Path, allow_download: bool) -> Box<dyn Embedder> {

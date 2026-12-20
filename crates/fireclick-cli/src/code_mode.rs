@@ -251,6 +251,7 @@ impl<'a> RuntimeLeaseGuard<'a> {
         Ok(Self { caller_slot })
     }
 
+    #[allow(clippy::unused_self)]
     fn take_logs_and_mutated(&self) -> (Vec<String>, bool) {
         ACTIVE_CODE_STATE.with(|cell| {
             if let Some(ref st) = *cell.borrow() {
@@ -717,6 +718,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn host_console_log(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let mut parts = Vec::with_capacity(args.len());
     for a in args {
@@ -741,6 +743,7 @@ fn host_console_log(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     Ok(JsValue::undefined())
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn host_help(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let topic = args
         .first()
@@ -781,7 +784,7 @@ fn host_status(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     let payload = match first {
         Value::String(tid) => json!({ "task_id": tid }),
         Value::Object(_) => first,
-        _ => json!({}),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => json!({}),
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_status", &payload)
@@ -800,7 +803,7 @@ fn host_kb_brief(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let payload = match first {
         Value::String(q) => json!({ "query": q }),
         Value::Object(_) => first,
-        _ => json!({}),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => json!({}),
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_kb_brief", &payload)
@@ -812,7 +815,7 @@ fn host_kb_query(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let payload = match first {
         Value::String(q) => json!({ "query": q }),
         Value::Object(_) => first,
-        _ => json!({ "query": "" }),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => json!({ "query": "" }),
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_kb_query", &payload)
@@ -850,7 +853,7 @@ fn host_kb_withdraw(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        _ => String::new(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => String::new(),
     };
     if id.trim().is_empty() {
         return Err(js_err("fc.kb.withdraw requires entry `id` string"));
@@ -1134,13 +1137,12 @@ fn host_leases_acquire(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
         let paths: Vec<String> = payload
             .get("paths")
             .and_then(Value::as_array)
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(ToString::to_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let sid = payload
             .get("session_id")
             .or_else(|| payload.get("sessionId"))
@@ -1169,7 +1171,7 @@ fn host_leases_release(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        _ => String::new(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => String::new(),
     };
     with_runtime_call(true, context, |rt| {
         let released = rt.store.release_workstream_lease(target.trim())?;
@@ -1189,7 +1191,9 @@ fn host_sessions_search(_: &JsValue, args: &[JsValue], context: &mut Context) ->
     let payload = match first {
         Value::String(q) => json!({ "query": q }),
         Value::Object(_) => first,
-        _ => json!({ "episodes_only": true }),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+            json!({ "episodes_only": true })
+        }
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_sessions_search", &payload)
@@ -1216,7 +1220,7 @@ fn host_sessions_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let payload = match first {
         Value::String(sid) => json!({ "session_id": sid }),
         Value::Object(_) => first,
-        _ => json!({}),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => json!({}),
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_sessions_read", &payload)
@@ -1246,13 +1250,12 @@ fn call_bridged_stdio_mcp(
     let args_vec: Vec<String> = server_cfg
         .get("args")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(ToString::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let mut command = Command::new(cmd_str);
     command
@@ -1427,7 +1430,9 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                 .to_string(),
             first.clone(),
         ),
-        _ => (String::new(), json!({})),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+            (String::new(), json!({}))
+        }
     };
     let kind_filter = opts
         .get("kind")
@@ -1466,8 +1471,7 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                     .get("inputSchema")
                     .and_then(|s| s.get("properties"))
                     .and_then(Value::as_object)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
+                    .map_or_default(|m| m.keys().cloned().collect());
                 let hay = format!("{srv} {name} {desc} {}", props.join(" "));
                 let sc = score_hay(&hay);
                 if sc > 0 {
@@ -1519,8 +1523,7 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                 let anchors: Vec<&str> = item
                     .get("anchors")
                     .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
                 let hay = format!("{doc} {title} {}", anchors.join(" "));
                 let sc = score_hay(&hay);
                 if sc > 0 {
@@ -1667,14 +1670,12 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         let op_id = call_opts
             .get("operation_id")
             .or_else(|| call_opts.get("operationId"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
+            .and_then(Value::as_str).map_or_else(|| {
                 let args_hash = fc_core::short_sha256_hex(
                     &serde_json::to_string(&call_args).unwrap_or_default(),
                 );
                 format!("{server}:{tool}:{args_hash}")
-            });
+            }, ToString::to_string);
         let effects_path = rt
             .config
             .workspace
@@ -2146,10 +2147,10 @@ fn strip_arrow_param_types_outside_strings(src: &str) -> String {
             out.push(')');
             if arrow_eq_idx > close_paren + 1 {
                 let between: String = chars[close_paren + 1..arrow_eq_idx].iter().collect();
-                if !between.trim_start().starts_with(':') {
-                    out.push_str(&between);
-                } else {
+                if between.trim_start().starts_with(':') {
                     out.push(' ');
+                } else {
+                    out.push_str(&between);
                 }
             }
             out.push_str("=>");

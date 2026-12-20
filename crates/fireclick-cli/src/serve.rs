@@ -155,13 +155,14 @@ struct AuthCodeRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_field_names)]
 struct OidcDiscoveryDoc {
     authorization_endpoint: String,
     token_endpoint: String,
     userinfo_endpoint: Option<String>,
 }
 
-pub fn run_serve_command(explicit_cwd: Option<&Path>, args: ServeArgs) -> Result<(), CliError> {
+pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Result<(), CliError> {
     let cwd = resolve_effective_cwd(explicit_cwd, None);
     let bind_addr: SocketAddr = args
         .bind
@@ -187,7 +188,7 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: ServeArgs) -> Result
         resolve_secret_from_file_or_env(args.bearer_token_file.as_deref(), &args.bearer_token_env)?
             .map(|tok| sha256_hex(tok.as_bytes()));
 
-    let oidc = resolve_oidc_config(&args)?;
+    let oidc = resolve_oidc_config(args)?;
 
     if args.insecure_no_auth && !bind_addr.ip().is_loopback() {
         return Err(CliError::Usage(
@@ -488,8 +489,7 @@ async fn handle_oauth_authorize(
 
     let response_type = params
         .get("response_type")
-        .map(String::as_str)
-        .unwrap_or("");
+        .map_or("", String::as_str);
     if response_type != "code" {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -524,13 +524,11 @@ async fn handle_oauth_authorize(
     let code_challenge = params
         .get("code_challenge")
         .map(String::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     if !code_challenge.is_empty() {
         let method = params
             .get("code_challenge_method")
-            .map(String::as_str)
-            .unwrap_or("S256");
+            .map_or("S256", String::as_str);
         if method != "S256" {
             return oauth_error(
                 StatusCode::BAD_REQUEST,
@@ -799,7 +797,7 @@ async fn handle_oauth_token(
     body: Bytes,
 ) -> Response {
     let params = parse_token_request_params(&headers, &body);
-    let grant_type = params.get("grant_type").map(String::as_str).unwrap_or("");
+    let grant_type = params.get("grant_type").map_or("", String::as_str);
 
     let (basic_client_id, basic_client_secret) = extract_basic_auth_client(&headers);
     let client_id = params
@@ -849,9 +847,8 @@ async fn handle_oauth_token(
             let verifier = params
                 .get("code_verifier")
                 .map(String::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+                .map_or("", str::trim);
+            let redirect_uri = params.get("redirect_uri").map_or("", String::as_str);
 
             let code_hash = sha256_hex(code.as_bytes());
             let (row, has_confidential_secret, secret_valid) = {
@@ -1253,22 +1250,19 @@ async fn handle_mcp_post(
     })
     .await;
 
-    let maybe_resp = match dispatch_res {
-        Ok(Ok(r)) => r,
-        _ => {
-            eprintln!(
-                "fireclick serve: mcp method={rpc_method} status=500 is_error=true duration_ms={}",
-                started.elapsed().as_millis()
-            );
-            return json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32603, "message": "Internal runtime error" }
-                }),
-            );
-        }
+    let Ok(Ok(maybe_resp)) = dispatch_res else {
+        eprintln!(
+            "fireclick serve: mcp method={rpc_method} status=500 is_error=true duration_ms={}",
+            started.elapsed().as_millis()
+        );
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32603, "message": "Internal runtime error" }
+            }),
+        );
     };
 
     let is_err = rpc_response_has_error(maybe_resp.as_ref());
@@ -2111,9 +2105,7 @@ fn extract_basic_auth_client(headers: &HeaderMap) -> (Option<String>, Option<Str
     };
     let decode_part = |s: &str| -> String {
         url::form_urlencoded::parse(format!("v={s}").as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_else(|| s.to_string())
+            .next().map_or_else(|| s.to_string(), |(_, v)| v.into_owned())
     };
     (Some(decode_part(id)), Some(decode_part(sec)))
 }
@@ -2226,8 +2218,7 @@ mod tests {
                 get(move || {
                     let grp = groups_for_mock
                         .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|g| g.clone());
                     async move {
                         json_response(
                             StatusCode::OK,
@@ -2363,8 +2354,7 @@ mod tests {
         let upstream_state = parsed_up
             .query_pairs()
             .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default();
+            .map_or_default(|(_, v)| v.into_owned());
 
         // Negative control: non-admin user (e.g. `users`) is denied with 403
         if let Ok(mut g) = active_oidc_groups.lock() {
@@ -2391,8 +2381,7 @@ mod tests {
         let upstream_state2 = url::Url::parse(loc2)?
             .query_pairs()
             .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default();
+            .map_or_default(|(_, v)| v.into_owned());
 
         let cb_resp = no_redir_client
             .get(format!(
@@ -2409,8 +2398,7 @@ mod tests {
         let downstream_code = url::Url::parse(gem_redir)?
             .query_pairs()
             .find(|(k, _)| k == "code")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default();
+            .map_or_default(|(_, v)| v.into_owned());
 
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "authorization_code")

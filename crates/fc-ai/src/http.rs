@@ -30,6 +30,7 @@ where
     E: Send + From<String>,
 {
     if let Ok(handle) = Handle::try_current() {
+        #[allow(clippy::wildcard_enum_match_arm)]
         match handle.runtime_flavor() {
             RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| handle.block_on(fut)),
             _ => std::thread::scope(|scope| {

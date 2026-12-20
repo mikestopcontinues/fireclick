@@ -37,6 +37,7 @@ where
     T: Send,
 {
     if let Ok(handle) = Handle::try_current() {
+        #[allow(clippy::wildcard_enum_match_arm)]
         match handle.runtime_flavor() {
             RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| handle.block_on(fut)),
             _ => std::thread::scope(|scope| {
@@ -388,6 +389,7 @@ impl DbConn {
         block_on_db(exec_raw(conn, sql))
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn execute(&self, sql: &str, params: impl SqlParams) -> DbResult<usize> {
         self.record_trace(sql);
         let slice = params.as_sql_params();
@@ -405,6 +407,7 @@ impl DbConn {
         Ok(usize::try_from(res.rows_affected()).unwrap_or(0))
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn query_row<T, F>(&self, sql: &str, params: impl SqlParams, f: F) -> DbResult<T>
     where
         F: FnOnce(&DbRow) -> DbResult<T>,
@@ -423,6 +426,7 @@ impl DbConn {
         f(&DbRow { inner: raw })
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn query_rows(&self, sql: &str, params: impl SqlParams) -> DbResult<DbRows> {
         self.record_trace(sql);
         let slice = params.as_sql_params();
@@ -528,7 +532,7 @@ pub struct DbStatement<'a> {
     sql: &'a str,
 }
 
-impl<'a> DbStatement<'a> {
+impl DbStatement<'_> {
     pub fn execute(&mut self, params: impl SqlParams) -> DbResult<usize> {
         self.conn.execute(self.sql, params)
     }
@@ -544,6 +548,7 @@ impl<'a> DbStatement<'a> {
         self.conn.query_row(self.sql, params, f)
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn query_map<T, F>(
         &mut self,
         params: impl SqlParams,

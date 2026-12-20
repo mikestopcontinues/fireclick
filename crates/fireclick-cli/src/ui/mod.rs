@@ -295,9 +295,17 @@ mod tests {
                     fc_core::TaskStatus::Done => FrontierBucket::Done,
                     fc_core::TaskStatus::Canceled => FrontierBucket::Canceled,
                     fc_core::TaskStatus::InProgress => FrontierBucket::InProgress,
-                    _ if has_open_dec => FrontierBucket::NeedsYou,
-                    _ if has_other_block => FrontierBucket::Blocked,
-                    _ => FrontierBucket::Ready,
+                    fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked if has_open_dec => {
+                        FrontierBucket::NeedsYou
+                    }
+                    fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked
+                        if has_other_block =>
+                    {
+                        FrontierBucket::Blocked
+                    }
+                    fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked => {
+                        FrontierBucket::Ready
+                    }
                 };
 
                 tasks.push(model::TaskNode {
@@ -791,7 +799,7 @@ mod tests {
                     parent_session_id: None,
                     lineage_root_id: "sess-raw".to_string(),
                     signal_class: "work".to_string(),
-                    title: Some(format!("title {}", full_secret)),
+                    title: Some(format!("title {full_secret}")),
                     started_at: "2026-12-06T00:00:00Z".to_string(),
                     updated_at: "2026-12-06T00:00:00Z".to_string(),
                     turn_count: 1,

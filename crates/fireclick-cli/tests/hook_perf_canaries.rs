@@ -214,19 +214,16 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
     );
     assert!(
         ss_m.sql.reads <= 30,
-        "SessionStart SQL reads exceeded CI ceiling (<= 30): {:?}",
-        ss_m
+        "SessionStart SQL reads exceeded CI ceiling (<= 30): {ss_m:?}"
     );
     // sqlx-sqlite uses a background worker thread + owned SqliteRow buffers (~4.9k allocs at 2.1ms).
     assert!(
         ss_m.allocs <= 6_000,
-        "SessionStart heap allocs exceeded CI ceiling (<= 6000): {:?}",
-        ss_m
+        "SessionStart heap allocs exceeded CI ceiling (<= 6000): {ss_m:?}"
     );
     assert!(
         ss_m.alloc_bytes <= 512_000,
-        "SessionStart heap bytes exceeded CI ceiling (<= 512KB): {:?}",
-        ss_m
+        "SessionStart heap bytes exceeded CI ceiling (<= 512KB): {ss_m:?}"
     );
 
     // 2. PreToolUse canary gate (compliant edit on guarded path with deterministic AI).
@@ -251,18 +248,15 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
     );
     assert!(
         pre_m.sql.reads <= 10,
-        "PreToolUse SQL reads exceeded CI ceiling (<= 10): {:?}",
-        pre_m
+        "PreToolUse SQL reads exceeded CI ceiling (<= 10): {pre_m:?}"
     );
     assert!(
         pre_m.allocs <= 600,
-        "PreToolUse heap allocs exceeded CI ceiling (<= 600): {:?}",
-        pre_m
+        "PreToolUse heap allocs exceeded CI ceiling (<= 600): {pre_m:?}"
     );
     assert!(
         pre_m.alloc_bytes <= 64_000,
-        "PreToolUse heap bytes exceeded CI ceiling (<= 64KB): {:?}",
-        pre_m
+        "PreToolUse heap bytes exceeded CI ceiling (<= 64KB): {pre_m:?}"
     );
 
     // 3. Stop O(1) incremental tail canary gate: compare 1-turn delta at N=10 vs N=100+ turns!
@@ -376,29 +370,24 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
     // Tight deterministic CI ceilings for 100+-turn incremental Stop:
     assert!(
         stop101_m.sql.reads <= 12,
-        "Stop SQL reads exceeded CI ceiling (<= 12): {:?}",
-        stop101_m
+        "Stop SQL reads exceeded CI ceiling (<= 12): {stop101_m:?}"
     );
     assert!(
         stop101_m.sql.writes <= 8,
-        "Stop SQL writes exceeded CI ceiling (<= 8): {:?}",
-        stop101_m
+        "Stop SQL writes exceeded CI ceiling (<= 8): {stop101_m:?}"
     );
     // sqlx-sqlite baseline on Stop@101+1 is ~392 allocs / ~35KB at ~0.41ms (<3ms ceiling unchanged).
     assert!(
         stop101_m.allocs <= 500,
-        "Stop heap allocs exceeded CI ceiling (<= 500): {:?}",
-        stop101_m
+        "Stop heap allocs exceeded CI ceiling (<= 500): {stop101_m:?}"
     );
     assert!(
         stop101_m.alloc_bytes <= 48_000,
-        "Stop heap bytes exceeded CI ceiling (<= 48KB): {:?}",
-        stop101_m
+        "Stop heap bytes exceeded CI ceiling (<= 48KB): {stop101_m:?}"
     );
     assert!(
         noop_m.sql.reads <= 6 && noop_m.sql.writes == 0 && noop_m.allocs <= 180 && noop_m.alloc_bytes <= 12_288,
-        "Unchanged transcript Stop fast-path exceeded tight CI ceiling: {:?}",
-        noop_m
+        "Unchanged transcript Stop fast-path exceeded tight CI ceiling: {noop_m:?}"
     );
 
     // Under optimized release builds, enforce the <3ms flat O(1) latency ceiling directly.

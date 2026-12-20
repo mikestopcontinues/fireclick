@@ -1054,19 +1054,16 @@ fn main() -> ExitCode {
     };
 
     let parsed_mode = match cli.backend.as_deref() {
-        Some(raw) => match BackendMode::parse(raw) {
-            Some(m) => Some(m),
-            None => {
-                let err = CliError::Usage(format!(
-                    "invalid `--backend` value '{raw}' (expected 'local' or 'remote')"
-                ));
-                if cli.json {
-                    eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
-                } else {
-                    eprintln!("error: {err}");
-                }
-                return ExitCode::from(2);
+        Some(raw) => if let Some(m) = BackendMode::parse(raw) { Some(m) } else {
+            let err = CliError::Usage(format!(
+                "invalid `--backend` value '{raw}' (expected 'local' or 'remote')"
+            ));
+            if cli.json {
+                eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+            } else {
+                eprintln!("error: {err}");
             }
+            return ExitCode::from(2);
         },
         None => None,
     };
@@ -1146,7 +1143,7 @@ fn run_command(
             Ok(())
         }
         Commands::Mcp => run_mcp_stdio_with_overrides(explicit_cwd, overrides),
-        Commands::Serve(serve_args) => run_serve_command(explicit_cwd, serve_args),
+        Commands::Serve(serve_args) => run_serve_command(explicit_cwd, &serve_args),
         Commands::Vault(vault_cmd) => {
             run_vault_command(vault_cmd, explicit_cwd, overrides, as_json)
         }
@@ -1155,13 +1152,10 @@ fn run_command(
             run_import_command(import_cmd, explicit_cwd, as_json)
         }
         Commands::Batch { payload } => {
-            let raw = match payload {
-                Some(p) => p,
-                None => {
-                    let mut buf = String::new();
-                    std::io::stdin().read_to_string(&mut buf)?;
-                    buf
-                }
+            let raw = if let Some(p) = payload { p } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
             };
             let parsed: Value = serde_json::from_str(raw.trim())
                 .map_err(|e| CliError::Usage(format!("invalid batch JSON payload: {e}")))?;
@@ -1174,13 +1168,10 @@ fn run_command(
             print_json(out.as_json())
         }
         Commands::Code { eval } => {
-            let raw = match eval {
-                Some(s) => s,
-                None => {
-                    let mut buf = String::new();
-                    std::io::stdin().read_to_string(&mut buf)?;
-                    buf
-                }
+            let raw = if let Some(s) = eval { s } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
             };
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
@@ -2372,7 +2363,9 @@ fn run_models_command(
             }
             Ok(())
         }
-        other => {
+        other @ (ModelsCommand::Pull { .. }
+        | ModelsCommand::Reindex
+        | ModelsCommand::Status) => {
             let mut rt = AppRuntime::open(&cwd)?;
             match other {
                 ModelsCommand::Pull { reranker, all } => {

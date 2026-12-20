@@ -246,7 +246,7 @@ impl KnowledgeStore {
         if task.status == TaskStatus::Stale {
             task.status = TaskStatus::Open;
         }
-        task.updated_at = ts.clone();
+        task.updated_at.clone_from(&ts);
 
         let tx = self
             .savepoint()
@@ -530,7 +530,7 @@ impl KnowledgeStore {
                                 .anchors
                                 .iter()
                                 .filter(|a| a.drifted)
-                                .map(|a| a.display_spec())
+                                .map(super::types::Anchor::display_spec)
                                 .collect();
                             if drifted.is_empty() {
                                 None

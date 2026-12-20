@@ -117,9 +117,7 @@ pub fn materialize_capfs(
     fs::create_dir_all(root.join("skills"))?;
 
     let bin_exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "fireclick".to_string());
+        .ok().map_or_else(|| "fireclick".to_string(), |p| p.to_string_lossy().to_string());
     let ws_root = runtime
         .config
         .workspace

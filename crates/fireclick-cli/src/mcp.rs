@@ -204,7 +204,7 @@ enum DefaultRuntimeSlot<'a> {
     UnboundPluginDir(PathBuf),
 }
 
-impl<'a> DefaultRuntimeSlot<'a> {
+impl DefaultRuntimeSlot<'_> {
     fn as_ref(&self) -> Option<&AppRuntime> {
         match self {
             Self::Borrowed(rt) => Some(rt),
@@ -747,7 +747,7 @@ fn collect_abs_paths_from_mcp_args(val: &Value, out: &mut Vec<PathBuf>) {
                 collect_abs_paths_from_mcp_args(item, out);
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
 }
 
@@ -777,7 +777,7 @@ fn collect_abs_path_values(val: &Value, out: &mut Vec<PathBuf>) {
                 }
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -935,8 +935,9 @@ fn dispatch_rpc_request_session(
                 let layers = state
                     .default_slot
                     .as_ref()
-                    .map(|rt| rt.config.layers.as_slice())
-                    .unwrap_or(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow]);
+                    .map_or(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow][..], |rt| {
+                        rt.config.layers.as_slice()
+                    });
                 build_remote_tool_schemas(layers, include_vault)
             } else if state.default_is_plugin_dir || state.is_ambiguous_multi_root() {
                 let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
@@ -1001,9 +1002,7 @@ fn dispatch_rpc_request_session(
                         .join(", ");
                     let example_root = state
                         .workspace_roots
-                        .first()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "/path/to/repo".to_string());
+                        .first().map_or_else(|| "/path/to/repo".to_string(), |p| p.display().to_string());
                     Err(CliError::Usage(format!(
                         "Multiple workspaces are active ([{roots_list}]); pass `cwd` set to the target workspace path (e.g. {{\"cwd\": \"{example_root}\", ...}}) so knowledge, tasks, and sessions never cross-contaminate across repositories."
                     )))
@@ -1025,8 +1024,7 @@ fn dispatch_rpc_request_session(
                 let plugin_dir = state.default_slot.display_root();
                 let global_val = if tool_name == "fc_doctor" {
                     let home = fc_core::FireclickHome::resolve()
-                        .map(|h| h.as_path().display().to_string())
-                        .unwrap_or_default();
+                        .map_or_default(|h| h.as_path().display().to_string());
                     json!({
                         "ok": true,
                         "mode": "global_plugin_unbound",
@@ -1224,14 +1222,12 @@ fn build_lazy_l1_cache_tool_schemas(runtime: &AppRuntime) -> Vec<Value> {
             let has_unresolved_ep = runtime
                 .sessions
                 .list_episodes(&sess_ctx, None, Some("failure"), true, 1)
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
+                .is_ok_and(|v| !v.is_empty());
             let has_cold_l2 = entries.len() <= 2
                 && runtime
                     .sessions
                     .summary(&sess_ctx)
-                    .map(|s| s.session_count > 0)
-                    .unwrap_or(false);
+                    .is_ok_and(|s| s.session_count > 0);
             if has_drift || has_unresolved_ep || has_cold_l2 {
                 hot.push("fc_sessions_search");
             }
@@ -1244,8 +1240,7 @@ fn build_lazy_l1_cache_tool_schemas(runtime: &AppRuntime) -> Vec<Value> {
             let has_leases = runtime
                 .store
                 .list_active_workstream_leases()
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
+                .is_ok_and(|v| !v.is_empty());
             let multi_in_progress = all_tasks
                 .iter()
                 .filter(|t| t.status == TaskStatus::InProgress)
@@ -2359,8 +2354,7 @@ pub fn invoke_batch_json_with_caller(
     let frontier = if tasks_on {
         runtime
             .frontier_status_json_for_stream(batch_stream.as_deref(), batch_orient, None)
-            .map(|(_, v)| v)
-            .unwrap_or(Value::Null)
+            .map_or(Value::Null, |(_, v)| v)
     } else {
         Value::Null
     };
@@ -2455,14 +2449,18 @@ fn compact_mcp_value(val: &Value) -> Value {
                         continue;
                     }
                     Value::Object(obj) if obj.is_empty() => continue,
-                    _ => {}
+                    Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Array(_)
+                    | Value::Object(_) => {}
                 }
                 out.insert(k.clone(), cleaned);
             }
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(compact_mcp_value).collect()),
-        other => other.clone(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => val.clone(),
     }
 }
 
@@ -2493,7 +2491,11 @@ fn maybe_compress_mcp_output(store_dir: &Path, tool_name: &str, val: &Value) -> 
                         s.chars().take(360).collect::<String>(),
                         s.len()
                     )),
-                    other => other.clone(),
+                    Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Object(_) => v.clone(),
                 };
                 summary_map.insert(k.clone(), preview);
             }
@@ -2503,7 +2505,7 @@ fn maybe_compress_mcp_output(store_dir: &Path, tool_name: &str, val: &Value) -> 
             "_array_len": arr.len(),
             "head": arr.iter().take(3).cloned().collect::<Vec<_>>(),
         }),
-        other => other.clone(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => val.clone(),
     };
 
     json!({

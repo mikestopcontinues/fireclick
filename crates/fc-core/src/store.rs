@@ -378,7 +378,7 @@ impl KnowledgeStore {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            fs_err::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
         let store = Self {
@@ -921,7 +921,7 @@ impl KnowledgeStore {
         let mut superseded_old = old.clone();
         superseded_old.status = EntryStatus::Superseded;
         superseded_old.open_decision = false;
-        superseded_old.updated_at = ts.clone();
+        superseded_old.updated_at.clone_from(&ts);
 
         let new_entry = Entry {
             id: new_id,
@@ -1085,7 +1085,7 @@ impl KnowledgeStore {
                         continue;
                     }
                     if anchor.kind == AnchorKind::Symbol || anchor.symbol.is_some() {
-                        let Ok(content) = std::fs::read_to_string(&full) else {
+                        let Ok(content) = fs_err::read_to_string(&full) else {
                             anchor.drifted = true;
                             continue;
                         };
@@ -1278,18 +1278,17 @@ impl KnowledgeStore {
     }
 
     fn compute_vector_similarities(&self, query_vec: &[f32]) -> CoreResult<HashMap<String, f64>> {
-        let model_id = match self.active_embed_model()? {
-            Some(m) => m,
-            None => {
-                let fallback: Option<String> = self
-                    .conn
-                    .query_row("SELECT model_id FROM embeddings LIMIT 1", [], |r| r.get(0))
-                    .optional()?;
-                match fallback {
-                    Some(m) => m,
-                    None => return Ok(HashMap::new()),
-                }
-            }
+        let model_id = if let Some(m) = self.active_embed_model()? {
+            m
+        } else {
+            let fallback: Option<String> = self
+                .conn
+                .query_row("SELECT model_id FROM embeddings LIMIT 1", [], |r| r.get(0))
+                .optional()?;
+            let Some(m) = fallback else {
+                return Ok(HashMap::new());
+            };
+            m
         };
 
         let mut stmt = self.conn.prepare(
@@ -1554,14 +1553,12 @@ impl KnowledgeStore {
         let mut rendered_ids: BTreeSet<String> = BTreeSet::new();
         let mut binding_lines = Vec::new();
         let mut fact_lines = Vec::new();
-        let strict_signal_gate = !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE")
-            .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            });
+        let strict_signal_gate = !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
         let mut inline_unanchored_inferred = 0usize;
 
         for entry in &ordered_clean {

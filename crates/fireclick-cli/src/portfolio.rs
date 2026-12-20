@@ -142,8 +142,7 @@ pub fn validate_directory_with_completed_ids(
                     let canon = fs::canonicalize(&target_file).unwrap_or(target_file);
                     let slugs = slug_cache.entry(canon.clone()).or_insert_with(|| {
                         fs::read_to_string(&canon)
-                            .map(|content| extract_github_slugs_with_duplicates(&content))
-                            .unwrap_or_default()
+                            .map_or_default(|content| extract_github_slugs_with_duplicates(&content))
                     });
                     let wanted = normalize_anchor_lookup(anchor);
                     if !wanted.is_empty() && !slugs.contains(&wanted) {
@@ -178,8 +177,7 @@ pub fn validate_directory_with_completed_ids(
                                 link: done_id.clone(),
                                 reason: "stale_prose_status".to_string(),
                                 detail: format!(
-                                    "Task '{}' is `done` in store, but prose still marks status open/in-progress",
-                                    done_id
+                                    "Task '{done_id}' is `done` in store, but prose still marks status open/in-progress"
                                 ),
                             });
                         }
@@ -617,9 +615,7 @@ fn probe_optional_gh_liveness(cwd: &Path, waiting_on: &str) -> String {
         return "unverified".to_string();
     };
     val.get("state")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "unverified".to_string())
+        .and_then(Value::as_str).map_or_else(|| "unverified".to_string(), str::to_ascii_lowercase)
 }
 
 fn parse_github_ref(raw: &str) -> Option<(Option<&str>, &str)> {

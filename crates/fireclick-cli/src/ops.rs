@@ -32,7 +32,7 @@ impl CallerOrigin {
             "FIRECLICK_HARNESS",
             "FIRECLICK_SUBPROCESS",
         ] {
-            if env::var(key).ok().is_some_and(|v| !v.trim().is_empty()) {
+            if env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
                 return Self::Agent;
             }
         }
@@ -1161,9 +1161,7 @@ impl SkillOut {
             Self::Status(val) => render_status_human_str(val),
             Self::KbBrief(val) => val["brief"]
                 .as_str()
-                .or_else(|| val["subagent_brief"].as_str())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| pretty_json(val)),
+                .or_else(|| val["subagent_brief"].as_str()).map_or_else(|| pretty_json(val), ToString::to_string),
             Self::KbQuery(val) => {
                 if let Some(content) = val.get("content").and_then(Value::as_str) {
                     return format!("{content}\n");
@@ -1269,8 +1267,7 @@ impl SkillOut {
                 let id = val["task"]["id"].as_str().unwrap_or("");
                 let claims: Vec<&str> = val["task"]["soft_claim_paths"]
                     .as_array()
-                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
                 format!("Claimed {claims:?} on task {id}\n")
             }
             Self::TaskList(val) => {

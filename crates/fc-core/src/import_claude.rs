@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use fs_err::{self as fs, File};
 use std::io::Read;
 use std::path::Path;
 
@@ -24,7 +24,7 @@ pub struct ClaudeImportOptions<'a> {
     pub export_project_docs_to_vault: Option<(&'a Path, &'a VaultConfig)>,
 }
 
-impl<'a> ClaudeImportOptions<'a> {
+impl ClaudeImportOptions<'_> {
     pub fn new(project_id: impl Into<String>) -> Self {
         let pid = project_id.into();
         Self {
@@ -417,7 +417,7 @@ fn ingest_projects_json(
     let items: Vec<&Value> = match &parsed {
         Value::Array(arr) => arr.iter().collect(),
         Value::Object(_) => vec![&parsed],
-        _ => return Ok(()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return Ok(()),
     };
 
     for proj in items {
@@ -459,10 +459,10 @@ fn ingest_projects_json(
                 body_parts.push(format!("Project instructions:\n{prompt_template}"));
             }
             let body = redact_secrets(&body_parts.join("\n\n"));
-            let kind = if !prompt_template.is_empty() {
-                EntryKind::Rule
-            } else {
+            let kind = if prompt_template.is_empty() {
                 EntryKind::Fact
+            } else {
+                EntryKind::Rule
             };
             let entry_id = format!(
                 "{}/claude-project-{slug}-{}",
@@ -1094,7 +1094,7 @@ fn ingest_artifact_data_json(
                 vec![&parsed]
             }
         }
-        _ => Vec::new(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
     };
 
     for art in items {
@@ -1642,7 +1642,7 @@ mod tests {
             zip.start_file("projects.json", opts)
                 .map_err(|e| CoreError::Archive(e.to_string()))?;
             zip.write_all(
-                br##"[
+                br#"[
                     {
                         "uuid": "proj-111",
                         "name": "Book Manuscript",
@@ -1655,13 +1655,13 @@ mod tests {
                             }
                         ]
                     }
-                ]"##,
+                ]"#,
             )?;
 
             zip.start_file("conversations.json", opts)
                 .map_err(|e| CoreError::Archive(e.to_string()))?;
             zip.write_all(
-                br##"[
+                br#"[
                     {
                         "uuid": "conv-abc-123",
                         "name": "Sweet Potato Cookie Hydration",
@@ -1681,7 +1681,7 @@ mod tests {
                             }
                         ]
                     }
-                ]"##,
+                ]"#,
             )?;
             zip.finish()
                 .map_err(|e| CoreError::Archive(e.to_string()))?;

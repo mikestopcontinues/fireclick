@@ -172,7 +172,7 @@ pub fn read_jailed_workspace_file(repo_root: &Path, raw_rel_path: &str) -> Optio
             return None;
         }
         cur.push(seg);
-        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        let meta = fs_err::symlink_metadata(&cur).ok()?;
         if meta.file_type().is_symlink() {
             return None;
         }
@@ -182,7 +182,7 @@ pub fn read_jailed_workspace_file(repo_root: &Path, raw_rel_path: &str) -> Optio
     if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
         return None;
     }
-    std::fs::read_to_string(&canon_file).ok()
+    fs_err::read_to_string(&canon_file).ok()
 }
 
 /// Inspects `anchor` against the file on disk and `git diff <old_sha>..HEAD -- <path>`.

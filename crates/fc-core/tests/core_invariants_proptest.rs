@@ -1,0 +1,299 @@
+use std::collections::VecDeque;
+
+use fc_core::{
+    Authority, EntryKind, KnowledgeStore, Link, LinkRelation, NewEntry, NewTask, ScopeRef,
+    SupersedeEntry, TargetKind, TaskStatus, glob_matches, normalize_rel_path, redact_secrets,
+    same_owner_tree,
+};
+use proptest::prelude::*;
+
+fn synthetic_secret_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[A-Za-z0-9]{24,36}".prop_map(|s| format!("sk-ant-api03-{s}")),
+        "[A-Za-z0-9]{24,36}".prop_map(|s| format!("sk-proj-{s}")),
+        "[a-f0-9]{32,48}".prop_map(|s| format!("sk-or-v1-{s}")),
+        "[A-Za-z0-9]{36}".prop_map(|s| format!("ghp_{s}")),
+        "[A-Z0-9]{16}".prop_map(|s| format!("AKIA{s}")),
+    ]
+}
+
+fn kebab_slug_strategy() -> impl Strategy<Value = String> {
+    (
+        prop_oneof![Just("task"), Just("fact"), Just("rule"), Just("dec")],
+        "[a-z]{3,8}",
+        "[a-z]{3,8}",
+        "[a-z0-9]{3,6}",
+    )
+        .prop_map(|(prefix, a, b, c)| format!("{prefix}-{a}-{b}-{c}"))
+}
+
+fn owner_segment_strategy() -> impl Strategy<Value = String> {
+    "[a-z][a-z0-9_-]{1,10}".prop_filter("exclude reserved unassigned label", |s| s != "unassigned")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn redact_secrets_is_idempotent_and_never_panics(input in "\\PC{0,200}") {
+        let once = redact_secrets(&input);
+        let twice = redact_secrets(&once);
+        prop_assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_provider_tokens_and_preserves_kebab_slugs(
+        prefix in "[a-zA-Z0-9 ,.:;]{0,30}",
+        secret in synthetic_secret_strategy(),
+        slug in kebab_slug_strategy(),
+        suffix in "[a-zA-Z0-9 ,.:;]{0,30}",
+    ) {
+        let combined = format!("{prefix} {secret} ref={slug} {suffix}");
+        let redacted = redact_secrets(&combined);
+
+        prop_assert!(
+            !redacted.contains(&secret),
+            "secret leaked into redacted output: {redacted}"
+        );
+        prop_assert!(
+            redacted.contains(&slug),
+            "benign kebab slug was falsely mangled: {slug} not in {redacted}"
+        );
+        prop_assert_eq!(&redacted, &redact_secrets(&redacted));
+    }
+
+    #[test]
+    fn normalize_rel_path_and_glob_matches_preserve_invariants(
+        raw_path in "[a-zA-Z0-9_./\\\\-]{0,64}",
+        raw_glob in "[a-zA-Z0-9_.*?/\\[\\](){}+^$\\\\-]{0,40}",
+    ) {
+        let norm = normalize_rel_path(&raw_path);
+        prop_assert!(!norm.contains('\\'), "backslash survived normalization: {norm}");
+        prop_assert!(!norm.starts_with("./"), "leading ./ survived normalization: {norm}");
+        prop_assert_eq!(&norm, &normalize_rel_path(&norm), "normalize_rel_path must be idempotent");
+
+        // Arbitrary patterns with regex metacharacters must never panic.
+        let _ = glob_matches(&raw_glob, &raw_path);
+        if !norm.is_empty() {
+            prop_assert!(
+                glob_matches("**", &norm),
+                "`**` wildcard should match normalized non-empty path {norm}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_owner_tree_is_symmetric_and_isolates_siblings(
+        root in owner_segment_strategy(),
+        child_a in owner_segment_strategy(),
+        child_b in owner_segment_strategy(),
+    ) {
+        let parent_child_a = format!("{root}/{child_a}");
+        let parent_child_b = format!("{root}/{child_b}");
+
+        prop_assert!(same_owner_tree(&root, &root));
+        prop_assert!(same_owner_tree(&root, &parent_child_a));
+        prop_assert_eq!(
+            same_owner_tree(&root, &parent_child_a),
+            same_owner_tree(&parent_child_a, &root)
+        );
+        prop_assert_eq!(
+            same_owner_tree(&parent_child_a, &parent_child_b),
+            child_a == child_b
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn task_dag_rejects_cycles_and_matches_bfs_staleness_oracle(
+        node_count in 3usize..=7usize,
+        edge_bits in prop::collection::vec(0u8..3u8, 21..=21),
+    ) {
+        let store = match KnowledgeStore::open_in_memory() {
+            Ok(s) => s,
+            Err(e) => {
+                prop_assert!(false, "failed to open in-memory store: {e}");
+                unreachable!();
+            }
+        };
+        let scope = ScopeRef::project("prop-dag");
+
+        let mut seed_input = NewEntry::new(
+            scope.clone(),
+            EntryKind::Fact,
+            Authority::HumanDecided,
+            "Root architecture contract",
+            "Version 1 contract text",
+        );
+        seed_input.source_quote = Some("Root architecture contract quote".to_string());
+        let seed_entry = match store.record_entry(seed_input) {
+            Ok(e) => e,
+            Err(e) => {
+                prop_assert!(false, "failed to record seed entry: {e}");
+                unreachable!();
+            }
+        };
+
+        // Build a random acyclic DAG where higher indices may depend on lower indices.
+        // Edge codes: 0 = no edge, 1 = Requires, 2 = Uses.
+        let mut req_downstream: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+        let mut uses_downstream: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+        let mut task_ids: Vec<String> = Vec::with_capacity(node_count);
+        let mut bit_idx = 0usize;
+
+        for idx in 0..node_count {
+            let mut nt = NewTask::new(
+                scope.clone(),
+                format!("Task {idx}"),
+                format!("Spec for task {idx}"),
+                format!("Done criteria for task {idx}"),
+            );
+            nt.id = Some(format!("task-prop-{idx}"));
+
+            if idx == 0 {
+                nt.links.push(Link {
+                    relation: LinkRelation::Uses,
+                    target_kind: TargetKind::Entry,
+                    target_ref: seed_entry.id.clone(),
+                });
+            } else {
+                for dep in 0..idx {
+                    let code = edge_bits[bit_idx % edge_bits.len()];
+                    bit_idx += 1;
+                    let rel = match code {
+                        1 => {
+                            req_downstream[dep].push(idx);
+                            Some(LinkRelation::Requires)
+                        }
+                        2 => {
+                            uses_downstream[dep].push(idx);
+                            Some(LinkRelation::Uses)
+                        }
+                        _ => None,
+                    };
+                    if let Some(relation) = rel {
+                        nt.links.push(Link {
+                            relation,
+                            target_kind: TargetKind::Task,
+                            target_ref: task_ids[dep].clone(),
+                        });
+                    }
+                }
+            }
+
+            let saved = match store.create_task(nt) {
+                Ok(t) => t,
+                Err(e) => {
+                    prop_assert!(false, "acyclic task creation unexpectedly failed: {}", e);
+                    unreachable!();
+                }
+            };
+            task_ids.push(saved.id);
+        }
+
+        // Independent BFS oracle over `Requires` edges (cycle detection).
+        let mut req_reachable = vec![false; node_count];
+        let mut queue = VecDeque::new();
+        req_reachable[0] = true;
+        queue.push_back(0usize);
+        while let Some(cur) = queue.pop_front() {
+            for &next in &req_downstream[cur] {
+                if !req_reachable[next] {
+                    req_reachable[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Independent BFS oracle over `Uses` edges (transitive evidence staleness).
+        let mut uses_reachable = vec![false; node_count];
+        uses_reachable[0] = true;
+        queue.push_back(0usize);
+        while let Some(cur) = queue.pop_front() {
+            for &next in &uses_downstream[cur] {
+                if !uses_reachable[next] {
+                    uses_reachable[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Every descendant reachable via `Requires` must reject a `Requires` back-edge on node 0.
+        for (desc_idx, &is_desc) in req_reachable.iter().enumerate().skip(1) {
+            if is_desc {
+                let cyclic_links = vec![
+                    Link {
+                        relation: LinkRelation::Uses,
+                        target_kind: TargetKind::Entry,
+                        target_ref: seed_entry.id.clone(),
+                    },
+                    Link {
+                        relation: LinkRelation::Requires,
+                        target_kind: TargetKind::Task,
+                        target_ref: task_ids[desc_idx].clone(),
+                    },
+                ];
+                let err = store.update_task_links(&task_ids[0], cyclic_links);
+                prop_assert!(
+                    err.is_err(),
+                    "cycle-forming requires back-edge task-prop-0 -> task-prop-{} was accepted",
+                    desc_idx
+                );
+                break;
+            }
+        }
+
+        // Supersede the root entry and verify effective_task_status matches the `Uses`-only BFS oracle.
+        let sup_res = store.supersede_entry(
+            &seed_entry.id,
+            SupersedeEntry {
+                title: "Root architecture contract v2".to_string(),
+                body: "Version 2 contract text".to_string(),
+                ..SupersedeEntry::default()
+            },
+        );
+        prop_assert!(sup_res.is_ok(), "supersede failed: {:?}", sup_res);
+
+        for (idx, tid) in task_ids.iter().enumerate() {
+            let task = match store.get_task(tid) {
+                Ok(Some(t)) => t,
+                other => {
+                    prop_assert!(false, "failed to load task {}: {:?}", tid, other);
+                    unreachable!();
+                }
+            };
+            let effective = match store.effective_task_status(&task) {
+                Ok(st) => st,
+                Err(e) => {
+                    prop_assert!(false, "effective_task_status failed for {}: {}", tid, e);
+                    unreachable!();
+                }
+            };
+            if uses_reachable[idx] {
+                prop_assert_eq!(
+                    effective,
+                    TaskStatus::Stale,
+                    "uses-reachable task {} must become Stale after root entry supersession",
+                    tid
+                );
+            } else {
+                prop_assert_ne!(
+                    effective,
+                    TaskStatus::Stale,
+                    "uses-unreachable task {} must not become Stale",
+                    tid
+                );
+            }
+        }
+    }
+}

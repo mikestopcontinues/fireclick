@@ -290,7 +290,7 @@ impl SessionArchive {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            fs_err::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
         let archive = Self {
@@ -374,7 +374,7 @@ impl SessionArchive {
         let prev_cursor = self.get_tail_cursor(&meta.session_id, transcript_path)?;
         let existing_turns = self.session_turn_count(&meta.session_id)?;
 
-        let file_meta = std::fs::metadata(transcript_path)?;
+        let file_meta = fs_err::metadata(transcript_path)?;
         let file_len = file_meta.len();
         let fingerprint = transcript_inode_fingerprint(&file_meta);
 
@@ -554,6 +554,7 @@ impl SessionArchive {
         Ok(())
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn ingest_session(
         &self,
         meta: NewSession,
@@ -782,6 +783,7 @@ impl SessionArchive {
     /// Idempotently upserts an imported historical conversation (e.g. from a Claude.ai export)
     /// while preserving original session and message timestamps.
     /// Returns `(metadata, true)` when inserted or updated, or `(metadata, false)` when unchanged.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn upsert_historical_session(
         &self,
         meta: NewSession,
@@ -1202,7 +1204,7 @@ impl SessionArchive {
             cur: &Path,
             out: &mut Vec<(String, std::path::PathBuf)>,
         ) {
-            let Ok(entries) = std::fs::read_dir(cur) else {
+            let Ok(entries) = fs_err::read_dir(cur) else {
                 return;
             };
             for ent in entries.flatten() {
@@ -1229,7 +1231,7 @@ impl SessionArchive {
         let sp = crate::store::StoreSavepoint::new(&self.conn)?;
         let mut count = 0usize;
         for (sid, path) in files {
-            let Ok(raw) = std::fs::read_to_string(&path) else {
+            let Ok(raw) = fs_err::read_to_string(&path) else {
                 continue;
             };
             let turns = parse_transcript_jsonl(&raw);
@@ -1337,7 +1339,7 @@ impl SessionArchive {
             return Ok(Vec::new());
         }
         let cap = if limit == 0 { 20 } else { limit };
-        let tokens = raw_query.map(fts_sanitize_tokens).unwrap_or_default();
+        let tokens = raw_query.map_or_else(Vec::new, fts_sanitize_tokens);
         let kind_norm = kind_filter
             .map(|k| k.trim().to_ascii_lowercase())
             .filter(|k| !k.is_empty());
@@ -1607,7 +1609,7 @@ struct TranscriptDelta {
 }
 
 fn canonical_transcript_key(path: &Path) -> String {
-    std::fs::canonicalize(path)
+    fs_err::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned()
@@ -1636,7 +1638,7 @@ fn read_transcript_delta(
     fingerprint: &str,
     prev_cursor: Option<&TranscriptTailCursor>,
 ) -> CoreResult<TranscriptDelta> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = fs_err::File::open(path)?;
     let (seek_offset, was_reset) = match prev_cursor {
         Some(cur) if cur.inode_fingerprint == fingerprint && file_len > cur.byte_offset => {
             if cur.byte_offset == 0 {
@@ -1684,18 +1686,15 @@ fn read_transcript_delta(
             consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
             continue;
         }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(val) => {
-                parse_single_json_event_with_ts(&val, &mut parsed_turns);
-                consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            parse_single_json_event_with_ts(&val, &mut parsed_turns);
+            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+        } else {
+            if !ends_with_nl {
+                // Partial JSON line without trailing newline: do not advance cursor past it.
+                break;
             }
-            Err(_) => {
-                if !ends_with_nl {
-                    // Partial JSON line without trailing newline: do not advance cursor past it.
-                    break;
-                }
-                consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
-            }
+            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
         }
     }
 
@@ -2019,13 +2018,6 @@ fn extract_content_parts(
                 };
                 let part_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
                 match part_type {
-                    "text" | "input_text" | "output_text" => {
-                        if let Some(t) = obj.get("text").and_then(Value::as_str)
-                            && !t.trim().is_empty()
-                        {
-                            texts.push(t.to_string());
-                        }
-                    }
                     "tool_use" | "toolCall" | "tool_call" => {
                         if tool.is_none() {
                             *tool = obj
@@ -2063,7 +2055,7 @@ fn extract_content_parts(
             extract_paths_from_args(content, paths);
             texts.push(content.to_string());
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -2119,7 +2111,7 @@ fn extract_paths_from_args(args: &Value, paths: &mut Vec<String>) {
                 extract_paths_from_args(item, paths);
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -2140,6 +2132,7 @@ fn normalize_role(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn push_turn_if_meaningful(
     out: &mut Vec<TurnInput>,
     role: String,
@@ -2162,14 +2155,12 @@ fn push_turn_if_meaningful(
 }
 
 fn uplevel_signal_gate_active() -> bool {
-    !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        })
+    !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
 }
 
 fn line_has_nonzero_exit_code(line: &str) -> bool {

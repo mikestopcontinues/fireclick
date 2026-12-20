@@ -3,9 +3,15 @@ use regex::Regex;
 /// Normalizes leading `./` and Windows path separators to `/` for deterministic matching.
 pub fn normalize_rel_path(path: &str) -> String {
     let unified = path.replace('\\', "/");
-    let trimmed = unified.trim();
-    let without_dot = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    without_dot.trim_start_matches('/').to_string()
+    let mut cur = unified.trim();
+    loop {
+        let next = cur.trim_start_matches('/');
+        let next = next.strip_prefix("./").unwrap_or(next);
+        if next == cur {
+            return cur.to_string();
+        }
+        cur = next;
+    }
 }
 
 /// Compiles a glob pattern (`*`, `**`, `?`, `{a,b}`) into an anchored regular expression.

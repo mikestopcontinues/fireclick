@@ -75,7 +75,7 @@ where
         let mut is_chunked = false;
         loop {
             match stream.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => {
                     raw.extend_from_slice(&buf[..n]);
                     if expected_total.is_none()
@@ -109,7 +109,6 @@ where
                         break;
                     }
                 }
-                Err(_) => break,
             }
         }
         let req_str = String::from_utf8_lossy(&raw).to_string();
@@ -375,7 +374,7 @@ fn decisions_wire_serialization_and_parsing_covers_all_question_types() -> TestR
         },
         "usage": {
             "input_tokens": 142,
-            "cost": 0.000014
+            "cost": 0.000_014
         }
     });
 
@@ -389,7 +388,7 @@ fn decisions_wire_serialization_and_parsing_covers_all_question_types() -> TestR
     assert_eq!(stats.provider, "openrouter");
     assert_eq!(stats.model, "typesafe/jev-1.14");
     assert_eq!(stats.input_tokens, 142);
-    assert!((stats.cost_usd - 0.000014).abs() < 1e-10);
+    assert!((stats.cost_usd - 0.000_014).abs() < 1e-10);
 
     assert_eq!(
         answers.get("q_noul"),
@@ -482,10 +481,7 @@ fn http_decisions_engine_mock_roundtrip_and_secret_redaction() -> TestResult {
     let g_req = google_handle.join().map_err(|_| "google mock panicked")?;
     let g_req_lower = g_req.to_ascii_lowercase();
     assert!(g_req_lower.contains("x-goog-api-key: test_goog_header_key"));
-    let g_body_str = g_req
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or("");
+    let g_body_str = g_req.split_once("\r\n\r\n").map_or("", |(_, body)| body);
     let g_body: Value = serde_json::from_str(g_body_str)?;
     assert_eq!(g_body["model"], "gemini-decision-2");
     assert_eq!(g_body["input"], "bind 0.0.0.0:8080");

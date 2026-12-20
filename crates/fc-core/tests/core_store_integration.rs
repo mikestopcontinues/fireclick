@@ -314,7 +314,7 @@ fn credential_resolver_precedence_and_0600_fallback() -> TestResult {
 
 #[test]
 fn extracts_symbols_across_rust_ts_python_and_go() {
-    let rust_src = r#"
+    let rust_src = r"
 pub mod engine;
 pub const MAX_RETRIES: usize = 3;
 pub(crate) struct StorePool {}
@@ -322,7 +322,7 @@ pub enum State { Idle }
 pub trait Runner { fn step(&self); }
 pub type BoxErr = Box<dyn std::error::Error>;
 pub async fn connect_db() {}
-"#;
+";
     let rs_syms = extract_symbols("crates/core/src/lib.rs", rust_src);
     for expected in [
         "engine",
@@ -339,7 +339,7 @@ pub async fn connect_db() {}
         );
     }
 
-    let ts_src = r#"
+    let ts_src = r"
 export interface ApiClient {}
 export type UserId = string;
 export enum Role { Admin }
@@ -348,7 +348,7 @@ export async function fetchItems() {}
 export class OrderController {
     async submitOrder(id: string): Promise<void> {}
 }
-"#;
+";
     let ts_syms = extract_symbols("apps/web/src/api.ts", ts_src);
     for expected in [
         "ApiClient",

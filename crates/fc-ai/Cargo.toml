@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 fc-core.workspace = true
+fs-err.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers.workspace = true

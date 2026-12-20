@@ -271,8 +271,7 @@ impl InspectorApp {
         };
         let active_tab = initial_tab.unwrap_or(default_tab);
         let search_query = initial_filter
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.trim().to_string());
 
         let mut app = Self {
             source,
@@ -380,6 +379,7 @@ impl InspectorApp {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            #[allow(clippy::wildcard_enum_match_arm)]
             match key.code {
                 KeyCode::Char('c') => {
                     self.should_quit = true;
@@ -404,6 +404,7 @@ impl InspectorApp {
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
+        #[allow(clippy::wildcard_enum_match_arm)]
         match key.code {
             KeyCode::Esc => {
                 self.search_query.clear();
@@ -436,6 +437,7 @@ impl InspectorApp {
     fn handle_normal_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
         self.status_notice = None;
 
+        #[allow(clippy::wildcard_enum_match_arm)]
         match key.code {
             KeyCode::Char('q') => {
                 self.should_quit = true;
@@ -479,7 +481,7 @@ impl InspectorApp {
             KeyCode::PageDown | KeyCode::Char('J') => {
                 self.scroll_detail_down(8);
             }
-            KeyCode::PageUp | KeyCode::Char('K') | KeyCode::Char('u') => {
+            KeyCode::PageUp | KeyCode::Char('K' | 'u') => {
                 self.scroll_detail_up(8);
             }
             KeyCode::Char('f') => {
@@ -504,7 +506,7 @@ impl InspectorApp {
                     self.scroll_detail_down(8);
                 }
             }
-            KeyCode::Char('e') | KeyCode::Char(']') => {
+            KeyCode::Char('e' | ']') => {
                 self.cycle_selected_edge(true);
             }
             KeyCode::Char('[') => {
@@ -1187,7 +1189,11 @@ impl InspectorApp {
             match t.bucket {
                 FrontierBucket::Done => done_tasks += 1,
                 FrontierBucket::Canceled => canceled_tasks += 1,
-                _ => {}
+                FrontierBucket::NeedsYou
+                | FrontierBucket::Stale
+                | FrontierBucket::InProgress
+                | FrontierBucket::Ready
+                | FrontierBucket::Blocked => {}
             }
         }
 

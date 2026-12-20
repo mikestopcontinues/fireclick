@@ -53,7 +53,7 @@ pub fn merge_and_export_jsonl(
     path: &Path,
 ) -> CoreResult<JsonlExportReport> {
     if path.is_file()
-        && let Ok(raw_bytes) = std::fs::read(path)
+        && let Ok(raw_bytes) = fs_err::read(path)
     {
         let disk_sha = sha256_hex(&raw_bytes);
         if store.get_meta(META_LAST_JSONL_SHA256)?.as_deref() != Some(disk_sha.as_str())
@@ -137,7 +137,7 @@ pub fn export_jsonl(store: &KnowledgeStore, path: &Path) -> CoreResult<JsonlExpo
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    fs_err::create_dir_all(parent)?;
 
     let file_name = path
         .file_name()
@@ -150,11 +150,11 @@ pub fn export_jsonl(store: &KnowledgeStore, path: &Path) -> CoreResult<JsonlExpo
     ));
 
     {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let mut file = fs_err::File::create(&tmp_path)?;
         file.write_all(&payload)?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp_path, path)?;
+    fs_err::rename(&tmp_path, path)?;
 
     let sha256 = sha256_hex(&payload);
     store.set_meta(META_LAST_JSONL_SHA256, &sha256)?;
@@ -182,7 +182,7 @@ pub fn sync_from_jsonl_if_changed(
         });
     }
 
-    let raw_bytes = std::fs::read(path)?;
+    let raw_bytes = fs_err::read(path)?;
     let current_sha = sha256_hex(&raw_bytes);
     if store.get_meta(META_LAST_JSONL_SHA256)?.as_deref() == Some(current_sha.as_str()) {
         return Ok(JsonlSyncReport {

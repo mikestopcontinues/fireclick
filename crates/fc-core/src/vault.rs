@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use fs_err as fs;
 use std::path::{Path, PathBuf};
 
 use crate::db::OptionalRowExt as _;
@@ -535,20 +535,19 @@ impl KnowledgeStore {
         &self,
         query_vec: &[f32],
     ) -> CoreResult<HashMap<String, f64>> {
-        let model_id = match self.active_embed_model()? {
-            Some(m) => m,
-            None => {
-                let fallback: Option<String> = self
-                    .conn
-                    .query_row("SELECT model_id FROM vault_embeddings LIMIT 1", [], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                match fallback {
-                    Some(m) => m,
-                    None => return Ok(HashMap::new()),
-                }
-            }
+        let model_id = if let Some(m) = self.active_embed_model()? {
+            m
+        } else {
+            let fallback: Option<String> = self
+                .conn
+                .query_row("SELECT model_id FROM vault_embeddings LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(m) = fallback else {
+                return Ok(HashMap::new());
+            };
+            m
         };
 
         let mut stmt = self.conn.prepare(
@@ -946,7 +945,7 @@ pub fn write_vault_note_guarded(
             existing.push('\n');
             existing
         }
-        _ => {
+        VaultWriteMode::Append | VaultWriteMode::CreateNew | VaultWriteMode::OverwriteAgent => {
             let mut out = redacted;
             if !out.ends_with('\n') {
                 out.push('\n');
@@ -1013,7 +1012,7 @@ fn collect_markdown_files(
 
 fn parse_markdown_note(rel_path: &str, raw: &str) -> ParsedMarkdownNote {
     let (frontmatter, body_after_fm) = split_yaml_frontmatter(raw);
-    let tags = frontmatter.map(parse_frontmatter_tags).unwrap_or_default();
+    let tags = frontmatter.map_or_else(Vec::new, parse_frontmatter_tags);
     let links = extract_wikilinks(body_after_fm);
 
     let fallback_title = Path::new(rel_path)
@@ -1301,11 +1300,9 @@ fn extract_heading_section(markdown: &str, target_heading: &str) -> Option<Strin
                     break;
                 }
                 collected.push(line);
-                continue;
             } else if text.eq_ignore_ascii_case(needle) {
                 capturing_level = Some(level);
                 collected.push(line);
-                continue;
             }
         } else if capturing_level.is_some() {
             collected.push(line);

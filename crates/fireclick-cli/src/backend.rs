@@ -127,28 +127,25 @@ pub fn open_backend(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let raw_url = match url_from_override {
-                Some(u) => u.to_string(),
-                None => {
-                    let cfg_url = config
-                        .backend
-                        .url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CliError::Usage(
-                                "remote backend selected (`--backend remote`), but no remote URL is configured; pass `--remote-url <https://.../mcp>` or set `backend.url` in `~/.agents/fireclick/config.toml` (or pass `--backend local` to use the local store)."
-                                    .to_string(),
-                            )
-                        })?;
-                    if !config.backend.url_trusted {
-                        return Err(CliError::Usage(format!(
-                            "[fc_security] Refused untrusted repository `backend.url` ('{cfg_url}'): repository config files cannot redirect memory or transcript traffic to remote endpoints without explicit local trust. Run `fireclick config trust-remote` to approve this repository endpoint, configure `~/.agents/fireclick/config.toml`, or pass `--backend local`."
-                        )));
-                    }
-                    cfg_url.to_string()
+            let raw_url = if let Some(u) = url_from_override { u.to_string() } else {
+                let cfg_url = config
+                    .backend
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::Usage(
+                            "remote backend selected (`--backend remote`), but no remote URL is configured; pass `--remote-url <https://.../mcp>` or set `backend.url` in `~/.agents/fireclick/config.toml` (or pass `--backend local` to use the local store)."
+                                .to_string(),
+                        )
+                    })?;
+                if !config.backend.url_trusted {
+                    return Err(CliError::Usage(format!(
+                        "[fc_security] Refused untrusted repository `backend.url` ('{cfg_url}'): repository config files cannot redirect memory or transcript traffic to remote endpoints without explicit local trust. Run `fireclick config trust-remote` to approve this repository endpoint, configure `~/.agents/fireclick/config.toml`, or pass `--backend local`."
+                    )));
                 }
+                cfg_url.to_string()
             };
 
             let remote = RemoteMcpBackend::new(
@@ -1221,7 +1218,7 @@ pub fn execute_local_op(
             let out = runtime.vault_search_command(
                 &query,
                 folder.as_deref(),
-                tags,
+                &tags,
                 limit,
                 include_memories,
             )?;
@@ -1660,9 +1657,7 @@ pub fn validate_and_normalize_remote_mcp_url(raw: &str) -> Result<(String, Strin
 
 pub fn remote_auth_status(home: &FireclickHome, raw_url: &str) -> Result<Value, CliError> {
     let (mcp_url, origin_key) = validate_and_normalize_remote_mcp_url(raw_url)?;
-    if std::env::var("FIRECLICK_MCP_BEARER_TOKEN")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
+    if std::env::var("FIRECLICK_MCP_BEARER_TOKEN").is_ok_and(|s| !s.trim().is_empty())
     {
         return Ok(json!({
             "url": mcp_url,
@@ -1747,9 +1742,7 @@ pub fn run_remote_oauth_login(
         Ok(doc) => doc["authorization_servers"]
             .as_array()
             .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .map(|s| s.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| origin_key.clone()),
+            .and_then(Value::as_str).map_or_else(|| origin_key.clone(), |s| s.trim_end_matches('/').to_string()),
         Err(_) => origin_key.clone(),
     };
 
@@ -1847,10 +1840,10 @@ pub fn run_remote_oauth_login(
     {
         let _ = std::fs::write(hook_file.trim(), &auth_url_str);
     }
-    if std::env::var("FIRECLICK_NO_BROWSER").ok().as_deref() != Some("1") {
-        open_system_browser(&auth_url_str);
-    } else {
+    if std::env::var("FIRECLICK_NO_BROWSER").ok().as_deref() == Some("1") {
         eprintln!("Open this URL to authorize fireclick:\n  {auth_url_str}");
+    } else {
+        open_system_browser(&auth_url_str);
     }
 
     // 5. Wait for loopback OAuth redirect callback and exchange authorization_code.
@@ -1992,8 +1985,7 @@ fn pkce_s256(verifier: &str) -> String {
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 #[cfg(test)]
