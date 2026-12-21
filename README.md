@@ -10,7 +10,7 @@ Coding sessions are disposable; project state is not. `fireclick` gives every ha
 
 1. **Knowledge Layer (`L0` + `L1` + `L2`):**
    - **`L0` Proactive Brief:** Token-budgeted, domain-lensed brief injected automatically at turn start and refreshed mid-session on file reads/edits.
-   - **`L1` Structured Store (`fact` | `decision` | `rule`):** SQLite `WAL` + `FTS5` + built-in pure-Rust **`candle` (`BAAI/bge-small-en-v1.5`, 384d)** offline embeddings (`~8.6 ms`/query), optional zero-copy **`BAAI/bge-reranker-base`** cross-encoder reranking (`0.0%` cross-domain leak offline at `<150 ms` P95), `git diff` file/symbol anchor drift detection, machine-local storage by default (`~/.agents/fireclick/stores/<id>/`, zero working-tree footprint in un-opted-in repos), and opt-in deterministic Git sync via `<repo>/.fireclick/entries.jsonl` (`git_entries = true`, 1 sorted JSON object per line for clean 2-branch merges).
+   - **`L1` Structured Store (`fact` | `decision` | `rule`) + Global User Memory & Cross-Project Peek:** SQLite `WAL` + `FTS5` + built-in pure-Rust **`candle` (`BAAI/bge-small-en-v1.5`, 384d)** offline embeddings (`~8.6 ms`/query), optional zero-copy **`BAAI/bge-reranker-base`** cross-encoder reranking (`0.0%` cross-domain leak offline at `<150 ms` P95), `git diff` file/symbol anchor drift detection, per-project isolation under `~/.agents/fireclick/stores/<id>/` paired with an activated global user store (`~/.agents/fireclick/stores/user/store.db` via `--scope user`, damped below local project hits in queries and `L0` briefs with local override shadowing and non-bypassable global guardrails), read-only cross-project peeking (`--project <slug>` / `--scope all` backed by `~/.agents/fireclick/registry.json` with `isolated = true` opt-outs), and opt-in deterministic Git sync via `<repo>/.fireclick/entries.jsonl` (`git_entries = true`, never exporting user-scoped entries).
    - **`L2` Permanent Redacted Session Archive (`sessions.db`):** On-demand verbatim transcript search/read (`FTS5` + SHA-256 gzip CAS blobs, 10-family secret redaction on write and egress, project-scoped isolation — never written to Git).
 2. **Tasks Layer (Cross-Session Frontier, Multi-Agent Peer Streams & Hard Truth-Maintenance Gates):**
    - Cross-session project backlog (`open` · `in_progress` · `blocked` · `stale` · `done` · `canceled`) with typed `TaskKind` (`research` · `decision` · `design` · `build` · `review` · `verify` · `delivery`), `stream`-isolated multi-project queues, clobber-proof concurrent peer intake (`[fc_live_intake]` / `newly_sourced_ready`), symbolic `fc_batch` (`ref` / reverse `blocks` / `begin_ready`), and `not_before_utc` delayed observation gates.
@@ -72,8 +72,9 @@ fireclick models pull --reranker # optional: caches offline BAAI/bge-reranker-ba
 fireclick auth status
 fireclick doctor
 fireclick doctor --friction     # mines redacted local L2 episodes & drifted state into clean-room eval stubs
+fireclick doctor --prune-empty  # losslessly removes 0-entry/0-task/0-vault/0-session empty stores (--dry-run to preview)
 fireclick validate              # <10ms fenced-code-safe Markdown link, #anchor, symlink & stale-status check
-fireclick portfolio --scan ~/Code # <50ms local + remote (--remote <url> / [portfolio].remotes) triage
+fireclick portfolio --registry  # <50ms registry-backed (or --scan ~/Code) + remote (--remote <url> / [portfolio].remotes) triage
 fireclick ui                    # interactive terminal inspector (--once / --json for snapshots)
 ```
 

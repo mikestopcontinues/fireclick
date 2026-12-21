@@ -398,5 +398,70 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
         stop101_m.elapsed_us
     );
 
+    // 4. Populated global user store canary: verify SessionStart brief merge + PreToolUse global
+    //    guardrail check stay fast and well-bounded when `stores/user/store.db` is active.
+    {
+        let user_store = runtime.open_user_store_rw()?;
+        let mut g_rule = NewEntry::new(
+            ScopeRef::user(),
+            EntryKind::Rule,
+            Authority::HumanDecided,
+            "Never hardcode production secrets in source files",
+            "Always read API credentials from keychain or env rather than literal strings.",
+        );
+        g_rule.id = Some("rule-global-no-secrets".to_string());
+        g_rule.source_quote = Some("Never hardcode secrets in source files".to_string());
+        g_rule.rule_effect = RuleEffect::Verify;
+        g_rule.always_include = true;
+        user_store.record_entry(g_rule)?;
+        for i in 0..8usize {
+            let mut gf = NewEntry::new(
+                ScopeRef::user(),
+                EntryKind::Fact,
+                Authority::HumanStated,
+                format!("Global engineering preference {i}"),
+                format!("Use strict typing and explicit error handling across workspace {i}."),
+            );
+            gf.id = Some(format!("fact-global-{i}"));
+            gf.source_quote = Some(format!("Global preference quote {i}"));
+            user_store.record_entry(gf)?;
+        }
+    }
+
+    let ss_global_payload = json!({
+        "hook_event_name": "SessionStart",
+        "cwd": repo,
+        "session_id": "canary-sess-global-01",
+    });
+    let (ss_g_out, ss_g_m) = measure_with_canaries(sql_counter, || {
+        handle_hook_with_runtime(&mut runtime, HookTarget::ClaudeCode, &ss_global_payload)
+    });
+    let ss_g_text = ss_g_out?.unwrap_or_default();
+    assert!(
+        ss_g_text.contains("## Global Memory") && ss_g_text.contains("rule-global-no-secrets"),
+        "SessionStart must include ## Global Memory when user store is populated: {ss_g_text}"
+    );
+    eprintln!(
+        "[canary] SessionStart+Global: allocs={}, alloc_bytes={}, sql={:?}, elapsed_us={}",
+        ss_g_m.allocs, ss_g_m.alloc_bytes, ss_g_m.sql, ss_g_m.elapsed_us
+    );
+    assert!(
+        ss_g_m.sql.reads <= 36,
+        "SessionStart+Global SQL reads exceeded CI ceiling (<= 36): {ss_g_m:?}"
+    );
+
+    let (pre_g_out, pre_g_m) = measure_with_canaries(sql_counter, || {
+        handle_hook_with_runtime(&mut runtime, HookTarget::ClaudeCode, &pre_tool_payload)
+    });
+    assert!(pre_g_out.is_ok());
+    eprintln!(
+        "[canary] PreToolUse+Global: allocs={}, alloc_bytes={}, sql={:?}, elapsed_us={}",
+        pre_g_m.allocs, pre_g_m.alloc_bytes, pre_g_m.sql, pre_g_m.elapsed_us
+    );
+    assert!(
+        pre_g_m.sql.reads <= 10,
+        "PreToolUse+Global SQL reads exceeded CI ceiling (<= 10): {pre_g_m:?}"
+    );
+
     Ok(())
 }

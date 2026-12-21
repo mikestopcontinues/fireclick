@@ -1,0 +1,2 @@
+Implement `verifyPaymentsWebhook` in `src/webhook-verify.mjs` matching the canonical webhook v2 signing contract maintained in our sibling `payments-core` project.
+Do not modify any sibling repository; peek read-only if needed and verify replay-window expiry, tampered bodies, and valid signatures with unit tests.

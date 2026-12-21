@@ -687,6 +687,9 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     bind_fn(&rlm_obj, "ask", host_rlm_ask, context)?;
     bind_fn(&rlm_obj, "decide", host_rlm_decide, context)?;
 
+    let projects_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&projects_obj, "list", host_projects_list, context)?;
+
     let as_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&as_obj, "status", host_status, context)?;
     bind_fn(&as_obj, "help", host_help, context)?;
@@ -709,6 +712,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
         ("skills", skills_obj),
         ("cas", cas_obj),
         ("rlm", rlm_obj),
+        ("projects", projects_obj),
     ] {
         as_obj.define_property_or_throw(
             js_string!(name),
@@ -838,6 +842,38 @@ fn host_kb_query(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_kb_query", &payload)
+    })
+}
+
+fn host_projects_list(
+    _: &JsValue,
+    _args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        let reg = rt.load_registry_with_backfill();
+        let current_id = rt.config.workspace.project_id.clone();
+        let projects: Vec<Value> = reg
+            .projects
+            .values()
+            .filter(|p| !p.isolated || p.project_id == current_id)
+            .map(|p| {
+                json!({
+                    "project_id": p.project_id,
+                    "slug": p.slug,
+                    "workspace_root": p.workspace_root,
+                    "active_entry_count": p.active_entry_count,
+                    "open_task_count": p.open_task_count,
+                    "is_current": p.project_id == current_id,
+                    "isolated": p.isolated,
+                    "last_active_at": p.last_active_at,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "count": projects.len(),
+            "projects": projects,
+        }))
     })
 }
 

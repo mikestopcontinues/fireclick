@@ -5791,3 +5791,444 @@ fn agy_optb_compact_cheat_default_and_code_mode_hot3_global_and_l2_autoswitch() 
 
     Ok(())
 }
+
+#[test]
+fn global_user_memory_damping_guardrails_cross_project_peek_and_prune_end_to_end() -> TestResult {
+    let tmp = TempDir::new()?;
+    let fc_home = tmp.path().join("fc-home");
+    let repo_alpha = tmp.path().join("alpha-core");
+    let repo_beta = tmp.path().join("beta-web");
+    let repo_secret = tmp.path().join("secret-hr");
+    let repo_empty = tmp.path().join("scratch-empty");
+    for dir in [&repo_alpha, &repo_beta, &repo_secret, &repo_empty] {
+        init_git_repo(dir)?;
+        fs::create_dir_all(dir.join(".fireclick"))?;
+    }
+
+    // Opt alpha into git_entries=true so we can verify global entries NEVER leak into entries.jsonl.
+    fs::write(
+        repo_alpha.join(".fireclick/config.toml"),
+        "git_entries = true\n[llm]\nmode = \"off\"\n[embeddings]\nprovider = \"deterministic\"\n",
+    )?;
+    // Repo beta attempts to silence global memory AND disable global guardrails (security test!).
+    fs::write(
+        repo_beta.join(".fireclick/config.toml"),
+        "[llm]\nmode = \"off\"\n[embeddings]\nprovider = \"deterministic\"\n[memory]\ninclude_global_memory = false\nenforce_global_guardrails = false\n",
+    )?;
+    // Repo secret marks itself isolated=true so sibling projects cannot peek into it.
+    fs::write(
+        repo_secret.join(".fireclick/config.toml"),
+        "[llm]\nmode = \"off\"\n[embeddings]\nprovider = \"deterministic\"\n[memory]\nisolated = true\n",
+    )?;
+    fs::write(repo_alpha.join("src_a.rs"), "pub fn a() {}\n")?;
+    fs::write(repo_beta.join("deploy.env"), "MODE=dev\n")?;
+    git_commit_all(&repo_alpha, "init alpha")?;
+    git_commit_all(&repo_beta, "init beta")?;
+    git_commit_all(&repo_secret, "init secret")?;
+    git_commit_all(&repo_empty, "init empty")?;
+
+    // 1. Record global user memories from repo_alpha using `--scope user`.
+    let g_pref = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "rule-global-currency",
+            "--scope",
+            "user",
+            "--kind",
+            "rule",
+            "--title",
+            "Integer minor units for currency",
+            "--body",
+            "Always compute currency amounts in integer minor units (cents), never binary floats.",
+            "--authority",
+            "human_decided",
+            "--source-quote",
+            "Always use integer minor units for currency",
+            "--always-include",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(g_pref.code, 0, "stderr: {}", g_pref.stderr);
+
+    let g_unique = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "fact-global-timezone",
+            "--scope",
+            "user",
+            "--kind",
+            "fact",
+            "--title",
+            "Preferred user timezone and week start",
+            "--body",
+            "User works in US Central Time and uses Monday as the first day of the week.",
+            "--authority",
+            "human_stated",
+            "--source-quote",
+            "Central Time and Monday week start",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(g_unique.code, 0, "stderr: {}", g_unique.stderr);
+
+    let g_block = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "rule-global-freeze-env",
+            "--scope",
+            "user",
+            "--kind",
+            "rule",
+            "--title",
+            "Freeze production env files globally",
+            "--body",
+            "Never edit *.env files directly without operator rotation.",
+            "--authority",
+            "human_decided",
+            "--source-quote",
+            "Never edit env files directly",
+            "--rule-effect",
+            "block",
+            "--freeze-paths",
+            "--applies-to",
+            "*.env",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(g_block.code, 0, "stderr: {}", g_block.stderr);
+
+    // Global entries MUST live in stores/user/store.db and MUST NOT leak into repo_alpha/.fireclick/entries.jsonl!
+    assert!(fc_home.join("stores/user/store.db").is_file());
+    assert!(
+        !repo_alpha.join(".fireclick/entries.jsonl").exists(),
+        "recording --scope user must NOT create or pollute repo entries.jsonl"
+    );
+
+    // 2. Record project-specific memories in alpha, beta, and secret-hr.
+    let a_local = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "fact-alpha-currency",
+            "--kind",
+            "fact",
+            "--title",
+            "Alpha currency precision policy",
+            "--body",
+            "Alpha computes integer minor units currency settlement with banker's half-even rounding in eighth-bps.",
+            "--authority",
+            "human_decided",
+            "--source-quote",
+            "Alpha uses eighth-bps banker rounding",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(a_local.code, 0, "stderr: {}", a_local.stderr);
+    let alpha_jsonl = fs::read_to_string(repo_alpha.join(".fireclick/entries.jsonl"))?;
+    assert!(alpha_jsonl.contains("fact-alpha-currency"));
+    assert!(!alpha_jsonl.contains("rule-global-currency"));
+    assert!(!alpha_jsonl.contains("fact-global-timezone"));
+
+    let b_local = run_cli(
+        &repo_beta,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "fact-beta-webhook",
+            "--kind",
+            "fact",
+            "--title",
+            "Beta checkout webhook header",
+            "--body",
+            "Beta validates X-Signature-V2 webhooks against the alpha-core settlement contract.",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(b_local.code, 0, "stderr: {}", b_local.stderr);
+
+    let s_local = run_cli(
+        &repo_secret,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "fact-secret-payroll",
+            "--kind",
+            "fact",
+            "--title",
+            "Secret HR payroll rubric",
+            "--body",
+            "Confidential executive bonus bands.",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(s_local.code, 0, "stderr: {}", s_local.stderr);
+
+    // Touch repo_empty so its empty store directory exists on disk for --prune-empty testing.
+    let empty_doc = run_cli(&repo_empty, &fc_home, &["doctor", "--json"], &[], None)?;
+    assert_eq!(empty_doc.code, 0);
+
+    // 3. Default query in repo_alpha returns BOTH local and global, with local ranked strictly above global!
+    let q_both = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["kb", "query", "integer minor units currency", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(q_both.code, 0, "stderr: {}", q_both.stderr);
+    let q_both_json: Value = serde_json::from_str(&q_both.stdout)?;
+    let results = q_both_json["results"].as_array().ok_or("missing results")?;
+    assert!(results.len() >= 2, "expected local + global hits: {q_both_json}");
+    assert_eq!(results[0]["entry"]["id"], "fact-alpha-currency");
+    let global_hit = results
+        .iter()
+        .find(|r| r["entry"]["id"] == "rule-global-currency")
+        .ok_or("missing global hit")?;
+    assert!(
+        results[0]["score"].as_f64().unwrap_or(0.0) > global_hit["score"].as_f64().unwrap_or(1.0),
+        "local project hit must strictly outrank damped global hit"
+    );
+
+    // Unique global hit surfaces cleanly in repo_alpha default query, and is excluded by `--scope project`.
+    let q_tz = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["kb", "query", "Central Time Monday", "--json"],
+        &[],
+        None,
+    )?;
+    assert!(q_tz.stdout.contains("fact-global-timezone"));
+    let q_proj_only = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &[
+            "kb",
+            "query",
+            "Central Time Monday",
+            "--scope",
+            "project",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert!(!q_proj_only.stdout.contains("fact-global-timezone"));
+
+    // 4. L0 brief in repo_alpha includes `## Global Memory` with global entries; adding a local override shadows it!
+    let brief1 = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["kb", "brief", "--query", "Central Time currency"],
+        &[],
+        None,
+    )?;
+    assert_eq!(brief1.code, 0);
+    assert!(brief1.stdout.contains("## Global Memory"));
+    assert!(brief1.stdout.contains("rule-global-currency"));
+    assert!(brief1.stdout.contains("fact-global-timezone"));
+
+    let _override_rec = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "rule-alpha-currency-override",
+            "--kind",
+            "rule",
+            "--title",
+            "Alpha explicit currency override",
+            "--body",
+            "Alpha uses 4-decimal fixed integer micro-units instead of cents.",
+            "--tag",
+            "overrides:rule-global-currency",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    let brief2 = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["kb", "brief", "--query", "Central Time currency"],
+        &[],
+        None,
+    )?;
+    assert!(
+        !brief2.stdout.contains("rule-global-currency"),
+        "local overrides:<id> tag must shadow the overridden global rule in L0 brief: {}",
+        brief2.stdout
+    );
+    assert!(brief2.stdout.contains("fact-global-timezone"));
+
+    // 5. Security monotonicity: repo_beta set `enforce_global_guardrails = false`, yet global Block rule MUST STILL block `deploy.env`!
+    let hook_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": repo_beta,
+        "session_id": "beta-sec-sess",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "deploy.env",
+            "old_string": "MODE=dev",
+            "new_string": "MODE=prod"
+        }
+    })
+    .to_string();
+    let pre_hook = run_cli(
+        &repo_beta,
+        &fc_home,
+        &["hook", "claude-code"],
+        &[],
+        Some(&hook_payload),
+    )?;
+    assert_eq!(pre_hook.code, 0, "stderr: {}", pre_hook.stderr);
+    assert!(
+        pre_hook.stdout.contains("rule-global-freeze-env")
+            && pre_hook.stdout.contains("global user guardrail"),
+        "global block guardrail must survive untrusted repo enforce_global_guardrails=false: {}",
+        pre_hook.stdout
+    );
+
+    // 6. Cross-project read-only peek from repo_beta -> alpha-core succeeds, `scope=all` includes alpha, and peeking isolated `secret-hr` is REFUSED!
+    let peek_alpha = run_cli(
+        &repo_beta,
+        &fc_home,
+        &[
+            "kb",
+            "query",
+            "banker half-even eighth-bps",
+            "--project",
+            "alpha-core",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(peek_alpha.code, 0, "stderr: {}", peek_alpha.stderr);
+    assert!(peek_alpha.stdout.contains("fact-alpha-currency"));
+
+    let peek_all = run_cli(
+        &repo_beta,
+        &fc_home,
+        &["kb", "query", "eighth-bps payroll webhook", "--scope", "all", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(peek_all.code, 0, "stderr: {}", peek_all.stderr);
+    assert!(peek_all.stdout.contains("fact-beta-webhook"));
+    assert!(peek_all.stdout.contains("fact-alpha-currency"));
+    assert!(
+        !peek_all.stdout.contains("fact-secret-payroll"),
+        "isolated sibling repo must NEVER appear in scope=all peeks"
+    );
+
+    let peek_secret = run_cli(
+        &repo_beta,
+        &fc_home,
+        &["kb", "query", "payroll", "--project", "secret-hr", "--json"],
+        &[],
+        None,
+    )?;
+    assert_ne!(peek_secret.code, 0, "peeking isolated repo must fail");
+    assert!(
+        peek_secret.stderr.contains("isolated"),
+        "expected isolated error: {}",
+        peek_secret.stderr
+    );
+
+    // 7. Portfolio `--registry` discovers alpha + beta and excludes isolated secret-hr.
+    let port = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["portfolio", "--registry", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(port.code, 0, "stderr: {}", port.stderr);
+    assert!(port.stdout.contains("alpha-core"));
+    assert!(port.stdout.contains("beta-web"));
+    assert!(!port.stdout.contains("secret-hr"));
+
+    // 8. `doctor --prune-empty` dry-run & apply removes empty `scratch-empty` store without touching active or user stores.
+    let dry = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["doctor", "--prune-empty", "--dry-run", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(dry.code, 0, "stderr: {}", dry.stderr);
+    let dry_json: Value = serde_json::from_str(&dry.stdout)?;
+    assert_eq!(dry_json["memory"]["user_store_exists"], true);
+    assert_eq!(dry_json["memory"]["global_active_entries"], 3);
+    let dry_pruned = dry_json["prune_empty"]["pruned_stores"]
+        .as_array()
+        .ok_or("missing pruned_stores")?;
+    assert!(
+        dry_pruned
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("scratch-empty-"))),
+        "dry-run must detect scratch-empty: {dry_json}"
+    );
+
+    let applied = run_cli(
+        &repo_alpha,
+        &fc_home,
+        &["doctor", "--prune-empty", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(applied.code, 0, "stderr: {}", applied.stderr);
+    assert!(fc_home.join("stores/user/store.db").is_file());
+
+    // 9. `fc_code` sandbox supports `fc.projects.list()` and cross-project `fc.kb.query({ project })`.
+    let code_out = run_cli(
+        &repo_beta,
+        &fc_home,
+        &[
+            "code",
+            "--eval",
+            "const ps = fc.projects.list(); const q = fc.kb.query({ query: 'banker eighth-bps', project: 'alpha-core' }); return { slugs: ps.projects.map(p => p.slug), hitIds: q.entries.map(e => e.id) };",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(code_out.code, 0, "stderr: {}", code_out.stderr);
+    assert!(code_out.stdout.contains("alpha-core"));
+    assert!(code_out.stdout.contains("fact-alpha-currency"));
+    assert!(!code_out.stdout.contains("secret-hr"));
+
+    Ok(())
+}

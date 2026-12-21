@@ -444,7 +444,31 @@ pub fn build_portfolio_report_with_remotes(
     explicit_remotes: &[String],
 ) -> Result<PortfolioReport, CliError> {
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
-    if let Some(scan) = scan_dir {
+    let mut registry_only_stores: Vec<fc_core::ProjectRegistryEntry> = Vec::new();
+    let use_registry = scan_dir.is_some_and(|p| {
+        let s = p.to_string_lossy();
+        s.eq_ignore_ascii_case("registry") || s.eq_ignore_ascii_case("all")
+    });
+    if use_registry {
+        candidate_roots.push(default_cwd.to_path_buf());
+        if let Ok(home) = fc_core::FireclickHome::resolve() {
+            let mut reg = fc_core::ProjectRegistry::load_or_default(&home.registry_path());
+            let added = reg.backfill_from_stores_dir(&home.stores_dir());
+            if added > 0 {
+                let _ = reg.save(&home.registry_path());
+            }
+            for entry in reg.projects.into_values() {
+                if entry.isolated {
+                    continue;
+                }
+                if !entry.workspace_root.as_os_str().is_empty() && entry.workspace_root.is_dir() {
+                    candidate_roots.push(entry.workspace_root);
+                } else if entry.open_task_count > 0 && entry.store_db_path().is_file() {
+                    registry_only_stores.push(entry);
+                }
+            }
+        }
+    } else if let Some(scan) = scan_dir {
         discover_project_roots(scan, 0, 2, &mut candidate_roots);
     } else {
         candidate_roots.push(default_cwd.to_path_buf());
@@ -458,11 +482,18 @@ pub fn build_portfolio_report_with_remotes(
         .and_then(|s| s.trim().parse::<jiff::Timestamp>().ok())
         .unwrap_or_else(jiff::Timestamp::now);
 
+    let mut seen_project_ids: BTreeSet<String> = BTreeSet::new();
     let mut projects = Vec::new();
     for root in candidate_roots {
         let Ok(rt) = AppRuntime::open(&root) else {
             continue;
         };
+        if !seen_project_ids.insert(rt.config.workspace.project_id.clone()) {
+            continue;
+        }
+        if use_registry && rt.config.memory.isolated && root != default_cwd {
+            continue;
+        }
         let Ok((frontier, _)) = rt.frontier_status_json() else {
             continue;
         };
@@ -542,6 +573,59 @@ pub fn build_portfolio_report_with_remotes(
             blocked_on_external,
             external_liveness,
             stalled_in_progress,
+            ready_tasks,
+            in_progress_tasks,
+            done_count: frontier.done_count,
+        });
+    }
+
+    for entry in registry_only_stores {
+        if !seen_project_ids.insert(entry.project_id.clone()) {
+            continue;
+        }
+        let Ok(store) = fc_core::KnowledgeStore::open_read_only(&entry.store_db_path()) else {
+            continue;
+        };
+        let Ok(frontier) = store.frontier_summary() else {
+            continue;
+        };
+        let waiting_on_you: Vec<String> = frontier
+            .needs_you
+            .iter()
+            .map(|d| format!("decision:{} ({})", d.id, d.title))
+            .collect();
+        let ready_tasks: Vec<String> = frontier.ready.iter().map(|t| t.id.clone()).collect();
+        let in_progress_tasks: Vec<String> =
+            frontier.in_progress.iter().map(|t| t.id.clone()).collect();
+        let blocked_on_external: Vec<String> = frontier
+            .blocked
+            .iter()
+            .filter_map(|b| {
+                let wait = b.waiting_on.as_deref()?.trim();
+                (!wait.is_empty()).then(|| format!("task:{} -> {wait}", b.id))
+            })
+            .collect();
+        let (priority_rank, status_bucket) = if !waiting_on_you.is_empty() {
+            (1u8, "waiting_on_you")
+        } else if !ready_tasks.is_empty() {
+            (3u8, "ready_now")
+        } else if !blocked_on_external.is_empty() {
+            (4u8, "blocked_on_external")
+        } else if !in_progress_tasks.is_empty() {
+            (5u8, "active_in_progress")
+        } else {
+            (6u8, "idle")
+        };
+        projects.push(PortfolioProjectSummary {
+            project_id: entry.project_id,
+            path: entry.store_dir.to_string_lossy().to_string(),
+            source: "local-registry".to_string(),
+            priority_rank,
+            status_bucket: status_bucket.to_string(),
+            waiting_on_you,
+            blocked_on_external,
+            external_liveness: BTreeMap::new(),
+            stalled_in_progress: Vec::new(),
             ready_tasks,
             in_progress_tasks,
             done_count: frontier.done_count,

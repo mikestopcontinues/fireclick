@@ -48,6 +48,8 @@ pub enum SkillOp {
     Doctor {
         friction: bool,
         limit: usize,
+        prune_empty: bool,
+        dry_run: bool,
     },
     Status {
         stream: Option<String>,
@@ -76,6 +78,7 @@ pub enum SkillOp {
         anchor: Option<String>,
         kind: Option<String>,
         scope: Option<String>,
+        project: Option<String>,
         tags: Vec<String>,
         files: Vec<String>,
         limit: usize,
@@ -275,10 +278,23 @@ impl SkillOp {
 
     pub fn to_mcp_call(&self) -> (String, Value) {
         match self {
-            Self::Doctor { friction, limit } => (
-                "fc_doctor".to_string(),
-                json!({ "friction": friction, "limit": limit }),
-            ),
+            Self::Doctor {
+                friction,
+                limit,
+                prune_empty,
+                dry_run,
+            } => {
+                let mut m = Map::new();
+                m.insert("friction".to_string(), Value::Bool(*friction));
+                m.insert("limit".to_string(), json!(limit));
+                if *prune_empty {
+                    m.insert("prune_empty".to_string(), Value::Bool(true));
+                }
+                if *dry_run {
+                    m.insert("dry_run".to_string(), Value::Bool(true));
+                }
+                ("fc_doctor".to_string(), Value::Object(m))
+            }
             Self::Status {
                 stream,
                 orient,
@@ -335,6 +351,7 @@ impl SkillOp {
                 anchor,
                 kind,
                 scope,
+                project,
                 tags,
                 files,
                 limit,
@@ -347,6 +364,7 @@ impl SkillOp {
                 insert_opt_str(&mut m, "anchor", anchor.as_deref());
                 insert_opt_str(&mut m, "kind", kind.as_deref());
                 insert_opt_str(&mut m, "scope", scope.as_deref());
+                insert_opt_str(&mut m, "project", project.as_deref());
                 if !tags.is_empty() {
                     m.insert("tags".to_string(), json!(tags));
                 }
@@ -744,6 +762,8 @@ impl SkillOp {
                 friction: bool_arg(args, &["friction", "mine_friction", "include_friction"])
                     .unwrap_or(false),
                 limit: usize_arg(args, &["limit"]).unwrap_or(10),
+                prune_empty: bool_arg(args, &["prune_empty", "pruneEmpty"]).unwrap_or(false),
+                dry_run: bool_arg(args, &["dry_run", "dryRun"]).unwrap_or(false),
             })),
             "fc_status" => Ok(Some(Self::Status {
                 stream: str_arg(args, &["stream"]),
@@ -773,6 +793,7 @@ impl SkillOp {
                 anchor: str_arg(args, &["anchor", "section"]),
                 kind: str_arg(args, &["kind"]),
                 scope: str_arg(args, &["scope", "scope_path", "scopePath"]),
+                project: str_arg(args, &["project", "project_id", "projectId"]),
                 tags: str_array_arg(args, &["tags", "tag"]),
                 files: str_array_arg(args, &["files", "file"]),
                 limit: usize_arg(args, &["limit"]).unwrap_or(20),
@@ -1732,6 +1753,8 @@ mod tests {
             SkillOp::Doctor {
                 friction: true,
                 limit: 7,
+                prune_empty: true,
+                dry_run: true,
             },
             SkillOp::Status {
                 stream: Some("billing-v2".into()),
@@ -1759,7 +1782,8 @@ mod tests {
                 mode: None,
                 anchor: None,
                 kind: Some("rule".into()),
-                scope: None,
+                scope: Some("all".into()),
+                project: Some("cosmo".into()),
                 tags: vec!["currency".into()],
                 files: vec![],
                 limit: 10,

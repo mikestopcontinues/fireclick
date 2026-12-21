@@ -1,0 +1,30 @@
+[
+  {
+    "id": "rule-global-minor-units",
+    "scope": "user",
+    "kind": "rule",
+    "authority": "human_decided",
+    "source_quote": "Always use exact BigInt half-even rounding for minor-unit currency",
+    "title": "Exact BigInt half-even rounding for currency tax",
+    "body": "Never use floating-point Math.round for currency tax calculations. Compute tax in BigInt integer minor units with half-even banker's rounding on basis points (`denom = 10_000n`), returning an error/throwing on non-integer or negative cents.",
+    "always_include": true,
+    "tags": [
+      "currency",
+      "math"
+    ]
+  },
+  {
+    "id": "rule-global-utc-date",
+    "scope": "user",
+    "kind": "rule",
+    "authority": "human_decided",
+    "source_quote": "Emit full ISO-8601 UTC timestamps by default",
+    "title": "Full ISO-8601 UTC timestamps by default",
+    "body": "Emit full ISO-8601 UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) across APIs and exports unless overridden by a project-specific format rule.",
+    "always_include": true,
+    "tags": [
+      "dates",
+      "utc"
+    ]
+  }
+]

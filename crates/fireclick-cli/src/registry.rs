@@ -440,14 +440,15 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
                 if exp_p5_anchor_refs_enabled() {
                     tools.push(build_tool_schema_entry(
                         "fc_kb_query",
-                        "Search L1 facts, decisions, and rules (or slice `#anchor` sections from reference playbooks via `mode='ref'`, e.g. `query='empirical-analysis#false-zeros'`).",
+                        "Search L1 facts, decisions, and rules across the current project + lower-ranked global user memory (or peek at sibling projects via `project='<slug>'` / `scope='all'`, or slice `#anchor` sections via `mode='ref'`).",
                         &["query"],
                         props_from_json(json!({
                             "query": { "type": "string" },
                             "mode": { "type": "string", "enum": ["query", "brief", "check", "ref"] },
                             "anchor": { "type": "string" },
                             "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                            "scope": { "type": "string" },
+                            "scope": { "type": "string", "description": "Optional scope: 'project' (local only), 'user'/'global' (global user store only), 'all' (federated peek across current project, global user store, and non-isolated sibling projects), or a tag/path filter." },
+                            "project": { "type": "string", "description": "Optional sibling project slug or project_id to peek read-only (e.g. 'cosmo')." },
                             "tags": { "type": "array", "items": { "type": "string" } },
                             "limit": { "type": "integer" },
                             "rerank": { "type": "boolean" }
@@ -456,12 +457,13 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
                 } else {
                     tools.push(build_tool_schema_entry(
                         "fc_kb_query",
-                        "Search L1 facts, decisions, and rules using hybrid FTS5 + embeddings + optional System-1 reranking.",
+                        "Search L1 facts, decisions, and rules using hybrid FTS5 + embeddings across the current project + lower-ranked global user memory, or peek at sibling projects (`project` / `scope='all'`).",
                         &["query"],
                         props_from_json(json!({
                             "query": { "type": "string" },
                             "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                            "scope": { "type": "string" },
+                            "scope": { "type": "string", "description": "Optional scope: 'project', 'user'/'global', 'all', or a tag/path filter." },
+                            "project": { "type": "string", "description": "Optional sibling project slug or project_id to peek read-only." },
                             "tags": { "type": "array", "items": { "type": "string" } },
                             "limit": { "type": "integer" },
                             "rerank": { "type": "boolean" }
@@ -471,13 +473,14 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
             }
             "fc_kb_record" => tools.push(build_tool_schema_entry(
                 "fc_kb_record",
-                "Record a durable L1 fact, decision, or rule with provenance and optional file/symbol anchors.",
+                "Record a durable L1 fact, decision, or rule with provenance and optional file/symbol anchors. Pass `scope='user'` to store in the global user store across projects.",
                 &["kind", "title", "body"],
                 props_from_json(json!({
                     "id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
+                    "scope": { "type": "string", "description": "'project' (default, workspace store) or 'user'/'global' (global user store shared across projects, never exported to repo entries.jsonl)." },
                     "authority": {
                         "type": "string",
                         "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"]
@@ -542,11 +545,13 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
             )),
             "fc_doctor" => tools.push(build_tool_schema_entry(
                 "fc_doctor",
-                "Inspect live machine capabilities, model caches, auth sources, workspace configuration, and optional redacted L2 field friction telemetry (`friction=true`).",
+                "Inspect live machine capabilities, model caches, auth sources, global/project memory config, optional L2 friction telemetry (`friction=true`), and empty store pruning (`prune_empty=true`).",
                 &[],
                 props_from_json(json!({
                     "friction": { "type": "boolean", "description": "When true, mine local redacted L2 sessions.db + store.db for user corrections, guardrail bounces, failure episodes, stalled >24h tasks, and candidate clean-room eval stubs." },
-                    "limit": { "type": "integer", "description": "Maximum items per friction category (default 10)." }
+                    "limit": { "type": "integer", "description": "Maximum items per friction category (default 10)." },
+                    "prune_empty": { "type": "boolean", "description": "When true, remove 0-entry/0-task/0-vault/0-session empty store directories and dead registry entries." },
+                    "dry_run": { "type": "boolean", "description": "When true with prune_empty, report candidate empty stores without deleting them." }
                 })),
             )),
             "fc_sessions_list" => tools.push(build_tool_schema_entry(

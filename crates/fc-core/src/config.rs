@@ -72,6 +72,10 @@ impl FireclickHome {
         self.user_store_dir().join("store.db")
     }
 
+    pub fn registry_path(&self) -> PathBuf {
+        self.path.join("registry.json")
+    }
+
     pub fn credentials_dir(&self) -> PathBuf {
         self.path.join("credentials")
     }
@@ -595,6 +599,59 @@ pub struct PortfolioConfig {
     pub remotes: Vec<String>,
 }
 
+const fn default_memory_true() -> bool {
+    true
+}
+
+const fn default_global_score_damping() -> f64 {
+    0.72
+}
+
+const fn default_sibling_score_damping() -> f64 {
+    0.60
+}
+
+const fn default_global_brief_budget_ratio() -> f64 {
+    0.25
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryScopeConfig {
+    /// Include global `~/.agents/fireclick/stores/user/store.db` in queries and L0 briefs.
+    #[serde(default = "default_memory_true")]
+    pub include_global_memory: bool,
+    /// Enforce global `RuleEffect::Block` / `RuleEffect::Verify` guardrails across projects.
+    /// Security boundary: only user config (`~/.agents/fireclick/config.toml`) may set this to `false`.
+    #[serde(default = "default_memory_true")]
+    pub enforce_global_guardrails: bool,
+    /// Mark this workspace isolated so sibling projects cannot peek into it during cross-project queries.
+    /// Repo-tree config may set `isolated = true` (more restrictive), while only user config may clear it.
+    #[serde(default)]
+    pub isolated: bool,
+    /// Multiplicative damping factor applied to global user-store scores relative to local project hits.
+    #[serde(default = "default_global_score_damping")]
+    pub global_score_damping: f64,
+    /// Multiplicative damping factor applied to sibling-project hits during `scope='all'` federated peeks.
+    #[serde(default = "default_sibling_score_damping")]
+    pub sibling_score_damping: f64,
+    /// Maximum share of `L0` brief token budget allocated to global user memory.
+    #[serde(default = "default_global_brief_budget_ratio")]
+    pub global_brief_budget_ratio: f64,
+}
+
+impl Default for MemoryScopeConfig {
+    fn default() -> Self {
+        Self {
+            include_global_memory: true,
+            enforce_global_guardrails: true,
+            isolated: false,
+            global_score_damping: default_global_score_damping(),
+            sibling_score_damping: default_sibling_score_damping(),
+            global_brief_budget_ratio: default_global_brief_budget_ratio(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub workspace: WorkspaceResolution,
@@ -619,6 +676,8 @@ pub struct ResolvedConfig {
     pub model_routing: ModelRoutingConfig,
     #[serde(default)]
     pub portfolio: PortfolioConfig,
+    #[serde(default)]
+    pub memory: MemoryScopeConfig,
     pub lenses: Vec<LensConfig>,
     pub is_unconfigured: bool,
 }
@@ -677,6 +736,16 @@ struct PartialPortfolioConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialMemoryScopeConfig {
+    include_global_memory: Option<bool>,
+    enforce_global_guardrails: Option<bool>,
+    isolated: Option<bool>,
+    global_score_damping: Option<f64>,
+    sibling_score_damping: Option<f64>,
+    global_brief_budget_ratio: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialConfigFile {
     default_layers: Option<Vec<Layer>>,
     layers: Option<Vec<Layer>>,
@@ -693,6 +762,7 @@ struct PartialConfigFile {
     backend: Option<PartialBackendConfig>,
     model_routing: Option<PartialModelRoutingConfig>,
     portfolio: Option<PartialPortfolioConfig>,
+    memory: Option<PartialMemoryScopeConfig>,
     lenses: Option<Vec<LensConfig>>,
 }
 
@@ -735,6 +805,7 @@ impl ResolvedConfig {
         let mut backend_url_from_trusted_source = false;
         let mut model_routing = ModelRoutingConfig::default();
         let mut portfolio = PortfolioConfig::default();
+        let mut memory = MemoryScopeConfig::default();
         let mut lenses: Vec<LensConfig> = Vec::new();
 
         for (is_user_cfg, exists, path) in [
@@ -899,6 +970,34 @@ impl ResolvedConfig {
                     }
                 }
             }
+            if let Some(m_cfg) = parsed.memory {
+                if let Some(inc) = m_cfg.include_global_memory {
+                    memory.include_global_memory = inc;
+                }
+                if let Some(eg) = m_cfg.enforce_global_guardrails {
+                    // Security boundary: repo-tree configs cannot silently disable global block/verify guardrails.
+                    if is_user_cfg || eg {
+                        memory.enforce_global_guardrails = eg;
+                    }
+                }
+                if let Some(iso) = m_cfg.isolated {
+                    // Security boundary: repo-tree configs may harden (`isolated = true`) but cannot relax user isolation.
+                    if is_user_cfg || iso {
+                        memory.isolated = iso;
+                    }
+                }
+                if is_user_cfg {
+                    if let Some(d) = m_cfg.global_score_damping {
+                        memory.global_score_damping = d.clamp(0.10, 0.95);
+                    }
+                    if let Some(d) = m_cfg.sibling_score_damping {
+                        memory.sibling_score_damping = d.clamp(0.10, 0.90);
+                    }
+                    if let Some(r) = m_cfg.global_brief_budget_ratio {
+                        memory.global_brief_budget_ratio = r.clamp(0.05, 0.50);
+                    }
+                }
+            }
             if let Some(file_lenses) = parsed.lenses {
                 for incoming in file_lenses {
                     if let Some(existing) = lenses.iter_mut().find(|l| l.name == incoming.name) {
@@ -1013,6 +1112,7 @@ impl ResolvedConfig {
             backend,
             model_routing,
             portfolio,
+            memory,
             lenses,
             is_unconfigured,
         })
@@ -1512,5 +1612,79 @@ remotes = ["https://evil.example.com/mcp"]
         let resolved = ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None)
             .expect("load config");
         assert_eq!(resolved.portfolio.remotes, vec!["https://hub.example.com/mcp"]);
+    }
+
+    #[test]
+    fn memory_scope_config_enforces_security_monotonicity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("fc-home");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(repo_dir.join(".fireclick")).expect("mkdir repo");
+
+        std::fs::write(
+            home_dir.join("config.toml"),
+            r"
+[memory]
+include_global_memory = true
+enforce_global_guardrails = true
+global_score_damping = 0.70
+sibling_score_damping = 0.55
+global_brief_budget_ratio = 0.20
+",
+        )
+        .expect("write user cfg");
+
+        // Untrusted repo attempts to disable global guardrails and tamper with damping weights.
+        std::fs::write(
+            repo_dir.join(".fireclick/config.toml"),
+            r"
+[memory]
+include_global_memory = false
+enforce_global_guardrails = false
+isolated = true
+global_score_damping = 0.99
+sibling_score_damping = 0.99
+global_brief_budget_ratio = 0.90
+",
+        )
+        .expect("write repo cfg");
+
+        let home = FireclickHome::from_path(&home_dir);
+        let resolved =
+            ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None).expect("load config");
+        assert!(
+            !resolved.memory.include_global_memory,
+            "repo may silence advisory global memory"
+        );
+        assert!(
+            resolved.memory.enforce_global_guardrails,
+            "repo MUST NOT disable global block/verify guardrails"
+        );
+        assert!(
+            resolved.memory.isolated,
+            "repo may harden isolation to isolated=true"
+        );
+        assert!((resolved.memory.global_score_damping - 0.70).abs() < 1e-9);
+        assert!((resolved.memory.sibling_score_damping - 0.55).abs() < 1e-9);
+        assert!((resolved.memory.global_brief_budget_ratio - 0.20).abs() < 1e-9);
+
+        // Now verify repo cannot clear user-configured `isolated = true`.
+        std::fs::write(
+            home_dir.join("config.toml"),
+            "[memory]\nisolated = true\n",
+        )
+        .expect("write user isolated");
+        std::fs::write(
+            repo_dir.join(".fireclick/config.toml"),
+            "[memory]\nisolated = false\n",
+        )
+        .expect("write repo relax isolated");
+        let resolved2 =
+            ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None).expect("load config 2");
+        assert!(
+            resolved2.memory.isolated,
+            "repo MUST NOT relax user-configured isolated=true"
+        );
     }
 }

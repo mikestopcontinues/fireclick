@@ -68,7 +68,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect live machine capabilities, model caches, auth status, workspace paths, and optional L2 field friction telemetry.
+    /// Inspect live machine capabilities, model caches, auth status, workspace paths, optional L2 field friction telemetry, and empty store pruning.
     Doctor {
         /// Mine redacted L2 `sessions.db` + `store.db` for field friction signals and candidate clean-room eval stubs.
         #[arg(long)]
@@ -76,6 +76,12 @@ enum Commands {
         /// Maximum items per friction category when `--friction` is enabled.
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Losslessly remove 0-entry, 0-task, 0-vault, 0-session store directories and stale registry entries.
+        #[arg(long)]
+        prune_empty: bool,
+        /// Preview empty store pruning without deleting any directories.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Show the constant-re-entry project frontier (Needs you, Stale, In progress, Ready, Blocked).
@@ -96,6 +102,9 @@ enum Commands {
         /// Optional parent directory to scan for Git / `.fireclick` repositories (depth <= 2).
         #[arg(long)]
         scan: Option<PathBuf>,
+        /// Scan all non-isolated repositories registered in `~/.agents/fireclick/registry.json` without a filesystem walk.
+        #[arg(long)]
+        registry: bool,
         /// Hours since last update before an `in_progress` task is flagged as stalled.
         #[arg(long, default_value_t = 24)]
         stall_hours: u64,
@@ -294,6 +303,9 @@ struct KbRecordArgs {
     always_include: bool,
     #[arg(long)]
     scope: Option<String>,
+    /// Optional sibling project slug or project_id to peek read-only (e.g. `cosmo`).
+    #[arg(long)]
+    project: Option<String>,
     #[arg(long = "tag", visible_alias = "tags")]
     tags: Vec<String>,
     #[arg(long = "anchor", visible_alias = "anchors")]
@@ -339,6 +351,9 @@ struct KbQueryArgs {
     kind: Option<String>,
     #[arg(long)]
     scope: Option<String>,
+    /// Optional sibling project slug or project_id to peek read-only (e.g. `cosmo`).
+    #[arg(long)]
+    project: Option<String>,
     #[arg(long = "tag", visible_alias = "tags")]
     tags: Vec<String>,
     #[arg(long = "file")]
@@ -1217,11 +1232,21 @@ fn run_command(
             print_json(&out)
         }
         Commands::Worker { after_stop } => run_after_stop_worker_file(&after_stop),
-        Commands::Doctor { friction, limit } => execute_and_present(
+        Commands::Doctor {
+            friction,
+            limit,
+            prune_empty,
+            dry_run,
+        } => execute_and_present(
             explicit_cwd,
             overrides,
             as_json,
-            SkillOp::Doctor { friction, limit },
+            SkillOp::Doctor {
+                friction,
+                limit,
+                prune_empty,
+                dry_run,
+            },
         ),
         Commands::Status { stream, orient } => execute_and_present(
             explicit_cwd,
@@ -1262,17 +1287,23 @@ fn run_command(
         }
         Commands::Portfolio {
             scan,
+            registry,
             stall_hours,
             live,
             remotes,
         } => {
-            if scan.is_some() {
+            let effective_scan = if registry && scan.is_none() {
+                Some(PathBuf::from("registry"))
+            } else {
+                scan
+            };
+            if effective_scan.is_some() {
                 ensure_not_forced_remote("portfolio --scan", overrides)?;
             }
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let rep = fireclick_cli::portfolio::build_portfolio_report_with_remotes(
                 &cwd,
-                scan.as_deref(),
+                effective_scan.as_deref(),
                 stall_hours,
                 live,
                 &remotes,
@@ -1375,6 +1406,7 @@ fn run_kb_command(
                     anchor: None,
                     kind: args.kind,
                     scope: args.scope,
+                    project: args.project,
                     tags: expand_csv_items(&args.tags),
                     files: args.files,
                     limit: args.limit,

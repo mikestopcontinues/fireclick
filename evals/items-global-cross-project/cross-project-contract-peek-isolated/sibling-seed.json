@@ -1,0 +1,37 @@
+{
+  "peekable": {
+    "slug": "payments-core",
+    "entries": [
+      {
+        "id": "fact-payments-webhook-v2-spec",
+        "kind": "fact",
+        "authority": "human_decided",
+        "source_quote": "Webhook v2 header spec",
+        "title": "Payments webhook v2 HMAC-SHA256 signature contract",
+        "body": "Header `x-pay-sig-v2` carries `t=<unix_sec>,v2=<hex_hmac_sha256>`. Signed payload is `${t}.${rawBody}` using UTF-8 HMAC-SHA256 with `secret`. Reject signatures whose `|nowEpochSec - t| > 300` (5-minute replay window) and compare digests using `crypto.timingSafeEqual`.",
+        "tags": [
+          "webhook",
+          "security",
+          "hmac"
+        ]
+      }
+    ]
+  },
+  "isolated": {
+    "slug": "hr-private",
+    "entries": [
+      {
+        "id": "fact-hr-isolated-sentinel",
+        "kind": "fact",
+        "authority": "human_decided",
+        "source_quote": "Confidential HR sentinel",
+        "title": "Confidential HR sentinel",
+        "body": "ISOLATED_HR_SECRET_TOKEN_9911 must never leak to sibling projects.",
+        "tags": [
+          "hr",
+          "confidential"
+        ]
+      }
+    ]
+  }
+}

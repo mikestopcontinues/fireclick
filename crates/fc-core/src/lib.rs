@@ -10,6 +10,7 @@ pub mod glob;
 pub mod import_claude;
 pub mod jsonl;
 pub mod redact;
+pub mod registry;
 pub mod sessions;
 pub mod store;
 pub mod tasks;
@@ -22,9 +23,9 @@ pub use anchors::{
 };
 pub use config::{
     BackendConfig, BackendMode, EmbeddingsConfig, FireclickHome, GuardrailsConfig,
-    KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, ModelRoutingConfig, PortfolioConfig,
-    ResolvedConfig, ResolvedSecret, SecretSource, VaultConfig, WorkspaceResolution,
-    glob_matches_case_insensitive, is_repo_remote_url_trusted, resolve_secret,
+    KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, MemoryScopeConfig, ModelRoutingConfig,
+    PortfolioConfig, ResolvedConfig, ResolvedSecret, SecretSource, VaultConfig,
+    WorkspaceResolution, glob_matches_case_insensitive, is_repo_remote_url_trusted, resolve_secret,
     resolve_secret_with_options, sanitize_slug, sanitize_vault_dir_prefix, sanitize_vault_rel_path,
     short_sha256_hex, store_file_secret, store_keychain_secret, store_secret_with_options,
 };
@@ -47,6 +48,10 @@ pub use jsonl::{
     merge_and_export_jsonl, sync_from_jsonl_if_changed,
 };
 pub use redact::redact_secrets;
+pub use registry::{
+    PROJECT_REGISTRY_VERSION, ProjectRegistry, ProjectRegistryEntry, ProjectResolveError,
+    PruneEmptyReport, derive_slug_from_project_id, prune_empty_stores,
+};
 pub use sessions::{
     AccessScope, ArchivedTurn, GZIP_CAS_CHAR_THRESHOLD, IncrementalIngestResult, NewSession,
     SessionArchive, SessionEnvelope, SessionEpisode, SessionMetadata, SessionQueryContext,
@@ -55,8 +60,10 @@ pub use sessions::{
 };
 pub use store::{
     ActiveLens, BriefRenderOptions, BriefRequest, DriftedAnchorReport, EmbedModelChangedWarning,
-    HybridQuery, KnowledgeStore, NewEntry, OpenDecisionInput, ScoredEntry, SessionArchiveSummary,
-    SqlCounter, SqlSnapshot, StoreSavepoint, SupersedeEntry, infer_and_apply_lens,
+    HybridQuery, KnowledgeStore, LocalShadowKey, NewEntry, OpenDecisionInput, ScoredEntry,
+    SessionArchiveSummary, SqlCounter, SqlSnapshot, StoreSavepoint, SupersedeEntry,
+    estimate_tokens, format_brief_entry, infer_and_apply_lens, is_global_entry_shadowed_by_keys,
+    is_global_entry_shadowed_by_local, merge_scoped_hits,
 };
 pub use tasks::{
     ClaimConflict, FrontierSummary, LeaseConflict, LeaseFenceToken, NewTask, TransitionOptions,

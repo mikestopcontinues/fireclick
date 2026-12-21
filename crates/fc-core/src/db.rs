@@ -342,6 +342,25 @@ impl DbConn {
         block_on_db(async move { Self::open_async(&pb).await })
     }
 
+    pub async fn open_read_only_async(path: &Path) -> DbResult<Self> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_millis(5000));
+        let conn = SqliteConnection::connect_with(&opts).await?;
+        Ok(Self {
+            inner: Mutex::new(conn),
+            sql_tracing: AtomicBool::new(false),
+            last_rowid: AtomicI64::new(0),
+        })
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>) -> DbResult<Self> {
+        let pb = path.as_ref().to_path_buf();
+        block_on_db(async move { Self::open_read_only_async(&pb).await })
+    }
+
     pub async fn open_in_memory_async() -> DbResult<Self> {
         let opts = SqliteConnectOptions::new()
             .in_memory(true)

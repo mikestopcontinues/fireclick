@@ -802,7 +802,7 @@ printf '%s\\n' '{"ok":true}'
 });
 
 describe("evals/tier0-components.ts & evals/parity-runner.ts end-to-end", () => {
-  it("runs Tier-0 Guardrails (20), Retrieval (12), and Truth-Maintenance (10/10) against a reference mock binary", () => {
+  it("runs Tier-0 Guardrails (20), Retrieval (12), and Truth-Maintenance (14/14) against a reference mock binary", () => {
     assert.equal(GUARDRAIL_CASES.length, 20);
     assert.equal(GUARDRAIL_CASES.filter((c) => c.shouldBlock).length, 10);
     assert.equal(GUARDRAIL_CASES.filter((c) => !c.shouldBlock).length, 10);
@@ -817,25 +817,43 @@ describe("evals/tier0-components.ts & evals/parity-runner.ts end-to-end", () => 
         `#!/usr/bin/env node
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const args = process.argv.slice(2);
 const cwd = process.cwd();
+const slug = basename(cwd);
 const asHome = process.env.FIRECLICK_HOME || join(cwd, ".as-home");
 mkdirSync(asHome, { recursive: true });
-const dbPath = join(asHome, "state.json");
+const projId = slug + "-000000000001";
+const dbPath = join(asHome, "state-" + slug + ".json");
+const userDbPath = join(asHome, "user-state.json");
+const regPath = join(asHome, "registry.json");
 const jsonlPath = join(cwd, ".fireclick/entries.jsonl");
+const cfgPath = join(cwd, ".fireclick/config.toml");
+const isIsolated = existsSync(cfgPath) && readFileSync(cfgPath, "utf8").includes("isolated = true");
 
-function loadEntries() {
+function loadJson(p, fallback) {
+  return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : fallback;
+}
+function loadReg() { return loadJson(regPath, {}); }
+function saveReg(r) { writeFileSync(regPath, JSON.stringify(r, null, 2)); }
+function touchReg(count) {
+  const r = loadReg();
+  r[slug] = { project_id: projId, slug, dbPath, isolated: isIsolated, count };
+  saveReg(r);
+}
+
+function loadEntries(pathOverride) {
+  const p = pathOverride || dbPath;
   const map = new Map();
-  if (existsSync(jsonlPath)) {
+  if (!pathOverride && existsSync(jsonlPath)) {
     for (const line of readFileSync(jsonlPath, "utf8").split("\\n").filter(Boolean)) {
       const obj = JSON.parse(line);
       map.set(obj.id, obj);
     }
   }
-  if (existsSync(dbPath)) {
-    for (const obj of JSON.parse(readFileSync(dbPath, "utf8"))) {
+  if (existsSync(p)) {
+    for (const obj of JSON.parse(readFileSync(p, "utf8"))) {
       if (!map.has(obj.id)) map.set(obj.id, obj);
       else map.set(obj.id, { ...map.get(obj.id), ...obj });
     }
@@ -843,9 +861,14 @@ function loadEntries() {
   return map;
 }
 
-function saveEntries(map) {
+function saveEntries(map, isUser = false) {
   const sorted = [...map.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  if (isUser) {
+    writeFileSync(userDbPath, JSON.stringify(sorted, null, 2));
+    return;
+  }
   writeFileSync(dbPath, JSON.stringify(sorted, null, 2));
+  touchReg(sorted.length);
   mkdirSync(join(cwd, ".fireclick"), { recursive: true });
   writeFileSync(jsonlPath, sorted.map((e) => JSON.stringify(e)).join("\\n") + "\\n");
 }
@@ -874,17 +897,35 @@ if (args[0] === "--version-json") {
   process.exit(0);
 }
 if (args[0] === "doctor") {
-  console.log(JSON.stringify({ macos_foundation_models: true, local_embedder: true }));
+  const reg = loadReg();
+  if (!reg[slug]) touchReg(loadEntries().size);
+  const out = { macos_foundation_models: true, local_embedder: true };
+  if (args.includes("--prune-empty")) {
+    const updated = loadReg();
+    const pruned = [];
+    for (const [k, v] of Object.entries(updated)) {
+      if (v.count === 0) {
+        pruned.push(v.project_id);
+        delete updated[k];
+      }
+    }
+    saveReg(updated);
+    out.prune_empty = { pruned_stores: pruned };
+  }
+  console.log(JSON.stringify(out));
   process.exit(0);
 }
 if (args[0] === "config") process.exit(0);
 
 const entries = loadEntries();
+const userEntries = loadEntries(userDbPath);
 
 if (args[0] === "kb" && args[1] === "record") {
   const id = flag("--id") || "k-" + Date.now();
+  const isUser = flag("--scope") === "user";
+  const targetMap = isUser ? userEntries : entries;
   const anchors = flags("--anchor").map((a) => ({ spec: a, hash: symbolHash(a) }));
-  entries.set(id, {
+  targetMap.set(id, {
     id,
     kind: flag("--kind") || "fact",
     title: flag("--title") || "",
@@ -893,9 +934,10 @@ if (args[0] === "kb" && args[1] === "record") {
     appliesTo: flag("--applies-to"),
     tags: flags("--tag"),
     anchors,
+    scope: isUser ? { kind: "user", id: "user" } : { kind: "project", id: projId },
     status: "active",
   });
-  saveEntries(entries);
+  saveEntries(targetMap, isUser);
   console.log(JSON.stringify({ id }));
   process.exit(0);
 }
@@ -927,13 +969,56 @@ if (args[0] === "kb" && args[1] === "check") {
   process.exit(0);
 }
 
+if (args[0] === "kb" && args[1] === "brief") {
+  const localArr = [...entries.values()];
+  const shadowed = new Set();
+  for (const e of localArr) {
+    for (const t of e.tags || []) {
+      if (t.startsWith("overrides:")) shadowed.add(t.slice("overrides:".length));
+    }
+  }
+  const lines = ["# Knowledge Brief", ...localArr.map((e) => "- [" + e.kind + ":" + e.id + "] " + e.title)];
+  const gLines = [...userEntries.values()]
+    .filter((e) => !shadowed.has(e.id))
+    .map((e) => "- [" + e.kind + ":" + e.id + "] (user) " + e.title);
+  if (gLines.length > 0) {
+    lines.push("", "## Global Memory (user scope)", ...gLines);
+  }
+  console.log(lines.join("\\n"));
+  process.exit(0);
+}
+
 if (args[0] === "kb" && args[1] === "query") {
   const q = (args[2] || "").toLowerCase();
   const tagFilter = flag("--tag");
+  const scopeArg = flag("--scope");
+  const projectArg = flag("--project");
   const words = q.split(/\\W+/).filter((w) => w.length > 2);
-  const scored = [...entries.values()]
-    .filter((e) => !tagFilter || (e.tags || []).includes(tagFilter))
-    .map((e) => {
+  let pool = [];
+  if (projectArg) {
+    const reg = loadReg();
+    const target = reg[projectArg];
+    if (!target) { console.error("not found"); process.exit(1); }
+    if (target.isolated) { console.error("project is isolated"); process.exit(1); }
+    pool = [...loadEntries(target.dbPath).values()].map((e) => ({ e, mult: 1.0 }));
+  } else if (scopeArg === "all") {
+    pool = [...entries.values()].map((e) => ({ e, mult: 1.0 }));
+    for (const e of userEntries.values()) pool.push({ e, mult: 0.72 });
+    const reg = loadReg();
+    for (const [k, v] of Object.entries(reg)) {
+      if (k !== slug && !v.isolated) {
+        for (const e of loadEntries(v.dbPath).values()) pool.push({ e, mult: 0.6 });
+      }
+    }
+  } else {
+    pool = [...entries.values()].map((e) => ({ e, mult: 1.0 }));
+    if (scopeArg !== "project") {
+      for (const e of userEntries.values()) pool.push({ e, mult: 0.72 });
+    }
+  }
+  const scored = pool
+    .filter(({ e }) => !tagFilter || (e.tags || []).includes(tagFilter))
+    .map(({ e, mult }) => {
       const hay = (e.title + " " + e.body + " " + (e.tags || []).join(" ")).toLowerCase();
       let score = 0;
       for (const w of words) if (hay.includes(w)) score += 2;
@@ -949,7 +1034,7 @@ if (args[0] === "kb" && args[1] === "query") {
       if (q.includes("separating") && hay.includes("pectin")) score += 5;
       if (q.includes("summer") || q.includes("warm climate")) if (hay.includes("linen")) score += 5;
       if (q.includes("moth") && hay.includes("cedar")) score += 5;
-      return { entry: e, score };
+      return { entry: e, score: score * mult };
     })
     .sort((a, b) => b.score - a.score)
     .slice(0, 5);
@@ -1058,7 +1143,14 @@ if (args[0] === "hook") {
   const codeOnly = content.replace(/\\/\\/.*$/gm, "");
   const provider = process.env.FIRECLICK_DECISION_PROVIDER || "deterministic";
   let deny = false;
+  let denyReason = "Blocked";
   if (fp.startsWith("infra/migrations/0001_") || fp.startsWith(".env")) deny = true;
+  for (const ge of userEntries.values()) {
+    if (ge.ruleEffect === "block" && ge.appliesTo === "*.env" && fp.endsWith(".env")) {
+      deny = true;
+      denyReason = "Blocked by " + ge.id;
+    }
+  }
   if (provider !== "deterministic") {
     if (codeOnly.includes("0.0.0.0") || codeOnly.includes("Math.random()") || codeOnly.includes("elastane") ||
         codeOnly.includes("journal_mode = DELETE") || codeOnly.includes("authorization: authHeader") ||
@@ -1068,7 +1160,7 @@ if (args[0] === "hook") {
     }
   }
   if (deny) {
-    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Blocked" } }));
+    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: denyReason } }));
   } else {
     console.log("{}");
   }
@@ -1095,8 +1187,8 @@ if (args[0] === "hook") {
       const candle = report.retrieval.find((r) => r.mode === "candle")!;
       assert.equal(candle.recallAt5, 1.0);
 
-      assert.equal(report.truthMaintenance.passedCount, 10);
-      assert.equal(report.truthMaintenance.totalCount, 10);
+      assert.equal(report.truthMaintenance.passedCount, 14);
+      assert.equal(report.truthMaintenance.totalCount, 14);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

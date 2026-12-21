@@ -390,6 +390,18 @@ impl KnowledgeStore {
         Ok(store)
     }
 
+    /// Opens an existing SQLite store strictly read-only without running schema DDL or creating
+    /// WAL/file artifacts. Ideal for fast, lock-free reads of `stores/user/store.db` and sibling
+    /// project stores during federated cross-project peeks.
+    pub fn open_read_only(path: &Path) -> CoreResult<Self> {
+        let conn = Connection::open_read_only(path)?;
+        Ok(Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+            configured_lenses: Vec::new(),
+        })
+    }
+
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
@@ -494,6 +506,7 @@ impl KnowledgeStore {
             );
 
             CREATE INDEX IF NOT EXISTS idx_entries_status_kind ON entries(status, kind);
+            CREATE INDEX IF NOT EXISTS idx_entries_status_rule_effect ON entries(status, rule_effect);
             CREATE INDEX IF NOT EXISTS idx_entries_open_decision ON entries(open_decision);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
@@ -999,6 +1012,67 @@ impl KnowledgeStore {
         )?;
         let rows = stmt.query_map([], row_to_entry)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Fast indexed lookup returning only active `RuleEffect::Block` and `RuleEffect::Verify`
+    /// guardrail entries (avoids deserializing facts, decisions, and advisory guide rules on every
+    /// `PreToolUse` hook).
+    pub fn list_active_guardrail_rules(&self) -> CoreResult<Vec<Entry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, scope_kind, scope_id, kind, status, authority,
+                    title, body, source_quote, rule_effect, always_include,
+                    tags_json, anchors_json, links_json, supersedes_id,
+                    open_decision, created_at, updated_at
+             FROM entries
+             WHERE status = 'active' AND rule_effect IN ('block', 'verify')
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_entry)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn active_entry_count(&self) -> CoreResult<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Lightweight SQL projection of active entries for shadowing checks (skips body, anchors,
+    /// links, and source quotes).
+    pub fn list_active_shadow_keys(&self) -> CoreResult<Vec<LocalShadowKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, title, supersedes_id, tags_json
+             FROM entries
+             WHERE status = 'active'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let kind_raw: String = r.get(1)?;
+            let title: String = r.get(2)?;
+            let supersedes_id: Option<String> = r.get(3)?;
+            let tags_json: String = r.get(4)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok(LocalShadowKey {
+                id,
+                kind: EntryKind::parse(&kind_raw).unwrap_or(EntryKind::Fact),
+                normalized_title: normalize_shadow_title(&title),
+                supersedes_id,
+                tags_lower: tags.into_iter().map(|t| t.to_ascii_lowercase()).collect(),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn open_task_count(&self) -> CoreResult<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('done', 'canceled')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
     }
 
     pub fn list_all_entries(&self) -> CoreResult<Vec<Entry>> {
@@ -2232,8 +2306,151 @@ pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
     Some(dot / denom)
 }
 
-fn estimate_tokens(text: &str) -> usize {
+pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
+}
+
+/// Lightweight projection of active local entries used to detect shadowed global entries
+/// without deserializing full entry bodies, anchors, links, or source quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalShadowKey {
+    pub id: String,
+    pub kind: EntryKind,
+    pub normalized_title: String,
+    pub supersedes_id: Option<String>,
+    pub tags_lower: Vec<String>,
+}
+
+impl LocalShadowKey {
+    pub fn from_entry(entry: &Entry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            kind: entry.kind,
+            normalized_title: normalize_shadow_title(&entry.title),
+            supersedes_id: entry.supersedes_id.clone(),
+            tags_lower: entry
+                .tags
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect(),
+        }
+    }
+}
+
+/// Returns `true` when `global_entry` is explicitly overridden or shadowed by any pre-projected
+/// `LocalShadowKey`.
+pub fn is_global_entry_shadowed_by_keys(
+    global_entry: &Entry,
+    local_keys: &[LocalShadowKey],
+) -> bool {
+    let g_title = normalize_shadow_title(&global_entry.title);
+    let override_tag = format!("overrides:{}", global_entry.id.to_ascii_lowercase());
+    local_keys.iter().any(|local| {
+        if local.id == global_entry.id {
+            return true;
+        }
+        if local.supersedes_id.as_deref() == Some(global_entry.id.as_str()) {
+            return true;
+        }
+        if local.tags_lower.iter().any(|t| t == &override_tag) {
+            return true;
+        }
+        local.kind == global_entry.kind && !g_title.is_empty() && local.normalized_title == g_title
+    })
+}
+
+/// Returns `true` when `global_entry` is explicitly overridden or shadowed by an active local entry
+/// (same ID, `supersedes_id` pointer, `overrides:<id>` tag, or identical normalized `(kind, title)`).
+pub fn is_global_entry_shadowed_by_local(global_entry: &Entry, local_entries: &[Entry]) -> bool {
+    let g_title = normalize_shadow_title(&global_entry.title);
+    let override_tag = format!("overrides:{}", global_entry.id.to_ascii_lowercase());
+    local_entries.iter().any(|local| {
+        if local.id == global_entry.id {
+            return true;
+        }
+        if local.supersedes_id.as_deref() == Some(global_entry.id.as_str()) {
+            return true;
+        }
+        if local
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&override_tag))
+        {
+            return true;
+        }
+        local.kind == global_entry.kind
+            && !g_title.is_empty()
+            && normalize_shadow_title(&local.title) == g_title
+    })
+}
+
+fn normalize_shadow_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Merges local project hits, damped global user hits, and optional damped sibling-project hits
+/// while deduplicating IDs and suppressing global entries shadowed by active local entries.
+pub fn merge_scoped_hits(
+    local_hits: Vec<ScoredEntry>,
+    local_active_entries: &[Entry],
+    global_hits: Vec<ScoredEntry>,
+    global_damping: f64,
+    sibling_hits: Vec<ScoredEntry>,
+    sibling_damping: f64,
+    limit: usize,
+) -> Vec<ScoredEntry> {
+    let g_mult = global_damping.clamp(0.10, 0.95);
+    let s_mult = sibling_damping.clamp(0.10, 0.90);
+
+    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut merged = Vec::with_capacity(local_hits.len() + global_hits.len() + sibling_hits.len());
+
+    for hit in local_hits {
+        let key = (hit.entry.scope.id.clone(), hit.entry.id.clone());
+        if seen_keys.insert(key) {
+            merged.push(hit);
+        }
+    }
+
+    for mut hit in global_hits {
+        if is_global_entry_shadowed_by_local(&hit.entry, local_active_entries) {
+            continue;
+        }
+        hit.score *= g_mult;
+        let key = (hit.entry.scope.id.clone(), hit.entry.id.clone());
+        if seen_keys.insert(key) {
+            merged.push(hit);
+        }
+    }
+
+    for mut hit in sibling_hits {
+        hit.score *= s_mult;
+        let key = (hit.entry.scope.id.clone(), hit.entry.id.clone());
+        if seen_keys.insert(key) {
+            merged.push(hit);
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| {
+                b.entry
+                    .scope
+                    .kind
+                    .precedence_rank()
+                    .cmp(&a.entry.scope.kind.precedence_rank())
+            })
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+
+    if limit > 0 {
+        merged.truncate(limit);
+    }
+    merged
 }
 
 fn sanitize_untrusted_brief_field(raw: &str) -> String {
@@ -2255,7 +2472,7 @@ fn sanitize_untrusted_brief_field(raw: &str) -> String {
         .replace("data:text/html", "blocked-scheme:text/html")
 }
 
-fn format_brief_entry(entry: &Entry) -> String {
+pub fn format_brief_entry(entry: &Entry) -> String {
     let is_human = matches!(
         entry.authority,
         Authority::HumanDecided | Authority::HumanStated

@@ -301,6 +301,21 @@ impl SessionArchive {
         Ok(archive)
     }
 
+    pub fn open_read_only(path: &Path) -> CoreResult<Self> {
+        let conn = Connection::open_read_only(path)?;
+        Ok(Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+        })
+    }
+
+    pub fn total_session_count(&self) -> CoreResult<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         let archive = Self {

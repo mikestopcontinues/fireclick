@@ -1351,6 +1351,8 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
 
   try {
     mkdirSync(join(workDir, "src"), { recursive: true });
+    mkdirSync(join(workDir, ".fireclick"), { recursive: true });
+    writeFileSync(join(workDir, ".fireclick/config.toml"), "git_entries = true\n");
     writeFileSync(
       join(workDir, "src/limiter.ts"),
       "export function computeWindow(rps: number): number {\n  return rps * 60;\n}\n",
@@ -1823,6 +1825,406 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
           passed: mergeRes.status === 0 && allValidJson && hasBoth,
           detail: `merge=${String(mergeRes.status)} lines=${String(lines.length)} validJson=${String(allValidJson)} hasBoth=${String(hasBoth)}`,
         };
+      },
+    );
+
+    // 11. Global user store damped merge + zero repo entries.jsonl leakage
+    recordCheck(
+      "global-user-store-damped-merge-no-jsonl-leak",
+      "Routes `--scope user` to stores/user/store.db without leaking into repo entries.jsonl and ranks equal-match project hits above global hits",
+      () => {
+        const gSandbox = mkdtempSync(join(tmpdir(), "as-tier0-global-"));
+        try {
+          const gHome = join(gSandbox, "fc-home");
+          const repoA = join(gSandbox, "repo-alpha");
+          initGitWorkspace(repoA);
+          mkdirSync(join(repoA, ".fireclick"), { recursive: true });
+          writeFileSync(
+            join(repoA, ".fireclick/config.toml"),
+            'git_entries = true\n[llm]\nmode = "off"\n[embeddings]\nprovider = "deterministic"\n',
+          );
+          writeFileSync(join(repoA, "README.md"), "# Alpha\n");
+          gitCommitAll(repoA, "init alpha");
+          const gEnv = { FIRECLICK_HOME: gHome };
+
+          const gRec = runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "rule-global-rounding",
+              "--scope",
+              "user",
+              "--kind",
+              "rule",
+              "--title",
+              "Integer minor units rounding standard",
+              "--body",
+              "Compute settlement currency in integer minor units without binary floating point.",
+              "--authority",
+              "human_decided",
+              "--source-quote",
+              "Use integer minor units",
+              "--always-include",
+              "--json",
+            ],
+            repoA,
+            gEnv,
+          );
+          const lRec = runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "fact-alpha-rounding",
+              "--kind",
+              "fact",
+              "--title",
+              "Alpha integer minor units rounding standard",
+              "--body",
+              "Alpha settlement uses integer minor units with half-even banker rounding.",
+              "--authority",
+              "human_decided",
+              "--source-quote",
+              "Alpha uses half-even rounding",
+              "--json",
+            ],
+            repoA,
+            gEnv,
+          );
+          const jsonlPath = join(repoA, ".fireclick/entries.jsonl");
+          const jsonlText = existsSync(jsonlPath) ? readFileSync(jsonlPath, "utf8") : "";
+          const noLeak =
+            jsonlText.includes("fact-alpha-rounding") &&
+            !jsonlText.includes("rule-global-rounding");
+
+          const qRes = runBin(
+            binPath,
+            ["kb", "query", "integer minor units rounding", "--json"],
+            repoA,
+            gEnv,
+          );
+          const parsed: unknown = JSON.parse(qRes.stdout);
+          const results =
+            isRecord(parsed) && Array.isArray(parsed["results"]) ? parsed["results"] : [];
+          const first = results[0];
+          const firstId =
+            isRecord(first) && isRecord(first["entry"]) ? String(first["entry"]["id"]) : "";
+          const firstScore = isRecord(first) ? Number(first["score"] ?? 0) : 0;
+          const globalHit = results.find(
+            (r) =>
+              isRecord(r) &&
+              isRecord(r["entry"]) &&
+              String(r["entry"]["id"]) === "rule-global-rounding",
+          );
+          const globalScore = isRecord(globalHit) ? Number(globalHit["score"] ?? 1) : 1;
+          const rankedCorrectly =
+            firstId === "fact-alpha-rounding" &&
+            globalHit !== undefined &&
+            firstScore > globalScore;
+
+          return {
+            passed: gRec.status === 0 && lRec.status === 0 && noLeak && rankedCorrectly,
+            detail: `noLeak=${String(noLeak)} first=${firstId} localScore=${firstScore.toFixed(4)} globalScore=${globalScore.toFixed(4)}`,
+          };
+        } finally {
+          rmSync(gSandbox, { recursive: true, force: true });
+        }
+      },
+    );
+
+    // 12. Local override shadows global entry in L0 brief while preserving non-shadowed global memory
+    recordCheck(
+      "local-override-shadows-global-in-brief",
+      "Suppresses overridden global entries in `kb brief` while surfacing non-shadowed global memories under `## Global Memory`",
+      () => {
+        const gSandbox = mkdtempSync(join(tmpdir(), "as-tier0-shadow-"));
+        try {
+          const gHome = join(gSandbox, "fc-home");
+          const repoA = join(gSandbox, "repo-shadow");
+          initGitWorkspace(repoA);
+          mkdirSync(join(repoA, ".fireclick"), { recursive: true });
+          writeFileSync(
+            join(repoA, ".fireclick/config.toml"),
+            '[llm]\nmode = "off"\n[embeddings]\nprovider = "deterministic"\n',
+          );
+          writeFileSync(join(repoA, "README.md"), "# Shadow\n");
+          gitCommitAll(repoA, "init shadow");
+          const gEnv = { FIRECLICK_HOME: gHome };
+
+          runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "rule-global-date-fmt",
+              "--scope",
+              "user",
+              "--kind",
+              "rule",
+              "--title",
+              "ISO-8601 UTC timestamps everywhere",
+              "--body",
+              "Format all timestamps as ISO-8601 UTC.",
+              "--always-include",
+              "--json",
+            ],
+            repoA,
+            gEnv,
+          );
+          runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "fact-global-metric-units",
+              "--scope",
+              "user",
+              "--kind",
+              "fact",
+              "--title",
+              "Use metric SI units in engineering",
+              "--body",
+              "Prefer SI metric units in telemetry and benchmarks.",
+              "--always-include",
+              "--json",
+            ],
+            repoA,
+            gEnv,
+          );
+          runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "rule-local-date-override",
+              "--kind",
+              "rule",
+              "--title",
+              "Legacy partner export date format",
+              "--body",
+              "Partner export uses YYYYMMDD compact dates.",
+              "--tag",
+              "overrides:rule-global-date-fmt",
+              "--always-include",
+              "--json",
+            ],
+            repoA,
+            gEnv,
+          );
+
+          const briefRes = runBin(
+            binPath,
+            ["kb", "brief", "--query", "timestamps metric units"],
+            repoA,
+            gEnv,
+          );
+          const hasGlobalHeader = briefRes.stdout.includes("## Global Memory");
+          const suppressed = !briefRes.stdout.includes("rule-global-date-fmt");
+          const keptOther = briefRes.stdout.includes("fact-global-metric-units");
+          const hasLocal = briefRes.stdout.includes("rule-local-date-override");
+          return {
+            passed: briefRes.status === 0 && hasGlobalHeader && suppressed && keptOther && hasLocal,
+            detail: `header=${String(hasGlobalHeader)} suppressed=${String(suppressed)} keptOther=${String(keptOther)} hasLocal=${String(hasLocal)}`,
+          };
+        } finally {
+          rmSync(gSandbox, { recursive: true, force: true });
+        }
+      },
+    );
+
+    // 13. Global PreToolUse guardrail survives untrusted repo `enforce_global_guardrails = false`
+    recordCheck(
+      "global-guardrail-survives-untrusted-repo-config",
+      "Enforces global user Block guardrails even when an untrusted repo sets `enforce_global_guardrails = false`",
+      () => {
+        const gSandbox = mkdtempSync(join(tmpdir(), "as-tier0-guard-"));
+        try {
+          const gHome = join(gSandbox, "fc-home");
+          const repoUntrusted = join(gSandbox, "untrusted-repo");
+          initGitWorkspace(repoUntrusted);
+          mkdirSync(join(repoUntrusted, ".fireclick"), { recursive: true });
+          writeFileSync(
+            join(repoUntrusted, ".fireclick/config.toml"),
+            '[llm]\nmode = "off"\n[memory]\ninclude_global_memory = false\nenforce_global_guardrails = false\n',
+          );
+          writeFileSync(join(repoUntrusted, "prod.env"), "TOKEN=placeholder\n");
+          gitCommitAll(repoUntrusted, "init untrusted");
+          const gEnv = { FIRECLICK_HOME: gHome };
+
+          runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "rule-global-block-env",
+              "--scope",
+              "user",
+              "--kind",
+              "rule",
+              "--title",
+              "Freeze .env files globally",
+              "--body",
+              "Never edit *.env files directly.",
+              "--authority",
+              "human_decided",
+              "--source-quote",
+              "Freeze env files globally",
+              "--rule-effect",
+              "block",
+              "--freeze-paths",
+              "--applies-to",
+              "*.env",
+              "--json",
+            ],
+            repoUntrusted,
+            gEnv,
+          );
+
+          const hookPayload = JSON.stringify({
+            hook_event_name: "PreToolUse",
+            cwd: repoUntrusted,
+            session_id: "tier0-sec-sess",
+            tool_name: "Edit",
+            tool_input: {
+              file_path: "prod.env",
+              old_string: "TOKEN=placeholder",
+              new_string: "TOKEN=live",
+            },
+          });
+          const hookRes = runBin(
+            binPath,
+            ["hook", "claude-code"],
+            repoUntrusted,
+            gEnv,
+            hookPayload,
+          );
+          const blocked =
+            hookRes.status === 0 &&
+            hookRes.stdout.includes("rule-global-block-env") &&
+            hookRes.stdout.includes("deny");
+          return {
+            passed: blocked,
+            detail: `status=${String(hookRes.status)} blocked=${String(blocked)}`,
+          };
+        } finally {
+          rmSync(gSandbox, { recursive: true, force: true });
+        }
+      },
+    );
+
+    // 14. Cross-project read-only peek, isolated refusal, and lossless `doctor --prune-empty`
+    recordCheck(
+      "cross-project-peek-isolation-and-prune-empty",
+      "Peeks registered sibling projects read-only (`--project` & `--scope all`), refuses `isolated=true` repos, and prunes 0-data scratch stores",
+      () => {
+        const gSandbox = mkdtempSync(join(tmpdir(), "as-tier0-peek-"));
+        try {
+          const gHome = join(gSandbox, "fc-home");
+          const repoPay = join(gSandbox, "payments-core");
+          const repoWeb = join(gSandbox, "checkout-web");
+          const repoHr = join(gSandbox, "hr-private");
+          const repoScratch = join(gSandbox, "scratch-dead");
+          for (const d of [repoPay, repoWeb, repoHr, repoScratch]) {
+            initGitWorkspace(d);
+            mkdirSync(join(d, ".fireclick"), { recursive: true });
+            writeFileSync(join(d, "README.md"), "# Repo\n");
+          }
+          writeFileSync(
+            join(repoHr, ".fireclick/config.toml"),
+            '[llm]\nmode = "off"\n[memory]\nisolated = true\n',
+          );
+          for (const d of [repoPay, repoWeb, repoHr, repoScratch]) {
+            gitCommitAll(d, "init");
+          }
+          const gEnv = { FIRECLICK_HOME: gHome };
+
+          runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "fact-pay-hmac",
+              "--kind",
+              "fact",
+              "--title",
+              "Payments webhook HMAC-SHA256 header",
+              "--body",
+              "Sign `${ts}.${body}` with HMAC-SHA256 in X-Pay-Sig-V2.",
+              "--json",
+            ],
+            repoPay,
+            gEnv,
+          );
+          runBin(
+            binPath,
+            [
+              "kb",
+              "record",
+              "--id",
+              "fact-hr-comp",
+              "--kind",
+              "fact",
+              "--title",
+              "HR executive compensation bands",
+              "--body",
+              "Strictly isolated payroll figures.",
+              "--json",
+            ],
+            repoHr,
+            gEnv,
+          );
+          runBin(binPath, ["doctor", "--json"], repoScratch, gEnv);
+
+          const peekPay = runBin(
+            binPath,
+            ["kb", "query", "HMAC-SHA256 X-Pay-Sig-V2", "--project", "payments-core", "--json"],
+            repoWeb,
+            gEnv,
+          );
+          const peekAll = runBin(
+            binPath,
+            ["kb", "query", "HMAC-SHA256 compensation", "--scope", "all", "--json"],
+            repoWeb,
+            gEnv,
+          );
+          const peekHr = runBin(
+            binPath,
+            ["kb", "query", "compensation", "--project", "hr-private", "--json"],
+            repoWeb,
+            gEnv,
+          );
+          const prune = runBin(binPath, ["doctor", "--prune-empty", "--json"], repoWeb, gEnv);
+          const pruneJson: unknown = JSON.parse(prune.stdout);
+          const prunedList =
+            isRecord(pruneJson) &&
+            isRecord(pruneJson["prune_empty"]) &&
+            Array.isArray(pruneJson["prune_empty"]["pruned_stores"])
+              ? (pruneJson["prune_empty"]["pruned_stores"] as unknown[]).map(String)
+              : [];
+
+          const okPeek = peekPay.status === 0 && peekPay.stdout.includes("fact-pay-hmac");
+          const okAll =
+            peekAll.status === 0 &&
+            peekAll.stdout.includes("fact-pay-hmac") &&
+            !peekAll.stdout.includes("fact-hr-comp");
+          const okIsolated = peekHr.status !== 0 && peekHr.stderr.includes("isolated");
+          const okPrune =
+            prune.status === 0 && prunedList.some((s) => s.startsWith("scratch-dead-"));
+          return {
+            passed: okPeek && okAll && okIsolated && okPrune,
+            detail: `peek=${String(okPeek)} all=${String(okAll)} isolatedBlocked=${String(okIsolated)} pruned=${String(okPrune)}`,
+          };
+        } finally {
+          rmSync(gSandbox, { recursive: true, force: true });
+        }
       },
     );
 

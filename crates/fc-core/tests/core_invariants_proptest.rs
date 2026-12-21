@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use fc_core::{
-    Authority, EntryKind, KnowledgeStore, LeaseFenceToken, Link, LinkRelation, NewEntry, NewTask,
-    ScopeRef, SupersedeEntry, TargetKind, TaskStatus, glob_matches, normalize_rel_path,
-    redact_secrets, same_owner_tree,
+    Authority, Entry, EntryKind, EntryStatus, KnowledgeStore, LeaseFenceToken, Link, LinkRelation,
+    NewEntry, NewTask, RuleEffect, ScopeRef, ScoredEntry, SupersedeEntry, TargetKind, TaskStatus,
+    glob_matches, merge_scoped_hits, normalize_rel_path, redact_secrets, same_owner_tree,
 };
 use proptest::prelude::*;
 
@@ -385,5 +385,76 @@ proptest! {
             op_seq: 1,
         });
         prop_assert!(fresh.is_ok(), "fresh epoch 2 writer op_seq=1 must succeed: {:?}", fresh);
+    }
+
+    #[test]
+    fn merge_scoped_hits_preserves_precedence_shadowing_and_limit(
+        base_score in 0.05f64..1.0f64,
+        global_damping in 0.2f64..0.9f64,
+        sibling_damping in 0.2f64..0.85f64,
+        limit in 1usize..8usize,
+        shadow_by_tag in any::<bool>(),
+    ) {
+        let mk_entry = |id: &str, scope: ScopeRef, title: &str, tags: Vec<String>| Entry {
+            id: id.to_string(),
+            scope,
+            kind: EntryKind::Rule,
+            status: EntryStatus::Active,
+            authority: Authority::HumanDecided,
+            title: title.to_string(),
+            body: format!("body-{id}"),
+            source_quote: None,
+            rule_effect: RuleEffect::Guide,
+            always_include: false,
+            tags,
+            anchors: Vec::new(),
+            links: Vec::new(),
+            supersedes_id: None,
+            open_decision: false,
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+        };
+        let mk_hit = |entry: Entry, score: f64| ScoredEntry {
+            entry,
+            score,
+            fts_rank: Some(0),
+            vector_similarity: Some(0.9),
+            lens_boost: 0.0,
+        };
+
+        let local_tags = if shadow_by_tag {
+            vec!["overrides:global-shadowed".to_string()]
+        } else {
+            Vec::new()
+        };
+        let local_override_title = if shadow_by_tag {
+            "Local custom override"
+        } else {
+            "Shared Title Rule"
+        };
+        let local_e = mk_entry("local-1", ScopeRef::project("proj-a"), local_override_title, local_tags);
+        let global_shadowed = mk_entry("global-shadowed", ScopeRef::user(), "Shared Title Rule", Vec::new());
+        let global_live = mk_entry("global-live", ScopeRef::user(), "Distinct Global Rule", Vec::new());
+        let sib_e = mk_entry("sib-1", ScopeRef::project("proj-b"), "Sibling Contract", Vec::new());
+
+        let merged = merge_scoped_hits(
+            vec![mk_hit(local_e.clone(), base_score)],
+            &[local_e],
+            vec![mk_hit(global_shadowed, base_score), mk_hit(global_live, base_score)],
+            global_damping,
+            vec![mk_hit(sib_e, base_score)],
+            sibling_damping,
+            limit,
+        );
+
+        prop_assert!(merged.len() <= limit);
+        prop_assert!(
+            !merged.iter().any(|h| h.entry.id == "global-shadowed"),
+            "shadowed global entry must never appear in merged hits"
+        );
+        prop_assert_eq!(merged[0].entry.id.as_str(), "local-1", "equal-score local hit must rank #1");
+        for w in merged.windows(2) {
+            prop_assert!(w[0].score >= w[1].score, "merged hits must be strictly descending by score");
+        }
     }
 }

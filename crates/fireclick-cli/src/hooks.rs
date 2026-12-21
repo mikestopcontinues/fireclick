@@ -890,11 +890,33 @@ fn handle_pre_tool_use(
 
     // 1. Evaluate `RuleEffect::Block` and `RuleEffect::Verify` guardrails on mutating file edits.
     if mutating && runtime.config.layers.contains(&Layer::Knowledge) && !target_paths.is_empty() {
-        let active_entries = runtime.store.list_active_entries()?;
+        let mut guardrail_entries = runtime.store.list_active_guardrail_rules()?;
+        if runtime.config.memory.enforce_global_guardrails
+            && let Some(user_store) = runtime.open_user_store_read_only()
+            && let Ok(global_rules) = user_store.list_active_guardrail_rules()
+            && !global_rules.is_empty()
+        {
+            // Security monotonicity: only human-authorized local entries may shadow a global block/verify guardrail.
+            let human_local_rules: Vec<Entry> = guardrail_entries
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.authority,
+                        fc_core::Authority::HumanDecided | fc_core::Authority::HumanStated
+                    )
+                })
+                .cloned()
+                .collect();
+            for rule in global_rules {
+                if !fc_core::is_global_entry_shadowed_by_local(&rule, &human_local_rules) {
+                    guardrail_entries.push(rule);
+                }
+            }
+        }
 
         for rel_path in &target_paths {
             // 1a. Deterministic `RuleEffect::Block` path rules.
-            let block_rules: Vec<&Entry> = active_entries
+            let block_rules: Vec<&Entry> = guardrail_entries
                 .iter()
                 .filter(|e| e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path))
                 .collect();
@@ -902,15 +924,20 @@ fn handle_pre_tool_use(
             if let Some(rule) = block_rules.first()
                 && runtime.config.guardrails.enforce_blocks
             {
+                let scope_note = if rule.scope.kind == fc_core::ScopeKind::User {
+                    " [global user guardrail]"
+                } else {
+                    ""
+                };
                 let reason = format!(
-                    "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}): {}",
+                    "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}){scope_note}: {}",
                     rule.id, rule.title, rule.body
                 );
                 return Ok(Some(format_deny_output(target, &reason)));
             }
 
             // 1b. Semantic `RuleEffect::Verify` rules via System-1 DecisionEngine.
-            let verify_rules: Vec<Entry> = active_entries
+            let verify_rules: Vec<Entry> = guardrail_entries
                 .iter()
                 .filter(|e| {
                     e.rule_effect == RuleEffect::Verify && rule_applies_or_global(e, rel_path)

@@ -271,9 +271,9 @@ impl ScopeKind {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "user" => Some(Self::User),
+            "user" | "global" => Some(Self::User),
             "org" => Some(Self::Org),
-            "project" => Some(Self::Project),
+            "project" | "local" => Some(Self::Project),
             "session" => Some(Self::Session),
             _ => None,
         }

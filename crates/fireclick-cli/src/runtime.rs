@@ -20,13 +20,15 @@ use fc_core::{
     EmbedModelChangedWarning, Entry,
     EntryKind, EntryStatus, FireclickHome, FrontierSummary, HybridQuery, JsonlExportReport,
     KnowledgeStore, Layer, Link, LinkRelation, LlmMode, NewEntry, NewTask, OpenDecisionInput,
-    ResolvedConfig, RuleEffect, ScopeKind, ScopeRef, ScoredEntry, SecretSource, SessionArchive,
-    SessionQueryContext, SupersedeEntry, TargetKind, TaskGateError, TaskKind, TaskRecord,
-    TaskStatus, TransitionOptions, VaultHybridQuery, VaultNoteView, VaultWriteMode,
-    VaultWriteOutcome, current_head_sha, export_jsonl, extract_symbols, glob_matches,
-    import_claude_export, import_local_jsonl_sessions, merge_and_export_jsonl, normalize_rel_path,
-    resolve_secret, sanitize_slug, short_sha256_hex, sync_from_jsonl_if_changed,
-    write_vault_note_guarded,
+    ProjectRegistry, ProjectRegistryEntry, ResolvedConfig, RuleEffect, ScopeKind, ScopeRef,
+    ScoredEntry, SecretSource, SessionArchive, SessionQueryContext, SupersedeEntry, TargetKind,
+    TaskGateError, TaskKind, TaskRecord, TaskStatus, TransitionOptions, VaultHybridQuery,
+    VaultNoteView, VaultWriteMode, VaultWriteOutcome, current_head_sha,
+    derive_slug_from_project_id, estimate_tokens, export_jsonl, extract_symbols,
+    format_brief_entry, glob_matches, import_claude_export, import_local_jsonl_sessions,
+    is_global_entry_shadowed_by_keys, merge_and_export_jsonl, merge_scoped_hits,
+    normalize_rel_path, resolve_secret, sanitize_slug, short_sha256_hex,
+    sync_from_jsonl_if_changed, write_vault_note_guarded,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -817,6 +819,7 @@ impl AppRuntime {
         if self.defer_jsonl_sync {
             return Ok(None);
         }
+        self.refresh_project_registry();
         if self.config.git_entries && self.config.workspace.is_git_repo {
             let report = if exp_p5_streams_intake_enabled() {
                 merge_and_export_jsonl(&self.store, &self.config.workspace.entries_jsonl_path)?
@@ -826,6 +829,71 @@ impl AppRuntime {
             return Ok(Some(report));
         }
         Ok(None)
+    }
+
+    /// Opens the global user store (`~/.agents/fireclick/stores/user/store.db`) strictly read-only
+    /// when it already exists on disk. Never creates an empty file or runs schema DDL on reads.
+    pub fn open_user_store_read_only(&self) -> Option<KnowledgeStore> {
+        let path = &self.config.workspace.user_store_db_path;
+        if !path.is_file() {
+            return None;
+        }
+        KnowledgeStore::open_read_only(path).ok()
+    }
+
+    /// Opens (or initializes) the global user store (`~/.agents/fireclick/stores/user/store.db`)
+    /// for writing `scope='user'` entries.
+    pub fn open_user_store_rw(&self) -> Result<KnowledgeStore, CliError> {
+        Ok(KnowledgeStore::open(
+            &self.config.workspace.user_store_db_path,
+        )?)
+    }
+
+    /// Updates this workspace's entry in `~/.agents/fireclick/registry.json` only when its
+    /// metadata or active counts actually changed (0 disk writes on steady-state hooks).
+    pub fn refresh_project_registry(&self) {
+        let reg_path = self.home.registry_path();
+        let mut reg = ProjectRegistry::load_or_default(&reg_path);
+        let active_entry_count = self.store.active_entry_count().unwrap_or(0);
+        let open_task_count = self.store.open_task_count().unwrap_or(0);
+        let entry = ProjectRegistryEntry {
+            project_id: self.config.workspace.project_id.clone(),
+            slug: derive_slug_from_project_id(&self.config.workspace.project_id),
+            workspace_root: self.config.workspace.workspace_root.clone(),
+            store_dir: self.config.workspace.store_dir.clone(),
+            is_git_repo: self.config.workspace.is_git_repo,
+            active_entry_count,
+            open_task_count,
+            isolated: self.config.memory.isolated,
+            last_active_at: jiff::Timestamp::now().to_string(),
+        };
+        if reg.upsert_if_changed(entry) {
+            let _ = reg.save(&reg_path);
+        }
+    }
+
+    /// Loads `registry.json`, backfilling any existing store directories under `stores/` not yet
+    /// registered and refreshing the current workspace's entry.
+    pub fn load_registry_with_backfill(&self) -> ProjectRegistry {
+        let reg_path = self.home.registry_path();
+        let mut reg = ProjectRegistry::load_or_default(&reg_path);
+        let added = reg.backfill_from_stores_dir(&self.home.stores_dir());
+        let current = ProjectRegistryEntry {
+            project_id: self.config.workspace.project_id.clone(),
+            slug: derive_slug_from_project_id(&self.config.workspace.project_id),
+            workspace_root: self.config.workspace.workspace_root.clone(),
+            store_dir: self.config.workspace.store_dir.clone(),
+            is_git_repo: self.config.workspace.is_git_repo,
+            active_entry_count: self.store.active_entry_count().unwrap_or(0),
+            open_task_count: self.store.open_task_count().unwrap_or(0),
+            isolated: self.config.memory.isolated,
+            last_active_at: jiff::Timestamp::now().to_string(),
+        };
+        let changed = reg.upsert_if_changed(current);
+        if added > 0 || changed {
+            let _ = reg.save(&reg_path);
+        }
+        reg
     }
 
     /// Re-imports any newer records appended to `.fireclick/entries.jsonl` by a concurrent peer
@@ -1087,6 +1155,21 @@ impl AppRuntime {
         if let Some(warn) = self.store.upsert_embedding(&entry.id, &model_id, &vec)? {
             self.embed_warning = Some(warn);
         }
+        Ok(())
+    }
+
+    pub fn embed_entry_in_store(
+        &self,
+        store: &KnowledgeStore,
+        entry: &Entry,
+    ) -> Result<(), CliError> {
+        let Some(embedder) = self.resolve_embedder(false) else {
+            return Ok(());
+        };
+        let model_id = embedder.model_id().to_string();
+        let text = format_entry_for_embedding(entry);
+        let vec = embedder.embed_one(&text)?;
+        let _ = store.upsert_embedding(&entry.id, &model_id, &vec)?;
         Ok(())
     }
 
@@ -1369,6 +1452,14 @@ impl AppRuntime {
         let all_tasks = self.store.list_all_tasks().map_or(0, |v| v.len());
         let sess_ctx = self.session_query_context(None, None);
         let sess_summary = self.sessions.summary(&sess_ctx).unwrap_or_default();
+        let user_store_exists = self.config.workspace.user_store_db_path.is_file();
+        let global_active_entries = self
+            .open_user_store_read_only()
+            .and_then(|s| s.active_entry_count().ok())
+            .unwrap_or(0);
+        let registered_projects = ProjectRegistry::load_or_default(&self.home.registry_path())
+            .projects
+            .len();
 
         let harness_cli = HarnessCliExtractor::detect().map(|h| h.name().to_string());
 
@@ -1381,8 +1472,20 @@ impl AppRuntime {
                 "project_id": self.config.workspace.project_id,
                 "store_db_path": self.config.workspace.store_db_path,
                 "sessions_db_path": self.config.workspace.sessions_db_path,
+                "user_store_db_path": self.config.workspace.user_store_db_path,
                 "entries_jsonl_path": self.config.workspace.entries_jsonl_path,
                 "entries_jsonl_exists": self.config.workspace.entries_jsonl_path.is_file(),
+            },
+            "memory": {
+                "user_store_exists": user_store_exists,
+                "global_active_entries": global_active_entries,
+                "include_global_memory": self.config.memory.include_global_memory,
+                "enforce_global_guardrails": self.config.memory.enforce_global_guardrails,
+                "isolated": self.config.memory.isolated,
+                "global_score_damping": self.config.memory.global_score_damping,
+                "sibling_score_damping": self.config.memory.sibling_score_damping,
+                "global_brief_budget_ratio": self.config.memory.global_brief_budget_ratio,
+                "registered_projects": registered_projects,
             },
             "layers": self.config.layers,
             "git_entries": self.config.git_entries,
@@ -1649,24 +1752,199 @@ impl AppRuntime {
             params.limit.max(20) * 2
         };
 
-        let mut hits = self.store.query_hybrid(&HybridQuery {
-            query: query.to_string(),
-            query_embedding: query_embedding.clone(),
-            touched_files: params.touched_files.clone(),
-            configured_lenses: self.config.lenses.clone(),
-            limit: candidate_cap,
-            include_drifted: params.include_drifted,
-        })?;
+        let explicit_project = params
+            .project_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope_raw = params
+            .scope_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope_lower = scope_raw.map(str::to_ascii_lowercase);
+
+        let project_from_scope: Option<&str> = scope_raw.and_then(|s| {
+            let (prefix, rest) = s.split_once(':')?;
+            if prefix.eq_ignore_ascii_case("project") && !rest.trim().is_empty() {
+                Some(rest.trim())
+            } else {
+                None
+            }
+        });
+        let target_project_selector = explicit_project.or(project_from_scope);
+
+        let mut apply_post_scope_filter = false;
+        let mut hits: Vec<ScoredEntry> = if let Some(selector) = target_project_selector {
+            let cur_id = &self.config.workspace.project_id;
+            let cur_slug = derive_slug_from_project_id(cur_id);
+            if selector.eq_ignore_ascii_case(cur_id) || selector.eq_ignore_ascii_case(&cur_slug) {
+                self.store.query_hybrid(&HybridQuery {
+                    query: query.to_string(),
+                    query_embedding: query_embedding.clone(),
+                    touched_files: params.touched_files.clone(),
+                    configured_lenses: self.config.lenses.clone(),
+                    limit: candidate_cap,
+                    include_drifted: params.include_drifted,
+                })?
+            } else {
+                let registry = self.load_registry_with_backfill();
+                let target = registry
+                    .resolve_project(selector)
+                    .map_err(|e| CliError::Usage(e.to_string()))?;
+                let sibling_store = KnowledgeStore::open_read_only(&target.store_db_path())?;
+                let mut sib_hits = sibling_store.query_hybrid(&HybridQuery {
+                    query: query.to_string(),
+                    query_embedding: query_embedding.clone(),
+                    touched_files: params.touched_files.clone(),
+                    configured_lenses: Vec::new(),
+                    limit: candidate_cap,
+                    include_drifted: params.include_drifted,
+                })?;
+                for hit in &mut sib_hits {
+                    if hit.entry.scope.kind == ScopeKind::Project
+                        && hit.entry.scope.id.trim().is_empty()
+                    {
+                        hit.entry.scope.id.clone_from(&target.project_id);
+                    }
+                }
+                sib_hits
+            }
+        } else {
+            match scope_lower.as_deref() {
+                Some("user" | "global") => {
+                    if let Some(user_store) = self.open_user_store_read_only() {
+                        user_store.query_hybrid(&HybridQuery {
+                            query: query.to_string(),
+                            query_embedding: query_embedding.clone(),
+                            touched_files: params.touched_files.clone(),
+                            configured_lenses: Vec::new(),
+                            limit: candidate_cap,
+                            include_drifted: params.include_drifted,
+                        })?
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Some("project" | "local") => self.store.query_hybrid(&HybridQuery {
+                    query: query.to_string(),
+                    query_embedding: query_embedding.clone(),
+                    touched_files: params.touched_files.clone(),
+                    configured_lenses: self.config.lenses.clone(),
+                    limit: candidate_cap,
+                    include_drifted: params.include_drifted,
+                })?,
+                Some("all" | "projects") => {
+                    let local_active = self.store.list_active_entries()?;
+                    let local_hits = self.store.query_hybrid(&HybridQuery {
+                        query: query.to_string(),
+                        query_embedding: query_embedding.clone(),
+                        touched_files: params.touched_files.clone(),
+                        configured_lenses: self.config.lenses.clone(),
+                        limit: candidate_cap,
+                        include_drifted: params.include_drifted,
+                    })?;
+                    let global_hits = if self.config.memory.include_global_memory
+                        && let Some(user_store) = self.open_user_store_read_only()
+                    {
+                        user_store
+                            .query_hybrid(&HybridQuery {
+                                query: query.to_string(),
+                                query_embedding: query_embedding.clone(),
+                                touched_files: params.touched_files.clone(),
+                                configured_lenses: Vec::new(),
+                                limit: candidate_cap,
+                                include_drifted: params.include_drifted,
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let registry = self.load_registry_with_backfill();
+                    let mut sibling_hits = Vec::new();
+                    for sib in registry.peekable_siblings(&self.config.workspace.project_id) {
+                        let Ok(sib_store) = KnowledgeStore::open_read_only(&sib.store_db_path())
+                        else {
+                            continue;
+                        };
+                        if let Ok(mut sh) = sib_store.query_hybrid(&HybridQuery {
+                            query: query.to_string(),
+                            query_embedding: query_embedding.clone(),
+                            touched_files: params.touched_files.clone(),
+                            configured_lenses: Vec::new(),
+                            limit: params.limit.max(10),
+                            include_drifted: params.include_drifted,
+                        }) {
+                            for hit in &mut sh {
+                                if hit.entry.scope.kind == ScopeKind::Project
+                                    && hit.entry.scope.id.trim().is_empty()
+                                {
+                                    hit.entry.scope.id.clone_from(&sib.project_id);
+                                }
+                            }
+                            sibling_hits.append(&mut sh);
+                        }
+                    }
+                    merge_scoped_hits(
+                        local_hits,
+                        &local_active,
+                        global_hits,
+                        self.config.memory.global_score_damping,
+                        sibling_hits,
+                        self.config.memory.sibling_score_damping,
+                        candidate_cap,
+                    )
+                }
+                _ => {
+                    apply_post_scope_filter = scope_raw.is_some();
+                    let local_hits = self.store.query_hybrid(&HybridQuery {
+                        query: query.to_string(),
+                        query_embedding: query_embedding.clone(),
+                        touched_files: params.touched_files.clone(),
+                        configured_lenses: self.config.lenses.clone(),
+                        limit: candidate_cap,
+                        include_drifted: params.include_drifted,
+                    })?;
+                    if self.config.memory.include_global_memory
+                        && let Some(user_store) = self.open_user_store_read_only()
+                    {
+                        let global_hits = user_store
+                            .query_hybrid(&HybridQuery {
+                                query: query.to_string(),
+                                query_embedding: query_embedding.clone(),
+                                touched_files: params.touched_files.clone(),
+                                configured_lenses: Vec::new(),
+                                limit: candidate_cap,
+                                include_drifted: params.include_drifted,
+                            })
+                            .unwrap_or_default();
+                        if global_hits.is_empty() {
+                            local_hits
+                        } else {
+                            let local_active = self.store.list_active_entries()?;
+                            merge_scoped_hits(
+                                local_hits,
+                                &local_active,
+                                global_hits,
+                                self.config.memory.global_score_damping,
+                                Vec::new(),
+                                self.config.memory.sibling_score_damping,
+                                candidate_cap,
+                            )
+                        }
+                    } else {
+                        local_hits
+                    }
+                }
+            }
+        };
 
         if let Some(kf) = params.kind_filter {
             hits.retain(|h| h.entry.kind == kf);
         }
 
-        if let Some(sf) = params
-            .scope_filter
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if apply_post_scope_filter
+            && let Some(sf) = scope_raw
         {
             let sf_lower = sf.to_ascii_lowercase();
             hits.retain(|h| {
@@ -1694,6 +1972,10 @@ impl AppRuntime {
             });
         }
 
+        let cur_project_id = self.config.workspace.project_id.clone();
+        let global_damp = self.config.memory.global_score_damping.clamp(0.10, 0.95);
+        let sibling_damp = self.config.memory.sibling_score_damping.clamp(0.10, 0.90);
+
         let mode_label = if use_local_reranker && !query.trim().is_empty() && !hits.is_empty() {
             let loaded_reranker = if let Some(handle) = reranker_prefetch { handle.join().ok().and_then(Result::ok) } else {
                 let reranker_dir = resolve_reranker_cache_dir(&self.home);
@@ -1718,10 +2000,25 @@ impl AppRuntime {
                     let mut reordered = Vec::with_capacity(scored_ids.len());
                     for item in scored_ids {
                         if let Some(mut hit) = by_id.remove(&item.id) {
-                            hit.score = f64::from(item.prob);
+                            let scope_prior = if hit.entry.scope.kind == ScopeKind::User {
+                                global_damp
+                            } else if hit.entry.scope.kind == ScopeKind::Project
+                                && hit.entry.scope.id != cur_project_id
+                                && target_project_selector.is_none()
+                            {
+                                sibling_damp
+                            } else {
+                                1.0
+                            };
+                            hit.score = f64::from(item.prob) * scope_prior;
                             reordered.push(hit);
                         }
                     }
+                    reordered.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| a.entry.id.cmp(&b.entry.id))
+                    });
                     hits = reordered;
                 }
             }
@@ -1950,6 +2247,17 @@ impl AppRuntime {
                 } else {
                     brief.push_str(&scout_block);
                 }
+            }
+        }
+
+        if self.config.memory.include_global_memory
+            && let Some(global_block) =
+                self.render_global_memory_brief_block(prompt, touched_files, query_embedding.as_deref(), max_tokens)
+        {
+            if let Some(footer_idx) = brief.find("\n## Prior Session Archive") {
+                brief.insert_str(footer_idx, &global_block);
+            } else {
+                brief.push_str(&global_block);
             }
         }
 
@@ -3189,6 +3497,78 @@ impl AppRuntime {
         let _ = self.embed_single_entry(&entry);
         let _ = self.sync_jsonl_after_write();
         Ok(entry)
+    }
+
+    fn render_global_memory_brief_block(
+        &self,
+        prompt: &str,
+        touched_files: &[String],
+        query_embedding: Option<&[f32]>,
+        max_tokens: usize,
+    ) -> Option<String> {
+        let user_store = self.open_user_store_read_only()?;
+        // Single hybrid query already surfaces `always_include` entries plus top FTS/vector hits.
+        let global_hits = user_store
+            .query_hybrid(&HybridQuery {
+                query: prompt.to_string(),
+                query_embedding: query_embedding.map(<[f32]>::to_vec),
+                touched_files: touched_files.to_vec(),
+                configured_lenses: Vec::new(),
+                limit: 16,
+                include_drifted: false,
+            })
+            .ok()?;
+        if global_hits.is_empty() {
+            return None;
+        }
+        // Lightweight projection skips deserializing local entry bodies/anchors/links.
+        let local_shadow_keys = self.store.list_active_shadow_keys().unwrap_or_default();
+        let ratio = self.config.memory.global_brief_budget_ratio.clamp(0.05, 0.50);
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let budget = ((max_tokens.max(160) as f64) * ratio).round() as usize;
+        let global_budget = budget.clamp(60, max_tokens.max(120) / 2);
+
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut pinned: Vec<Entry> = Vec::new();
+        let mut ranked: Vec<Entry> = Vec::new();
+        for hit in global_hits {
+            if is_global_entry_shadowed_by_keys(&hit.entry, &local_shadow_keys) {
+                continue;
+            }
+            if !seen.insert(hit.entry.id.clone()) {
+                continue;
+            }
+            if hit.entry.always_include {
+                pinned.push(hit.entry);
+            } else {
+                ranked.push(hit.entry);
+            }
+        }
+        pinned.append(&mut ranked);
+        if pinned.is_empty() {
+            return None;
+        }
+
+        let header = "\n## Global Memory (user scope — lower precedence than project rules)\n";
+        let mut used = estimate_tokens(header);
+        let mut lines = Vec::new();
+        for entry in pinned {
+            let rendered = format_brief_entry(&entry);
+            let cost = estimate_tokens(&rendered);
+            if used + cost > global_budget && !lines.is_empty() {
+                break;
+            }
+            used += cost;
+            lines.push(rendered);
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        let mut block = String::from(header);
+        for line in lines {
+            block.push_str(&line);
+        }
+        Some(block)
     }
 
     fn render_worker_role_brief(
@@ -5069,6 +5449,7 @@ pub struct KbQueryParams {
     pub query: String,
     pub kind_filter: Option<EntryKind>,
     pub scope_filter: Option<String>,
+    pub project_filter: Option<String>,
     pub tag_filters: Vec<String>,
     pub touched_files: Vec<String>,
     pub limit: usize,

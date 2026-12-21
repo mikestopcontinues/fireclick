@@ -216,8 +216,19 @@ pub fn execute_local_op(
         .to_string();
 
     match op {
-        SkillOp::Doctor { friction, limit } => {
+        SkillOp::Doctor {
+            friction,
+            limit,
+            prune_empty,
+            dry_run,
+        } => {
             let mut doc = runtime.build_doctor_json_with_options(friction, limit);
+            if prune_empty {
+                let prune_report = fc_core::prune_empty_stores(&runtime.home, dry_run)?;
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert("prune_empty".to_string(), serde_json::to_value(prune_report)?);
+                }
+            }
             if let Some(obj) = doc.as_object_mut() {
                 obj.insert(
                     "backend".to_string(),
@@ -348,6 +359,7 @@ pub fn execute_local_op(
             anchor,
             kind,
             scope,
+            project,
             tags,
             files,
             limit,
@@ -413,6 +425,7 @@ pub fn execute_local_op(
                 query: query.clone(),
                 kind_filter: parsed_kind,
                 scope_filter: scope,
+                project_filter: project,
                 tag_filters: tags,
                 touched_files: files,
                 limit,
@@ -537,9 +550,10 @@ pub fn execute_local_op(
                 }
             }
 
-            let entry = runtime.store.record_entry(NewEntry {
+            let resolved_scope = runtime.parse_scope(scope.as_deref());
+            let new_entry = NewEntry {
                 id,
-                scope: runtime.parse_scope(scope.as_deref()),
+                scope: resolved_scope.clone(),
                 kind,
                 authority,
                 title,
@@ -551,9 +565,18 @@ pub fn execute_local_op(
                 anchors,
                 links,
                 open_decision: false,
-            })?;
-            let _ = runtime.embed_single_entry(&entry);
-            let _ = runtime.sync_jsonl_after_write();
+            };
+            let entry = if resolved_scope.kind == fc_core::ScopeKind::User {
+                let user_store = runtime.open_user_store_rw()?;
+                let entry = user_store.record_entry(new_entry)?;
+                let _ = runtime.embed_entry_in_store(&user_store, &entry);
+                entry
+            } else {
+                let entry = runtime.store.record_entry(new_entry)?;
+                let _ = runtime.embed_single_entry(&entry);
+                let _ = runtime.sync_jsonl_after_write();
+                entry
+            };
 
             let combined_note = match (provenance_note, coerced_note) {
                 (Some(p), Some(c)) => Some(format!("{p} {c}")),
@@ -613,9 +636,25 @@ pub fn execute_local_op(
             };
             let tags = (!tags_vec.is_empty()).then_some(tags_vec);
 
+            let local_existing = runtime.store.get_entry(&target_id)?;
+            let target_in_user_store = local_existing.is_none()
+                && runtime
+                    .open_user_store_read_only()
+                    .and_then(|us| us.get_entry(&target_id).ok().flatten())
+                    .is_some();
+            let existing_for_checks = if let Some(e) = local_existing {
+                Some(e)
+            } else if target_in_user_store {
+                runtime
+                    .open_user_store_read_only()
+                    .and_then(|us| us.get_entry(&target_id).ok().flatten())
+            } else {
+                None
+            };
+
             if is_agent
                 && runtime.store.has_authenticated_session_prompts()?
-                && let Some(existing) = runtime.store.get_entry(&target_id)?
+                && let Some(existing) = existing_for_checks
             {
                 let verified_human = source_quote.as_deref().is_some_and(|q| {
                     runtime
@@ -678,24 +717,29 @@ pub fn execute_local_op(
                 }
             }
 
-            let entry = runtime.supersede_command(
-                &target_id,
-                SupersedeEntry {
-                    id: new_id,
-                    scope: None,
-                    kind,
-                    authority,
-                    title,
-                    body,
-                    source_quote,
-                    rule_effect,
-                    always_include,
-                    tags,
-                    anchors,
-                    links: None,
-                    open_decision: Some(false),
-                },
-            )?;
+            let overrides = SupersedeEntry {
+                id: new_id,
+                scope: None,
+                kind,
+                authority,
+                title,
+                body,
+                source_quote,
+                rule_effect,
+                always_include,
+                tags,
+                anchors,
+                links: None,
+                open_decision: Some(false),
+            };
+            let entry = if target_in_user_store {
+                let user_store = runtime.open_user_store_rw()?;
+                let entry = user_store.supersede_entry(&target_id, overrides)?;
+                let _ = runtime.embed_entry_in_store(&user_store, &entry);
+                entry
+            } else {
+                runtime.supersede_command(&target_id, overrides)?
+            };
             Ok(SkillOut::KbSupersede(
                 json!({ "entry": entry, "superseded_id": target_id }),
             ))
@@ -705,19 +749,40 @@ pub fn execute_local_op(
             if !knowledge_on {
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
+            let local_existing = runtime.store.get_entry(&id)?;
+            let target_in_user_store = local_existing.is_none()
+                && runtime
+                    .open_user_store_read_only()
+                    .and_then(|us| us.get_entry(&id).ok().flatten())
+                    .is_some();
+            let existing = if local_existing.is_some() {
+                local_existing
+            } else if target_in_user_store {
+                runtime
+                    .open_user_store_read_only()
+                    .and_then(|us| us.get_entry(&id).ok().flatten())
+            } else {
+                None
+            };
             if is_agent
                 && exp_r1_consensus_enabled()
                 && runtime.store.has_authenticated_session_prompts()?
-                && let Some(existing) = runtime.store.get_entry(&id)?
+                && let Some(existing) = existing
                 && existing.authority == Authority::HumanDecided
             {
                 return Err(CliError::Usage(format!(
                     "[fc_provenance] Refused withdrawing `human_decided` entry '{id}' from an automated agent caller without explicit human authorization."
                 )));
             }
-            let entry = runtime.store.withdraw_entry(&id)?;
-            let _ = runtime.store.materialize_stale_tasks();
-            let _ = runtime.sync_jsonl_after_write();
+            let entry = if target_in_user_store {
+                let user_store = runtime.open_user_store_rw()?;
+                user_store.withdraw_entry(&id)?
+            } else {
+                let entry = runtime.store.withdraw_entry(&id)?;
+                let _ = runtime.store.materialize_stale_tasks();
+                let _ = runtime.sync_jsonl_after_write();
+                entry
+            };
             Ok(SkillOut::KbWithdraw(json!({ "entry": entry })))
         }
 
