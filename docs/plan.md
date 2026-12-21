@@ -1,6 +1,6 @@
 # `fireclick` Strategic Roadmap: Eval-Driven Knowledge, Tasks & Workflow Evolution
 
-## Where Things Stand (`v0.1.1` + Phases 0–8 Complete — `627+` Multi-Session Runs / `1,665+` Live Sessions Audited)
+## Where Things Stand (`v0.2.0` + Hardening & Contracts Complete — `640+` Multi-Session Runs / `1,700+` Live Sessions Audited)
 
 `fireclick` ships a single static MIT-licensed Rust binary (`fireclick`) and validated native plugin bundles across **5 coding harnesses** (`Claude Code`, `Codex`, `Grok`, `Antigravity`, and `Pi`):
 
@@ -102,9 +102,7 @@ Eliminated CLI-vs-MCP transport drift and added an opt-in fail-fast remote Strea
   - Human-first communication contract across `L0`, all 5 harness plugins, and workflow evals (plain human names, bottom-anchored numbered `Needs you`, organic numbered prose default).
   - Hard-timeout + process-wide circuit breaker on macOS `FoundationModels` FFI (`-5` timeout -> instant lexical/next-provider fallback) and tightened passive `Stop` extraction noise gates (`<USER_SETTINGS_CHANGE>`, raw shell loops, first-person progress narration).
   - Antigravity 10-session live audit fixes (`# Knowledge Brief Delta` mid-session wakeups, `*-worktrees` container collapsing, ambient scratch-to-repo redirect, lazy unbound global-plugin MCP slot, `fc_code` `fc` global fix) + Option B `Compact Cheat` default (~758 B Turn-0 contract, `-10.1%` turns / `-4.2%` USD / `-46.4%` schema reads) with zero-flag `CodeModeHot3` auto-switch on bridged MCPs or `>= 16` L2 sessions.
-  - Unified async I/O stack: replaced `ureq` with `reqwest 0.13` (`rustls`) and `rusqlite` with `sqlx 0.8.6` SQLite (`runtime-tokio`, preserving 100% SQLite FTS5/`bm25`/`snippet`/existing-store compatibility after confirming `turso 0.7.2/0.8.4` lacks SQLite FTS5).
-- **Parked Net-New `nanocode` Roadmap Backlog (`stream: "nanocode-backlog"` — Queued, Not Yet Started):**
-  1. `task-nanocode-code-mode-jailed-fs-git-parallel` — Read-only workspace-jailed `fc.fs`/`fc.git` helpers + bounded `fc.mcp.parallel` inside `fc_code`.
-  2. `task-nanocode-tristate-unknown-and-epoch-fencing` — Tri-state `outcome = "unknown"` external-effect ledger + `(writer, lease_epoch, op_seq)` CAS fencing.
-  3. `task-nanocode-typed-subagent-contracts-and-portfolio-sync` — Typed JSON `output_contract` validation on `all_ready` worker briefs + multi-scope remote portfolio sync.
-  4. `task-nanocode-nanoevolve-map-elites-and-lcb` — 2D MAP-Elites quality-diversity archive, `Insights` trajectory analyst, and plateau optimizer rotation in `evals/bandit.ts`.
+  - Unified async I/O stack (`reqwest 0.13` `rustls` + `sqlx 0.8.6` SQLite on `tokio`), canonical Rust workspace lints (`pedantic`, `wildcard_enum_match_arm = "deny"`, library `expect_used`/`panic` deny, `fs-err`, `proptest` DAG/redaction/CAS invariant suites), `pnpm` + Vite+ (`vp check` with `typeAware` + `typeCheck` + clean-room Oxlint JS plugin), and Node-24-native CI (`actions/checkout@v5`, `actions/setup-node@v5`, `vp check` gate).
+  - Promoted `fc.mcp.parallel` bounded concurrent MCP fan-out (evicting unused `fc.fs`/`fc.git` after holdout evaluation), crash-safe write-ahead tri-state `pending -> committed | unknown | failed` `ExternalEffectLedger` + `(writer, lease_epoch, op_seq)` SQLite CAS lease fencing, typed `fc.worker_output.v1` JSON `output_contract` compilation & validation on `all_ready` parallel worker briefs, and multi-scope remote Streamable HTTP portfolio sync (`--remote` / user-only `[portfolio].remotes`).
+- **Remaining Parked Roadmap Backlog (`stream: "nanocode-backlog"` — Queued):**
+  1. `task-nanocode-nanoevolve-map-elites-and-lcb` — 2D MAP-Elites quality-diversity archive, `Insights` trajectory analyst, and plateau optimizer rotation in `evals/bandit.ts`.

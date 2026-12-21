@@ -17,7 +17,7 @@ Coding sessions are disposable; project state is not. `fireclick` gives every ha
    - Typed `requires` (blocking) and `uses` (evidence/premise) edges: when a code commit drifts a symbol anchor or supersedes a premise, dependent tasks become `stale` automatically, and CLI/MCP transitions **hard-fail** starting or closing work over open blockers or un-rechecked stale premises.
 3. **Workflow Layer (Away-Human Orchestration, Parallel Slice Compilation & Living-Doc Validators):**
    - **System-1 `DecisionEngine`:** Evaluates batch `PreToolUse` semantic diff guardrails (`RuleEffect::Verify`), candidate reranking, and anchor-drift verification in a single pass via **on-device macOS `FoundationModels`** (`0 MB` download, offline), **TypeSafe Jev** (`typesafe/jev-1.14`), **Google Gemini Decision 1** (`google/gemini-decision-1`), or offline lexical-cosine scoring.
-   - **Compiled Parallel Worker Briefs & Named Critics:** 1-call `all_ready` task-graph parallelization (`fireclick task brief`) with parent-held SQLite path leases, `<1 ms` fenced-code-safe `#anchor` reference slicing (`fireclick kb ref <doc>#<anchor>`), `SubagentStart` critic briefs (`project-{skeptic,verifier,security}`), 5-kind structured rejection memory (`fc_decide(action='reject')`), **`fireclick validate`** (living-doc relative links, GitHub `#heading-anchors`, symlinks, & stale prose statuses), **`fireclick portfolio`** (`<50 ms` multi-repo `Waiting on: you` vs `Blocked on external` vs `>24h` stalled triage), **`fireclick ui`** terminal inspector, and a strict **Constant-Re-Entry** status shape (`Decided` · `Needs you` · `Stale` · `In progress`).
+   - **Compiled Parallel Worker Briefs, Typed Output Contracts & Named Critics:** 1-call `all_ready` task-graph parallelization (`fireclick task brief`) with parent-held SQLite path leases (`(writer, lease_epoch, op_seq)` CAS fencing), machine-checked JSON `output_contract` schemas (`fc.worker_output.v1` + `fc.tasks.validateOutput`), tri-state `pending`/`committed`/`unknown`/`failed` external-effect ledger for bridged MCP mutations (`fc.mcp.parallel`, `fc.mcp.effects`, `fc.mcp.reconcile`), `<1 ms` fenced-code-safe `#anchor` reference slicing (`fireclick kb ref <doc>#<anchor>`), `SubagentStart` critic briefs (`project-{skeptic,verifier,security}`), 5-kind structured rejection memory (`fc_decide(action='reject')`), **`fireclick validate`** (living-doc relative links, GitHub `#heading-anchors`, symlinks, & stale prose statuses), **`fireclick portfolio`** (`<50 ms` local + multi-scope remote Streamable HTTP MCP triage), **`fireclick ui`** terminal inspector, and a strict **Constant-Re-Entry** status shape (`Summary` · `Decided` · `Stale` · `In progress` · numbered `Needs you` last).
 
 Every layer is configurable per user (`~/.agents/fireclick/config.toml`) and per workspace (`<dir>/.fireclick/config.toml`): all local workspaces (Git repositories, notes vaults, and plain folders) default to `["knowledge", "tasks", "workflow"]` with zero working-tree files (`git_entries_default = false`, auto-enabling `entries.jsonl` sync only in Git repos when `git_entries = true` or `.fireclick/entries.jsonl` already exists), while any workspace or remote chat endpoint can opt out to `layers = ["knowledge"]`.
 
@@ -73,7 +73,7 @@ fireclick auth status
 fireclick doctor
 fireclick doctor --friction     # mines redacted local L2 episodes & drifted state into clean-room eval stubs
 fireclick validate              # <10ms fenced-code-safe Markdown link, #anchor, symlink & stale-status check
-fireclick portfolio --scan ~/Code # <50ms multi-repo triage (Waiting on: you / Blocked on external / Stalled >24h)
+fireclick portfolio --scan ~/Code # <50ms local + remote (--remote <url> / [portfolio].remotes) triage
 fireclick ui                    # interactive terminal inspector (--once / --json for snapshots)
 ```
 
@@ -120,6 +120,7 @@ Run all repository checks:
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+pnpm exec vp check
 node --test evals/self-test.ts evals/bandit.test.ts evals/research-loop-v2.test.ts evals/release-workflow.test.ts
 ```
 
