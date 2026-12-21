@@ -188,9 +188,11 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.match(yaml, /refs\/tags\/published/);
 
     // Verification job gates build matrix.
+    assert.match(yaml, /pnpm exec vp check/);
     assert.match(yaml, /cargo clippy --workspace --all-targets -- -D warnings/);
     assert.match(yaml, /cargo test --workspace/);
     assert.match(yaml, /node --test evals\/self-test\.ts evals\/release-workflow\.test\.ts/);
+    assert.doesNotMatch(yaml, /actions\/checkout@v4|actions\/setup-node@v4/);
 
     // All 4 targets + exact asset names + runner images.
     for (const entry of EXPECTED_TARGETS) {
