@@ -1016,6 +1016,7 @@ impl InspectorSource for RemoteInspectorSource {
                     stall_hours: None,
                     live: false,
                     session_id: None,
+                    remotes: Vec::new(),
                 },
             ) {
             let j = st_out.as_json();

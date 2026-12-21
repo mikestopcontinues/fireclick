@@ -3514,18 +3514,28 @@ impl AppRuntime {
             }
             if exp_p5_parallel_briefs_enabled() && claimed_slices.len() >= 2 {
                 for item in &mut claimed_slices {
-                    if item.get("subagent_brief").is_none()
-                        && let Some(t_val) = item.get("task")
+                    if let Some(t_val) = item.get("task")
                         && let Ok(t_rec) = serde_json::from_value::<TaskRecord>(t_val.clone())
                     {
-                        let files = item
-                            .get("context")
-                            .and_then(|c| c.get("files"))
-                            .and_then(Value::as_array)
-                            .map_or(&[][..], Vec::as_slice);
-                        let md = self.compile_worker_slice_brief_markdown(&t_rec, "parent", files);
+                        let contract = fc_core::compile_worker_output_contract(&t_rec);
+                        let needs_brief = item.get("subagent_brief").is_none();
+                        let md = if needs_brief {
+                            let files = item
+                                .get("context")
+                                .and_then(|c| c.get("files"))
+                                .and_then(Value::as_array)
+                                .map_or(&[][..], Vec::as_slice);
+                            Some(self.compile_worker_slice_brief_markdown(&t_rec, "parent", files))
+                        } else {
+                            None
+                        };
                         if let Some(obj) = item.as_object_mut() {
-                            obj.insert("subagent_brief".to_string(), Value::String(md));
+                            if let Some(brief_md) = md {
+                                obj.insert("subagent_brief".to_string(), Value::String(brief_md));
+                            }
+                            if let Ok(c_val) = serde_json::to_value(&contract) {
+                                obj.insert("output_contract".to_string(), c_val);
+                            }
                         }
                     }
                 }
@@ -3848,14 +3858,25 @@ impl AppRuntime {
                 out.push_str(&format!("\n### `{p}`\n```\n{}\n```\n", clipped.trim_end()));
             }
         }
+        let contract = fc_core::compile_worker_output_contract(task);
+        let req_fields: Vec<&str> = contract
+            .fields
+            .iter()
+            .filter(|f| f.required)
+            .map(|f| f.name.as_str())
+            .collect();
         if holder.trim().eq_ignore_ascii_case("child") {
-            out.push_str(
-                "\n## Worker Contract (Child-Held Lease)\n- Stay strictly inside `Owned paths`, run targeted tests verifying `Done when`, and transition your task to `finish` with `verified_by`.\n",
-            );
+            out.push_str(&format!(
+                "\n## Worker Contract (Child-Held Lease)\n- Stay strictly inside `Owned paths`, run targeted tests verifying `Done when`, and transition your task to `finish` with `verified_by`.\n- Return JSON matching `{}` with required fields: `{}`.\n",
+                contract.schema_version,
+                req_fields.join("`, `")
+            ));
         } else {
-            out.push_str(
-                "\n## Worker Contract (Parent-Held Lease — Zero Ceremony)\n- Parent already holds the task claim & SQLite lease: do NOT call `fc_*` MCP tools, do NOT read outside `Owned paths`, and do NOT emit `Needs you`/`Stale` status blocks.\n- Implement & unit-test ONLY `Owned paths` to satisfy `Done when`, and return a 3-line receipt (`Changed`, `Verified`, `Result`).\n",
-            );
+            out.push_str(&format!(
+                "\n## Worker Contract (Parent-Held Lease — Zero Ceremony)\n- Parent already holds the task claim & SQLite lease: do NOT call `fc_*` MCP tools, do NOT read outside `Owned paths`, and do NOT emit `Needs you`/`Stale` status blocks.\n- Implement & unit-test ONLY `Owned paths` to satisfy `Done when`, and return a JSON receipt matching `{}` (`{}`).\n",
+                contract.schema_version,
+                req_fields.join("`, `")
+            ));
         }
         out
     }
@@ -3902,19 +3923,32 @@ impl AppRuntime {
             )?;
             if let Some(arr) = val.get_mut("tasks").and_then(Value::as_array_mut) {
                 for item in arr.iter_mut() {
-                    if item.get("subagent_brief").is_none()
-                        && let Some(t_val) = item.get("task")
+                    if let Some(t_val) = item.get("task")
                         && let Ok(t_rec) = serde_json::from_value::<TaskRecord>(t_val.clone())
                     {
-                        let files = item
-                            .get("context")
-                            .and_then(|c| c.get("files"))
-                            .and_then(Value::as_array)
-                            .map_or(&[][..], Vec::as_slice);
-                        let md =
-                            self.compile_worker_slice_brief_markdown(&t_rec, holder_norm, files);
+                        let contract = fc_core::compile_worker_output_contract(&t_rec);
+                        let needs_brief = item.get("subagent_brief").is_none();
+                        let md = if needs_brief {
+                            let files = item
+                                .get("context")
+                                .and_then(|c| c.get("files"))
+                                .and_then(Value::as_array)
+                                .map_or(&[][..], Vec::as_slice);
+                            Some(self.compile_worker_slice_brief_markdown(
+                                &t_rec,
+                                holder_norm,
+                                files,
+                            ))
+                        } else {
+                            None
+                        };
                         if let Some(obj) = item.as_object_mut() {
-                            obj.insert("subagent_brief".to_string(), Value::String(md));
+                            if let Some(brief_md) = md {
+                                obj.insert("subagent_brief".to_string(), Value::String(brief_md));
+                            }
+                            if let Ok(c_val) = serde_json::to_value(&contract) {
+                                obj.insert("output_contract".to_string(), c_val);
+                            }
                         }
                     }
                 }
@@ -3939,10 +3973,12 @@ impl AppRuntime {
                 }
             }
             let md = self.compile_worker_slice_brief_markdown(&existing, holder_norm, &snippets);
+            let contract = fc_core::compile_worker_output_contract(&existing);
             return Ok(json!({
                 "task": existing,
                 "holder": holder_norm,
                 "subagent_brief": md,
+                "output_contract": contract,
             }));
         }
 

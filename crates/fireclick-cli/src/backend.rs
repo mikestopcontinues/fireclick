@@ -239,6 +239,7 @@ pub fn execute_local_op(
             stall_hours,
             live,
             session_id,
+            remotes,
         } => {
             if !tasks_on && !knowledge_on {
                 return Err(CliError::Usage(
@@ -258,11 +259,12 @@ pub fn execute_local_op(
                     }
                     "portfolio" => {
                         let scan_pb = scan_dir.map(std::path::PathBuf::from);
-                        let rep = crate::portfolio::build_portfolio_report(
+                        let rep = crate::portfolio::build_portfolio_report_with_remotes(
                             &runtime.config.workspace.workspace_root,
                             scan_pb.as_deref(),
                             stall_hours.unwrap_or(24),
                             live,
+                            &remotes,
                         )?;
                         return Ok(SkillOut::Status(
                             crate::portfolio::portfolio_report_to_json(&rep),

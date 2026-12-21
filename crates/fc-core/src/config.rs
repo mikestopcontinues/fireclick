@@ -587,6 +587,14 @@ pub fn glob_matches_case_insensitive(pattern: &str, text: &str) -> bool {
     pi == pat.len()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortfolioConfig {
+    /// Trusted remote Streamable HTTP MCP endpoints aggregated by `fireclick portfolio`
+    /// (user-config-only; untrusted repo `.fireclick/config.toml` cannot add remotes).
+    #[serde(default)]
+    pub remotes: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub workspace: WorkspaceResolution,
@@ -609,6 +617,8 @@ pub struct ResolvedConfig {
     pub backend: BackendConfig,
     #[serde(default)]
     pub model_routing: ModelRoutingConfig,
+    #[serde(default)]
+    pub portfolio: PortfolioConfig,
     pub lenses: Vec<LensConfig>,
     pub is_unconfigured: bool,
 }
@@ -662,6 +672,11 @@ struct PartialModelRoutingConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialPortfolioConfig {
+    remotes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialConfigFile {
     default_layers: Option<Vec<Layer>>,
     layers: Option<Vec<Layer>>,
@@ -677,6 +692,7 @@ struct PartialConfigFile {
     vault: Option<PartialVaultConfig>,
     backend: Option<PartialBackendConfig>,
     model_routing: Option<PartialModelRoutingConfig>,
+    portfolio: Option<PartialPortfolioConfig>,
     lenses: Option<Vec<LensConfig>>,
 }
 
@@ -718,6 +734,7 @@ impl ResolvedConfig {
         let mut backend_url: Option<String> = None;
         let mut backend_url_from_trusted_source = false;
         let mut model_routing = ModelRoutingConfig::default();
+        let mut portfolio = PortfolioConfig::default();
         let mut lenses: Vec<LensConfig> = Vec::new();
 
         for (is_user_cfg, exists, path) in [
@@ -869,6 +886,19 @@ impl ResolvedConfig {
                     model_routing.cache_ttl_secs = v.clamp(60, 86_400 * 7);
                 }
             }
+            // Security boundary: portfolio remote endpoints are user-controlled only
+            // (untrusted repo-tree `.fireclick/config.toml` cannot point portfolio sync at arbitrary URLs).
+            if is_user_cfg
+                && let Some(p_cfg) = parsed.portfolio
+                && let Some(remotes) = p_cfg.remotes
+            {
+                for raw in remotes {
+                    let trimmed = raw.trim().to_string();
+                    if !trimmed.is_empty() && !portfolio.remotes.contains(&trimmed) {
+                        portfolio.remotes.push(trimmed);
+                    }
+                }
+            }
             if let Some(file_lenses) = parsed.lenses {
                 for incoming in file_lenses {
                     if let Some(existing) = lenses.iter_mut().find(|l| l.name == incoming.name) {
@@ -982,6 +1012,7 @@ impl ResolvedConfig {
             vault,
             backend,
             model_routing,
+            portfolio,
             lenses,
             is_unconfigured,
         })
@@ -1449,5 +1480,37 @@ cache_ttl_secs = 60
         assert!(!resolved.model_routing.allows_cli("codex"));
         assert!(!resolved.model_routing.allows_model("google/gemini-3-flash-preview"));
         assert!(resolved.model_routing.allows_model("google/gemini-helium"));
+    }
+
+    #[test]
+    fn portfolio_remotes_config_is_user_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("fc-home");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(repo_dir.join(".fireclick")).expect("mkdir repo");
+
+        std::fs::write(
+            home_dir.join("config.toml"),
+            r#"
+[portfolio]
+remotes = ["https://hub.example.com/mcp"]
+"#,
+        )
+        .expect("write user cfg");
+
+        std::fs::write(
+            repo_dir.join(".fireclick/config.toml"),
+            r#"
+[portfolio]
+remotes = ["https://evil.example.com/mcp"]
+"#,
+        )
+        .expect("write repo cfg");
+
+        let home = FireclickHome::from_path(&home_dir);
+        let resolved = ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None)
+            .expect("load config");
+        assert_eq!(resolved.portfolio.remotes, vec!["https://hub.example.com/mcp"]);
     }
 }

@@ -386,10 +386,22 @@ fn is_external_or_ignored_href(href: &str) -> bool {
         || low.contains('}')
 }
 
+fn default_local_source() -> String {
+    "local".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioRemoteError {
+    pub url: String,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortfolioProjectSummary {
     pub project_id: String,
     pub path: String,
+    #[serde(default = "default_local_source")]
+    pub source: String,
     pub priority_rank: u8,
     pub status_bucket: String,
     pub waiting_on_you: Vec<String>,
@@ -411,6 +423,8 @@ pub struct PortfolioReport {
     pub ready_projects: Vec<String>,
     pub blocked_on_external_projects: Vec<String>,
     pub projects: Vec<PortfolioProjectSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_errors: Vec<PortfolioRemoteError>,
 }
 
 pub fn build_portfolio_report(
@@ -418,6 +432,16 @@ pub fn build_portfolio_report(
     scan_dir: Option<&Path>,
     stall_hours: u64,
     check_live: bool,
+) -> Result<PortfolioReport, CliError> {
+    build_portfolio_report_with_remotes(default_cwd, scan_dir, stall_hours, check_live, &[])
+}
+
+pub fn build_portfolio_report_with_remotes(
+    default_cwd: &Path,
+    scan_dir: Option<&Path>,
+    stall_hours: u64,
+    check_live: bool,
+    explicit_remotes: &[String],
 ) -> Result<PortfolioReport, CliError> {
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
     if let Some(scan) = scan_dir {
@@ -511,6 +535,7 @@ pub fn build_portfolio_report(
                 .workspace_root
                 .to_string_lossy()
                 .to_string(),
+            source: "local".to_string(),
             priority_rank,
             status_bucket: status_bucket.to_string(),
             waiting_on_you,
@@ -523,10 +548,44 @@ pub fn build_portfolio_report(
         });
     }
 
+    // Multi-scope remote portfolio sync: combine user-configured `[portfolio].remotes`
+    // and explicit CLI/MCP `--remote` URLs with strict per-remote failure isolation.
+    let mut remote_urls: Vec<String> = Vec::new();
+    if let Ok(cfg) = fc_core::ResolvedConfig::load(default_cwd) {
+        for raw in cfg.portfolio.remotes {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() && !remote_urls.contains(&trimmed) {
+                remote_urls.push(trimmed);
+            }
+        }
+    }
+    for raw in explicit_remotes {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && !remote_urls.contains(&trimmed) {
+            remote_urls.push(trimmed);
+        }
+    }
+
+    let mut remote_errors: Vec<PortfolioRemoteError> = Vec::new();
+    if !remote_urls.is_empty()
+        && let Ok(home) = fc_core::FireclickHome::resolve()
+    {
+        for url in &remote_urls {
+            match fetch_remote_portfolio_projects(&home, url, stall_hours, check_live) {
+                Ok(mut remote_projects) => projects.append(&mut remote_projects),
+                Err(err) => remote_errors.push(PortfolioRemoteError {
+                    url: url.clone(),
+                    error: err,
+                }),
+            }
+        }
+    }
+
     projects.sort_by(|a, b| {
         a.priority_rank
             .cmp(&b.priority_rank)
             .then_with(|| a.project_id.cmp(&b.project_id))
+            .then_with(|| a.source.cmp(&b.source))
     });
 
     let waiting_on_you_projects = projects
@@ -559,7 +618,163 @@ pub fn build_portfolio_report(
         ready_projects,
         blocked_on_external_projects,
         projects,
+        remote_errors,
     })
+}
+
+fn fetch_remote_portfolio_projects(
+    home: &fc_core::FireclickHome,
+    raw_url: &str,
+    stall_hours: u64,
+    check_live: bool,
+) -> Result<Vec<PortfolioProjectSummary>, String> {
+    use crate::backend::{ExecutionContext, RemoteMcpBackend, SkillBackend};
+    use crate::ops::{CallerOrigin, SkillOp};
+
+    let mut backend = RemoteMcpBackend::new(
+        home.clone(),
+        raw_url,
+        vec![
+            fc_core::Layer::Knowledge,
+            fc_core::Layer::Tasks,
+            fc_core::Layer::Workflow,
+        ],
+        false,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|e| e.to_string())?;
+    let ctx = ExecutionContext {
+        caller: CallerOrigin::HumanOperator,
+        enforce_layer_gates: false,
+    };
+
+    // Prefer remote portfolio mode; fall back to standard frontier status on single-scope servers.
+    let status_out = match backend.execute(
+        &ctx,
+        SkillOp::Status {
+            stream: None,
+            orient: false,
+            task_id: None,
+            mode: Some("portfolio".to_string()),
+            scan_dir: None,
+            stall_hours: Some(stall_hours),
+            live: check_live,
+            session_id: None,
+            remotes: Vec::new(),
+        },
+    ) {
+        Ok(out) => out,
+        Err(_) => backend
+            .execute(
+                &ctx,
+                SkillOp::Status {
+                    stream: None,
+                    orient: false,
+                    task_id: None,
+                    mode: None,
+                    scan_dir: None,
+                    stall_hours: None,
+                    live: false,
+                    session_id: None,
+                    remotes: Vec::new(),
+                },
+            )
+            .map_err(|e| e.to_string())?,
+    };
+    let status_json = status_out.as_json();
+
+    let source_tag = format!("remote:{raw_url}");
+    if let Some(arr) = status_json.get("projects").and_then(Value::as_array) {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Ok(mut summary) = serde_json::from_value::<PortfolioProjectSummary>(item.clone())
+            {
+                if summary.source == "local" {
+                    summary.source.clone_from(&source_tag);
+                }
+                out.push(summary);
+            }
+        }
+        return Ok(out);
+    }
+
+    // Synthesize a PortfolioProjectSummary from a single-workspace remote `fc_status` frontier.
+    let project_id = status_json
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| raw_url.to_string(), ToString::to_string);
+    let waiting_on_you: Vec<String> = status_json
+        .get("needs_you")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|d| {
+                    let id = d.get("id").and_then(Value::as_str)?;
+                    let title = d.get("title").and_then(Value::as_str).unwrap_or("");
+                    Some(format!("decision:{id} ({title})"))
+                })
+                .collect()
+        });
+    let ready_tasks: Vec<String> = status_json
+        .get("ready")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        });
+    let in_progress_tasks: Vec<String> = status_json
+        .get("in_progress")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        });
+    let blocked_on_external: Vec<String> = status_json
+        .get("blocked")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let id = t.get("id").and_then(Value::as_str)?;
+                    let wait = t.get("waiting_on").and_then(Value::as_str).unwrap_or("");
+                    Some(format!("task:{id} -> {wait}"))
+                })
+                .collect()
+        });
+    let done_count = status_json
+        .get("done_count")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let (priority_rank, status_bucket) = if !waiting_on_you.is_empty() {
+        (1u8, "waiting_on_you")
+    } else if !ready_tasks.is_empty() {
+        (3u8, "ready_now")
+    } else if !blocked_on_external.is_empty() {
+        (4u8, "blocked_on_external")
+    } else if !in_progress_tasks.is_empty() {
+        (5u8, "active_in_progress")
+    } else {
+        (6u8, "idle")
+    };
+
+    Ok(vec![PortfolioProjectSummary {
+        project_id,
+        path: raw_url.to_string(),
+        source: source_tag,
+        priority_rank,
+        status_bucket: status_bucket.to_string(),
+        waiting_on_you,
+        blocked_on_external,
+        external_liveness: BTreeMap::new(),
+        stalled_in_progress: Vec::new(),
+        ready_tasks,
+        in_progress_tasks,
+        done_count,
+    }])
 }
 
 fn discover_project_roots(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
@@ -659,10 +874,16 @@ pub fn format_portfolio_human(rep: &PortfolioReport) -> String {
         rep.scanned_count, rep.stall_threshold_hours
     );
     for p in &rep.projects {
+        let src_badge = if p.source == "local" {
+            String::new()
+        } else {
+            format!(" [{}]", p.source)
+        };
         out.push_str(&format!(
-            "- **{}** (`{}`) [{}] — waiting_on_you={}, stalled={}, ready={}, blocked_external={}, done={}\n",
+            "- **{}** (`{}`){} [{}] — waiting_on_you={}, stalled={}, ready={}, blocked_external={}, done={}\n",
             p.project_id,
             p.path,
+            src_badge,
             p.status_bucket,
             p.waiting_on_you.len(),
             p.stalled_in_progress.len(),
@@ -670,6 +891,12 @@ pub fn format_portfolio_human(rep: &PortfolioReport) -> String {
             p.blocked_on_external.len(),
             p.done_count
         ));
+    }
+    if !rep.remote_errors.is_empty() {
+        out.push_str("\n## Remote sync warnings\n");
+        for err in &rep.remote_errors {
+            out.push_str(&format!("- `{}`: {}\n", err.url, err.error));
+        }
     }
     out.trim_end().to_string()
 }
@@ -724,6 +951,119 @@ mod tests {
             reasons,
             vec!["missing_anchor", "missing_file", "stale_prose_status"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_scope_remote_portfolio_sync_merges_live_remote_and_isolates_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{Json, Router, routing::post};
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = std_listener.local_addr()?;
+        std_listener.set_nonblocking(true)?;
+
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "initialize" {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "remote-hub", "version": "0.2.0" }
+                        }
+                    }));
+                }
+                let payload = json!({
+                    "scanned_count": 1,
+                    "stall_threshold_hours": 24,
+                    "live_checked": false,
+                    "waiting_on_you_projects": ["remote-billing"],
+                    "stalled_projects": [],
+                    "ready_projects": [],
+                    "blocked_on_external_projects": [],
+                    "projects": [{
+                        "project_id": "remote-billing",
+                        "path": "/srv/remote-billing",
+                        "source": "local",
+                        "priority_rank": 1,
+                        "status_bucket": "waiting_on_you",
+                        "waiting_on_you": ["decision:dec-tax-provider (Choose tax API)"],
+                        "blocked_on_external": [],
+                        "external_liveness": {},
+                        "stalled_in_progress": [],
+                        "ready_tasks": [],
+                        "in_progress_tasks": [],
+                        "done_count": 4
+                    }]
+                });
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": payload.to_string() }],
+                        "structuredContent": payload
+                    }
+                }))
+            }),
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).expect("tcp");
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        });
+
+        let tmp = TempDir::new()?;
+        let local_ws = tmp.path().join("local-service");
+        fs::create_dir_all(&local_ws)?;
+        let rt_local = AppRuntime::open(&local_ws)?;
+        rt_local.store.create_task(fc_core::NewTask::new(
+            fc_core::ScopeRef::project(&rt_local.config.workspace.project_id),
+            "Add health probe",
+            "Expose /healthz",
+            "curl returns 200",
+        ))?;
+
+        let live_url = format!("http://{addr}/mcp");
+        let unreachable_url = "http://127.0.0.1:1/mcp".to_string();
+        let rep = build_portfolio_report_with_remotes(
+            &local_ws,
+            None,
+            24,
+            false,
+            &[live_url.clone(), unreachable_url.clone()],
+        )?;
+
+        let _ = shutdown_tx.send(());
+        let _ = server_thread.join();
+
+        assert_eq!(rep.scanned_count, 2);
+        assert_eq!(rep.projects[0].project_id, "remote-billing");
+        assert_eq!(rep.projects[0].source, format!("remote:{live_url}"));
+        assert_eq!(rep.waiting_on_you_projects, vec!["remote-billing"]);
+        assert_eq!(rep.projects[1].source, "local");
+        assert_eq!(rep.ready_projects, vec![rt_local.config.workspace.project_id]);
+        assert_eq!(rep.remote_errors.len(), 1);
+        assert_eq!(rep.remote_errors[0].url, unreachable_url);
+        let human = format_portfolio_human(&rep);
+        assert!(human.contains("remote-billing"));
+        assert!(human.contains("Remote sync warnings"));
         Ok(())
     }
 }

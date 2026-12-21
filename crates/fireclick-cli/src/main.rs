@@ -102,6 +102,9 @@ enum Commands {
         /// Probe optional `gh` issue/PR liveness for external GitHub blockers (graceful offline fallback).
         #[arg(long)]
         live: bool,
+        /// Repeatable remote Streamable HTTP MCP endpoint URL(s) to sync into the multi-scope portfolio.
+        #[arg(long = "remote")]
+        remotes: Vec<String>,
     },
 
     /// Launch the interactive TUI inspector for L1 entries, task frontier DAG, and L2 sessions.
@@ -1233,6 +1236,7 @@ fn run_command(
                 stall_hours: None,
                 live: false,
                 session_id: None,
+                remotes: Vec::new(),
             },
         ),
         Commands::Validate => {
@@ -1260,16 +1264,18 @@ fn run_command(
             scan,
             stall_hours,
             live,
+            remotes,
         } => {
             if scan.is_some() {
                 ensure_not_forced_remote("portfolio --scan", overrides)?;
             }
             let cwd = resolve_effective_cwd(explicit_cwd, None);
-            let rep = fireclick_cli::portfolio::build_portfolio_report(
+            let rep = fireclick_cli::portfolio::build_portfolio_report_with_remotes(
                 &cwd,
                 scan.as_deref(),
                 stall_hours,
                 live,
+                &remotes,
             )?;
             if as_json {
                 print_json(&fireclick_cli::portfolio::portfolio_report_to_json(&rep))?;

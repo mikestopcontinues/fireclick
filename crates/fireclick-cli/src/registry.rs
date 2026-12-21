@@ -593,6 +593,7 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
                     "task_id": { "type": "string", "description": "Optional task ID for a focused execution context and Git worktree slice." },
                     "mode": { "type": "string", "enum": ["frontier", "wake", "validate", "portfolio"], "description": "Optional mode (`validate` checks Markdown links/GitHub #anchors/symlinks/stale statuses; `portfolio` triages multi-repo Waiting-on-you vs Stalled >24h vs Blocked-external)." },
                     "scan_dir": { "type": "string", "description": "Optional parent directory to scan when `mode='portfolio'`." },
+                    "remotes": { "type": "array", "items": { "type": "string" }, "description": "Optional remote Streamable HTTP MCP URLs to sync when `mode='portfolio'`." },
                     "live": { "type": "boolean", "description": "Optional `gh` liveness probe when `mode='portfolio'`." },
                     "stream": { "type": "string", "description": "Optional workstream filter for multi-project peer isolation." },
                     "orient": { "type": "boolean", "description": "When true, include one-time bounded cold-start repo orientation (`files`, `README.md`, `docs/plan.md`)." }

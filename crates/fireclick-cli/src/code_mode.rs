@@ -54,6 +54,7 @@ declare const fc: {
     block(id: string, waitingOn: string): { task: Task };
     claim(c: { id: string; paths: string[]; owner?: string; lease_ttl_secs?: number }): { task: Task; lease?: Lease };
     brief(idOrAllReady?: string | { id?: string; stream?: string; holder?: "parent"|"child"; lens?: "skeptic"|"verifier"|"security" }): any;
+    validateOutput(taskIdOrContract: string | Record<string, any>, output: Record<string, any>): { valid: boolean; task_id: string; errors: string[] };
     list(): Task[];
   };
   leases: {
@@ -650,6 +651,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     bind_fn(&tasks_obj, "block", host_tasks_block, context)?;
     bind_fn(&tasks_obj, "claim", host_tasks_claim, context)?;
     bind_fn(&tasks_obj, "brief", host_tasks_brief, context)?;
+    bind_fn(&tasks_obj, "validateOutput", host_tasks_validate_output, context)?;
     bind_fn(&tasks_obj, "list", host_tasks_list, context)?;
 
     let leases_obj = JsObject::with_object_proto(context.intrinsics());
@@ -1129,6 +1131,46 @@ fn host_tasks_claim(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     let payload = arg_to_json(args, 0, context)?;
     with_runtime_call(true, context, |rt| {
         invoke_mcp_tool(rt, "fc_task_claim", &payload)
+    })
+}
+
+fn host_tasks_validate_output(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let output_payload = arg_to_json(args, 1, context)?;
+    with_runtime_call(false, context, |rt| {
+        let contract = match first {
+            Value::String(ref task_id) => {
+                let task = rt
+                    .store
+                    .get_task(task_id.trim())?
+                    .ok_or_else(|| CliError::Usage(format!("task '{task_id}' not found")))?;
+                fc_core::compile_worker_output_contract(&task)
+            }
+            Value::Object(_) => serde_json::from_value::<fc_core::WorkerOutputContract>(first)
+                .map_err(|e| CliError::Usage(format!("invalid output_contract schema: {e}")))?,
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+                return Err(CliError::Usage(
+                    "fc.tasks.validateOutput(taskIdOrContract, output) requires a task ID or output_contract object".to_string(),
+                ));
+            }
+        };
+        let task_id = contract.task_id.clone();
+        match fc_core::validate_worker_output(&contract, &output_payload) {
+            Ok(()) => Ok(json!({
+                "valid": true,
+                "task_id": task_id,
+                "errors": [],
+            })),
+            Err(errors) => Ok(json!({
+                "valid": false,
+                "task_id": task_id,
+                "errors": errors,
+            })),
+        }
     })
 }
 
@@ -3481,5 +3523,112 @@ rl.on("line", (line) => {
         assert_eq!(r["staleEpochBlocked"], json!(true));
         assert_eq!(r["f2Seq"], json!(1));
         assert_eq!(r["staleEffectAbsent"], json!(true));
+    }
+
+    #[test]
+    fn all_ready_briefs_compile_typed_output_contracts_and_validate_worker_receipts() {
+        let (_tmp, mut rt) = temp_runtime();
+        let out = execute_code_mode(
+            &mut rt,
+            r#"
+            fc.tasks.upsert({
+                id: "task-build-pay",
+                title: "Implement invoice rounding",
+                spec: "Round half-even in minor units",
+                done_when: "unit tests pass",
+                kind: "build",
+                claim_paths: ["src/billing/**"]
+            });
+            fc.tasks.upsert({
+                id: "task-research-auth",
+                title: "Audit token TTL semantics",
+                spec: "Check refresh token skew limits",
+                done_when: "findings documented",
+                kind: "research",
+                claim_paths: ["docs/auth.md"]
+            });
+
+            const compiled = fc.tasks.brief("all_ready");
+            const buildSlice = compiled.tasks.find((s) => s.task.id === "task-build-pay");
+            const researchSlice = compiled.tasks.find((s) => s.task.id === "task-research-auth");
+
+            const badOutOfScope = fc.tasks.validateOutput(buildSlice.output_contract, {
+                task_id: "task-build-pay",
+                status: "done",
+                summary: "Updated rounding",
+                files_changed: ["src/other/unrelated.ts"],
+                verification_command: "node --test",
+                verification_passed: true
+            });
+
+            const badFailedVerify = fc.tasks.validateOutput("task-build-pay", {
+                task_id: "task-build-pay",
+                status: "done",
+                summary: "Updated rounding",
+                files_changed: ["src/billing/round.ts"],
+                verification_command: "node --test",
+                verification_passed: false
+            });
+
+            const goodBuild = fc.tasks.validateOutput(buildSlice.output_contract, {
+                task_id: "task-build-pay",
+                status: "done",
+                summary: "Implemented integer half-even rounding",
+                files_changed: ["src/billing/round.ts"],
+                verification_command: "node --test billing.test.ts",
+                verification_passed: true
+            });
+
+            const badResearch = fc.tasks.validateOutput(researchSlice.output_contract, {
+                task_id: "task-research-auth",
+                status: "done",
+                summary: "Checked TTL",
+                findings: [],
+                evidence_refs: []
+            });
+
+            const goodResearch = fc.tasks.validateOutput(researchSlice.output_contract, {
+                task_id: "task-research-auth",
+                status: "done",
+                summary: "Confirmed 180s skew window",
+                findings: ["Refresh tokens allow 180s clock skew"],
+                evidence_refs: ["docs/auth.md"]
+            });
+
+            return {
+                count: compiled.count,
+                buildSchema: buildSlice?.output_contract?.schema_version,
+                researchSchema: researchSlice?.output_contract?.schema_version,
+                badOutOfScope,
+                badFailedVerify,
+                goodBuild,
+                badResearch,
+                goodResearch
+            };
+            "#,
+        )
+        .expect("output contract brief + validation script should succeed");
+
+        let r = &out["result"];
+        assert_eq!(r["count"], json!(2));
+        assert_eq!(r["buildSchema"], json!("fc.worker_output.v1"));
+        assert_eq!(r["researchSchema"], json!("fc.worker_output.v1"));
+        assert_eq!(r["badOutOfScope"]["valid"], json!(false));
+        assert!(
+            r["badOutOfScope"]["errors"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("outside owned_paths")
+        );
+        assert_eq!(r["badFailedVerify"]["valid"], json!(false));
+        assert!(
+            r["badFailedVerify"]["errors"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("verification_passed=true")
+        );
+        assert_eq!(r["goodBuild"]["valid"], json!(true));
+        assert_eq!(r["badResearch"]["valid"], json!(false));
+        assert_eq!(r["goodResearch"]["valid"], json!(true));
     }
 }

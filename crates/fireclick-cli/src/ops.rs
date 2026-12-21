@@ -58,6 +58,7 @@ pub enum SkillOp {
         stall_hours: Option<u64>,
         live: bool,
         session_id: Option<String>,
+        remotes: Vec<String>,
     },
     KbBrief {
         query: String,
@@ -287,6 +288,7 @@ impl SkillOp {
                 stall_hours,
                 live,
                 session_id,
+                remotes,
             } => {
                 let mut m = Map::new();
                 insert_opt_str(&mut m, "stream", stream.as_deref());
@@ -299,6 +301,9 @@ impl SkillOp {
                 }
                 m.insert("live".to_string(), Value::Bool(*live));
                 insert_opt_str(&mut m, "session_id", session_id.as_deref());
+                if !remotes.is_empty() {
+                    m.insert("remotes".to_string(), json!(remotes));
+                }
                 ("fc_status".to_string(), Value::Object(m))
             }
             Self::KbBrief {
@@ -750,6 +755,7 @@ impl SkillOp {
                     .and_then(|n| u64::try_from(n).ok()),
                 live: bool_arg(args, &["live"]).unwrap_or(false),
                 session_id: str_arg(args, &["session_id", "sessionId"]),
+                remotes: str_array_arg(args, &["remotes", "remote_urls", "remoteUrls"]),
             })),
             "fc_kb_brief" => Ok(Some(Self::KbBrief {
                 query: str_arg_keep_empty(args, &["query", "prompt"]).unwrap_or_default(),
@@ -1736,6 +1742,7 @@ mod tests {
                 stall_hours: Some(24),
                 live: false,
                 session_id: Some("sess-1".into()),
+                remotes: vec!["https://hub.example.com/mcp".into()],
             },
             SkillOp::KbBrief {
                 query: "proration".into(),
