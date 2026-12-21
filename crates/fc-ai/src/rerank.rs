@@ -904,6 +904,7 @@ struct AttentionDims {
     scale: f32,
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn self_attention_multihead(
     offsets: &[usize],
     dims: AttentionDims,
