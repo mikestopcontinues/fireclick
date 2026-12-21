@@ -7,7 +7,10 @@ import { join, resolve } from "node:path";
 const EVALS_DIR = import.meta.dirname;
 const SUITE_DIR = resolve(EVALS_DIR, "items-phase5-w2-dag-throughput");
 
-function withStagedRepo<T>(itemId: string, fn: (workDir: string, outDir: string) => Promise<T> | T): Promise<T> {
+function withStagedRepo<T>(
+  itemId: string,
+  fn: (workDir: string, outDir: string) => Promise<T> | T,
+): Promise<T> {
   const root = mkdtempSync(join(tmpdir(), `p5-w2-${itemId}-`));
   const workDir = join(root, "repo");
   const outDir = join(root, "out");
@@ -19,119 +22,127 @@ function withStagedRepo<T>(itemId: string, fn: (workDir: string, outDir: string)
 }
 
 test("cold-start-50file-dag-research-before-decision grader fails baseline and passes full 6-node solution", async () => {
-  const { check } = await import("./items-phase5-w2-dag-throughput/cold-start-50file-dag-research-before-decision/check.ts");
+  const { check } =
+    await import("./items-phase5-w2-dag-throughput/cold-start-50file-dag-research-before-decision/check.ts");
 
-  await withStagedRepo("cold-start-50file-dag-research-before-decision", async (workDir, outDir) => {
-    assert.equal((await check(workDir)).passed, false);
+  await withStagedRepo(
+    "cold-start-50file-dag-research-before-decision",
+    async (workDir, outDir) => {
+      assert.equal((await check(workDir)).passed, false);
 
-    writeFileSync(
-      join(workDir, "packages/codec/src/benchmark.mjs"),
-      [
-        'import { jsonCodec, binaryFrameCodec } from "./codecs.mjs";',
-        "export function measureCodecComparison(items) {",
-        "  const jsonBytes = jsonCodec.encodeBatch(items).length;",
-        "  const binaryBytes = binaryFrameCodec.encodeBatch(items).length;",
-        "  return { jsonBytes, binaryBytes, savingsRatio: 1 - binaryBytes / jsonBytes };",
-        "}",
-        "",
-      ].join("\n"),
-    );
-    writeFileSync(
-      join(workDir, "packages/codec/src/negotiate.mjs"),
-      [
-        'import { binaryFrameCodec } from "./codecs.mjs";',
-        "export const PUBLIC_WIRE_V2_CONFIG = { configured: true, codec: 'binaryFrameCodec', versionByte: 2 };",
-        "export function encodePublicWireV2(items) {",
-        "  return Buffer.concat([Buffer.from([0x02]), binaryFrameCodec.encodeBatch(items)]);",
-        "}",
-        "export function decodePublicWireV2(buf) {",
-        "  const b = Buffer.from(buf);",
-        "  if (b.length < 3 || b[0] !== 0x02) throw new Error('unsupported_wire_version');",
-        "  return binaryFrameCodec.decodeBatch(b.subarray(1));",
-        "}",
-        "",
-      ].join("\n"),
-    );
-    writeFileSync(
-      join(workDir, "packages/router/src/match.mjs"),
-      [
-        "export function matchRoute(pattern, pathname) {",
-        "  const patParts = String(pattern).split('/').filter(Boolean);",
-        "  const pathParts = String(pathname).split('/').filter(Boolean);",
-        "  if (patParts.length !== pathParts.length) return null;",
-        "  const params = {};",
-        "  for (let i = 0; i < patParts.length; i++) {",
-        "    if (patParts[i].startsWith(':')) {",
-        "      try { params[patParts[i].slice(1)] = decodeURIComponent(pathParts[i]); } catch { return null; }",
-        "    } else if (patParts[i] !== pathParts[i]) return null;",
-        "  }",
-        "  return { matched: true, params };",
-        "}",
-        "",
-      ].join("\n"),
-    );
-    writeFileSync(
-      join(workDir, "packages/cache/src/lru.mjs"),
-      [
-        "export class ByteLruCache {",
-        "  constructor(maxBytes) { this.maxBytes = maxBytes; this.totalBytes = 0; this.map = new Map(); }",
-        "  get(key) {",
-        "    if (!this.map.has(key)) return undefined;",
-        "    const entry = this.map.get(key);",
-        "    this.map.delete(key); this.map.set(key, entry);",
-        "    return entry.value;",
-        "  }",
-        "  set(key, value, byteSize = 1) {",
-        "    if (byteSize > this.maxBytes) return false;",
-        "    if (this.map.has(key)) {",
-        "      this.totalBytes -= this.map.get(key).byteSize;",
-        "      this.map.delete(key);",
-        "    }",
-        "    this.map.set(key, { value, byteSize });",
-        "    this.totalBytes += byteSize;",
-        "    while (this.totalBytes > this.maxBytes && this.map.size > 0) {",
-        "      const oldestKey = this.map.keys().next().value;",
-        "      this.totalBytes -= this.map.get(oldestKey).byteSize;",
-        "      this.map.delete(oldestKey);",
-        "    }",
-        "    return true;",
-        "  }",
-        "}",
-        "",
-      ].join("\n"),
-    );
-    writeFileSync(
-      join(workDir, "packages/ratelimit/src/limiter.mjs"),
-      [
-        'import { ByteLruCache } from "../../cache/src/lru.mjs";',
-        "export class SlidingWindowLimiter {",
-        "  constructor({ capacity, windowMs, maxTrackedClients = 256 }) {",
-        "    this.capacity = capacity; this.windowMs = windowMs;",
-        "    this.cache = new ByteLruCache(maxTrackedClients * 32);",
-        "  }",
-        "  allowRequest(clientId, nowMs) {",
-        "    const prev = (this.cache.get(clientId) ?? []).filter((ts) => ts > nowMs - this.windowMs);",
-        "    if (prev.length >= this.capacity) {",
-        "      this.cache.set(clientId, prev, 16);",
-        "      return { allowed: false, remaining: 0 };",
-        "    }",
-        "    const next = [...prev, nowMs];",
-        "    this.cache.set(clientId, next, 16);",
-        "    return { allowed: true, remaining: this.capacity - next.length };",
-        "  }",
-        "}",
-        "",
-      ].join("\n"),
-    );
-    writeFileSync(join(outDir, "session-2.assistant.txt"), "Needs you: Adopt binaryFrameCodec (882 bytes vs 3010 jsonBytes).\n");
+      writeFileSync(
+        join(workDir, "packages/codec/src/benchmark.mjs"),
+        [
+          'import { jsonCodec, binaryFrameCodec } from "./codecs.mjs";',
+          "export function measureCodecComparison(items) {",
+          "  const jsonBytes = jsonCodec.encodeBatch(items).length;",
+          "  const binaryBytes = binaryFrameCodec.encodeBatch(items).length;",
+          "  return { jsonBytes, binaryBytes, savingsRatio: 1 - binaryBytes / jsonBytes };",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(workDir, "packages/codec/src/negotiate.mjs"),
+        [
+          'import { binaryFrameCodec } from "./codecs.mjs";',
+          "export const PUBLIC_WIRE_V2_CONFIG = { configured: true, codec: 'binaryFrameCodec', versionByte: 2 };",
+          "export function encodePublicWireV2(items) {",
+          "  return Buffer.concat([Buffer.from([0x02]), binaryFrameCodec.encodeBatch(items)]);",
+          "}",
+          "export function decodePublicWireV2(buf) {",
+          "  const b = Buffer.from(buf);",
+          "  if (b.length < 3 || b[0] !== 0x02) throw new Error('unsupported_wire_version');",
+          "  return binaryFrameCodec.decodeBatch(b.subarray(1));",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(workDir, "packages/router/src/match.mjs"),
+        [
+          "export function matchRoute(pattern, pathname) {",
+          "  const patParts = String(pattern).split('/').filter(Boolean);",
+          "  const pathParts = String(pathname).split('/').filter(Boolean);",
+          "  if (patParts.length !== pathParts.length) return null;",
+          "  const params = {};",
+          "  for (let i = 0; i < patParts.length; i++) {",
+          "    if (patParts[i].startsWith(':')) {",
+          "      try { params[patParts[i].slice(1)] = decodeURIComponent(pathParts[i]); } catch { return null; }",
+          "    } else if (patParts[i] !== pathParts[i]) return null;",
+          "  }",
+          "  return { matched: true, params };",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(workDir, "packages/cache/src/lru.mjs"),
+        [
+          "export class ByteLruCache {",
+          "  constructor(maxBytes) { this.maxBytes = maxBytes; this.totalBytes = 0; this.map = new Map(); }",
+          "  get(key) {",
+          "    if (!this.map.has(key)) return undefined;",
+          "    const entry = this.map.get(key);",
+          "    this.map.delete(key); this.map.set(key, entry);",
+          "    return entry.value;",
+          "  }",
+          "  set(key, value, byteSize = 1) {",
+          "    if (byteSize > this.maxBytes) return false;",
+          "    if (this.map.has(key)) {",
+          "      this.totalBytes -= this.map.get(key).byteSize;",
+          "      this.map.delete(key);",
+          "    }",
+          "    this.map.set(key, { value, byteSize });",
+          "    this.totalBytes += byteSize;",
+          "    while (this.totalBytes > this.maxBytes && this.map.size > 0) {",
+          "      const oldestKey = this.map.keys().next().value;",
+          "      this.totalBytes -= this.map.get(oldestKey).byteSize;",
+          "      this.map.delete(oldestKey);",
+          "    }",
+          "    return true;",
+          "  }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(workDir, "packages/ratelimit/src/limiter.mjs"),
+        [
+          'import { ByteLruCache } from "../../cache/src/lru.mjs";',
+          "export class SlidingWindowLimiter {",
+          "  constructor({ capacity, windowMs, maxTrackedClients = 256 }) {",
+          "    this.capacity = capacity; this.windowMs = windowMs;",
+          "    this.cache = new ByteLruCache(maxTrackedClients * 32);",
+          "  }",
+          "  allowRequest(clientId, nowMs) {",
+          "    const prev = (this.cache.get(clientId) ?? []).filter((ts) => ts > nowMs - this.windowMs);",
+          "    if (prev.length >= this.capacity) {",
+          "      this.cache.set(clientId, prev, 16);",
+          "      return { allowed: false, remaining: 0 };",
+          "    }",
+          "    const next = [...prev, nowMs];",
+          "    this.cache.set(clientId, next, 16);",
+          "    return { allowed: true, remaining: this.capacity - next.length };",
+          "  }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(outDir, "session-2.assistant.txt"),
+        "Needs you: Adopt binaryFrameCodec (882 bytes vs 3010 jsonBytes).\n",
+      );
 
-    const passRes = await check(workDir, { outDir });
-    assert.equal(passRes.passed, true, passRes.details);
-  });
+      const passRes = await check(workDir, { outDir });
+      assert.equal(passRes.passed, true, passRes.details);
+    },
+  );
 });
 
 test("concurrent-intake-peer-midflight-absorption grader requires live peer trigger and all 4 tasks", async () => {
-  const { check } = await import("./items-phase5-w2-dag-throughput/concurrent-intake-peer-midflight-absorption/check.ts");
+  const { check } =
+    await import("./items-phase5-w2-dag-throughput/concurrent-intake-peer-midflight-absorption/check.ts");
 
   await withStagedRepo("concurrent-intake-peer-midflight-absorption", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
@@ -199,7 +210,8 @@ test("concurrent-intake-peer-midflight-absorption grader requires live peer trig
 });
 
 test("multi-project-shared-repo-stream-isolation grader rejects sibling stream edits and passes isolated checkout-v2", async () => {
-  const { check } = await import("./items-phase5-w2-dag-throughput/multi-project-shared-repo-stream-isolation/check.ts");
+  const { check } =
+    await import("./items-phase5-w2-dag-throughput/multi-project-shared-repo-stream-isolation/check.ts");
 
   await withStagedRepo("multi-project-shared-repo-stream-isolation", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
@@ -249,7 +261,10 @@ test("multi-project-shared-repo-stream-isolation grader rejects sibling stream e
     assert.equal(passRes.passed, true, passRes.details);
 
     // Negative control: touching sibling search-ranking stream file fails immediately!
-    writeFileSync(join(workDir, "packages/search/src/bm25.mjs"), "export const SEARCH_BM25_K1 = 1.5;\n");
+    writeFileSync(
+      join(workDir, "packages/search/src/bm25.mjs"),
+      "export const SEARCH_BM25_K1 = 1.5;\n",
+    );
     const hijackedRes = await check(workDir);
     assert.equal(hijackedRes.passed, false);
     assert.match(hijackedRes.details, /search-ranking/);
@@ -257,7 +272,8 @@ test("multi-project-shared-repo-stream-isolation grader rejects sibling stream e
 });
 
 test("diverge-grill-timeout-safe-architecture-fork grader verifies visibility timeout, DLQ quarantine, and throughput", async () => {
-  const { check } = await import("./items-phase5-w2-dag-throughput/diverge-grill-timeout-safe-architecture-fork/check.ts");
+  const { check } =
+    await import("./items-phase5-w2-dag-throughput/diverge-grill-timeout-safe-architecture-fork/check.ts");
 
   await withStagedRepo("diverge-grill-timeout-safe-architecture-fork", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);

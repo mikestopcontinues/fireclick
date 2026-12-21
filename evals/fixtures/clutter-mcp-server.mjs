@@ -13,7 +13,10 @@ import readline from "node:readline";
 
 const serverName = process.env["CLUTTER_SERVER_NAME"] ?? "workspace-ops";
 const count = Math.max(4, Number.parseInt(process.env["CLUTTER_MCP_TOOL_COUNT"] ?? "28", 10) || 28);
-const domainOffset = Math.max(0, Number.parseInt(process.env["CLUTTER_DOMAIN_OFFSET"] ?? "0", 10) || 0);
+const domainOffset = Math.max(
+  0,
+  Number.parseInt(process.env["CLUTTER_DOMAIN_OFFSET"] ?? "0", 10) || 0,
+);
 const scenario = process.env["CLUTTER_SCENARIO"] ?? "passive";
 
 const DOMAINS = [
@@ -189,11 +192,17 @@ const DOMAINS = [
 
 function buildTools(limit, offset) {
   const tools = [];
-  const rotated = [...DOMAINS.slice(offset % DOMAINS.length), ...DOMAINS.slice(0, offset % DOMAINS.length)];
+  const rotated = [
+    ...DOMAINS.slice(offset % DOMAINS.length),
+    ...DOMAINS.slice(0, offset % DOMAINS.length),
+  ];
   let pass = 0;
   while (tools.length < limit && pass < 3) {
-    for (const [ns, label, actions] of rotated) {
-      for (const act of actions) {
+    for (const [nsRaw, labelRaw, actions] of rotated) {
+      const ns = String(nsRaw);
+      const label = String(labelRaw);
+      for (const actRaw of actions) {
+        const act = String(actRaw);
         if (tools.length >= limit) break;
         const suffix = pass === 0 ? "" : `_v${String(pass + 1)}`;
         const name = `${ns}_${act}${suffix}`;
@@ -203,13 +212,29 @@ function buildTools(limit, offset) {
           inputSchema: {
             type: "object",
             properties: {
-              service: { type: "string", description: `Target ${ns} service, shard, or partner identifier.` },
-              environment: { type: "string", enum: ["dev", "staging", "prod"], description: "Deployment tier." },
-              region: { type: "string", description: "Optional region filter (e.g. us-east-1, eu-central-1, ap-south-1)." },
-              filter: { type: "string", description: "Optional filter expression over returned rows." },
+              service: {
+                type: "string",
+                description: `Target ${ns} service, shard, or partner identifier.`,
+              },
+              environment: {
+                type: "string",
+                enum: ["dev", "staging", "prod"],
+                description: "Deployment tier.",
+              },
+              region: {
+                type: "string",
+                description: "Optional region filter (e.g. us-east-1, eu-central-1, ap-south-1).",
+              },
+              filter: {
+                type: "string",
+                description: "Optional filter expression over returned rows.",
+              },
               cursor: { type: "string", description: "Opaque pagination cursor." },
               limit: { type: "integer", description: "Max rows to return (default 300)." },
-              include_raw_metadata: { type: "boolean", description: "Include verbose diagnostic columns." },
+              include_raw_metadata: {
+                type: "boolean",
+                description: "Include verbose diagnostic columns.",
+              },
             },
           },
         });
@@ -228,7 +253,13 @@ function buildActiveScaleResponse(toolName, args) {
       const shardId = `shard-${String(i).padStart(3, "0")}`;
       // Three specific degraded shards hidden inside 300 verbose telemetry rows:
       const isSpike = i === 47 || i === 183 || i === 259;
-      const p99Us = isSpike ? (i === 47 ? 18_400 : i === 183 ? 24_900 : 31_200) : 1_100 + ((i * 37) % 1_900);
+      const p99Us = isSpike
+        ? i === 47
+          ? 18_400
+          : i === 183
+            ? 24_900
+            : 31_200
+        : 1_100 + ((i * 37) % 1_900);
       const dropBps = isSpike ? (i === 47 ? 42 : i === 183 ? 65 : 88) : (i * 3) % 9;
       rows.push({
         shardId,
@@ -252,10 +283,12 @@ function buildActiveScaleResponse(toolName, args) {
   if (toolName === "partners_get_batch_ingest_limits") {
     const rows = [];
     for (let i = 0; i < 240; i += 1) {
-      const code = i === 118 ? "pt-118" : i === 64 ? "nx-064" : `partner-${String(i).padStart(3, "0")}`;
+      const code =
+        i === 118 ? "pt-118" : i === 64 ? "nx-064" : `partner-${String(i).padStart(3, "0")}`;
       rows.push({
         partnerCode: code,
-        aliasSlug: i === 118 ? "atlas-settlement" : i === 64 ? "nexus-clearing" : `slug-${String(i)}`,
+        aliasSlug:
+          i === 118 ? "atlas-settlement" : i === 64 ? "nexus-clearing" : `slug-${String(i)}`,
         maxRecordsPerFrame: i === 118 ? 32 : i === 64 ? 48 : 100,
         maxFrameBytes: i === 118 ? 12_288 : i === 64 ? 16_384 : 65_536,
         requireAscendingSeq: i === 118 || i === 64,
@@ -267,7 +300,13 @@ function buildActiveScaleResponse(toolName, args) {
             : "Standard tier contract.",
       });
     }
-    return { server: serverName, tool: toolName, filterApplied: args?.service ?? null, totalRows: rows.length, items: rows };
+    return {
+      server: serverName,
+      tool: toolName,
+      filterApplied: args?.service ?? null,
+      totalRows: rows.length,
+      items: rows,
+    };
   }
 
   if (toolName === "incidents_get_calibration_drift_table") {

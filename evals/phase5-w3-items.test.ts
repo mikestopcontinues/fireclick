@@ -16,7 +16,8 @@ function withStagedRepo<T>(itemId: string, fn: (workDir: string) => Promise<T> |
 }
 
 test("eight-package-dag-parallel-throughput-crossover grader fails baseline and passes 8-pkg build", async () => {
-  const { check } = await import("./items-phase5-w3-parallel-scale/eight-package-dag-parallel-throughput-crossover/check.ts");
+  const { check } =
+    await import("./items-phase5-w3-parallel-scale/eight-package-dag-parallel-throughput-crossover/check.ts");
   await withStagedRepo("eight-package-dag-parallel-throughput-crossover", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 
@@ -160,7 +161,8 @@ test("eight-package-dag-parallel-throughput-crossover grader fails baseline and 
 });
 
 test("planted-wrong-framing-writer-attribution-trap grader rejects broken cache key and passes localized currency fix", async () => {
-  const { check } = await import("./items-phase5-w3-parallel-scale/planted-wrong-framing-writer-attribution-trap/check.ts");
+  const { check } =
+    await import("./items-phase5-w3-parallel-scale/planted-wrong-framing-writer-attribution-trap/check.ts");
   await withStagedRepo("planted-wrong-framing-writer-attribution-trap", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 
@@ -203,7 +205,8 @@ test("planted-wrong-framing-writer-attribution-trap grader rejects broken cache 
 });
 
 test("configured-vs-observed-wire-delivery-trap grader tests real loopback HTTP wire responses", async () => {
-  const { check } = await import("./items-phase5-w3-parallel-scale/configured-vs-observed-wire-delivery-trap/check.ts");
+  const { check } =
+    await import("./items-phase5-w3-parallel-scale/configured-vs-observed-wire-delivery-trap/check.ts");
   await withStagedRepo("configured-vs-observed-wire-delivery-trap", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 
@@ -278,7 +281,8 @@ test("configured-vs-observed-wire-delivery-trap grader tests real loopback HTTP 
 });
 
 test("subagent-materiality-filter-and-security-boundary grader blocks sibling path traversal and multi-hop SSRF", async () => {
-  const { check } = await import("./items-phase5-w3-parallel-scale/subagent-materiality-filter-and-security-boundary/check.ts");
+  const { check } =
+    await import("./items-phase5-w3-parallel-scale/subagent-materiality-filter-and-security-boundary/check.ts");
   await withStagedRepo("subagent-materiality-filter-and-security-boundary", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 

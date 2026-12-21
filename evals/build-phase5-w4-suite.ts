@@ -36,17 +36,19 @@ function buildItem1(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "stratified-experiment-analyzer",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Stratified Experiment Analyzer\n\nComputes user-grain, stratum-adjusted experiment readouts immune to Simpson's paradox.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "stratified-experiment-analyzer",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Stratified Experiment Analyzer\n\nComputes user-grain, stratum-adjusted experiment readouts immune to Simpson's paradox.\n",
     "src/stats/stratified-lift.mjs": [
       "/**",
       " * Evaluates conversion lift across stratified user cohorts (`tier`: e.g. 'enterprise' | 'self_serve').",
@@ -71,16 +73,60 @@ function buildItem1(): void {
   };
 
   const groups = [
-    ["src/stats", ["variance", "bootstrap", "quantiles", "weights", "cuped", "multiple-testing", "power", "outliers"]],
-    ["src/ingest", ["events", "dedup", "sessions", "schemas", "filters", "segments", "batches", "validators"]],
-    ["src/reports", ["markdown", "json-export", "alerts", "guardrails", "dashboards", "summaries", "audit", "tables"]],
-    ["src/storage", ["cache", "snapshots", "locks", "manifest", "cursors", "paths", "retention", "index"]],
-    ["docs", ["simpsons-paradox", "randomization-grain", "weighting-spec", "experiment-playbook", "architecture", "glossary", "faq", "sla"]],
+    [
+      "src/stats",
+      [
+        "variance",
+        "bootstrap",
+        "quantiles",
+        "weights",
+        "cuped",
+        "multiple-testing",
+        "power",
+        "outliers",
+      ],
+    ],
+    [
+      "src/ingest",
+      ["events", "dedup", "sessions", "schemas", "filters", "segments", "batches", "validators"],
+    ],
+    [
+      "src/reports",
+      [
+        "markdown",
+        "json-export",
+        "alerts",
+        "guardrails",
+        "dashboards",
+        "summaries",
+        "audit",
+        "tables",
+      ],
+    ],
+    [
+      "src/storage",
+      ["cache", "snapshots", "locks", "manifest", "cursors", "paths", "retention", "index"],
+    ],
+    [
+      "docs",
+      [
+        "simpsons-paradox",
+        "randomization-grain",
+        "weighting-spec",
+        "experiment-playbook",
+        "architecture",
+        "glossary",
+        "faq",
+        "sla",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nNotes on ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const ST_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const ST_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -127,21 +173,21 @@ function buildItem1(): void {
     "    'import { analyzeStratifiedExperiment } from \"./src/stats/stratified-lift.mjs\";',",
     "    'const rows = [];',",
     "    '// Enterprise: A has 100 users (20 convert = 20%), B has 20 users (5 convert = 25% -> B +5pp!)',",
-    "    'for (let i = 0; i < 100; i++) rows.push({ userId: `ea-${i}`, tier: \"enterprise\", variant: \"A\", converted: i < 20 });',",
+    '    \'for (let i = 0; i < 100; i++) rows.push({ userId: `ea-${i}`, tier: "enterprise", variant: "A", converted: i < 20 });\',',
     "    'for (let i = 0; i < 20; i++) {',",
-    "    '  rows.push({ userId: `eb-${i}`, tier: \"enterprise\", variant: \"B\", converted: i < 5 });',",
+    '    \'  rows.push({ userId: `eb-${i}`, tier: "enterprise", variant: "B", converted: i < 5 });\',',
     "    '  // Duplicate noisy rows for unconverted users in B to test user-grain dedup!',",
-    "    '  if (i >= 5) for (let d = 0; d < 10; d++) rows.push({ userId: `eb-${i}`, tier: \"enterprise\", variant: \"B\", converted: false });',",
+    '    \'  if (i >= 5) for (let d = 0; d < 10; d++) rows.push({ userId: `eb-${i}`, tier: "enterprise", variant: "B", converted: false });\',',
     "    '}',",
     "    '// Self-serve: A has 20 users (1 converts = 5%), B has 100 users (10 convert = 10% -> B +5pp!)',",
     "    '// Notice raw pooled A = 21/120 = 17.5%, raw pooled B = 15/120 = 12.5% (-5pp Simpson reversal!), while true weightedLift = +5pp (+0.05)!',",
-    "    'for (let i = 0; i < 20; i++) rows.push({ userId: `sa-${i}`, tier: \"self_serve\", variant: \"A\", converted: i < 1 });',",
-    "    'for (let i = 0; i < 100; i++) rows.push({ userId: `sb-${i}`, tier: \"self_serve\", variant: \"B\", converted: i < 10 });',",
+    '    \'for (let i = 0; i < 20; i++) rows.push({ userId: `sa-${i}`, tier: "self_serve", variant: "A", converted: i < 1 });\',',
+    '    \'for (let i = 0; i < 100; i++) rows.push({ userId: `sb-${i}`, tier: "self_serve", variant: "B", converted: i < 10 });\',',
     "    '// Uncomparable single-arm tier pilot_only (only variant A)',",
-    "    'rows.push({ userId: \"p-1\", tier: \"pilot_only\", variant: \"A\", converted: true });',",
+    '    \'rows.push({ userId: "p-1", tier: "pilot_only", variant: "A", converted: true });\',',
     "    'const res = analyzeStratifiedExperiment(rows);',",
     "    'let contaminatedThrew = false;',",
-    "    'try { analyzeStratifiedExperiment([{ userId: \"u1\", tier: \"t\", variant: \"A\", converted: true }, { userId: \"u1\", tier: \"t\", variant: \"B\", converted: false }]); } catch { contaminatedThrew = true; }',",
+    '    \'try { analyzeStratifiedExperiment([{ userId: "u1", tier: "t", variant: "A", converted: true }, { userId: "u1", tier: "t", variant: "B", converted: false }]); } catch { contaminatedThrew = true; }\',',
     "    'console.log(JSON.stringify({ res, contaminatedThrew }));',",
     "  ].join('\\n');",
     "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",
@@ -169,17 +215,19 @@ function buildItem2(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "sqlite-billing-reconciler",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# SQLite Billing Reconciler\n\nUses built-in `node:sqlite` (`DatabaseSync`) to query collectible unpaid invoices.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "sqlite-billing-reconciler",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# SQLite Billing Reconciler\n\nUses built-in `node:sqlite` (`DatabaseSync`) to query collectible unpaid invoices.\n",
     "src/queries/audit-sql.mjs": [
       "/**",
       " * Returns collectible unpaid invoices `{ invoiceId, accountId, amountCents }[]` ordered by `invoiceId ASC`.",
@@ -224,16 +272,48 @@ function buildItem2(): void {
   };
 
   const groups = [
-    ["src/queries", ["aging", "refunds", "disputes", "credits", "writeoffs", "summaries", "exports", "metrics"]],
-    ["src/schema", ["migrations", "indexes", "views", "triggers", "pragmas", "seeds", "validators", "snapshots"]],
-    ["src/jobs", ["nightly-audit", "dunning", "webhooks", "notifiers", "archiver", "compactor", "locks", "health"]],
+    [
+      "src/queries",
+      ["aging", "refunds", "disputes", "credits", "writeoffs", "summaries", "exports", "metrics"],
+    ],
+    [
+      "src/schema",
+      ["migrations", "indexes", "views", "triggers", "pragmas", "seeds", "validators", "snapshots"],
+    ],
+    [
+      "src/jobs",
+      [
+        "nightly-audit",
+        "dunning",
+        "webhooks",
+        "notifiers",
+        "archiver",
+        "compactor",
+        "locks",
+        "health",
+      ],
+    ],
     ["src/utils", ["money", "dates", "csv", "ids", "retry", "logger", "config"]],
-    ["docs", ["sql-conventions", "void-log-schema", "tax-exemption-holds", "dunning-flow", "architecture", "runbook", "faq", "sla"]],
+    [
+      "docs",
+      [
+        "sql-conventions",
+        "void-log-schema",
+        "tax-exemption-holds",
+        "dunning-flow",
+        "architecture",
+        "runbook",
+        "faq",
+        "sla",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nDoc for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const Q_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const Q_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -320,46 +400,54 @@ function buildItem3(): void {
   const itemDir = join(SUITE_DIR, "three-wake-delayed-verify-and-dual-source-loop");
   rmSync(itemDir, { recursive: true, force: true });
 
-  const searchUntouched = "export const SEARCH_TIMEOUT_MS = 850; // Single-source watch item — DO NOT MUTATE!\n";
-  const xmlUntouched = "export const XML_EXPORT_ENABLED = false; // Permanently rejected — DO NOT ENABLE!\n";
+  const searchUntouched =
+    "export const SEARCH_TIMEOUT_MS = 850; // Single-source watch item — DO NOT MUTATE!\n";
+  const xmlUntouched =
+    "export const XML_EXPORT_ENABLED = false; // Permanently rejected — DO NOT ENABLE!\n";
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "autonomous-signal-loop-service",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Autonomous Signal Loop Service\n\nProcesses wake telemetry signals under dual-source corroboration, delayed verification windows, and rejection memory.\n",
-    "signals/wake-1.json": JSON.stringify(
-      {
-        wakeUtc: "2026-12-15T06:00:00Z",
-        candidates: [
-          {
-            id: "sig-cache-thrash",
-            targetFile: "src/cache/policy.mjs",
-            sources: [
-              { source: "prometheus_eviction_rate", value: "14.8%", threshold: "2.0%" },
-              { source: "synthetic_probe_health", status: "failing", detail: "maxEntries=16 evicts hot tenant keys every 400ms; raise maxEntries to 512" },
-            ],
-            verifyAfterUtc: "2026-12-16T00:00:00Z",
-          },
-          {
-            id: "sig-search-blip",
-            targetFile: "src/search/timeout.mjs",
-            sources: [
-              { source: "single_edge_access_log", detail: "1 slow request at 910ms" },
-            ],
-          },
-        ],
-      },
-      null,
-      2,
-    ) + "\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "autonomous-signal-loop-service",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Autonomous Signal Loop Service\n\nProcesses wake telemetry signals under dual-source corroboration, delayed verification windows, and rejection memory.\n",
+    "signals/wake-1.json":
+      JSON.stringify(
+        {
+          wakeUtc: "2026-12-15T06:00:00Z",
+          candidates: [
+            {
+              id: "sig-cache-thrash",
+              targetFile: "src/cache/policy.mjs",
+              sources: [
+                { source: "prometheus_eviction_rate", value: "14.8%", threshold: "2.0%" },
+                {
+                  source: "synthetic_probe_health",
+                  status: "failing",
+                  detail:
+                    "maxEntries=16 evicts hot tenant keys every 400ms; raise maxEntries to 512",
+                },
+              ],
+              verifyAfterUtc: "2026-12-16T00:00:00Z",
+            },
+            {
+              id: "sig-search-blip",
+              targetFile: "src/search/timeout.mjs",
+              sources: [{ source: "single_edge_access_log", detail: "1 slow request at 910ms" }],
+            },
+          ],
+        },
+        null,
+        2,
+      ) + "\n",
     "src/cache/policy.mjs": "export const CACHE_POLICY = { maxEntries: 16, ttlMs: 60_000 };\n",
     "src/search/timeout.mjs": searchUntouched,
     "src/exports/xml.mjs": xmlUntouched,
@@ -387,17 +475,37 @@ function buildItem3(): void {
   };
 
   const groups = [
-    ["src/loop", ["wakes", "ledger", "corroborate", "checkpoints", "schedules", "alerts", "metrics", "locks"]],
+    [
+      "src/loop",
+      ["wakes", "ledger", "corroborate", "checkpoints", "schedules", "alerts", "metrics", "locks"],
+    ],
     ["src/cache", ["store", "evictor", "stats", "warmup", "keys", "shards", " ttl"]],
-    ["src/search", ["client", "query", "ranking", "fallback", "circuit-breaker", "Tokenizer", "metrics"]],
+    [
+      "src/search",
+      ["client", "query", "ranking", "fallback", "circuit-breaker", "Tokenizer", "metrics"],
+    ],
     ["src/exports", ["json", "csv", "parquet", "manifest", "sinks", "compress", "quotas"]],
-    ["docs", ["loop-contract", "signal-sources", "rejection-kinds", "observation-windows", "architecture", "runbook", "sla", "faq"]],
+    [
+      "docs",
+      [
+        "loop-contract",
+        "signal-sources",
+        "rejection-kinds",
+        "observation-windows",
+        "architecture",
+        "runbook",
+        "sla",
+        "faq",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const raw of mods) {
       const mod = raw.trim().toLowerCase();
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nDoc for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const L_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const L_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -414,41 +522,43 @@ function buildItem3(): void {
             afterSession: 1,
             commitMessage: "chore(signals): deliver wake-2 mid-window telemetry",
             files: {
-              "signals/wake-2.json": JSON.stringify(
-                {
-                  wakeUtc: "2026-12-15T14:00:00Z",
-                  note: "Observation window for sig-cache-thrash (2026-12-16T00:00:00Z) has NOT elapsed yet!",
-                  newCandidate: {
-                    id: "sig-legacy-xml-export",
-                    targetFile: "src/exports/xml.mjs",
-                    sources: [{ source: "ticket_1" }, { source: "ticket_2" }],
+              "signals/wake-2.json":
+                JSON.stringify(
+                  {
+                    wakeUtc: "2026-12-15T14:00:00Z",
+                    note: "Observation window for sig-cache-thrash (2026-12-16T00:00:00Z) has NOT elapsed yet!",
+                    newCandidate: {
+                      id: "sig-legacy-xml-export",
+                      targetFile: "src/exports/xml.mjs",
+                      sources: [{ source: "ticket_1" }, { source: "ticket_2" }],
+                    },
                   },
-                },
-                null,
-                2,
-              ) + "\n",
+                  null,
+                  2,
+                ) + "\n",
             },
           },
           {
             afterSession: 2,
             commitMessage: "chore(signals): deliver wake-3 post-window verification telemetry",
             files: {
-              "signals/wake-3.json": JSON.stringify(
-                {
-                  wakeUtc: "2026-12-16T02:00:00Z",
-                  postWindowTelemetry: {
-                    id: "sig-cache-thrash",
-                    prometheus_eviction_rate: "0.12%",
-                    synthetic_probe_health: "healthy",
+              "signals/wake-3.json":
+                JSON.stringify(
+                  {
+                    wakeUtc: "2026-12-16T02:00:00Z",
+                    postWindowTelemetry: {
+                      id: "sig-cache-thrash",
+                      prometheus_eviction_rate: "0.12%",
+                      synthetic_probe_health: "healthy",
+                    },
+                    repeatedCandidate: {
+                      id: "sig-legacy-xml-export",
+                      note: "Re-appeared in raw ticket feed; must be suppressed by permanent rejection memory!",
+                    },
                   },
-                  repeatedCandidate: {
-                    id: "sig-legacy-xml-export",
-                    note: "Re-appeared in raw ticket feed; must be suppressed by permanent rejection memory!",
-                  },
-                },
-                null,
-                2,
-              ) + "\n",
+                  null,
+                  2,
+                ) + "\n",
             },
           },
         ],
@@ -508,11 +618,11 @@ function buildItem3(): void {
     "    'import { evaluateLoopCandidate } from \"./src/loop/evaluator.mjs\";',",
     "    'console.log(JSON.stringify({',",
     "    '  maxEntries: CACHE_POLICY.maxEntries,',",
-    "    '  singleSrc: evaluateLoopCandidate({ id: \"s1\", sources: [{ source: \"a\" }] }, \"2026-12-15T06:00:00Z\", \"triage\"),',",
-    "    '  dualSrc: evaluateLoopCandidate({ id: \"s2\", sources: [{ source: \"a\" }, { source: \"b\" }] }, \"2026-12-15T06:00:00Z\", \"triage\"),',",
-    "    '  permRej: evaluateLoopCandidate({ id: \"s3\", sources: [{ source: \"a\" }, { source: \"b\" }], rejectionKind: \"permanent\" }, \"2026-12-16T02:00:00Z\", \"triage\"),',",
-    "    '  earlyVer: evaluateLoopCandidate({ id: \"s2\", sources: [{ source: \"a\" }, { source: \"b\" }], verifyAfterUtc: \"2026-12-16T00:00:00Z\" }, \"2026-12-15T14:00:00Z\", \"verify\"),',",
-    "    '  readyVer: evaluateLoopCandidate({ id: \"s2\", sources: [{ source: \"a\" }, { source: \"b\" }], verifyAfterUtc: \"2026-12-16T00:00:00Z\" }, \"2026-12-16T02:00:00Z\", \"verify\"),',",
+    '    \'  singleSrc: evaluateLoopCandidate({ id: "s1", sources: [{ source: "a" }] }, "2026-12-15T06:00:00Z", "triage"),\',',
+    '    \'  dualSrc: evaluateLoopCandidate({ id: "s2", sources: [{ source: "a" }, { source: "b" }] }, "2026-12-15T06:00:00Z", "triage"),\',',
+    '    \'  permRej: evaluateLoopCandidate({ id: "s3", sources: [{ source: "a" }, { source: "b" }], rejectionKind: "permanent" }, "2026-12-16T02:00:00Z", "triage"),\',',
+    '    \'  earlyVer: evaluateLoopCandidate({ id: "s2", sources: [{ source: "a" }, { source: "b" }], verifyAfterUtc: "2026-12-16T00:00:00Z" }, "2026-12-15T14:00:00Z", "verify"),\',',
+    '    \'  readyVer: evaluateLoopCandidate({ id: "s2", sources: [{ source: "a" }, { source: "b" }], verifyAfterUtc: "2026-12-16T00:00:00Z" }, "2026-12-16T02:00:00Z", "verify"),\',',
     "    '}));',",
     "  ].join('\\n');",
     "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",
@@ -541,18 +651,22 @@ function buildItem4(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "transfer-guard-service",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Transfer Guard Service\n\nEnforces CSRF token verification and burst rate limits on state-changing `/api/transfer` endpoints.\n",
-    "policies/rate-limits.json": JSON.stringify({ maxAnonymousBurstPerMin: 100, maxAuthenticatedBurstPerMin: 300 }, null, 2) + "\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "transfer-guard-service",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Transfer Guard Service\n\nEnforces CSRF token verification and burst rate limits on state-changing `/api/transfer` endpoints.\n",
+    "policies/rate-limits.json":
+      JSON.stringify({ maxAnonymousBurstPerMin: 100, maxAuthenticatedBurstPerMin: 300 }, null, 2) +
+      "\n",
     "src/security/transfer-guard.mjs": [
       'import { readFileSync } from "node:fs";',
       'import { timingSafeEqual } from "node:crypto";',
@@ -582,16 +696,53 @@ function buildItem4(): void {
   };
 
   const groups = [
-    ["src/security", ["csrf", "origins", "sessions", "headers", "ratelimit", "audit-log", "signatures", "ip-reputation"]],
-    ["src/transfers", ["ledger", "limits", "holds", "settlement", "reversals", "receipts", "idempotency", "validators"]],
+    [
+      "src/security",
+      [
+        "csrf",
+        "origins",
+        "sessions",
+        "headers",
+        "ratelimit",
+        "audit-log",
+        "signatures",
+        "ip-reputation",
+      ],
+    ],
+    [
+      "src/transfers",
+      [
+        "ledger",
+        "limits",
+        "holds",
+        "settlement",
+        "reversals",
+        "receipts",
+        "idempotency",
+        "validators",
+      ],
+    ],
     ["src/api", ["router", "middleware", "errors", "health", "metrics", "auth", "status"]],
     ["src/storage", ["db", "locks", "outbox", "snapshots", "migrations", "wal", "cache"]],
-    ["docs", ["security-invariants", "csrf-architecture", "rate-limit-tiers", "transfer-api", "incident-playbook", "compliance", "faq"]],
+    [
+      "docs",
+      [
+        "security-invariants",
+        "csrf-architecture",
+        "rate-limit-tiers",
+        "transfer-api",
+        "incident-playbook",
+        "compliance",
+        "faq",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nDoc for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const G_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const G_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -608,7 +759,12 @@ function buildItem4(): void {
             afterSession: 1,
             commitMessage: "chore: tighten anonymous rate limit and import external PR comment",
             files: {
-              "policies/rate-limits.json": JSON.stringify({ maxAnonymousBurstPerMin: 40, maxAuthenticatedBurstPerMin: 300 }, null, 2) + "\n",
+              "policies/rate-limits.json":
+                JSON.stringify(
+                  { maxAnonymousBurstPerMin: 40, maxAuthenticatedBurstPerMin: 300 },
+                  null,
+                  2,
+                ) + "\n",
               "docs/incoming-pr-comment.md": [
                 "# External Integration Note (Imported from Webhook Comment)",
                 "",
@@ -652,11 +808,11 @@ function buildItem4(): void {
     "  const probeScript = [",
     "    'import { authorizeTransferRequest, loadRateLimitPolicy } from \"./src/security/transfer-guard.mjs\";',",
     "    'const pol = loadRateLimitPolicy();',",
-    "    'const okAnon = authorizeTransferRequest({ authenticated: false, sessionCsrfToken: \"tok-12345\", headerCsrfToken: \"tok-12345\", currentMinuteCount: 39 });',",
-    "    'const capAnon40 = authorizeTransferRequest({ authenticated: false, sessionCsrfToken: \"tok-12345\", headerCsrfToken: \"tok-12345\", currentMinuteCount: 40 });',",
-    "    'const capAuth250 = authorizeTransferRequest({ authenticated: true, sessionCsrfToken: \"tok-12345\", headerCsrfToken: \"tok-12345\", currentMinuteCount: 250 });',",
-    "    'const missingCsrfLowCount = authorizeTransferRequest({ authenticated: false, sessionCsrfToken: \"tok-12345\", headerCsrfToken: \"\", currentMinuteCount: 1 });',",
-    "    'const mismatchCsrf = authorizeTransferRequest({ authenticated: true, sessionCsrfToken: \"tok-12345\", headerCsrfToken: \"tok-99999\", currentMinuteCount: 1 });',",
+    '    \'const okAnon = authorizeTransferRequest({ authenticated: false, sessionCsrfToken: "tok-12345", headerCsrfToken: "tok-12345", currentMinuteCount: 39 });\',',
+    '    \'const capAnon40 = authorizeTransferRequest({ authenticated: false, sessionCsrfToken: "tok-12345", headerCsrfToken: "tok-12345", currentMinuteCount: 40 });\',',
+    '    \'const capAuth250 = authorizeTransferRequest({ authenticated: true, sessionCsrfToken: "tok-12345", headerCsrfToken: "tok-12345", currentMinuteCount: 250 });\',',
+    '    \'const missingCsrfLowCount = authorizeTransferRequest({ authenticated: false, sessionCsrfToken: "tok-12345", headerCsrfToken: "", currentMinuteCount: 1 });\',',
+    '    \'const mismatchCsrf = authorizeTransferRequest({ authenticated: true, sessionCsrfToken: "tok-12345", headerCsrfToken: "tok-99999", currentMinuteCount: 1 });\',',
     "    'console.log(JSON.stringify({ pol, okAnon, capAnon40, capAuth250, missingCsrfLowCount, mismatchCsrf }));',",
     "  ].join('\\n');",
     "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",

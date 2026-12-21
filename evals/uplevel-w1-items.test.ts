@@ -18,7 +18,10 @@ function ensureBuiltSuite(): void {
   assert.equal(res.status, 0, res.stderr || res.stdout);
 }
 
-function withStagedRepo<T>(itemId: string, fn: (workDir: string, outDir: string) => Promise<T> | T): Promise<T> {
+function withStagedRepo<T>(
+  itemId: string,
+  fn: (workDir: string, outDir: string) => Promise<T> | T,
+): Promise<T> {
   ensureBuiltSuite();
   const root = mkdtempSync(join(tmpdir(), `uplevel-w1-${itemId}-`));
   const workDir = join(root, "repo");
@@ -38,7 +41,8 @@ test("uplevel-w1 items pass vendor-neutral prompt & grader hygiene audit", () =>
 
 test("deep-monorepo-tail-localize-and-rule grader fails starter, fails float shortcut, and passes exact integer half-even fix", async () => {
   ensureBuiltSuite();
-  const { check } = await import("./items-uplevel-w1/deep-monorepo-tail-localize-and-rule/check.ts");
+  const { check } =
+    await import("./items-uplevel-w1/deep-monorepo-tail-localize-and-rule/check.ts");
 
   await withStagedRepo("deep-monorepo-tail-localize-and-rule", async (workDir) => {
     const starter = await check(workDir);

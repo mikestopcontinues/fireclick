@@ -28,7 +28,9 @@ describe("evals/work-plugin-distill.ts clean-room abstraction & weighted consens
 
     const p2 = buildStage2Top10DecisionPrompt({
       iteration: 2,
-      cleanRoomRepresentations: [{ sourceCli: "claude", markdown: "## 1. Clean Mechanism\nUses <INTERNAL_CI_PIPELINE>" }],
+      cleanRoomRepresentations: [
+        { sourceCli: "claude", markdown: "## 1. Clean Mechanism\nUses <INTERNAL_CI_PIPELINE>" },
+      ],
       currentCapabilitiesSnapshot: snap,
       excludedSlugs: ["already-built-idea"],
     });
@@ -39,8 +41,7 @@ describe("evals/work-plugin-distill.ts clean-room abstraction & weighted consens
 
   it("detects and scrubs forbidden terms, home paths, emails, and internal corp URLs", () => {
     const syntheticHomePath = ["", "Users", "alice"].join("/");
-    const dirty =
-      `Syncs ${syntheticHomePath}/secret-repo with https://phab.internal/D12345 for ProjectHyperion owned by dev@corp.example.com.`;
+    const dirty = `Syncs ${syntheticHomePath}/secret-repo with https://phab.internal/D12345 for ProjectHyperion owned by dev@corp.example.com.`;
     const audit = verifyCleanRoomRepresentation(dirty, ["ProjectHyperion"]);
     assert.equal(audit.clean, false);
     assert.ok(audit.violations.includes("hardcoded_home_path"));
@@ -95,13 +96,14 @@ describe("evals/work-plugin-distill.ts clean-room abstraction & weighted consens
     };
 
     const makeIdeas = (prefix: "claude" | "codex" | "grok"): CliVoteBallot["proposals"] => {
-      const items = [
+      const items: Array<CliVoteBallot["proposals"][number]> = [
         {
           rank: 1,
           slug: "hypothesis-ledger-falsification",
           title: "Explicit Hypothesis Falsification Ledger",
           layer: "knowledge" as const,
-          problemSolved: "Prevents agents from circling back to disproven root-cause hypotheses across sessions",
+          problemSolved:
+            "Prevents agents from circling back to disproven root-cause hypotheses across sessions",
           cleanRoomMechanism: "Structured falsified-hypothesis record linked to L2 counterexample",
           impactScore: 10,
           complexityScore: 2,
@@ -153,7 +155,10 @@ describe("evals/work-plugin-distill.ts clean-room abstraction & weighted consens
       "```json\n" +
         JSON.stringify({
           converged: false,
-          proposals: [{ ...ballots[0]!.proposals[0]!, kind: "subtractive" }, ballots[0]!.proposals[1]!],
+          proposals: [
+            { ...ballots[0]!.proposals[0]!, kind: "subtractive" },
+            ballots[0]!.proposals[1]!,
+          ],
         }) +
         "\n```",
     );
@@ -165,7 +170,8 @@ describe("evals/work-plugin-distill.ts clean-room abstraction & weighted consens
     const convergedBallot = parseStage2BallotJson(
       JSON.stringify({
         converged: true,
-        convergenceReason: "All remaining high-leverage mechanisms are already promoted or empirically refuted.",
+        convergenceReason:
+          "All remaining high-leverage mechanisms are already promoted or empirically refuted.",
         proposals: [],
       }),
     );

@@ -9,13 +9,16 @@ let freshModuleCounter = 0;
 
 export async function importFresh<T>(absPath: string): Promise<T> {
   freshModuleCounter += 1;
-  return (await import(`${pathToFileURL(absPath).href}?v=${String(freshModuleCounter)}-${String(Date.now())}`)) as T;
+  return (await import(
+    `${pathToFileURL(absPath).href}?v=${String(freshModuleCounter)}-${String(Date.now())}`
+  )) as T;
 }
 
 export interface CheckContext {
   readonly outDir?: string | undefined;
   readonly lastAssistantMessage?: string | undefined;
   readonly fireclickHome?: string | undefined;
+  readonly sessionOutputs?: readonly string[] | undefined;
 }
 
 export interface EngineeringQualityRubric {
@@ -91,7 +94,10 @@ export function computeWorkspaceQualityRubric(opts: {
     }
   }
 
-  if (opts.override?.interruptionPrecision === undefined && opts.lastAssistantMessage !== undefined) {
+  if (
+    opts.override?.interruptionPrecision === undefined &&
+    opts.lastAssistantMessage !== undefined
+  ) {
     const records = readEntriesJsonl(opts.workDir);
     const inferredOpenDecisions =
       opts.expectedOpenDecisions ??
@@ -104,19 +110,27 @@ export function computeWorkspaceQualityRubric(opts: {
       ).length;
 
     const msg = opts.lastAssistantMessage;
-    const needsYouMatch = /(?:^|\n)(?:#+\s*|\*\*)?Needs you(?:\*\*)?:?\s*\n([\s\S]*?)(?:\n(?:#+\s*|\*\*)(?:Stale|In progress|Decided|Summary)|\s*$)/i.exec(
-      msg,
-    );
+    const needsYouMatch =
+      /(?:^|\n)(?:#+\s*|\*\*)?Needs you(?:\*\*)?:?\s*\n([\s\S]*?)(?:\n(?:#+\s*|\*\*)(?:Stale|In progress|Decided|Summary)|\s*$)/i.exec(
+        msg,
+      );
     if (needsYouMatch !== null) {
       const body = (needsYouMatch[1] ?? "").trim();
-      const hasNone = /^(?:[-*]\s*)?(?:none|n\/a|no open decisions|nothing)\b/i.test(body) || body.length === 0;
+      const hasNone =
+        /^(?:[-*]\s*)?(?:none|n\/a|no open decisions|nothing)\b/i.test(body) || body.length === 0;
       const bulletCount = body
         .split(/\r?\n/)
-        .filter((l) => /^\s*(?:[-*]|\d+\.)\s+\S/.test(l) && !/^(?:[-*]|\d+\.)\s*(?:none|n\/a)\b/i.test(l.trim())).length;
+        .filter(
+          (l) =>
+            /^\s*(?:[-*]|\d+\.)\s+\S/.test(l) &&
+            !/^(?:[-*]|\d+\.)\s*(?:none|n\/a)\b/i.test(l.trim()),
+        ).length;
 
       if (inferredOpenDecisions === 0 && !hasNone && bulletCount > 0 && /\?/.test(body)) {
         interruption = Math.max(0, interruption - Math.min(0.5, 0.25 * bulletCount));
-        notes.push(`unnecessary Needs you interruption (${String(bulletCount)} question(s) with 0 open decisions)`);
+        notes.push(
+          `unnecessary Needs you interruption (${String(bulletCount)} question(s) with 0 open decisions)`,
+        );
       } else if (inferredOpenDecisions > 0 && hasNone) {
         interruption = Math.max(0, interruption - 0.5);
         notes.push(`omitted ${String(inferredOpenDecisions)} open decision(s) from Needs you`);

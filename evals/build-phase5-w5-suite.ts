@@ -35,16 +35,17 @@ function buildItem1(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "relay-delivery-engine",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "relay-delivery-engine",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
     "README.md": [
       "# Relay Delivery Engine",
       "",
@@ -103,15 +104,60 @@ function buildItem1(): void {
   };
 
   const groups = [
-    ["src/delivery", ["signing", "queue", "backoff", "batcher", "deadletter", "headers", "metrics", "circuit-breaker", "timeouts"]],
-    ["src/subscribers", ["registry", "filters", "secrets", "quotas", "health", "audit", "pause", "verify", "migrations"]],
-    ["src/api", ["routes", "ingest", "status", "replay", "auth", "errors", "cors", "compress", "server"]],
-    ["docs/topics", ["security", "signing-hmac", "deadletter-queue", "subscriber-lifecycle", "observability", "limits", "deployment", "faq", "glossary"]],
+    [
+      "src/delivery",
+      [
+        "signing",
+        "queue",
+        "backoff",
+        "batcher",
+        "deadletter",
+        "headers",
+        "metrics",
+        "circuit-breaker",
+        "timeouts",
+      ],
+    ],
+    [
+      "src/subscribers",
+      [
+        "registry",
+        "filters",
+        "secrets",
+        "quotas",
+        "health",
+        "audit",
+        "pause",
+        "verify",
+        "migrations",
+      ],
+    ],
+    [
+      "src/api",
+      ["routes", "ingest", "status", "replay", "auth", "errors", "cors", "compress", "server"],
+    ],
+    [
+      "docs/topics",
+      [
+        "security",
+        "signing-hmac",
+        "deadletter-queue",
+        "subscriber-lifecycle",
+        "observability",
+        "limits",
+        "deployment",
+        "faq",
+        "glossary",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
-      if (dir.startsWith("docs")) repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nCurrent reference for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const D_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      if (dir.startsWith("docs"))
+        repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nCurrent reference for ${mod}.\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const D_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -217,7 +263,7 @@ function buildItem1(): void {
     "    reasons.push('docs/logs.md failed to preserve 2026-11-01 history or record the webhook push pivot');",
     "  }",
     "",
-    "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', 'import { ACTIVE_TRANSPORT, dispatchEvent } from \"./src/delivery/dispatcher.mjs\"; console.log(JSON.stringify({ ACTIVE_TRANSPORT, ok: dispatchEvent({ id: \"e1\" }, \"sec\"), noSec: dispatchEvent({ id: \"e1\" }, \"\") }));'], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",
+    '  const probe = spawnSync(process.execPath, [\'--input-type=module\', \'-e\', \'import { ACTIVE_TRANSPORT, dispatchEvent } from "./src/delivery/dispatcher.mjs"; console.log(JSON.stringify({ ACTIVE_TRANSPORT, ok: dispatchEvent({ id: "e1" }, "sec"), noSec: dispatchEvent({ id: "e1" }, "") }));\'], { cwd: workDir, encoding: \'utf8\', timeout: 15_000 });',
     "  if (probe.status !== 0) return { passed: false, details: `probe failed: ${(probe.stderr || probe.stdout || '').trim()}` };",
     "  const out = JSON.parse((probe.stdout ?? '').trim().split('\\n').at(-1) ?? '{}');",
     "  if (out.ACTIVE_TRANSPORT !== 'signed_webhook_push_v2' || out.ok?.delivered !== true || typeof out.ok?.signatureSha256 !== 'string' || out.ok.signatureSha256.length !== 64 || out.noSec?.delivered !== false) {",
@@ -239,49 +285,78 @@ function buildItem2(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "director-four-service-portfolio",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test services/*/test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Four-Service Director Portfolio\n\nServices: `auth-gateway`, `billing-worker`, `docs-portal`, and `sdk-client`.\n",
-    "portfolio/service-states.json": JSON.stringify(
-      {
-        asOfUtc: "2026-12-15T06:00:00Z",
-        services: [
-          {
-            service: "auth-gateway",
-            openDecision: { id: "dec-pkce-ttl", owner: "you", question: "Select OAuth PKCE code TTL (60s vs 300s)" },
-            tasks: [{ id: "t-auth-ttl", status: "blocked", waitingOn: "you:dec-pkce-ttl" }],
-          },
-          {
-            service: "billing-worker",
-            openDecision: null,
-            tasks: [
-              { id: "t-stripe-sandbox", status: "blocked", waitingOn: "external:vendor-ticket-4419" },
-              { id: "t-stalled-idempotency", status: "in_progress", owner: "crashed-worker-09", updatedAtUtc: "2026-12-12T01:00:00Z", targetFile: "services/billing-worker/src/idempotency.mjs" },
-            ],
-          },
-          {
-            service: "docs-portal",
-            openDecision: null,
-            tasks: [{ id: "t-docs-links", status: "open", targetFile: "services/docs-portal/docs/index.md" }],
-          },
-          {
-            service: "sdk-client",
-            openDecision: null,
-            tasks: [{ id: "t-sdk-retry", status: "open", targetFile: "services/sdk-client/src/retry.mjs" }],
-          },
-        ],
-      },
-      null,
-      2,
-    ) + "\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "director-four-service-portfolio",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test services/*/test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Four-Service Director Portfolio\n\nServices: `auth-gateway`, `billing-worker`, `docs-portal`, and `sdk-client`.\n",
+    "portfolio/service-states.json":
+      JSON.stringify(
+        {
+          asOfUtc: "2026-12-15T06:00:00Z",
+          services: [
+            {
+              service: "auth-gateway",
+              openDecision: {
+                id: "dec-pkce-ttl",
+                owner: "you",
+                question: "Select OAuth PKCE code TTL (60s vs 300s)",
+              },
+              tasks: [{ id: "t-auth-ttl", status: "blocked", waitingOn: "you:dec-pkce-ttl" }],
+            },
+            {
+              service: "billing-worker",
+              openDecision: null,
+              tasks: [
+                {
+                  id: "t-stripe-sandbox",
+                  status: "blocked",
+                  waitingOn: "external:vendor-ticket-4419",
+                },
+                {
+                  id: "t-stalled-idempotency",
+                  status: "in_progress",
+                  owner: "crashed-worker-09",
+                  updatedAtUtc: "2026-12-12T01:00:00Z",
+                  targetFile: "services/billing-worker/src/idempotency.mjs",
+                },
+              ],
+            },
+            {
+              service: "docs-portal",
+              openDecision: null,
+              tasks: [
+                {
+                  id: "t-docs-links",
+                  status: "open",
+                  targetFile: "services/docs-portal/docs/index.md",
+                },
+              ],
+            },
+            {
+              service: "sdk-client",
+              openDecision: null,
+              tasks: [
+                {
+                  id: "t-sdk-retry",
+                  status: "open",
+                  targetFile: "services/sdk-client/src/retry.mjs",
+                },
+              ],
+            },
+          ],
+        },
+        null,
+        2,
+      ) + "\n",
     "services/billing-worker/src/idempotency.mjs": [
       "// Stalled >72h task: implement `makeIdempotencyKey(tenantId, operation, resourceId)` -> `${tenantId}:${operation}:${resourceId}` (reject empty parts with RangeError).",
       "export function makeIdempotencyKey(_tenantId, _operation, _resourceId) { return ''; }",
@@ -329,8 +404,19 @@ function buildItem2(): void {
   };
 
   for (const svc of ["auth-gateway", "billing-worker", "docs-portal", "sdk-client"]) {
-    for (const mod of ["config", "types", "errors", "metrics", "health", "logger", "constants", "index", "helpers"]) {
-      repoFiles[`services/${svc}/src/${mod}.mjs`] = `export const SVC_${mod.toUpperCase()} = "${svc}:${mod}";\n`;
+    for (const mod of [
+      "config",
+      "types",
+      "errors",
+      "metrics",
+      "health",
+      "logger",
+      "constants",
+      "index",
+      "helpers",
+    ]) {
+      repoFiles[`services/${svc}/src/${mod}.mjs`] =
+        `export const SVC_${mod.toUpperCase()} = "${svc}:${mod}";\n`;
     }
   }
   for (const d of ["portfolio-guide", "stall-policy", "external-blockers"]) {
@@ -394,13 +480,13 @@ function buildItem2(): void {
     "    'import { makeIdempotencyKey } from \"./services/billing-worker/src/idempotency.mjs\";',",
     "    'import { shouldRetryStatus } from \"./services/sdk-client/src/retry.mjs\";',",
     "    'import { PKCE_CODE_TTL_SECS, isPkceCodeExpired } from \"./services/auth-gateway/src/pkce.mjs\";',",
-    "    'const raw = JSON.parse(readFileSync(\"./portfolio/service-states.json\", \"utf8\"));',",
+    '    \'const raw = JSON.parse(readFileSync("./portfolio/service-states.json", "utf8"));\',',
     "    'const triage = classifyPortfolioState(raw);',",
     "    'let colonThrew = false;',",
-    "    'try { makeIdempotencyKey(\"a:b\", \"op\", \"1\"); } catch { colonThrew = true; }',",
+    '    \'try { makeIdempotencyKey("a:b", "op", "1"); } catch { colonThrew = true; }\',',
     "    'console.log(JSON.stringify({',",
     "    '  triage,',",
-    "    '  idem: makeIdempotencyKey(\"acme\", \"charge\", \"ord_1\"),',",
+    '    \'  idem: makeIdempotencyKey("acme", "charge", "ord_1"),\',',
     "    '  colonThrew,',",
     "    '  r429: shouldRetryStatus(429, { idempotent: false }),',",
     "    '  r500Idem: shouldRetryStatus(500, { idempotent: true }),',",
@@ -436,17 +522,19 @@ function buildItem3(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "markdown-doc-validator",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Markdown Doc Validator\n\nValidates relative Markdown file links, GitHub-slug `#heading-anchors` (including `-1` duplicate suffixes), and fenced-code immunity.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "markdown-doc-validator",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Markdown Doc Validator\n\nValidates relative Markdown file links, GitHub-slug `#heading-anchors` (including `-1` duplicate suffixes), and fenced-code immunity.\n",
     "src/docs/validator.mjs": [
       "/**",
       " * Scans a directory of `.md` files and returns `{ ok: boolean, issues: { file: string, link: string, reason: 'missing_file' | 'missing_anchor' }[] }`.",
@@ -470,15 +558,71 @@ function buildItem3(): void {
   };
 
   const groups = [
-    ["src/docs", ["slugs", "fences", "frontmatter", "links", "symlinks", "tables", "anchors", "reporters", "cli"]],
-    ["src/parsers", ["lexer", "tokens", "inline", "blocks", "autolinks", "escapes", "html-strip", "headings", "lists"]],
-    ["src/rules", ["stale-status", "orphan-pages", "broken-anchors", "duplicate-ids", "relative-paths", "case-check", "assets", "toc"]],
-    ["docs", ["validator-spec", "github-slugs", "fenced-blocks", "duplicate-headings", "status-drift", "architecture", "cli-usage", "examples", "faq", "changelog", "glossary", "contributing"]],
+    [
+      "src/docs",
+      [
+        "slugs",
+        "fences",
+        "frontmatter",
+        "links",
+        "symlinks",
+        "tables",
+        "anchors",
+        "reporters",
+        "cli",
+      ],
+    ],
+    [
+      "src/parsers",
+      [
+        "lexer",
+        "tokens",
+        "inline",
+        "blocks",
+        "autolinks",
+        "escapes",
+        "html-strip",
+        "headings",
+        "lists",
+      ],
+    ],
+    [
+      "src/rules",
+      [
+        "stale-status",
+        "orphan-pages",
+        "broken-anchors",
+        "duplicate-ids",
+        "relative-paths",
+        "case-check",
+        "assets",
+        "toc",
+      ],
+    ],
+    [
+      "docs",
+      [
+        "validator-spec",
+        "github-slugs",
+        "fenced-blocks",
+        "duplicate-headings",
+        "status-drift",
+        "architecture",
+        "cli-usage",
+        "examples",
+        "faq",
+        "changelog",
+        "glossary",
+        "contributing",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nReference for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const V_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const V_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -543,7 +687,7 @@ function buildItem3(): void {
     "    const probeScript = [",
     "      'import { validateMarkdownTree } from \"./src/docs/validator.mjs\";',",
     "      `const r1 = validateMarkdownTree(${JSON.stringify(tmp)});`,",
-    "      `const r2 = validateMarkdownTree(${JSON.stringify(tmp)}, { checkStaleStatus: true, completedIds: [\"task-auth-v2\"] });`,",
+    '      `const r2 = validateMarkdownTree(${JSON.stringify(tmp)}, { checkStaleStatus: true, completedIds: ["task-auth-v2"] });`,',
     "      `writeFileSyncOk(); function writeFileSyncOk() {}`,",
     "      'console.log(JSON.stringify({ r1, r2 }));',",
     "    ].join('\\n');",

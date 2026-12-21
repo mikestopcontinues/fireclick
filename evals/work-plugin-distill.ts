@@ -168,7 +168,9 @@ export function buildStage1CleanRoomAbstractionPrompt(opts: {
   ].join("\n");
 }
 
-export function buildCurrentCapabilitiesSnapshot(extraBuiltCapabilities: readonly string[] = []): string {
+export function buildCurrentCapabilitiesSnapshot(
+  extraBuiltCapabilities: readonly string[] = [],
+): string {
   const baseline = [
     "- Knowledge Layer (L0/L1/L2): Token-budgeted domain-lensed L0 brief injected via SessionStart/PreInvocation hooks (note: currently injects `# Knowledge Brief` + `State & Status Contract` header even on empty/read-only workspaces, and MCP responses currently serialize pretty-printed JSON in both `content[0].text` and `structuredContent`); delta-only intra-session TurnStart delivery with automatic full re-delivery after context compaction/resume; L1 SQLite WAL + Git-mergeable `.fireclick/entries.jsonl` with offline Candle BGE embeddings + zero-copy BGE cross-encoder reranker; file & symbol `git diff` anchors; Stop-hook near-duplicate consolidation and `[CONTRADICTION vs HUMAN]` flagging preserving `human_decided` authority; ephemeral turn-deferral passive-extraction filter; L2 redacted session archive with `<1ms` failure/resolution episode facets.",
     "- Tasks Layer: Dual-edge `requires` (hard blocker) and `uses` (premise) DAG with transitive multi-hop staleness propagation onto `[REOPENED FROM DONE]` tasks; non-clobbering partial task upserts; hard refusal on `task start`/`task done` over open blockers, un-rechecked stale premises, placeholder `verified_by` strings, or failing trusted `verify_cmd` (note: starting/finishing tasks currently takes separate `status` -> `query` -> `task_transition(in_progress)` -> `task_transition(done)` calls without a single compound `begin`/`finish` context-inlining or >TTL expired-lease takeover primitive).",
@@ -183,13 +185,19 @@ export function buildCurrentCapabilitiesSnapshot(extraBuiltCapabilities: readonl
 
 export function buildStage2Top10DecisionPrompt(opts: {
   readonly iteration: number;
-  readonly cleanRoomRepresentations: ReadonlyArray<{ sourceCli: DistillCliId | "whiteroom"; markdown: string }>;
+  readonly cleanRoomRepresentations: ReadonlyArray<{
+    sourceCli: DistillCliId | "whiteroom";
+    markdown: string;
+  }>;
   readonly currentCapabilitiesSnapshot: string;
   readonly excludedSlugs?: readonly string[];
   readonly evaluatedLedger?: readonly string[];
 }): string {
   const repsText = opts.cleanRoomRepresentations
-    .map((r, idx) => `### Clean-Room Specification ${String(idx + 1)} (source: ${r.sourceCli})\n${r.markdown}`)
+    .map(
+      (r, idx) =>
+        `### Clean-Room Specification ${String(idx + 1)} (source: ${r.sourceCli})\n${r.markdown}`,
+    )
     .join("\n\n---\n\n");
   const excludedLine =
     opts.excludedSlugs && opts.excludedSlugs.length > 0
@@ -209,18 +217,20 @@ export function buildStage2Top10DecisionPrompt(opts: {
     `You are an independent principal systems & agent-architecture judge for \`fireclick\` (Iteration ${String(opts.iteration)}, fresh stateless context).`,
     "",
     "Below is (A) what `fireclick` ALREADY implements and what our live multi-session benchmarks just measured, followed by (B) a white-roomed architectural specification of a battle-tested production plugin" +
-      (ledgerSection ? ", and (C) the ledger of ideas already built, empirically refuted, or ruled out in prior rounds." : "."),
+      (ledgerSection
+        ? ", and (C) the ledger of ideas already built, empirically refuted, or ruled out in prior rounds."
+        : "."),
     "",
     "Your job is to recommend **up to 10 (`0..10`) highest-leverage actionable changes** for `fireclick` across **BOTH ADDITIVE/EVOLUTION AND SUBTRACTIVE** directions:",
-    "- `\"subtractive\"`: Removing, gating off, collapsing, or compressing existing ceremony, verbose JSON/brief output, redundant tools/hooks, or prompt prose in (A) that wastes tokens/turns without improving outcomes.",
-    "- `\"evolution\"`: Replacing or fusing multi-step primitives in (A) into a leaner, sharper mechanism inspired by (B).",
-    "- `\"additive\"`: Net-new high-leverage invariant, guardrail, epistemic check, or workflow mechanism from (B) not yet in (A).",
+    '- `"subtractive"`: Removing, gating off, collapsing, or compressing existing ceremony, verbose JSON/brief output, redundant tools/hooks, or prompt prose in (A) that wastes tokens/turns without improving outcomes.',
+    '- `"evolution"`: Replacing or fusing multi-step primitives in (A) into a leaner, sharper mechanism inspired by (B).',
+    '- `"additive"`: Net-new high-leverage invariant, guardrail, epistemic check, or workflow mechanism from (B) not yet in (A).',
     "",
     "STRICT ACTIONABILITY & CONVERGENCE BAR (DO NOT PAD WITH FILLER):",
     "1. Every proposal MUST be 100% general-purpose, vendor-neutral, clean-room MIT, and portable across Claude Code, Codex, Grok, Antigravity, and Pi. Ignore org-specific CLI wrappers, monorepo-only VCS quirks, external SaaS/ticketing integrations, or vague style/coaching prose.",
     "2. Every proposal MUST NOT duplicate anything already present in (A) or listed as built/evicted/rejected in (C).",
     "3. Every proposal MUST have credible high leverage: either >=15-20% expected turn/token reduction OR elimination of a concrete correctness, security/prompt-injection, multi-agent coordination, or epistemic verification failure mode testable in automated multi-session evals.",
-    "4. Do NOT pad to 10 items if fewer genuinely high-leverage ideas remain. If `0` net-new proposals clear this bar, set `\"converged\": true`, explain why in `\"convergenceReason\"`, and return `\"proposals\": []`.",
+    '4. Do NOT pad to 10 items if fewer genuinely high-leverage ideas remain. If `0` net-new proposals clear this bar, set `"converged": true`, explain why in `"convergenceReason"`, and return `"proposals": []`.',
     excludedLine,
     "--- (A) ALREADY BUILT & MEASURED IN `fireclick` ---",
     opts.currentCapabilitiesSnapshot,
@@ -241,7 +251,8 @@ export function buildStage2Top10DecisionPrompt(opts: {
             kind: "subtractive",
             layer: "tools",
             problemSolved: "Concrete token/turn tax or multi-session failure mode eliminated",
-            cleanRoomMechanism: "Exact clean-room mechanism (Markdown skill rule and/or minimal Rust/MCP/hook change)",
+            cleanRoomMechanism:
+              "Exact clean-room mechanism (Markdown skill rule and/or minimal Rust/MCP/hook change)",
             impactScore: 9,
             complexityScore: 2,
           },
@@ -272,7 +283,8 @@ export function verifyCleanRoomRepresentation(
     scrubbed = scrubbed.replaceAll(emailRe, "<REDACTED_EMAIL>");
   }
 
-  const internalUrlRe = /https?:\/\/[A-Za-z0-9.-]+\.(?:internal|corp|intra|local|lan)(?:\/[^\s)]*)?/gi;
+  const internalUrlRe =
+    /https?:\/\/[A-Za-z0-9.-]+\.(?:internal|corp|intra|local|lan)(?:\/[^\s)]*)?/gi;
   if (internalUrlRe.test(scrubbed)) {
     violations.push("internal_corp_url");
     scrubbed = scrubbed.replaceAll(internalUrlRe, "<INTERNAL_DOMAIN>");
@@ -435,7 +447,10 @@ export function aggregateWeightedVotes(
     return a.canonicalSlug.localeCompare(b.canonicalSlug);
   });
 
-  const keepCount = Math.max(1, Math.ceil(scored.length * Math.min(1, Math.max(0.05, topFraction))));
+  const keepCount = Math.max(
+    1,
+    Math.ceil(scored.length * Math.min(1, Math.max(0.05, topFraction))),
+  );
   return scored.map((item, idx) => ({
     ...item,
     selectedTop20Pct: idx < keepCount,
@@ -466,23 +481,27 @@ export function parseStage2BallotJson(rawText: string): {
   const proposalsRaw = Array.isArray(parsed.proposals) ? parsed.proposals : [];
 
   const out: RankedFeatureProposal[] = [];
+  const strField = (val: unknown, fallback = ""): string =>
+    typeof val === "string" ? val : fallback;
   for (let i = 0; i < proposalsRaw.length && out.length < 10; i += 1) {
     const p = proposalsRaw[i] as Record<string, unknown>;
     if (!p || typeof p !== "object") continue;
-    const layerRaw = String(p["layer"] ?? "workflow").toLowerCase();
+    const layerRaw = strField(p["layer"], "workflow").toLowerCase();
     const layer: "knowledge" | "tasks" | "workflow" | "tools" =
-      layerRaw === "knowledge" || layerRaw === "tasks" || layerRaw === "tools" ? layerRaw : "workflow";
-    const kindRaw = String(p["kind"] ?? "additive").toLowerCase();
+      layerRaw === "knowledge" || layerRaw === "tasks" || layerRaw === "tools"
+        ? layerRaw
+        : "workflow";
+    const kindRaw = strField(p["kind"], "additive").toLowerCase();
     const kind: ProposalKind =
       kindRaw === "subtractive" || kindRaw === "evolution" ? kindRaw : "additive";
     out.push({
       rank: typeof p["rank"] === "number" ? p["rank"] : out.length + 1,
-      slug: String(p["slug"] ?? `idea-${String(out.length + 1)}`),
-      title: String(p["title"] ?? ""),
+      slug: strField(p["slug"], `idea-${String(out.length + 1)}`),
+      title: strField(p["title"]),
       kind,
       layer,
-      problemSolved: String(p["problemSolved"] ?? p["problem_solved"] ?? ""),
-      cleanRoomMechanism: String(p["cleanRoomMechanism"] ?? p["clean_room_mechanism"] ?? ""),
+      problemSolved: strField(p["problemSolved"], strField(p["problem_solved"])),
+      cleanRoomMechanism: strField(p["cleanRoomMechanism"], strField(p["clean_room_mechanism"])),
       impactScore: typeof p["impactScore"] === "number" ? p["impactScore"] : 7,
       complexityScore: typeof p["complexityScore"] === "number" ? p["complexityScore"] : 3,
     });
@@ -499,11 +518,25 @@ export function parseStage2ProposalsJson(rawText: string): readonly RankedFeatur
   return parseStage2BallotJson(rawText).proposals;
 }
 
-function collectPluginFiles(rootDir: string, maxTotalChars = 240_000): {
+function collectPluginFiles(
+  rootDir: string,
+  maxTotalChars = 240_000,
+): {
   tree: string;
   bundle: string;
 } {
-  const allowedExts = new Set([".md", ".json", ".toml", ".yaml", ".yml", ".ts", ".js", ".py", ".rs", ".sh"]);
+  const allowedExts = new Set([
+    ".md",
+    ".json",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".ts",
+    ".js",
+    ".py",
+    ".rs",
+    ".sh",
+  ]);
   const skipDirs = new Set([".git", "node_modules", "target", "dist", "build", ".venv"]);
   const relFiles: string[] = [];
 
@@ -643,32 +676,34 @@ async function invokeFreshStatelessCli(opts: {
       harnessForParse = "antigravity";
     }
 
-    const res = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resP) => {
-      const child = spawn(cmd, args, {
-        cwd: scratchDir,
-        env: childEnv,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const out: Buffer[] = [];
-      const err: Buffer[] = [];
-      child.stdout.on("data", (c: Buffer) => out.push(c));
-      child.stderr.on("data", (c: Buffer) => err.push(c));
-      if (stdin !== undefined) child.stdin.write(stdin);
-      child.stdin.end();
-      const timer = setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs);
-      child.on("error", (e) => {
-        clearTimeout(timer);
-        resP({ code: null, stdout: "", stderr: e.message });
-      });
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        resP({
-          code,
-          stdout: Buffer.concat(out).toString("utf8"),
-          stderr: Buffer.concat(err).toString("utf8"),
+    const res = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resP) => {
+        const child = spawn(cmd, args, {
+          cwd: scratchDir,
+          env: childEnv,
+          stdio: ["pipe", "pipe", "pipe"],
         });
-      });
-    });
+        const out: Buffer[] = [];
+        const err: Buffer[] = [];
+        child.stdout.on("data", (c: Buffer) => out.push(c));
+        child.stderr.on("data", (c: Buffer) => err.push(c));
+        if (stdin !== undefined) child.stdin.write(stdin);
+        child.stdin.end();
+        const timer = setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs);
+        child.on("error", (e) => {
+          clearTimeout(timer);
+          resP({ code: null, stdout: "", stderr: e.message });
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resP({
+            code,
+            stdout: Buffer.concat(out).toString("utf8"),
+            stderr: Buffer.concat(err).toString("utf8"),
+          });
+        });
+      },
+    );
 
     const parsed = extractStreamMetrics(harnessForParse, res.stdout, model);
     const text = (parsed.lastAssistantMessage || res.stdout).trim();
@@ -678,7 +713,11 @@ async function invokeFreshStatelessCli(opts: {
     const diag = `${model}: exit=${String(res.code)} err=${parsed.error ?? res.stderr.trim().slice(0, 180)}`;
     lastErrors.push(diag);
     // Try fallback model in `preferredModels` if model ID was unsupported; stop immediately on auth errors.
-    if (/not authenticated|not signed in|unauthorized|login/i.test(`${res.stderr} ${parsed.error ?? ""}`)) {
+    if (
+      /not authenticated|not signed in|unauthorized|login/i.test(
+        `${res.stderr} ${parsed.error ?? ""}`,
+      )
+    ) {
       return {
         ok: false,
         model,
@@ -722,7 +761,9 @@ export function checkQuotaLedgerWindow(
       raw.defaultMaxWindowUtilization ??
       0.8;
     const snap = raw.snapshots?.find(
-      (s) => s.provider === provider && (sub === undefined || s.subscriptionId === undefined || s.subscriptionId === sub),
+      (s) =>
+        s.provider === provider &&
+        (sub === undefined || s.subscriptionId === undefined || s.subscriptionId === sub),
     );
     if (!snap) return { allowed: true, reason: null };
     for (const [label, win] of [
@@ -777,7 +818,11 @@ async function main(): Promise<void> {
   const timeoutMs = Math.max(30, Number.parseInt(values["timeout-sec"] ?? "360", 10) || 360) * 1000;
   const outDir = resolve(
     values["out-dir"] ??
-      join(homedir(), ".agents/fireclick/distill-runs", `iter-${String(iteration)}-${String(Date.now())}`),
+      join(
+        homedir(),
+        ".agents/fireclick/distill-runs",
+        `iter-${String(iteration)}-${String(Date.now())}`,
+      ),
   );
   mkdirSync(outDir, { recursive: true });
 
@@ -808,14 +853,20 @@ async function main(): Promise<void> {
   }
 
   let cleanRepsForStage2: Array<{ sourceCli: DistillCliId | "whiteroom"; markdown: string }> = [];
-  let stage1Participants: Array<{ cli: DistillCliId | "whiteroom"; model: string; scrubbed: readonly string[] }> = [];
+  let stage1Participants: Array<{
+    cli: DistillCliId | "whiteroom";
+    model: string;
+    scrubbed: readonly string[];
+  }> = [];
 
   if (values["white-roomed"]) {
     // Source corpus was already white-roomed by the human author; still apply defensive clean-room scrubbing.
     const audit = verifyCleanRoomRepresentation(`${tree}\n\n${bundle}`, forbidden);
     writeFileSync(join(outDir, "stage1-whiteroomed.clean.md"), audit.scrubbedText);
     cleanRepsForStage2 = [{ sourceCli: "whiteroom", markdown: audit.scrubbedText }];
-    stage1Participants = [{ cli: "whiteroom", model: "human-whiteroomed", scrubbed: audit.violations }];
+    stage1Participants = [
+      { cli: "whiteroom", model: "human-whiteroomed", scrubbed: audit.violations },
+    ];
   } else {
     const stage1Prompt = buildStage1CleanRoomAbstractionPrompt({
       pluginFileTreeSummary: tree,
@@ -911,7 +962,9 @@ async function main(): Promise<void> {
           model: res.model,
           weight: cli.voteWeight,
           converged: parsedBallot.converged,
-          ...(parsedBallot.convergenceReason ? { convergenceReason: parsedBallot.convergenceReason } : {}),
+          ...(parsedBallot.convergenceReason
+            ? { convergenceReason: parsedBallot.convergenceReason }
+            : {}),
           proposals: parsedBallot.proposals,
         });
       } catch (err) {
@@ -923,8 +976,14 @@ async function main(): Promise<void> {
   const ranked = aggregateWeightedVotes(ballots, 0.2);
   const convergedClis = ballots
     .filter((b) => b.converged || b.proposals.length === 0)
-    .map((b) => ({ cli: b.cli, model: b.model, reason: b.convergenceReason ?? "0 proposals returned" }));
-  const actionableHighLeverage = ranked.filter((r) => r.meanImpact >= 7.0 || r.voterClis.length >= 2);
+    .map((b) => ({
+      cli: b.cli,
+      model: b.model,
+      reason: b.convergenceReason ?? "0 proposals returned",
+    }));
+  const actionableHighLeverage = ranked.filter(
+    (r) => r.meanImpact >= 7.0 || r.voterClis.length >= 2,
+  );
   const convergedOverall =
     ballots.length > 0 &&
     (actionableHighLeverage.length === 0 || convergedClis.length === ballots.length);

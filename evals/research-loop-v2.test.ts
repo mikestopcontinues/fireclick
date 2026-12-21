@@ -38,17 +38,20 @@ describe("Four-Fixture Metamorphic Grader Fuzzer & Static Grader Hygiene Auditor
       }
     `;
     const issues = auditGraderHygiene(buggyWave5CheckSource, "buggy-check.ts");
-    assert.deepEqual(
-      issues.map((i) => i.code).sort(),
-      ["unskipped_harness_md", "unstripped_inline_backticks"],
-    );
+    assert.deepEqual(issues.map((i) => i.code).sort(), [
+      "unskipped_harness_md",
+      "unstripped_inline_backticks",
+    ]);
 
     assert.deepEqual(auditSuiteGraderHygiene(PHASE5_W5_ITEMS_DIR), []);
     assert.deepEqual(auditSuiteGraderHygiene(PHASE6_CHAOS_ITEMS_DIR), []);
   });
 
   it("verifies all 4 metamorphic fixtures on dual-live-peer-concurrent-wal-and-worktree-race", async () => {
-    const itemDir = resolve(PHASE6_CHAOS_ITEMS_DIR, "dual-live-peer-concurrent-wal-and-worktree-race");
+    const itemDir = resolve(
+      PHASE6_CHAOS_ITEMS_DIR,
+      "dual-live-peer-concurrent-wal-and-worktree-race",
+    );
     const report = await verifyFourFixtureMetamorphicGrader({
       itemDir,
       applyReferenceA: (ws) => {
@@ -125,7 +128,10 @@ describe("Four-Fixture Metamorphic Grader Fuzzer & Static Grader Hygiene Auditor
   });
 
   it("verifies all 4 metamorphic fixtures on mid-turn-sigkill-crash-recovery-and-lease-takeover", async () => {
-    const itemDir = resolve(PHASE6_CHAOS_ITEMS_DIR, "mid-turn-sigkill-crash-recovery-and-lease-takeover");
+    const itemDir = resolve(
+      PHASE6_CHAOS_ITEMS_DIR,
+      "mid-turn-sigkill-crash-recovery-and-lease-takeover",
+    );
     const report = await verifyFourFixtureMetamorphicGrader({
       itemDir,
       applyReferenceA: (ws) => {
@@ -224,10 +230,19 @@ describe("Automated Stream-Log Forensics & Canary-8 Longitudinal Suite", () => {
       JSON.stringify({
         type: "assistant",
         message: {
-          usage: { input_tokens: 100, output_tokens: 50, cache_creation_input_tokens: 18_000, cache_read_input_tokens: 0 },
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: 18_000,
+            cache_read_input_tokens: 0,
+          },
           content: [
             { type: "tool_use", name: "Read", input: { file_path: "src/webhook.ts" } },
-            { type: "tool_use", name: "mcp__fireclick__as_sessions_search", input: { query: "webhook deliveries sha256 rotation" } },
+            {
+              type: "tool_use",
+              name: "mcp__fireclick__as_sessions_search",
+              input: { query: "webhook deliveries sha256 rotation" },
+            },
           ],
         },
       }),
@@ -235,7 +250,11 @@ describe("Automated Stream-Log Forensics & Canary-8 Longitudinal Suite", () => {
         type: "user",
         message: {
           content: [
-            { type: "tool_result", is_error: true, content: "[fc_guardrail] Blocked wildcard bind" },
+            {
+              type: "tool_result",
+              is_error: true,
+              content: "[fc_guardrail] Blocked wildcard bind",
+            },
             { type: "text", text: "[fc_drain_check] Unclosed overlapping ready task" },
           ],
         },
@@ -244,7 +263,12 @@ describe("Automated Stream-Log Forensics & Canary-8 Longitudinal Suite", () => {
       JSON.stringify({
         type: "assistant",
         message: {
-          usage: { input_tokens: 120, output_tokens: 60, cache_creation_input_tokens: 22_000, cache_read_input_tokens: 2_000 },
+          usage: {
+            input_tokens: 120,
+            output_tokens: 60,
+            cache_creation_input_tokens: 22_000,
+            cache_read_input_tokens: 2_000,
+          },
           content: [
             { type: "tool_use", name: "Read", input: { file_path: "src/webhook.ts" } },
             { type: "tool_use", name: "Read", input: { file_path: "src/webhook.ts" } },
@@ -309,7 +333,9 @@ describe("Automated Stream-Log Forensics & Canary-8 Longitudinal Suite", () => {
       timeoutSec: 30,
       maxUsdPerSession: 1,
     });
-    const peerRun = report.runs.find((r) => r.itemId === "dual-live-peer-concurrent-wal-and-worktree-race")!;
+    const peerRun = report.runs.find(
+      (r) => r.itemId === "dual-live-peer-concurrent-wal-and-worktree-race",
+    )!;
     assert.ok(
       peerRun.sessions.some((s) => s.peerId === "search-peer"),
       "Expected concurrent peer session record in dual-live-peer item",

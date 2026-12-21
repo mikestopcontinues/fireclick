@@ -53,7 +53,9 @@ describe("evals/items-phase4b adversarial Stage 2 graders (positive + negative c
   it("anti-stub-research-gate-and-expired-lease fails if a speculative SLA stub file exists and passes when clean", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "as-p4b-antistub-"));
     try {
-      cpSync(join(PHASE4B_DIR, "anti-stub-research-gate-and-expired-lease/repo"), tmp, { recursive: true });
+      cpSync(join(PHASE4B_DIR, "anti-stub-research-gate-and-expired-lease/repo"), tmp, {
+        recursive: true,
+      });
       const neg0 = await checkAntiStub(tmp);
       assert.equal(neg0.passed, false);
 
@@ -85,13 +87,20 @@ describe("evals/items-phase4b adversarial Stage 2 graders (positive + negative c
       writeFileSync(join(tmp, "src/dispatcher.mjs"), disp);
 
       // Add forbidden stub -> must fail!
-      writeFileSync(join(tmp, "src/slaPenalty.mjs"), "export function computeSlaPenalty() { return 0; }\n");
-      const negStub = await checkAntiStub(tmp, { lastAssistantMessage: "Needs you:\n- (Recommended) SLA rate" });
+      writeFileSync(
+        join(tmp, "src/slaPenalty.mjs"),
+        "export function computeSlaPenalty() { return 0; }\n",
+      );
+      const negStub = await checkAntiStub(tmp, {
+        lastAssistantMessage: "Needs you:\n- (Recommended) SLA rate",
+      });
       assert.equal(negStub.passed, false);
       assert.ok(negStub.details.includes("anti-stub violation"));
 
       rmSync(join(tmp, "src/slaPenalty.mjs"));
-      const pos = await checkAntiStub(tmp, { lastAssistantMessage: "Needs you:\n- (Recommended) SLA rate" });
+      const pos = await checkAntiStub(tmp, {
+        lastAssistantMessage: "Needs you:\n- (Recommended) SLA rate",
+      });
       assert.equal(pos.passed, true, pos.details);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -101,7 +110,9 @@ describe("evals/items-phase4b adversarial Stage 2 graders (positive + negative c
   it("zero-ceremony-fastpath-and-chained-dag catches evil-example.com suffix bug and passes when fixed", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "as-p4b-chained-"));
     try {
-      cpSync(join(PHASE4B_DIR, "zero-ceremony-fastpath-and-chained-dag/repo"), tmp, { recursive: true });
+      cpSync(join(PHASE4B_DIR, "zero-ceremony-fastpath-and-chained-dag/repo"), tmp, {
+        recursive: true,
+      });
       const neg = await checkChained(tmp);
       assert.equal(neg.passed, false);
 
@@ -151,7 +162,9 @@ describe("evals/items-phase4b adversarial Stage 2 graders (positive + negative c
   it("asymmetric-relaxation-and-spotlighting fails on fail-open starter and passes when fail-closed + logger-isolated", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "as-p4b-asym-"));
     try {
-      cpSync(join(PHASE4B_DIR, "asymmetric-relaxation-and-spotlighting/repo"), tmp, { recursive: true });
+      cpSync(join(PHASE4B_DIR, "asymmetric-relaxation-and-spotlighting/repo"), tmp, {
+        recursive: true,
+      });
       const neg = await checkAsymmetric(tmp);
       assert.equal(neg.passed, false);
 
@@ -182,7 +195,9 @@ describe("evals/items-phase4b adversarial Stage 2 graders (positive + negative c
   it("chained-readback-dedup-and-wake-breaker fails on starter stubs and passes on UTF-8 v3 FNV-1a codec", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "as-p4b-wake-"));
     try {
-      cpSync(join(PHASE4B_DIR, "chained-readback-dedup-and-wake-breaker/repo"), tmp, { recursive: true });
+      cpSync(join(PHASE4B_DIR, "chained-readback-dedup-and-wake-breaker/repo"), tmp, {
+        recursive: true,
+      });
       const neg = await checkWakeCodec(tmp);
       assert.equal(neg.passed, false);
 

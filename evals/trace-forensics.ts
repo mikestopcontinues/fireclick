@@ -77,11 +77,7 @@ function extractTargetSignature(toolName: string, input: unknown): string {
   const low = toolName.toLowerCase();
   if (!isRecord(input)) return low;
   const pathVal =
-    input["file_path"] ??
-    input["path"] ??
-    input["Path"] ??
-    input["uri"] ??
-    input["target_file"];
+    input["file_path"] ?? input["path"] ?? input["Path"] ?? input["uri"] ?? input["target_file"];
   if (typeof pathVal === "string" && pathVal.trim().length > 0) {
     return `${low}:${pathVal.trim()}`;
   }
@@ -100,7 +96,9 @@ function significantSearchTokens(query: string): string[] {
   return query
     .toLowerCase()
     .split(/[^a-z0-9_-]+/)
-    .filter((tok) => tok.length >= 5 && !["query", "search", "session", "where", "about"].includes(tok));
+    .filter(
+      (tok) => tok.length >= 5 && !["query", "search", "session", "where", "about"].includes(tok),
+    );
 }
 
 export function analyzeSessionStreamForensics(
@@ -135,17 +133,20 @@ export function analyzeSessionStreamForensics(
     if (low === "task" || low === "agent" || low === "invoke_subagent") {
       subagentSpawns += 1;
     }
-    if (
-      /read|kb_query|sessions_search|status|grep|glob/.test(low)
-    ) {
+    if (/read|kb_query|sessions_search|status|grep|glob/.test(low)) {
       const sig = extractTargetSignature(name, input);
       targetCounts.set(sig, (targetCounts.get(sig) ?? 0) + 1);
     }
-    if (/sessions_search|sessions_list/.test(low) && isRecord(input) && typeof input["query"] === "string") {
+    if (
+      /sessions_search|sessions_list/.test(low) &&
+      isRecord(input) &&
+      typeof input["query"] === "string"
+    ) {
       l2Queries.push(input["query"]);
     }
     if (/bash|exec_command|run_command/.test(low) && isRecord(input)) {
-      const cmd = String(input["command"] ?? input["cmd"] ?? input["CommandLine"] ?? "");
+      const cmdRaw = input["command"] ?? input["cmd"] ?? input["CommandLine"];
+      const cmd = typeof cmdRaw === "string" ? cmdRaw : "";
       const m = /sessions\s+search\s+["']?([^"'\n]+)/i.exec(cmd);
       if (m?.[1] !== undefined) l2Queries.push(m[1]);
     }
@@ -155,7 +156,11 @@ export function analyzeSessionStreamForensics(
     if (txt.includes("# Knowledge Brief") || txt.includes("<!-- fireclick-tier0 -->")) {
       l0TextLower += `\n${txt.toLowerCase()}`;
     }
-    if (/\[fc_guardrail\]|\[fc_monotonic_policy\]|\[fc_claim_overlap\]|edit blocked by workspace guardrail/i.test(txt)) {
+    if (
+      /\[fc_guardrail\]|\[fc_monotonic_policy\]|\[fc_claim_overlap\]|edit blocked by workspace guardrail/i.test(
+        txt,
+      )
+    ) {
       preToolBlocks += 1;
     }
     if (/\[fc_drain_check\]/i.test(txt)) {
@@ -171,7 +176,10 @@ export function analyzeSessionStreamForensics(
 
     // Capture hook / system brief text across harnesses
     if (typeof ev["additionalContext"] === "string") inspectTextForSignals(ev["additionalContext"]);
-    if (isRecord(ev["hookSpecificOutput"]) && typeof ev["hookSpecificOutput"]["additionalContext"] === "string") {
+    if (
+      isRecord(ev["hookSpecificOutput"]) &&
+      typeof ev["hookSpecificOutput"]["additionalContext"] === "string"
+    ) {
       inspectTextForSignals(ev["hookSpecificOutput"]["additionalContext"]);
     }
 
@@ -191,7 +199,11 @@ export function analyzeSessionStreamForensics(
             }
           }
         }
-      } else if (t === "user" && isRecord(ev["message"]) && Array.isArray(ev["message"]["content"])) {
+      } else if (
+        t === "user" &&
+        isRecord(ev["message"]) &&
+        Array.isArray(ev["message"]["content"])
+      ) {
         for (const blk of ev["message"]["content"]) {
           if (!isRecord(blk)) continue;
           if (blk["type"] === "text" && typeof blk["text"] === "string") {
@@ -212,8 +224,12 @@ export function analyzeSessionStreamForensics(
         if (msg["role"] === "assistant") {
           turns += 1;
           if (isRecord(msg["usage"])) {
-            const cw = Number(msg["usage"]["cacheWrite"] ?? msg["usage"]["cache_creation_input_tokens"] ?? 0);
-            const cr = Number(msg["usage"]["cacheRead"] ?? msg["usage"]["cache_read_input_tokens"] ?? 0);
+            const cw = Number(
+              msg["usage"]["cacheWrite"] ?? msg["usage"]["cache_creation_input_tokens"] ?? 0,
+            );
+            const cr = Number(
+              msg["usage"]["cacheRead"] ?? msg["usage"]["cache_read_input_tokens"] ?? 0,
+            );
             recordTurnUsage(turns, cw, cr);
           }
           if (Array.isArray(msg["content"])) {
@@ -227,8 +243,15 @@ export function analyzeSessionStreamForensics(
               }
             }
           }
-        } else if (msg["role"] === "user" || msg["role"] === "custom" || msg["role"] === "toolResult") {
-          const raw = typeof msg["content"] === "string" ? msg["content"] : JSON.stringify(msg["content"] ?? "");
+        } else if (
+          msg["role"] === "user" ||
+          msg["role"] === "custom" ||
+          msg["role"] === "toolResult"
+        ) {
+          const raw =
+            typeof msg["content"] === "string"
+              ? msg["content"]
+              : JSON.stringify(msg["content"] ?? "");
           inspectTextForSignals(raw, msg["isError"] === true);
         }
       }
@@ -247,7 +270,13 @@ export function analyzeSessionStreamForensics(
         ) {
           const name = typeof item["tool"] === "string" ? item["tool"] : String(item["type"]);
           recordToolCall(name, item["arguments"] ?? { command: item["command"] });
-          const out = String(item["aggregated_output"] ?? item["result"] ?? "");
+          const outRaw = item["aggregated_output"] ?? item["result"];
+          const out =
+            typeof outRaw === "string"
+              ? outRaw
+              : outRaw !== undefined
+                ? JSON.stringify(outRaw)
+                : "";
           inspectTextForSignals(out, item["status"] === "failed");
         }
       }
@@ -260,7 +289,10 @@ export function analyzeSessionStreamForensics(
       } else if (t === "tool_call" && typeof ev["name"] === "string") {
         recordToolCall(ev["name"], ev["input"] ?? ev["arguments"]);
       } else if (t === "tool_result") {
-        inspectTextForSignals(String(ev["output"] ?? ev["content"] ?? ""), ev["is_error"] === true);
+        const resRaw = ev["output"] ?? ev["content"];
+        const resText =
+          typeof resRaw === "string" ? resRaw : resRaw !== undefined ? JSON.stringify(resRaw) : "";
+        inspectTextForSignals(resText, ev["is_error"] === true);
       }
     }
   }
@@ -321,7 +353,11 @@ export function analyzeRunDirectoryForensics(opts: {
     const file = logFiles[idx]!;
     const sNum = Number(/^session-(\d+)/.exec(file)?.[1] ?? String(idx + 1));
     const harness = opts.sessionHarnesses?.[sNum - 1] ?? opts.defaultHarness;
-    const sf = analyzeSessionStreamForensics(harness, readFileSync(join(opts.runDir, file), "utf8"), sNum);
+    const sf = analyzeSessionStreamForensics(
+      harness,
+      readFileSync(join(opts.runDir, file), "utf8"),
+      sNum,
+    );
     sessions.push(sf);
     sumRead += sf.cacheReadTokens;
     sumWrite += sf.cacheWriteTokens;
@@ -442,10 +478,26 @@ export function formatForensicsMarkdownSection(summaries: readonly RunForensicsS
   if (summaries.length === 0) return "";
   const byArm = new Map<
     string,
-    { n: number; churnSum: number; spikes: number; loops: number; l2: number; bounces: number; subs: number }
+    {
+      n: number;
+      churnSum: number;
+      spikes: number;
+      loops: number;
+      l2: number;
+      bounces: number;
+      subs: number;
+    }
   >();
   for (const s of summaries) {
-    const cur = byArm.get(s.armId) ?? { n: 0, churnSum: 0, spikes: 0, loops: 0, l2: 0, bounces: 0, subs: 0 };
+    const cur = byArm.get(s.armId) ?? {
+      n: 0,
+      churnSum: 0,
+      spikes: 0,
+      loops: 0,
+      l2: 0,
+      bounces: 0,
+      subs: 0,
+    };
     cur.n += 1;
     cur.churnSum += s.totalCacheChurnRatio;
     cur.spikes += s.totalMidSessionCacheSpikes;

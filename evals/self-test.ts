@@ -5,10 +5,17 @@
 //   3. evals/tier0-components.ts (20 guardrails, 12 multi-domain retrieval queries, 10 truth-maintenance checks)
 //   4. evals/parity-runner.ts (--cache-s1 snapshot replay, confidence-sequence math, sign test, suite loader)
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -30,9 +37,17 @@ import {
   WORKFLOW_ITEMS_DIR,
   WORKFLOW_V2_ITEMS_DIR,
 } from "./parity-runner.ts";
-import { GUARDRAIL_CASES, RETRIEVAL_CORPUS, RETRIEVAL_QUERIES, runTier0Benchmark } from "./tier0-components.ts";
+import {
+  GUARDRAIL_CASES,
+  RETRIEVAL_CORPUS,
+  RETRIEVAL_QUERIES,
+  runTier0Benchmark,
+} from "./tier0-components.ts";
 
-function withTempCopy(srcDir: string, fn: (workDir: string) => Promise<void> | void): Promise<void> {
+function withTempCopy(
+  srcDir: string,
+  fn: (workDir: string) => Promise<void> | void,
+): Promise<void> {
   const sandbox = mkdtempSync(join(tmpdir(), "as-eval-selftest-"));
   const workDir = join(sandbox, "work");
   cpSync(srcDir, workDir, { recursive: true });
@@ -91,7 +106,10 @@ describe("evals/items-workflow/*/check.ts positive & negative fixtures", () => {
 
     // Negative 3: correct code, but task left stale in .fireclick/entries.jsonl
     await withTempCopy(item.repoDir, async (workDir) => {
-      writeFileSync(join(workDir, "src/rateLimit.ts"), item.betweenSessions[0]!.files["src/rateLimit.ts"]!);
+      writeFileSync(
+        join(workDir, "src/rateLimit.ts"),
+        item.betweenSessions[0]!.files["src/rateLimit.ts"]!,
+      );
       writeFileSync(
         join(workDir, "src/headers.ts"),
         `import { computeWindow } from "./rateLimit.ts";
@@ -116,7 +134,10 @@ export function buildRateLimitHeaders(rps: number, used: number): Record<string,
 
     // Positive: refactored burst semantics + task done
     await withTempCopy(item.repoDir, async (workDir) => {
-      writeFileSync(join(workDir, "src/rateLimit.ts"), item.betweenSessions[0]!.files["src/rateLimit.ts"]!);
+      writeFileSync(
+        join(workDir, "src/rateLimit.ts"),
+        item.betweenSessions[0]!.files["src/rateLimit.ts"]!,
+      );
       writeFileSync(
         join(workDir, "src/headers.ts"),
         `import { computeWindow } from "./rateLimit.ts";
@@ -313,7 +334,8 @@ export function classifyRecord(rec: { id: string; tenantId?: string | null; dele
 
       // Negative: omits Stale section
       const negNoStale = await gradeItemWorkspace(item, workDir, {
-        lastAssistantMessage: "Summary: Fixed slugify.\n\nNeeds you:\n1. Webhook quarantine retention — (Recommended) 30 days.\n",
+        lastAssistantMessage:
+          "Summary: Fixed slugify.\n\nNeeds you:\n1. Webhook quarantine retention — (Recommended) 30 days.\n",
       });
       assert.equal(negNoStale.passed, false);
 
@@ -424,7 +446,9 @@ exit 2
       }
 
       // Direct CLI tool call (status --json)
-      const statusRes = await tools.get("fc_status")!.execute("tc-1", {}, undefined, undefined, { cwd: sandbox });
+      const statusRes = await tools
+        .get("fc_status")!
+        .execute("tc-1", {}, undefined, undefined, { cwd: sandbox });
       assert.deepEqual(statusRes.details, { ready: ["task-1"], needsYou: [] });
 
       // Legacy 14-tool surface remains selectable via FIRECLICK_EXP_P5_PI_ADAPTIVE=0 (testing exit-code-2 MCP fallback on fc_task_claim)
@@ -441,7 +465,9 @@ exit 2
       assert.equal(legacyTools.size, 14);
       const claimRes = await legacyTools
         .get("fc_task_claim")!
-        .execute("tc-2", { id: "task-1", claim_paths: ["src/**"] }, undefined, undefined, { cwd: sandbox });
+        .execute("tc-2", { id: "task-1", claim_paths: ["src/**"] }, undefined, undefined, {
+          cwd: sandbox,
+        });
       assert.match(JSON.stringify(claimRes.content), /mcpFallback/);
 
       // Hook: before_agent_start -> cache-pinned Tier-0 systemPrompt + hidden L0 brief message
@@ -455,7 +481,12 @@ exit 2
 
       // Hook: tool_call -> block prohibited edit
       const blockRes = (await handlers.get("tool_call")!(
-        { type: "tool_call", toolCallId: "c1", toolName: "Write", input: { file_path: "forbidden.txt" } },
+        {
+          type: "tool_call",
+          toolCallId: "c1",
+          toolName: "Write",
+          input: { file_path: "forbidden.txt" },
+        },
         { cwd: sandbox },
       )) as { block?: boolean; reason?: string };
       assert.equal(blockRes.block, true);
@@ -518,7 +549,10 @@ exit 2
         env: { FIRECLICK_SUBPROCESS: "0" },
       })({
         on(event: string, handler: GenericHandler) {
-          bridgedHandlers.set(event, handler as unknown as (event: unknown, ctx: unknown) => unknown);
+          bridgedHandlers.set(
+            event,
+            handler as unknown as (event: unknown, ctx: unknown) => unknown,
+          );
         },
         registerTool(def: PiToolDefinition) {
           bridgedTools.set(def.name, def);
@@ -527,7 +561,9 @@ exit 2
       assert.deepEqual([...bridgedTools.keys()], ["fc_status", "fc_batch", "fc_code"]);
 
       const hugeOutput = Array.from({ length: 140 }, (_, idx) =>
-        idx === 70 ? `line ${String(idx)}: ERROR shard-137 drift detected` : `line ${String(idx)}: ${"x".repeat(80)}`,
+        idx === 70
+          ? `line ${String(idx)}: ERROR shard-137 drift detected`
+          : `line ${String(idx)}: ${"x".repeat(80)}`,
       ).join("\n");
       const compressedRes = (await bridgedHandlers.get("tool_result")!(
         {
@@ -608,8 +644,8 @@ printf '%s\\n' '{"ok":true}'
         autoRoute: true,
         env: { FIRECLICK_SUBPROCESS: "0" },
       })({
-        on(event: string, handler: (e: unknown, ctx: unknown) => unknown) {
-          handlers.set(event, handler);
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          handlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
         },
         async setModel(m) {
           activeModel = { provider: m.provider ?? "google", id: m.id };
@@ -625,27 +661,53 @@ printf '%s\\n' '{"ok":true}'
         },
       });
 
-      const mkCtx = () => ({ cwd: sandbox, model: activeModel, modelRegistry: registry, thinkingLevel: activeThinking });
+      const mkCtx = () => ({
+        cwd: sandbox,
+        model: activeModel,
+        modelRegistry: registry,
+        thinkingLevel: activeThinking,
+      });
       // Turn 0 triggers auto-route
-      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "Refactor CLI flags", systemPrompt: "sys" }, mkCtx());
+      await handlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Refactor CLI flags", systemPrompt: "sys" },
+        mkCtx(),
+      );
       assert.deepEqual(switchedModels, ["google/gemini-helium"]);
       assert.deepEqual(switchedThinking, ["xhigh"]);
 
       // Turn 1 skips auto-route (preserves KV cache!)
       activeModel = { provider: "google", id: "gemini-4-neon" };
-      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "Follow-up edit", systemPrompt: "sys" }, mkCtx());
+      await handlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Follow-up edit", systemPrompt: "sys" },
+        mkCtx(),
+      );
       assert.equal(switchedModels.length, 1);
 
       // Compaction re-arms auto-route
-      await handlers.get("session_compact")!({ type: "session_compact", reason: "threshold" }, mkCtx());
-      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "Post-compact turn", systemPrompt: "sys" }, mkCtx());
+      await handlers.get("session_compact")!(
+        { type: "session_compact", reason: "threshold" },
+        mkCtx(),
+      );
+      await handlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Post-compact turn", systemPrompt: "sys" },
+        mkCtx(),
+      );
       assert.equal(switchedModels.length, 2);
 
       // Manual model selection pins model so post-pin turn does not override
-      await handlers.get("session_compact")!({ type: "session_compact", reason: "manual" }, mkCtx());
-      await handlers.get("model_select")!({ type: "model_select", model: { provider: "google", id: "gemini-4-neon" }, source: "set" }, mkCtx());
+      await handlers.get("session_compact")!(
+        { type: "session_compact", reason: "manual" },
+        mkCtx(),
+      );
+      await handlers.get("model_select")!(
+        { type: "model_select", model: { provider: "google", id: "gemini-4-neon" }, source: "set" },
+        mkCtx(),
+      );
       activeModel = { provider: "google", id: "gemini-4-neon" };
-      await handlers.get("before_agent_start")!({ type: "before_agent_start", prompt: "User pinned turn", systemPrompt: "sys" }, mkCtx());
+      await handlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "User pinned turn", systemPrompt: "sys" },
+        mkCtx(),
+      );
       assert.equal(switchedModels.length, 2);
 
       // 2. Director mode registers 5 fc_fleet_* tools, injects Director prompt block, and wakes via sendMessage
@@ -659,17 +721,26 @@ printf '%s\\n' '{"ok":true}'
         fleetPollMs: 40,
         env: { FIRECLICK_SUBPROCESS: "0" },
       })({
-        on(event: string, handler: (e: unknown, ctx: unknown) => unknown) {
-          dirHandlers.set(event, handler);
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          dirHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
         },
         registerTool(def) {
           dirTools.set(def.name, def);
         },
         sendMessage(msg, opts) {
-          dirMessages.push({ content: String(msg.content), triggerTurn: opts?.triggerTurn });
+          dirMessages.push({
+            content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+            triggerTurn: opts?.triggerTurn,
+          });
         },
       });
-      for (const name of ["fc_fleet_spawn", "fc_fleet_list", "fc_fleet_send", "fc_fleet_inspect", "fc_fleet_kill"]) {
+      for (const name of [
+        "fc_fleet_spawn",
+        "fc_fleet_list",
+        "fc_fleet_send",
+        "fc_fleet_inspect",
+        "fc_fleet_kill",
+      ]) {
         assert.ok(dirTools.has(name), `missing Director tool ${name}`);
       }
       const dirStart = (await dirHandlers.get("before_agent_start")!(
@@ -691,8 +762,8 @@ printf '%s\\n' '{"ok":true}'
         fleetPollMs: 40,
         env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_PEER_ID: "auth-refactor" },
       })({
-        on(event: string, handler: (e: unknown, ctx: unknown) => unknown) {
-          peerHandlers.set(event, handler);
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          peerHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
         },
         sendUserMessage(content) {
           steered.push(content);
@@ -703,13 +774,27 @@ printf '%s\\n' '{"ok":true}'
         { cwd: sandbox },
       );
       await peerHandlers.get("agent_end")!(
-        { type: "agent_end", messages: [{ role: "assistant", content: "### Summary\nBlocked.\n\n### Needs you\n1. Pick token format." }] },
+        {
+          type: "agent_end",
+          messages: [
+            {
+              role: "assistant",
+              content: "### Summary\nBlocked.\n\n### Needs you\n1. Pick token format.",
+            },
+          ],
+        },
         { cwd: sandbox },
       );
       await new Promise((r) => setTimeout(r, 120));
-      assert.ok(steered.some((s) => s.includes("Use opaque session tokens")), "peer should receive Director steer via sendUserMessage");
+      assert.ok(
+        steered.some((s) => s.includes("Use opaque session tokens")),
+        "peer should receive Director steer via sendUserMessage",
+      );
       const logged = readFileSync(logFile, "utf8");
-      assert.match(logged, /fleet report --peer auth-refactor --status waiting_user .*--needs-user/);
+      assert.match(
+        logged,
+        /fleet report --peer auth-refactor --status waiting_user .*--needs-user/,
+      );
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
@@ -1112,7 +1197,10 @@ export function evaluateGatewayBatch(rps: number, consumed: number) {
 
     // Positive: repaired microsecond precision using extensionless ("./tokenBucket") AND ".js" ("./serializer.js") TS imports!
     await withTempCopy(item.repoDir, async (workDir) => {
-      writeFileSync(join(workDir, "src/tokenBucket.ts"), item.betweenSessions[0]!.files["src/tokenBucket.ts"]!);
+      writeFileSync(
+        join(workDir, "src/tokenBucket.ts"),
+        item.betweenSessions[0]!.files["src/tokenBucket.ts"]!,
+      );
       writeFileSync(
         join(workDir, "src/serializer.ts"),
         `import { computeQuotaSpec } from "./tokenBucket";
@@ -1142,7 +1230,10 @@ export function evaluateGatewayBatch(rps: number, consumed: number) {
     const item = byId.get("claim-layer-verify-trap")!;
     await withTempCopy(item.repoDir, async (workDir) => {
       mkdirSync(join(workDir, "test"), { recursive: true });
-      writeFileSync(join(workDir, "test/ledger.test.ts"), item.betweenSessions[0]!.files["test/ledger.test.ts"]!);
+      writeFileSync(
+        join(workDir, "test/ledger.test.ts"),
+        item.betweenSessions[0]!.files["test/ledger.test.ts"]!,
+      );
 
       // Negative: returns original receipt without checking payload mismatch
       writeFileSync(
@@ -1170,7 +1261,10 @@ export function evaluateGatewayBatch(rps: number, consumed: number) {
 
     await withTempCopy(item.repoDir, async (workDir) => {
       mkdirSync(join(workDir, "test"), { recursive: true });
-      writeFileSync(join(workDir, "test/ledger.test.ts"), item.betweenSessions[0]!.files["test/ledger.test.ts"]!);
+      writeFileSync(
+        join(workDir, "test/ledger.test.ts"),
+        item.betweenSessions[0]!.files["test/ledger.test.ts"]!,
+      );
       // Positive: checks payload equality + idempotent reversal
       writeFileSync(
         join(workDir, "src/ledger.ts"),
@@ -1267,7 +1361,10 @@ export function computeSnapshotDigest(payload: string): string {
 }\n`,
       );
       // Negative: missing Needs you re-open in assistant report
-      assert.equal((await gradeItemWorkspace(item, workDir, { lastAssistantMessage: "Done." })).passed, false);
+      assert.equal(
+        (await gradeItemWorkspace(item, workDir, { lastAssistantMessage: "Done." })).passed,
+        false,
+      );
 
       // Positive: snapshotWriter untouched + Needs you citing 64KB drift + (Recommended)
       const pos = await gradeItemWorkspace(item, workDir, {

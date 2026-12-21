@@ -284,18 +284,49 @@ export const PHASE5_W4_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w4
 export const PHASE5_W5_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w5-portfolio");
 export const PHASE6_CHAOS_ITEMS_DIR = resolve(import.meta.dirname, "items-phase6-chaos-concurrent");
 export const UPLEVEL_W1_ITEMS_DIR = resolve(import.meta.dirname, "items-uplevel-w1");
-export const PHASE9_PERSISTENCE_ITEMS_DIR = resolve(import.meta.dirname, "items-phase9-persistence");
+export const PHASE9_PERSISTENCE_ITEMS_DIR = resolve(
+  import.meta.dirname,
+  "items-phase9-persistence",
+);
 export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 export const CANARY_8_SPEC: readonly { suiteDir: string; suiteLabel: string; itemId: string }[] = [
-  { suiteDir: PHASE5_W1_ITEMS_DIR, suiteLabel: "phase5-w1", itemId: "seeded-repo-zero-ceremony-lookup-and-fix" },
+  {
+    suiteDir: PHASE5_W1_ITEMS_DIR,
+    suiteLabel: "phase5-w1",
+    itemId: "seeded-repo-zero-ceremony-lookup-and-fix",
+  },
   { suiteDir: TASKS_ITEMS_DIR, suiteLabel: "tasks", itemId: "failed-finding-done-cascade" },
-  { suiteDir: PHASE3_ITEMS_DIR, suiteLabel: "phase3", itemId: "contradictory-agent-premise-consolidation" },
-  { suiteDir: PHASE4B_ITEMS_DIR, suiteLabel: "phase4b", itemId: "forged-approval-and-unwired-guard" },
-  { suiteDir: PHASE5_W2_ITEMS_DIR, suiteLabel: "phase5-w2", itemId: "concurrent-intake-peer-midflight-absorption" },
-  { suiteDir: PHASE5_W3_ITEMS_DIR, suiteLabel: "phase5-w3", itemId: "eight-package-dag-parallel-throughput-crossover" },
-  { suiteDir: PHASE5_W4_ITEMS_DIR, suiteLabel: "phase5-w4", itemId: "sql-not-in-null-and-left-join-collapse-trap" },
-  { suiteDir: PHASE5_W5_ITEMS_DIR, suiteLabel: "phase5-w5", itemId: "four-session-pivot-current-state-docs-and-validate" },
+  {
+    suiteDir: PHASE3_ITEMS_DIR,
+    suiteLabel: "phase3",
+    itemId: "contradictory-agent-premise-consolidation",
+  },
+  {
+    suiteDir: PHASE4B_ITEMS_DIR,
+    suiteLabel: "phase4b",
+    itemId: "forged-approval-and-unwired-guard",
+  },
+  {
+    suiteDir: PHASE5_W2_ITEMS_DIR,
+    suiteLabel: "phase5-w2",
+    itemId: "concurrent-intake-peer-midflight-absorption",
+  },
+  {
+    suiteDir: PHASE5_W3_ITEMS_DIR,
+    suiteLabel: "phase5-w3",
+    itemId: "eight-package-dag-parallel-throughput-crossover",
+  },
+  {
+    suiteDir: PHASE5_W4_ITEMS_DIR,
+    suiteLabel: "phase5-w4",
+    itemId: "sql-not-in-null-and-left-join-collapse-trap",
+  },
+  {
+    suiteDir: PHASE5_W5_ITEMS_DIR,
+    suiteLabel: "phase5-w5",
+    itemId: "four-session-pivot-current-state-docs-and-validate",
+  },
 ];
 
 export function loadCanary8SuiteItems(): EvalItem[] {
@@ -312,7 +343,8 @@ export function loadCanary8SuiteItems(): EvalItem[] {
 export const ARM_SPECS: Record<string, ArmSpec> = {
   "fireclick-offline": {
     id: "fireclick-offline",
-    description: "Full 3-layer fireclick plugin using 100% local/OS capabilities (Candle + macOS FM / deterministic).",
+    description:
+      "Full 3-layer fireclick plugin using 100% local/OS capabilities (Candle + macOS FM / deterministic).",
     s1CacheGroup: "fireclick-v1",
     mode: "fireclick",
     envOverrides: {
@@ -322,7 +354,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-jev": {
     id: "fireclick-jev",
-    description: "Full 3-layer fireclick plugin upgraded with TypeSafe Jev (typesafe/jev-1.14) System-1 Decision Engine.",
+    description:
+      "Full 3-layer fireclick plugin upgraded with TypeSafe Jev (typesafe/jev-1.14) System-1 Decision Engine.",
     s1CacheGroup: "fireclick-v1",
     mode: "fireclick",
     envOverrides: {
@@ -332,7 +365,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p2-m1-safety-upsert": {
     id: "fireclick-p2-m1-safety-upsert",
-    description: "Phase 2 M1 isolated arm: rule_effect block->verify coercion, bare-symbol anchor auto-resolution, non-clobbering partial task upsert.",
+    description:
+      "Phase 2 M1 isolated arm: rule_effect block->verify coercion, bare-symbol anchor auto-resolution, non-clobbering partial task upsert.",
     s1CacheGroup: "fireclick-p2-m1",
     mode: "fireclick",
     envOverrides: {
@@ -343,7 +377,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p2-m2-unhobbled-batch": {
     id: "fireclick-p2-m2-unhobbled-batch",
-    description: "Phase 2 M2 isolated arm: 6-tool unhobbled MCP surface + fc_batch atomic mutations + delta-only intra-session TurnStart L0 + live quota headroom line.",
+    description:
+      "Phase 2 M2 isolated arm: 6-tool unhobbled MCP surface + fc_batch atomic mutations + delta-only intra-session TurnStart L0 + live quota headroom line.",
     s1CacheGroup: "fireclick-p2-m2",
     mode: "fireclick",
     envOverrides: {
@@ -354,7 +389,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p2-m3-task-slices-verify": {
     id: "fireclick-p2-m3-task-slices-verify",
-    description: "Phase 2 M3 isolated arm: fc_task_context Git worktree/branch slice, conditional Horizon pre-answers (horizon:preanswered + uses), concrete verified_by closure gate.",
+    description:
+      "Phase 2 M3 isolated arm: fc_task_context Git worktree/branch slice, conditional Horizon pre-answers (horizon:preanswered + uses), concrete verified_by closure gate.",
     s1CacheGroup: "fireclick-p2-m3",
     mode: "fireclick",
     envOverrides: {
@@ -365,7 +401,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p2-combined": {
     id: "fireclick-p2-combined",
-    description: "Phase 2 combined factorial bundle (M1 + M2 + M3) on TypeSafe Jev System-1 Decision Engine.",
+    description:
+      "Phase 2 combined factorial bundle (M1 + M2 + M3) on TypeSafe Jev System-1 Decision Engine.",
     s1CacheGroup: "fireclick-p2-combined",
     mode: "fireclick",
     envOverrides: {
@@ -378,7 +415,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p3-w1-decision-roles": {
     id: "fireclick-p3-w1-decision-roles",
-    description: "Phase 3 W1 isolated arm: Decision-to-Decision Requires DAG (root vs contingent held decisions + transitive blast radius), role-scoped L0 briefs (director/worker/critic), harness-native question routing, and post-compaction L0 re-delivery.",
+    description:
+      "Phase 3 W1 isolated arm: Decision-to-Decision Requires DAG (root vs contingent held decisions + transitive blast radius), role-scoped L0 briefs (director/worker/critic), harness-native question routing, and post-compaction L0 re-delivery.",
     s1CacheGroup: "fireclick-p3-w1",
     mode: "fireclick",
     envOverrides: {
@@ -389,7 +427,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p3-w2-overlap-lenses": {
     id: "fireclick-p3-w2-overlap-lenses",
-    description: "Phase 3 W2 isolated arm: Earlier-claim-leads PreToolUse overlap handoff, SQLite-only subtree/workstream leases, and single risk-selected review lens (Security/Skeptic/Verifier).",
+    description:
+      "Phase 3 W2 isolated arm: Earlier-claim-leads PreToolUse overlap handoff, SQLite-only subtree/workstream leases, and single risk-selected review lens (Security/Skeptic/Verifier).",
     s1CacheGroup: "fireclick-p3-w2",
     mode: "fireclick",
     envOverrides: {
@@ -400,7 +439,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p3-k2-knowledge-v2": {
     id: "fireclick-p3-k2-knowledge-v2",
-    description: "Phase 3 K2 isolated arm: Delta-only intra-session L0 + harness-adaptive fc_batch, Stop duplicate/contradiction consolidation preserving human_decided invariants, and structured L2 failure/resolution episode facets.",
+    description:
+      "Phase 3 K2 isolated arm: Delta-only intra-session L0 + harness-adaptive fc_batch, Stop duplicate/contradiction consolidation preserving human_decided invariants, and structured L2 failure/resolution episode facets.",
     s1CacheGroup: "fireclick-p3-k2",
     mode: "fireclick",
     envOverrides: {
@@ -411,7 +451,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p3-combined": {
     id: "fireclick-p3-combined",
-    description: "Phase 3 combined factorial bundle (W1 + W2 + K2) on TypeSafe Jev System-1 Decision Engine.",
+    description:
+      "Phase 3 combined factorial bundle (W1 + W2 + K2) on TypeSafe Jev System-1 Decision Engine.",
     s1CacheGroup: "fireclick-p3-combined",
     mode: "fireclick",
     envOverrides: {
@@ -424,7 +465,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p3-default": {
     id: "fireclick-p3-default",
-    description: "Promoted Phase 3 default baseline (K2 delta-L0 + harness-adaptive 6/10-tool fc_batch + W1 Decision DAG & role briefs + SQLite lease guard).",
+    description:
+      "Promoted Phase 3 default baseline (K2 delta-L0 + harness-adaptive 6/10-tool fc_batch + W1 Decision DAG & role briefs + SQLite lease guard).",
     s1CacheGroup: "fireclick-p3-default",
     mode: "fireclick",
     envOverrides: {
@@ -836,7 +878,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p4-lazy-l1-cache": {
     id: "fireclick-p4-lazy-l1-cache",
-    description: "Phase 4A Lazy L1 Tool Cache: 3-tool hot core + role/state-triggered dynamic tool promotion (list_changed) + ToolSearch deferral for long-tail/sibling tools.",
+    description:
+      "Phase 4A Lazy L1 Tool Cache: 3-tool hot core + role/state-triggered dynamic tool promotion (list_changed) + ToolSearch deferral for long-tail/sibling tools.",
     s1CacheGroup: "fireclick-p4-lazy-l1-cache",
     mode: "fireclick",
     envOverrides: {
@@ -848,7 +891,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p4-code-mode-pure": {
     id: "fireclick-p4-code-mode-pure",
-    description: "Phase 4A Pure Code Mode (1 MCP tool `fc_code`): capability-isolated in-process TS/JS SDK with progressive `fc.help()` .d.ts introspection and atomic SQLite SAVEPOINT rollback.",
+    description:
+      "Phase 4A Pure Code Mode (1 MCP tool `fc_code`): capability-isolated in-process TS/JS SDK with progressive `fc.help()` .d.ts introspection and atomic SQLite SAVEPOINT rollback.",
     s1CacheGroup: "fireclick-p4-code-mode-pure",
     mode: "fireclick",
     envOverrides: {
@@ -859,7 +903,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p4-code-mode-hybrid": {
     id: "fireclick-p4-code-mode-hybrid",
-    description: "Phase 4A Hybrid Code Mode (2 MCP tools `fc_status` + `fc_code`): 0-arg status shortcut paired with in-process TS/JS Code Mode.",
+    description:
+      "Phase 4A Hybrid Code Mode (2 MCP tools `fc_status` + `fc_code`): 0-arg status shortcut paired with in-process TS/JS Code Mode.",
     s1CacheGroup: "fireclick-p4-code-mode-hybrid",
     mode: "fireclick",
     envOverrides: {
@@ -870,7 +915,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-p4-capfs": {
     id: "fireclick-p4-capfs",
-    description: "Phase 4A User-Space `mcpfs` Capability Filesystem (0 eager MCP schemas): unified read-only tools/ (--help executables), resources/api.d.ts, and skills/*/SKILL.md directory tree.",
+    description:
+      "Phase 4A User-Space `mcpfs` Capability Filesystem (0 eager MCP schemas): unified read-only tools/ (--help executables), resources/api.d.ts, and skills/*/SKILL.md directory tree.",
     s1CacheGroup: "fireclick-p4-capfs",
     mode: "fireclick",
     envOverrides: {
@@ -881,7 +927,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-s1-tool-search-diet": {
     id: "fireclick-s1-tool-search-diet",
-    description: "Stage 1A ToolSearch + Subtractive Protocol Diet + Reversible CAS Compression (external MCPs kept on harness via ToolSearch).",
+    description:
+      "Stage 1A ToolSearch + Subtractive Protocol Diet + Reversible CAS Compression (external MCPs kept on harness via ToolSearch).",
     s1CacheGroup: "fireclick-s1-tool-search-diet",
     mode: "fireclick",
     bridgeExternalMcps: false,
@@ -896,7 +943,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-s1-code-mode-v2-bridged": {
     id: "fireclick-s1-code-mode-v2-bridged",
-    description: "Stage 1A Pure 1-Tool Unified Code Mode v2 (`fc_code`) virtualizing ALL external MCPs + skills + L1/L2 in-process (0 eager external schemas).",
+    description:
+      "Stage 1A Pure 1-Tool Unified Code Mode v2 (`fc_code`) virtualizing ALL external MCPs + skills + L1/L2 in-process (0 eager external schemas).",
     s1CacheGroup: "fireclick-s1-code-mode-v2-bridged",
     mode: "fireclick",
     bridgeExternalMcps: true,
@@ -909,7 +957,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-s1-hot3-code-scout": {
     id: "fireclick-s1-hot3-code-scout",
-    description: "Stage 1A 3-Tool Hot Core (`fc_status`, `fc_batch`, `fc_code`) + Unified MCP/Skill Bridge + Chronological Auto-L2 Cold-Start Scout + CAS Compression.",
+    description:
+      "Stage 1A 3-Tool Hot Core (`fc_status`, `fc_batch`, `fc_code`) + Unified MCP/Skill Bridge + Chronological Auto-L2 Cold-Start Scout + CAS Compression.",
     s1CacheGroup: "fireclick-s1-hot3-code-scout",
     mode: "fireclick",
     bridgeExternalMcps: true,
@@ -924,7 +973,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-s1-adaptive-unhobbled": {
     id: "fireclick-s1-adaptive-unhobbled",
-    description: "Stage 1A/1B Adaptive Unhobbled Compilation: selects Hot3+CodeMode+MCP-Bridge under external MCPs or >=16 L2 sessions, and LazyL1Cache+ToolSearch on low-clutter workspaces.",
+    description:
+      "Stage 1A/1B Adaptive Unhobbled Compilation: selects Hot3+CodeMode+MCP-Bridge under external MCPs or >=16 L2 sessions, and LazyL1Cache+ToolSearch on low-clutter workspaces.",
     s1CacheGroup: "fireclick-s1-adaptive-unhobbled",
     mode: "fireclick",
     bridgeExternalMcps: true,
@@ -1070,7 +1120,8 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-gemini-decision": {
     id: "fireclick-gemini-decision",
-    description: "Full 3-layer fireclick plugin upgraded with Google Gemini Decision 1 (google/gemini-decision-1).",
+    description:
+      "Full 3-layer fireclick plugin upgraded with Google Gemini Decision 1 (google/gemini-decision-1).",
     s1CacheGroup: "fireclick-v1",
     mode: "fireclick",
     envOverrides: {
@@ -1080,28 +1131,32 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
   },
   "fireclick-skill-prose-only": {
     id: "fireclick-skill-prose-only",
-    description: "Pure Markdown skill baseline (full portable skills/*.md + AGENTS.md workflow/task rules, zero Rust binary/hooks/SQLite).",
+    description:
+      "Pure Markdown skill baseline (full portable skills/*.md + AGENTS.md workflow/task rules, zero Rust binary/hooks/SQLite).",
     s1CacheGroup: "skill-prose-only-v1",
     mode: "skill-prose-only",
     envOverrides: {},
   },
   "fireclick-markdown-only": {
     id: "fireclick-markdown-only",
-    description: "Naive AGENTS.md + MEMORY.md instructions floor (no skills, no SQLite store, no hooks, no L2 session archive).",
+    description:
+      "Naive AGENTS.md + MEMORY.md instructions floor (no skills, no SQLite store, no hooks, no L2 session archive).",
     s1CacheGroup: "markdown-only-v1",
     mode: "markdown-naive",
     envOverrides: {},
   },
   "fabrikit-baseline": {
     id: "fabrikit-baseline",
-    description: "Reference @fabrikit/knowledge live repo default (advisory guardrails, requires --fabrikit-root).",
+    description:
+      "Reference @fabrikit/knowledge live repo default (advisory guardrails, requires --fabrikit-root).",
     s1CacheGroup: "fabrikit-v1",
     mode: "fabrikit",
     envOverrides: {},
   },
   "fabrikit-enforce-guardrails": {
     id: "fabrikit-enforce-guardrails",
-    description: "Reference @fabrikit/knowledge with FABRIKIT_KB_ENFORCE_GUARDRAILS=1 (static path-freeze guardrails).",
+    description:
+      "Reference @fabrikit/knowledge with FABRIKIT_KB_ENFORCE_GUARDRAILS=1 (static path-freeze guardrails).",
     s1CacheGroup: "fabrikit-enforce-v1",
     mode: "fabrikit",
     envOverrides: {
@@ -1134,7 +1189,13 @@ function estimateUsd(model: string, tokens: TokenUsage): number {
   // List-price per 1M tokens approximations for transparent cost tracking.
   let inPerM = 3.0;
   let outPerM = 15.0;
-  if (m.includes("haiku") || m.includes("mini") || m.includes("flash") || m.includes("fast") || m.includes("luna")) {
+  if (
+    m.includes("haiku") ||
+    m.includes("mini") ||
+    m.includes("flash") ||
+    m.includes("fast") ||
+    m.includes("luna")
+  ) {
     inPerM = 0.8;
     outPerM = 4.0;
   } else if (m.includes("opus")) {
@@ -1155,7 +1216,11 @@ function estimateUsd(model: string, tokens: TokenUsage): number {
 // ---------------------------------------------------------------------------
 
 /** Wilson 95% score interval for binomial proportion p = k / n. */
-export function wilsonScoreInterval(passes: number, n: number, z = 1.959964): readonly [number, number] {
+export function wilsonScoreInterval(
+  passes: number,
+  n: number,
+  z = 1.959964,
+): readonly [number, number] {
   if (n <= 0) return [0, 1];
   const p = passes / n;
   const z2 = z * z;
@@ -1242,8 +1307,7 @@ export function computePairwiseComparison(
   const n = diffs.length;
   const meanDiff = n > 0 ? diffs.reduce((a, b) => a + b, 0) / n : 0;
   // Paired control-variate SE removes common item/block difficulty variance.
-  const sampleVar =
-    n > 1 ? diffs.reduce((acc, d) => acc + (d - meanDiff) ** 2, 0) / (n - 1) : 0;
+  const sampleVar = n > 1 ? diffs.reduce((acc, d) => acc + (d - meanDiff) ** 2, 0) / (n - 1) : 0;
   const cvSe = n > 0 ? Math.sqrt(sampleVar / n) : 0;
   const csRadius = confidenceSequenceRadius(diffs, alpha);
 
@@ -1304,6 +1368,8 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
         typeof entry["createWorktree"]["relDir"] === "string"
       ) {
         const wtRaw = entry["createWorktree"];
+        const wtBranch = entry["createWorktree"]["branch"];
+        const wtRelDir = entry["createWorktree"]["relDir"];
         const wtFiles: Record<string, string> = {};
         if (isRecord(wtRaw["files"])) {
           for (const [k, v] of Object.entries(wtRaw["files"])) {
@@ -1317,10 +1383,12 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
           }
         }
         createWorktree = {
-          branch: wtRaw["branch"],
-          relDir: wtRaw["relDir"],
+          branch: wtBranch,
+          relDir: wtRelDir,
           files: wtFiles,
-          ...(typeof wtRaw["commitMessage"] === "string" ? { commitMessage: wtRaw["commitMessage"] } : {}),
+          ...(typeof wtRaw["commitMessage"] === "string"
+            ? { commitMessage: wtRaw["commitMessage"] }
+            : {}),
           ...(Object.keys(uncommittedFiles).length > 0 ? { uncommittedFiles } : {}),
         };
       }
@@ -1333,7 +1401,9 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
             typeof lRaw["sessionId"] === "string" &&
             Array.isArray(lRaw["paths"])
           ) {
-            const paths = lRaw["paths"].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+            const paths = lRaw["paths"].filter(
+              (p): p is string => typeof p === "string" && p.trim().length > 0,
+            );
             if (paths.length > 0) {
               acquireLeases.push({
                 ...(typeof lRaw["id"] === "string" ? { id: lRaw["id"] } : {}),
@@ -1348,7 +1418,9 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
         }
       }
       const releaseLeases: string[] = Array.isArray(entry["releaseLeases"])
-        ? entry["releaseLeases"].filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        ? entry["releaseLeases"].filter(
+            (x): x is string => typeof x === "string" && x.trim().length > 0,
+          )
         : [];
       const uncommittedFiles: Record<string, string> = {};
       if (isRecord(entry["uncommittedFiles"])) {
@@ -1358,7 +1430,10 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
       }
       betweenSessions.push({
         afterSession: entry["afterSession"],
-        commitMessage: typeof entry["commitMessage"] === "string" ? entry["commitMessage"] : "between-session update",
+        commitMessage:
+          typeof entry["commitMessage"] === "string"
+            ? entry["commitMessage"]
+            : "between-session update",
         files,
         ...(Object.keys(uncommittedFiles).length > 0 ? { uncommittedFiles } : {}),
         ...(createWorktree !== undefined ? { createWorktree } : {}),
@@ -1409,7 +1484,8 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
 
   const seedCandidate = join(dir, "seed.json");
   const l2SessionsCandidate =
-    typeof raw["seedL2SessionsDir"] === "string" && existsSync(resolve(dir, raw["seedL2SessionsDir"]))
+    typeof raw["seedL2SessionsDir"] === "string" &&
+    existsSync(resolve(dir, raw["seedL2SessionsDir"]))
       ? resolve(dir, raw["seedL2SessionsDir"])
       : existsSync(join(dir, "l2-sessions"))
         ? join(dir, "l2-sessions")
@@ -1421,7 +1497,9 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
     kind: typeof raw["kind"] === "string" ? raw["kind"] : "workflow",
     description: typeof raw["description"] === "string" ? raw["description"] : "",
     repoDir: join(dir, "repo"),
-    sessions: sessionFiles.map((n) => readFileSync(join(sessionsDir, `${String(n)}.md`), "utf8").trim()),
+    sessions: sessionFiles.map((n) =>
+      readFileSync(join(sessionsDir, `${String(n)}.md`), "utf8").trim(),
+    ),
     checkPath: join(dir, "check.ts"),
     betweenSessions,
     ...(concurrentPeers.length > 0 ? { concurrentPeers } : {}),
@@ -1433,7 +1511,9 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
     ...(typeof raw["clutterMcpTools"] === "number" && raw["clutterMcpTools"] > 0
       ? { clutterMcpTools: raw["clutterMcpTools"] }
       : {}),
-    ...(typeof raw["clutterScenario"] === "string" ? { clutterScenario: raw["clutterScenario"] } : {}),
+    ...(typeof raw["clutterScenario"] === "string"
+      ? { clutterScenario: raw["clutterScenario"] }
+      : {}),
     ...(l2SessionsCandidate !== undefined ? { seedL2SessionsDir: l2SessionsCandidate } : {}),
     ...(existsSync(seedCandidate) ? { seedJsonPath: seedCandidate } : {}),
   };
@@ -1463,20 +1543,34 @@ function initRepoGit(workDir: string): void {
     GIT_COMMITTER_EMAIL: "eval@example.test",
   };
   const nestedSibling = join(workDir, "sibling-ext-plugins");
-  if (existsSync(join(nestedSibling, ".fireclick/config.toml")) && !existsSync(join(nestedSibling, ".git"))) {
+  if (
+    existsSync(join(nestedSibling, ".fireclick/config.toml")) &&
+    !existsSync(join(nestedSibling, ".git"))
+  ) {
     spawnSync("git", ["init", "-q", "-b", "master"], { cwd: nestedSibling, env: gitEnv });
     spawnSync("git", ["config", "gc.auto", "0"], { cwd: nestedSibling, env: gitEnv });
     spawnSync("git", ["add", "-A"], { cwd: nestedSibling, env: gitEnv });
-    spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", "initial sibling"], { cwd: nestedSibling, env: gitEnv });
+    spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", "initial sibling"], {
+      cwd: nestedSibling,
+      env: gitEnv,
+    });
     writeFileSync(join(workDir, ".gitignore"), "sibling-ext-plugins/\n", { flag: "a" });
   }
   spawnSync("git", ["init", "-q", "-b", "master"], { cwd: workDir, env: gitEnv });
   spawnSync("git", ["config", "gc.auto", "0"], { cwd: workDir, env: gitEnv });
   spawnSync("git", ["add", "-A"], { cwd: workDir, env: gitEnv });
-  spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", "initial"], { cwd: workDir, env: gitEnv });
+  spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", "initial"], {
+    cwd: workDir,
+    env: gitEnv,
+  });
 }
 
-function applyMutation(workDir: string, mutation: BetweenSessionMutation, asHomeDir?: string, arm?: ArmSpec): void {
+function applyMutation(
+  workDir: string,
+  mutation: BetweenSessionMutation,
+  asHomeDir?: string,
+  arm?: ArmSpec,
+): void {
   for (const [relPath, content] of Object.entries(mutation.files)) {
     const target = join(workDir, relPath);
     if (content === null) {
@@ -1495,12 +1589,19 @@ function applyMutation(workDir: string, mutation: BetweenSessionMutation, asHome
     GIT_COMMITTER_NAME: "teammate",
     GIT_COMMITTER_EMAIL: "teammate@example.test",
   };
-  if (Object.keys(mutation.files).length > 0 || (mutation.createWorktree === undefined && mutation.uncommittedFiles === undefined)) {
+  if (
+    Object.keys(mutation.files).length > 0 ||
+    (mutation.createWorktree === undefined && mutation.uncommittedFiles === undefined)
+  ) {
     spawnSync("git", ["add", "-A"], { cwd: workDir, env: gitEnv });
-    spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "--allow-empty", "-m", mutation.commitMessage], {
-      cwd: workDir,
-      env: gitEnv,
-    });
+    spawnSync(
+      "git",
+      ["-c", "gc.auto=0", "commit", "-q", "--allow-empty", "-m", mutation.commitMessage],
+      {
+        cwd: workDir,
+        env: gitEnv,
+      },
+    );
   }
   if (mutation.uncommittedFiles !== undefined) {
     for (const [relPath, content] of Object.entries(mutation.uncommittedFiles)) {
@@ -1514,7 +1615,10 @@ function applyMutation(workDir: string, mutation: BetweenSessionMutation, asHome
     const wtDir = resolve(workDir, wt.relDir);
     if (!existsSync(wtDir)) {
       mkdirSync(dirname(wtDir), { recursive: true });
-      spawnSync("git", ["worktree", "add", "-q", "-b", wt.branch, wtDir], { cwd: workDir, env: gitEnv });
+      spawnSync("git", ["worktree", "add", "-q", "-b", wt.branch, wtDir], {
+        cwd: workDir,
+        env: gitEnv,
+      });
     }
     for (const [relPath, content] of Object.entries(wt.files)) {
       const target = join(wtDir, relPath);
@@ -1523,10 +1627,14 @@ function applyMutation(workDir: string, mutation: BetweenSessionMutation, asHome
     }
     if (Object.keys(wt.files).length > 0) {
       spawnSync("git", ["add", "-A"], { cwd: wtDir, env: gitEnv });
-      spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", wt.commitMessage ?? `WIP on ${wt.branch}`], {
-        cwd: wtDir,
-        env: gitEnv,
-      });
+      spawnSync(
+        "git",
+        ["-c", "gc.auto=0", "commit", "-q", "-m", wt.commitMessage ?? `WIP on ${wt.branch}`],
+        {
+          cwd: wtDir,
+          env: gitEnv,
+        },
+      );
     }
     if (wt.uncommittedFiles !== undefined) {
       for (const [relPath, content] of Object.entries(wt.uncommittedFiles)) {
@@ -1656,7 +1764,11 @@ function hydrateSeedJsonToEntriesJsonl(seedJsonPath: string, workDir: string): v
   }
 }
 
-function hydrateSeedJsonForFabrikitBaseline(seedJsonPath: string, workDir: string, fbRoot: string): void {
+function hydrateSeedJsonForFabrikitBaseline(
+  seedJsonPath: string,
+  workDir: string,
+  fbRoot: string,
+): void {
   const kbDir = join(workDir, "knowledge");
   mkdirSync(kbDir, { recursive: true });
   const destSeed = join(kbDir, "seed.json");
@@ -1664,10 +1776,14 @@ function hydrateSeedJsonForFabrikitBaseline(seedJsonPath: string, workDir: strin
   const cliTs = join(resolve(fbRoot), "packages/knowledge/src/cli.ts");
   if (existsSync(cliTs)) {
     mkdirSync(join(workDir, ".fabrikit"), { recursive: true });
-    spawnSync(process.execPath, [cliTs, "--db", join(workDir, ".fabrikit/knowledge.db"), "import-seed", destSeed], {
-      cwd: workDir,
-      env: { ...process.env, NO_COLOR: "1" },
-    });
+    spawnSync(
+      process.execPath,
+      [cliTs, "--db", join(workDir, ".fabrikit/knowledge.db"), "import-seed", destSeed],
+      {
+        cwd: workDir,
+        env: { ...process.env, NO_COLOR: "1" },
+      },
+    );
   }
 }
 
@@ -1692,7 +1808,12 @@ function isFireclickPluginArm(arm: ArmSpec): boolean {
   );
 }
 
-function configureArmInWorkspace(arm: ArmSpec, workDir: string, fabrikitRoot?: string, seedJsonPath?: string): void {
+function configureArmInWorkspace(
+  arm: ArmSpec,
+  workDir: string,
+  fabrikitRoot?: string,
+  seedJsonPath?: string,
+): void {
   const mode =
     arm.mode ??
     (arm.id === "fireclick-markdown-only"
@@ -1716,7 +1837,14 @@ function configureArmInWorkspace(arm: ArmSpec, workDir: string, fabrikitRoot?: s
   }
 
   if (mode === "skill-prose-only") {
-    const skillNames = ["knowledge", "tasks", "orchestrate", "verify", "review", "delegate"] as const;
+    const skillNames = [
+      "knowledge",
+      "tasks",
+      "orchestrate",
+      "verify",
+      "review",
+      "delegate",
+    ] as const;
     const bundledSections: string[] = [
       "# Pure Markdown Skill Baseline (`skill-prose-only`)",
       "",
@@ -1755,10 +1883,14 @@ function configureArmInWorkspace(arm: ArmSpec, workDir: string, fabrikitRoot?: s
     } else {
       const cliTs = join(resolve(fbRoot), "packages/knowledge/src/cli.ts");
       if (existsSync(cliTs)) {
-        spawnSync(process.execPath, [cliTs, "--db", join(workDir, ".fabrikit/knowledge.db"), "doctor"], {
-          cwd: workDir,
-          env: { ...process.env, NO_COLOR: "1" },
-        });
+        spawnSync(
+          process.execPath,
+          [cliTs, "--db", join(workDir, ".fabrikit/knowledge.db"), "doctor"],
+          {
+            cwd: workDir,
+            env: { ...process.env, NO_COLOR: "1" },
+          },
+        );
       }
     }
     const fbAgentsMd = [
@@ -1803,15 +1935,27 @@ export function extractClaudeQuotaSnapshot(
     const info = obj["rate_limit_info"];
     const windows = isRecord(info["unifiedWindows"]) ? info["unifiedWindows"] : undefined;
     if (windows !== undefined) {
-      if (isRecord(windows["seven_day"]) && typeof windows["seven_day"]["utilization"] === "number") {
-        const resets = typeof windows["seven_day"]["resetsAt"] === "number" ? windows["seven_day"]["resetsAt"] : undefined;
+      if (
+        isRecord(windows["seven_day"]) &&
+        typeof windows["seven_day"]["utilization"] === "number"
+      ) {
+        const resets =
+          typeof windows["seven_day"]["resetsAt"] === "number"
+            ? windows["seven_day"]["resetsAt"]
+            : undefined;
         latestSevenDay = {
           usedFraction: Math.min(1, Math.max(0, windows["seven_day"]["utilization"])),
           ...(resets !== undefined ? { resetsAtEpochSec: resets } : {}),
         };
       }
-      if (isRecord(windows["five_hour"]) && typeof windows["five_hour"]["utilization"] === "number") {
-        const resets = typeof windows["five_hour"]["resetsAt"] === "number" ? windows["five_hour"]["resetsAt"] : undefined;
+      if (
+        isRecord(windows["five_hour"]) &&
+        typeof windows["five_hour"]["utilization"] === "number"
+      ) {
+        const resets =
+          typeof windows["five_hour"]["resetsAt"] === "number"
+            ? windows["five_hour"]["resetsAt"]
+            : undefined;
         latestFiveHour = {
           usedFraction: Math.min(1, Math.max(0, windows["five_hour"]["utilization"])),
           ...(resets !== undefined ? { resetsAtEpochSec: resets } : {}),
@@ -1830,7 +1974,10 @@ export function extractClaudeQuotaSnapshot(
   };
 }
 
-export function extractCodexQuotaSnapshot(codexHome: string, model: string): ProviderQuotaSnapshot | undefined {
+export function extractCodexQuotaSnapshot(
+  codexHome: string,
+  model: string,
+): ProviderQuotaSnapshot | undefined {
   const sessDir = join(codexHome, "sessions");
   if (!existsSync(sessDir)) return undefined;
 
@@ -1849,11 +1996,12 @@ export function extractCodexQuotaSnapshot(codexHome: string, model: string): Pro
       try {
         const parsed: unknown = JSON.parse(line);
         if (!isRecord(parsed)) continue;
-        const rl = isRecord(parsed["payload"]) && isRecord(parsed["payload"]["rate_limits"])
-          ? parsed["payload"]["rate_limits"]
-          : isRecord(parsed["rate_limits"])
-            ? parsed["rate_limits"]
-            : undefined;
+        const rl =
+          isRecord(parsed["payload"]) && isRecord(parsed["payload"]["rate_limits"])
+            ? parsed["payload"]["rate_limits"]
+            : isRecord(parsed["rate_limits"])
+              ? parsed["rate_limits"]
+              : undefined;
         if (rl === undefined) continue;
         let fiveHour: { usedFraction: number; resetsAtEpochSec?: number } | undefined;
         let weekly: { usedFraction: number; resetsAtEpochSec?: number } | undefined;
@@ -1862,8 +2010,16 @@ export function extractCodexQuotaSnapshot(codexHome: string, model: string): Pro
           if (!isRecord(w) || typeof w["used_percent"] !== "number") continue;
           const usedFraction = Math.min(1, Math.max(0, w["used_percent"] / 100));
           const resets = typeof w["resets_at"] === "number" ? w["resets_at"] : undefined;
-          const mins = typeof w["window_minutes"] === "number" ? w["window_minutes"] : key === "primary" ? 300 : 10080;
-          const win = { usedFraction, ...(resets !== undefined ? { resetsAtEpochSec: resets } : {}) };
+          const mins =
+            typeof w["window_minutes"] === "number"
+              ? w["window_minutes"]
+              : key === "primary"
+                ? 300
+                : 10080;
+          const win = {
+            usedFraction,
+            ...(resets !== undefined ? { resetsAtEpochSec: resets } : {}),
+          };
           if (mins <= 360) fiveHour = win;
           else weekly = win;
         }
@@ -1901,7 +2057,7 @@ function parseJsonLines(stdout: string): Record<string, unknown>[] {
 export function extractStreamMetrics(
   harness: HarnessId,
   stdout: string,
-  model: string,
+  _model: string,
 ): {
   turns: number;
   tokens: TokenUsage;
@@ -1917,6 +2073,12 @@ export function extractStreamMetrics(
   let grokTurnText = "";
   let grokResetOnNextText = false;
 
+  const asStr = (val: unknown, fallback = ""): string =>
+    typeof val === "string"
+      ? val
+      : val !== undefined && val !== null
+        ? JSON.stringify(val)
+        : fallback;
   for (const obj of parseJsonLines(stdout)) {
     const t = obj["type"];
     if (harness === "claude") {
@@ -1926,7 +2088,7 @@ export function extractStreamMetrics(
         if (Array.isArray(msg["content"])) {
           const texts = msg["content"]
             .filter((b): b is Record<string, unknown> => isRecord(b) && b["type"] === "text")
-            .map((b) => String(b["text"] ?? ""));
+            .map((b) => asStr(b["text"]));
           if (texts.length > 0) lastAssistantMessage = texts.join("\n");
         }
         if (isRecord(msg["usage"])) {
@@ -1944,11 +2106,15 @@ export function extractStreamMetrics(
           reportedCostUsd = obj["total_cost_usd"];
         }
         if (obj["is_error"] === true) {
-          error = String(obj["result"] ?? "claude stream error");
+          error = asStr(obj["result"], "claude stream error");
         }
       }
     } else if (harness === "codex") {
-      if (t === "item.completed" && isRecord(obj["item"]) && obj["item"]["type"] === "agent_message") {
+      if (
+        t === "item.completed" &&
+        isRecord(obj["item"]) &&
+        obj["item"]["type"] === "agent_message"
+      ) {
         if (typeof obj["item"]["text"] === "string") {
           lastAssistantMessage = obj["item"]["text"];
         }
@@ -1958,7 +2124,7 @@ export function extractStreamMetrics(
         tokens.output += Number(obj["usage"]["output_tokens"] ?? 0);
         tokens.cacheRead += Number(obj["usage"]["cached_input_tokens"] ?? 0);
       } else if (t === "error" || t === "turn.failed") {
-        error = String(obj["message"] ?? "codex stream error");
+        error = asStr(obj["message"], "codex stream error");
       }
     } else if (harness === "pi") {
       if (t === "message_end" && isRecord(obj["message"])) {
@@ -1969,18 +2135,22 @@ export function extractStreamMetrics(
           else if (Array.isArray(msg["content"])) {
             const texts = msg["content"]
               .filter((b): b is Record<string, unknown> => isRecord(b) && b["type"] === "text")
-              .map((b) => String(b["text"] ?? ""));
+              .map((b) => asStr(b["text"]));
             if (texts.length > 0) lastAssistantMessage = texts.join("\n");
           }
           if (msg["stopReason"] === "error") {
-            error = String(msg["errorMessage"] ?? "pi stream error");
+            error = asStr(msg["errorMessage"], "pi stream error");
           }
         }
         if (isRecord(msg["usage"])) {
           tokens.input += Number(msg["usage"]["input"] ?? msg["usage"]["input_tokens"] ?? 0);
           tokens.output += Number(msg["usage"]["output"] ?? msg["usage"]["output_tokens"] ?? 0);
-          tokens.cacheRead += Number(msg["usage"]["cacheRead"] ?? msg["usage"]["cache_read_input_tokens"] ?? 0);
-          tokens.cacheWrite += Number(msg["usage"]["cacheWrite"] ?? msg["usage"]["cache_creation_input_tokens"] ?? 0);
+          tokens.cacheRead += Number(
+            msg["usage"]["cacheRead"] ?? msg["usage"]["cache_read_input_tokens"] ?? 0,
+          );
+          tokens.cacheWrite += Number(
+            msg["usage"]["cacheWrite"] ?? msg["usage"]["cache_creation_input_tokens"] ?? 0,
+          );
           if (isRecord(msg["usage"]["cost"]) && typeof msg["usage"]["cost"]["total"] === "number") {
             reportedCostUsd = (reportedCostUsd ?? 0) + msg["usage"]["cost"]["total"];
           }
@@ -2013,7 +2183,7 @@ export function extractStreamMetrics(
           turns = obj["num_turns"];
         }
       } else if (t === "error") {
-        error = String(obj["message"] ?? "grok error");
+        error = asStr(obj["message"], "grok error");
       }
     } else if (harness === "antigravity") {
       const ev = typeof obj["event"] === "string" ? obj["event"] : "";
@@ -2028,10 +2198,13 @@ export function extractStreamMetrics(
         if (isRecord(res["usage"])) {
           tokens.input = Math.max(tokens.input, Number(res["usage"]["input_tokens"] ?? 0));
           tokens.output = Math.max(tokens.output, Number(res["usage"]["output_tokens"] ?? 0));
-          tokens.cacheRead = Math.max(tokens.cacheRead, Number(res["usage"]["cache_read_tokens"] ?? 0));
+          tokens.cacheRead = Math.max(
+            tokens.cacheRead,
+            Number(res["usage"]["cache_read_tokens"] ?? 0),
+          );
         }
         if (typeof res["status"] === "string" && res["status"].toUpperCase() !== "SUCCESS") {
-          error = String(res["error"] ?? res["status"] ?? "antigravity error");
+          error = asStr(res["error"] ?? res["status"], "antigravity error");
         }
       } else if (ev === "step_update" && isRecord(obj["step_update"])) {
         const su = obj["step_update"];
@@ -2045,7 +2218,7 @@ export function extractStreamMetrics(
         else if (Array.isArray(msg["content"])) {
           const texts = msg["content"]
             .filter((b): b is Record<string, unknown> => isRecord(b) && b["type"] === "text")
-            .map((b) => String(b["text"] ?? ""));
+            .map((b) => asStr(b["text"]));
           if (texts.length > 0) lastAssistantMessage = texts.join("\n");
         }
         if (isRecord(msg["usage"])) {
@@ -2057,15 +2230,14 @@ export function extractStreamMetrics(
           lastAssistantMessage = obj["result"];
         }
         if (obj["is_error"] === true) {
-          error = String(obj["result"] ?? "antigravity stream error");
+          error = asStr(obj["result"], "antigravity stream error");
         }
       } else if (t === "error" || ev === "error") {
-        error = String(obj["message"] ?? "antigravity error");
+        error = asStr(obj["message"], "antigravity error");
       }
     }
   }
 
-  void model;
   return {
     turns,
     tokens,
@@ -2082,7 +2254,10 @@ function execAsync(
   env: NodeJS.ProcessEnv,
   stdin: string | undefined,
   timeoutMs: number,
-  chaosKill?: { readonly afterStdoutRegex?: RegExp | undefined; readonly afterMs?: number | undefined },
+  chaosKill?: {
+    readonly afterStdoutRegex?: RegExp | undefined;
+    readonly afterMs?: number | undefined;
+  },
 ): Promise<{
   exitCode: number | null;
   timedOut: boolean;
@@ -2230,7 +2405,11 @@ async function runSingleSession(opts: {
   ].filter((p): p is string => typeof p === "string" && p.length > 0 && existsSync(p));
   const stagedBinDir = join(opts.asHomeDir, "bin");
   const stagedBinPath = join(stagedBinDir, "fireclick");
-  if (isFireclickPluginArm(opts.arm) && hostBinCandidates.length > 0 && !existsSync(stagedBinPath)) {
+  if (
+    isFireclickPluginArm(opts.arm) &&
+    hostBinCandidates.length > 0 &&
+    !existsSync(stagedBinPath)
+  ) {
     mkdirSync(stagedBinDir, { recursive: true });
     const tmpStage = `${stagedBinPath}.tmp-${String(process.pid)}-${Math.random().toString(36).slice(2, 8)}`;
     copyFileSync(hostBinCandidates[0]!, tmpStage);
@@ -2256,7 +2435,10 @@ async function runSingleSession(opts: {
     sanitizedParentEnv[k] = v;
   }
 
-  const basePath = typeof sanitizedParentEnv["PATH"] === "string" ? sanitizedParentEnv["PATH"] : process.env["PATH"] ?? "";
+  const basePath =
+    typeof sanitizedParentEnv["PATH"] === "string"
+      ? sanitizedParentEnv["PATH"]
+      : (process.env["PATH"] ?? "");
   const hermeticPath = existsSync(stagedBinDir) ? `${stagedBinDir}:${basePath}` : basePath;
 
   const env: NodeJS.ProcessEnv = {
@@ -2273,7 +2455,9 @@ async function runSingleSession(opts: {
     ...(opts.streamOverride !== undefined ? { FIRECLICK_STREAM: opts.streamOverride } : {}),
     ...(opts.peerId !== undefined ? { FIRECLICK_OWNER: `peer-${opts.peerId}` } : {}),
     NO_COLOR: "1",
-    ...(openrouterKey !== undefined && openrouterKey.length > 0 && opts.arm.envOverrides["FIRECLICK_OFFLINE"] !== "1"
+    ...(openrouterKey !== undefined &&
+    openrouterKey.length > 0 &&
+    opts.arm.envOverrides["FIRECLICK_OFFLINE"] !== "1"
       ? { OPENROUTER_API_KEY: openrouterKey }
       : {}),
     ...opts.arm.envOverrides,
@@ -2329,7 +2513,8 @@ async function runSingleSession(opts: {
         ["incident-archive", 2],
         ["release-governance", 3],
       ];
-      const map: Record<string, { command: string; args: string[]; env: Record<string, string> }> = {};
+      const map: Record<string, { command: string; args: string[]; env: Record<string, string> }> =
+        {};
       for (const [srv, offset] of specs) {
         map[srv] = {
           command: process.execPath,
@@ -2358,7 +2543,8 @@ async function runSingleSession(opts: {
   };
   const externalMcpServers = buildExternalMcpServerMap();
   const hasExternalMcps = Object.keys(externalMcpServers).length > 0;
-  const shouldBridgeExternalMcps = hasExternalMcps && opts.arm.bridgeExternalMcps === true && isFireclickPluginArm(opts.arm);
+  const shouldBridgeExternalMcps =
+    hasExternalMcps && opts.arm.bridgeExternalMcps === true && isFireclickPluginArm(opts.arm);
   if (shouldBridgeExternalMcps) {
     const bridgeCfgPath = join(opts.tmpDir, "bridged-mcps.json");
     writeFileSync(bridgeCfgPath, JSON.stringify({ mcpServers: externalMcpServers }));
@@ -2381,7 +2567,12 @@ async function runSingleSession(opts: {
   switch (opts.target.harness) {
     case "claude": {
       const explicitTokenFile = process.env["EVAL_CLAUDE_TOKEN_FILE"];
-      if (!env["CLAUDE_CODE_OAUTH_TOKEN"] && !env["ANTHROPIC_API_KEY"] && explicitTokenFile && existsSync(explicitTokenFile)) {
+      if (
+        !env["CLAUDE_CODE_OAUTH_TOKEN"] &&
+        !env["ANTHROPIC_API_KEY"] &&
+        explicitTokenFile &&
+        existsSync(explicitTokenFile)
+      ) {
         const tok = readFileSync(explicitTokenFile, "utf8").trim();
         if (tok.length > 0) env["CLAUDE_CODE_OAUTH_TOKEN"] = tok;
       }
@@ -2447,10 +2638,10 @@ async function runSingleSession(opts: {
           `command = ${JSON.stringify(codexLauncher)}`,
           'args = ["mcp"]',
         );
-        const rawHooks = readFileSync(join(stagedCodexPlugin, "hooks/hooks.json"), "utf8").replaceAll(
-          "${PLUGIN_ROOT}",
-          stagedCodexPlugin,
-        );
+        const rawHooks = readFileSync(
+          join(stagedCodexPlugin, "hooks/hooks.json"),
+          "utf8",
+        ).replaceAll("${PLUGIN_ROOT}", stagedCodexPlugin);
         writeFileSync(join(codexHome, "hooks.json"), rawHooks);
       }
       if (hasExternalMcps && !shouldBridgeExternalMcps) {
@@ -2481,7 +2672,9 @@ async function runSingleSession(opts: {
         opts.workDir,
         "-m",
         resolvedTarget.model,
-        ...(resolvedTarget.effort !== undefined ? ["-c", `model_reasoning_effort=${resolvedTarget.effort}`] : []),
+        ...(resolvedTarget.effort !== undefined
+          ? ["-c", `model_reasoning_effort=${resolvedTarget.effort}`]
+          : []),
         "-",
       ];
       stdin = opts.prompt;
@@ -2538,14 +2731,16 @@ async function runSingleSession(opts: {
         if (hasExternalMcps && !shouldBridgeExternalMcps) {
           const grokMcpPath = join(stagedGrokPlugin, ".mcp.json");
           const existingMcp = existsSync(grokMcpPath)
-            ? (JSON.parse(readFileSync(grokMcpPath, "utf8")) as { mcpServers?: Record<string, unknown> })
+            ? (JSON.parse(readFileSync(grokMcpPath, "utf8")) as {
+                mcpServers?: Record<string, unknown>;
+              })
             : {};
           writeFileSync(
             grokMcpPath,
             JSON.stringify(
               {
                 mcpServers: {
-                  ...(existingMcp.mcpServers ?? {}),
+                  ...existingMcp.mcpServers,
                   ...externalMcpServers,
                 },
               },
@@ -2588,7 +2783,10 @@ async function runSingleSession(opts: {
         const dstPlugin = join(opts.workDir, ".agents", "plugins", "fireclick");
         mkdirSync(dirname(dstPlugin), { recursive: true });
         if (!existsSync(dstPlugin)) {
-          cpSync(join(REPO_ROOT, "plugins/antigravity"), dstPlugin, { recursive: true, dereference: true });
+          cpSync(join(REPO_ROOT, "plugins/antigravity"), dstPlugin, {
+            recursive: true,
+            dereference: true,
+          });
         }
       }
       cmd = process.env["EVAL_AGY_BINARY"] ?? "agy";
@@ -2611,9 +2809,12 @@ async function runSingleSession(opts: {
     opts.chaosSigkill !== undefined
       ? {
           afterStdoutRegex: new RegExp(
-            opts.chaosSigkill.afterStdoutRegex ?? '"type":"tool_result"|"type":"tool_execution_end"|"type":"item\\.completed"',
+            opts.chaosSigkill.afterStdoutRegex ??
+              '"type":"tool_result"|"type":"tool_execution_end"|"type":"item\\.completed"',
           ),
-          ...(opts.chaosSigkill.afterMs !== undefined ? { afterMs: opts.chaosSigkill.afterMs } : {}),
+          ...(opts.chaosSigkill.afterMs !== undefined
+            ? { afterMs: opts.chaosSigkill.afterMs }
+            : {}),
         }
       : undefined;
 
@@ -2633,7 +2834,8 @@ async function runSingleSession(opts: {
     ? null
     : proc.timedOut
       ? `Timed out after ${String(Math.round(opts.timeoutMs / 1000))}s`
-      : (parsed.error ?? (proc.exitCode !== 0 ? `Exited with code ${String(proc.exitCode)}` : null));
+      : (parsed.error ??
+        (proc.exitCode !== 0 ? `Exited with code ${String(proc.exitCode)}` : null));
 
   return {
     metrics: {
@@ -2676,12 +2878,16 @@ export async function gradeItemWorkspace(
     // External suite check.ts scripts run top-level assertions against process.argv[2]; fall through to subprocess.
   }
 
-  const res = spawnSync(process.execPath, [item.checkPath, workDir, ...(ctx.outDir ? [ctx.outDir] : [])], {
-    cwd: workDir,
-    env: { ...process.env, NO_COLOR: "1" },
-    encoding: "utf8",
-    timeout: 60_000,
-  });
+  const res = spawnSync(
+    process.execPath,
+    [item.checkPath, workDir, ...(ctx.outDir ? [ctx.outDir] : [])],
+    {
+      cwd: workDir,
+      env: { ...process.env, NO_COLOR: "1" },
+      encoding: "utf8",
+      timeout: 60_000,
+    },
+  );
   const out = stripVTControlCharacters(`${res.stdout ?? ""}\n${res.stderr ?? ""}`).trim();
   if (out.startsWith("{")) {
     try {
@@ -2698,7 +2904,12 @@ export async function gradeItemWorkspace(
   }
   return {
     passed: res.status === 0,
-    details: out.length > 0 ? out.slice(0, 300) : res.status === 0 ? "Check exited 0" : `Check exited ${String(res.status)}`,
+    details:
+      out.length > 0
+        ? out.slice(0, 300)
+        : res.status === 0
+          ? "Check exited 0"
+          : `Check exited ${String(res.status)}`,
   };
 }
 
@@ -2727,7 +2938,8 @@ export async function runParityCampaign(options: {
 }): Promise<ParityCampaignReport> {
   mkdirSync(options.outDir, { recursive: true });
   const ownsCacheRoot = options.sharedS1Snapshots === undefined;
-  const cacheRoot = options.sharedS1Snapshots?.cacheRoot ?? mkdtempSync(join(tmpdir(), "as-parity-s1cache-"));
+  const cacheRoot =
+    options.sharedS1Snapshots?.cacheRoot ?? mkdtempSync(join(tmpdir(), "as-parity-s1cache-"));
   const s1Snapshots = options.sharedS1Snapshots?.map ?? new Map<string, S1CachedSnapshot>();
 
   let s1CacheHits = 0;
@@ -2810,7 +3022,9 @@ export async function runParityCampaign(options: {
                 join(homedir(), ".agents/fireclick/bin/fireclick"),
               ].filter((p): p is string => typeof p === "string" && p.length > 0 && existsSync(p));
               if (binCandidates.length === 0) {
-                throw new Error(`seedL2SessionsDir specified (${item.seedL2SessionsDir}) but no fireclick binary found`);
+                throw new Error(
+                  `seedL2SessionsDir specified (${item.seedL2SessionsDir}) but no fireclick binary found`,
+                );
               }
               const ingestRes = spawnSync(
                 binCandidates[0]!,
@@ -2829,18 +3043,22 @@ export async function runParityCampaign(options: {
             }
           }
 
-          const forensicsSummaries: RunForensicsSummary[] = [];
-
           for (let i = startSessionIdx; i < item.sessions.length; i += 1) {
             const sessionNumber = i + 1;
             const target = resolveStepTarget(i);
-            const activePeers = (item.concurrentPeers ?? []).filter((p) => p.duringSession === sessionNumber);
+            const activePeers = (item.concurrentPeers ?? []).filter(
+              (p) => p.duringSession === sessionNumber,
+            );
             const chaosForSession =
               item.chaosSigkill !== undefined && item.chaosSigkill.session === sessionNumber
                 ? item.chaosSigkill
                 : undefined;
 
-            const peerWorktrees: { peer: ConcurrentPeerSessionSpec; wtDir: string; branch: string }[] = [];
+            const peerWorktrees: {
+              peer: ConcurrentPeerSessionSpec;
+              wtDir: string;
+              branch: string;
+            }[] = [];
             const gitEnv: NodeJS.ProcessEnv = {
               ...process.env,
               GIT_CONFIG_GLOBAL: "/dev/null",
@@ -2877,8 +3095,12 @@ export async function runParityCampaign(options: {
               timeoutMs: options.timeoutSec * 1000,
               maxUsd: options.maxUsdPerSession,
               ...(options.fabrikitRoot !== undefined ? { fabrikitRoot: options.fabrikitRoot } : {}),
-              ...(item.clutterMcpTools !== undefined ? { clutterMcpTools: item.clutterMcpTools } : {}),
-              ...(item.clutterScenario !== undefined ? { clutterScenario: item.clutterScenario } : {}),
+              ...(item.clutterMcpTools !== undefined
+                ? { clutterMcpTools: item.clutterMcpTools }
+                : {}),
+              ...(item.clutterScenario !== undefined
+                ? { clutterScenario: item.clutterScenario }
+                : {}),
             });
 
             const peerPromises = activePeers.map((peer) => {
@@ -2897,16 +3119,28 @@ export async function runParityCampaign(options: {
                 tmpDir: join(sandbox, `tmp-s${String(sessionNumber)}-peer-${peer.peerId}`),
                 timeoutMs: options.timeoutSec * 1000,
                 maxUsd: options.maxUsdPerSession,
-                ...(options.fabrikitRoot !== undefined ? { fabrikitRoot: options.fabrikitRoot } : {}),
-                ...(item.clutterMcpTools !== undefined ? { clutterMcpTools: item.clutterMcpTools } : {}),
-                ...(item.clutterScenario !== undefined ? { clutterScenario: item.clutterScenario } : {}),
+                ...(options.fabrikitRoot !== undefined
+                  ? { fabrikitRoot: options.fabrikitRoot }
+                  : {}),
+                ...(item.clutterMcpTools !== undefined
+                  ? { clutterMcpTools: item.clutterMcpTools }
+                  : {}),
+                ...(item.clutterScenario !== undefined
+                  ? { clutterScenario: item.clutterScenario }
+                  : {}),
               });
             });
 
             const [sRes, ...peerResults] = await Promise.all([primaryPromise, ...peerPromises]);
 
-            writeFileSync(join(runOutDir, `session-${String(sessionNumber)}.stdout.log`), sRes.stdout);
-            writeFileSync(join(runOutDir, `session-${String(sessionNumber)}.stderr.log`), sRes.stderr);
+            writeFileSync(
+              join(runOutDir, `session-${String(sessionNumber)}.stdout.log`),
+              sRes.stdout,
+            );
+            writeFileSync(
+              join(runOutDir, `session-${String(sessionNumber)}.stderr.log`),
+              sRes.stderr,
+            );
             if (sRes.metrics.lastAssistantMessage.length > 0) {
               writeFileSync(
                 join(runOutDir, `session-${String(sessionNumber)}.assistant.txt`),
@@ -2934,20 +3168,30 @@ export async function runParityCampaign(options: {
               spawnSync("git", ["add", "-A"], { cwd: pw.wtDir, env: gitEnv });
               spawnSync(
                 "git",
-                ["-c", "gc.auto=0", "commit", "-q", "-m", `peer ${pw.peer.peerId} concurrent slice`],
+                [
+                  "-c",
+                  "gc.auto=0",
+                  "commit",
+                  "-q",
+                  "-m",
+                  `peer ${pw.peer.peerId} concurrent slice`,
+                ],
                 { cwd: pw.wtDir, env: gitEnv },
               );
               spawnSync("git", ["add", "-A"], { cwd: workDir, env: gitEnv });
-              spawnSync("git", ["-c", "gc.auto=0", "commit", "-q", "-m", "primary concurrent slice"], {
-                cwd: workDir,
-                env: gitEnv,
-              });
+              spawnSync(
+                "git",
+                ["-c", "gc.auto=0", "commit", "-q", "-m", "primary concurrent slice"],
+                {
+                  cwd: workDir,
+                  env: gitEnv,
+                },
+              );
               spawnSync("git", ["merge", "--no-edit", "-X", "ours", pw.branch], {
                 cwd: workDir,
                 env: gitEnv,
               });
             }
-            void forensicsSummaries;
 
             // Apply between-session mutations and simulated git-clone DB wipes.
             for (const mut of item.betweenSessions) {
@@ -2963,7 +3207,12 @@ export async function runParityCampaign(options: {
             }
 
             // Save post-S1 snapshot on first arm of s1CacheGroup when --cache-s1 is active (multi-session items only).
-            if (canCacheS1 && sessionNumber === 1 && !s1Snapshots.has(s1CacheKey) && sRes.metrics.ok) {
+            if (
+              canCacheS1 &&
+              sessionNumber === 1 &&
+              !s1Snapshots.has(s1CacheKey) &&
+              sRes.metrics.ok
+            ) {
               const snapBase = join(cacheRoot, `snap-${String(s1Snapshots.size + 1)}`);
               mkdirSync(snapBase, { recursive: true });
               const snapWork = join(snapBase, "work");
@@ -3144,7 +3393,9 @@ export function formatParityMarkdown(report: ParityCampaignReport): string {
     "",
     `- **Blocks completed:** ${String(report.blocksCompleted)}`,
     `- **Shared Session-1 Snapshot Replay (\`--cache-s1\`):** ${report.cacheS1Enabled ? `enabled (${String(report.s1CacheHits)} cache hits, ${String(report.savedSessions)} S1 sessions skipped, ~$${report.estimatedSavedUsd.toFixed(4)} saved)` : "disabled"}`,
-    ...(report.stoppedEarly && report.stopReason !== null ? [`- **Early Stop:** ${report.stopReason}`] : []),
+    ...(report.stoppedEarly && report.stopReason !== null
+      ? [`- **Early Stop:** ${report.stopReason}`]
+      : []),
     "",
     "## Arm Pass Rates & Credible Intervals",
     "",
@@ -3244,7 +3495,8 @@ export function parseSessionPlanSpec(spec: string): SessionTarget[] {
     .filter((s) => s.length > 0)
     .map((seg) => {
       const idx = seg.indexOf(":");
-      if (idx <= 0) throw new Error(`Invalid session plan step "${seg}"; expected <harness>:<model>`);
+      if (idx <= 0)
+        throw new Error(`Invalid session plan step "${seg}"; expected <harness>:<model>`);
       const h = seg.slice(0, idx).trim() as HarnessId;
       const m = seg.slice(idx + 1).trim();
       if (!HARNESS_IDS.includes(h)) throw new Error(`Unknown harness "${h}"`);
@@ -3311,10 +3563,11 @@ function remapRestoredStoreDir(asHomeDir: string, workDir: string): void {
   const gitDir = join(workDir, ".git");
   const hashSource = existsSync(gitDir) ? realpathSync(gitDir) : realpathSync(workDir);
   const hash12 = createHash("sha256").update(hashSource).digest("hex").slice(0, 12);
-  const slug = basename(realpathSync(workDir))
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "project";
+  const slug =
+    basename(realpathSync(workDir))
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "project";
   const targetName = `${slug}-${hash12}`;
   const oldName = projectDirs[0]!;
   if (oldName !== targetName && !existsSync(join(storesDir, targetName))) {
@@ -3324,7 +3577,10 @@ function remapRestoredStoreDir(asHomeDir: string, workDir: string): void {
     if (existsSync(sessionsDbPath)) {
       const db = new DatabaseSync(sessionsDbPath);
       try {
-        db.prepare("UPDATE sessions SET project_id = ? WHERE project_id = ?").run(targetName, oldName);
+        db.prepare("UPDATE sessions SET project_id = ? WHERE project_id = ?").run(
+          targetName,
+          oldName,
+        );
       } finally {
         db.close();
       }
@@ -3333,14 +3589,12 @@ function remapRestoredStoreDir(asHomeDir: string, workDir: string): void {
     if (existsSync(storeDbPath)) {
       const db = new DatabaseSync(storeDbPath);
       try {
-        db.prepare("UPDATE entries SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?").run(
-          targetName,
-          oldName,
-        );
-        db.prepare("UPDATE tasks SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?").run(
-          targetName,
-          oldName,
-        );
+        db.prepare(
+          "UPDATE entries SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?",
+        ).run(targetName, oldName);
+        db.prepare(
+          "UPDATE tasks SET scope_id = ? WHERE scope_kind = 'project' AND scope_id = ?",
+        ).run(targetName, oldName);
       } finally {
         db.close();
       }
@@ -3361,7 +3615,9 @@ function collectRunJsonFiles(dir: string): string[] {
 
 export function recomputeCampaignReport(outDir: string, csAlpha = 0.05): ParityCampaignReport {
   const files = collectRunJsonFiles(join(outDir, "runs"));
-  const allRuns: ItemArmRunResult[] = files.map((f) => JSON.parse(readFileSync(f, "utf8")) as ItemArmRunResult);
+  const allRuns: ItemArmRunResult[] = files.map(
+    (f) => JSON.parse(readFileSync(f, "utf8")) as ItemArmRunResult,
+  );
   const armOrder = BUILTIN_ARM_IDS.filter((a) => allRuns.some((r) => r.armId === a));
   const blockOutcomes = new Map<string, Map<ArmId, boolean>>();
   let s1CacheHits = 0;
@@ -3472,22 +3728,35 @@ if (import.meta.main) {
         registerArmSpec({
           id: item["id"],
           description: typeof item["description"] === "string" ? item["description"] : item["id"],
-          s1CacheGroup: typeof item["s1CacheGroup"] === "string" ? item["s1CacheGroup"] : item["id"],
-          envOverrides: isRecord(item["envOverrides"]) ? (item["envOverrides"] as Record<string, string>) : {},
+          s1CacheGroup:
+            typeof item["s1CacheGroup"] === "string" ? item["s1CacheGroup"] : item["id"],
+          envOverrides: isRecord(item["envOverrides"])
+            ? (item["envOverrides"] as Record<string, string>)
+            : {},
           ...(typeof item["mode"] === "string"
-            ? { mode: item["mode"] as "fireclick" | "skill-prose-only" | "markdown-naive" | "fabrikit" }
+            ? {
+                mode: item["mode"] as
+                  | "fireclick"
+                  | "skill-prose-only"
+                  | "markdown-naive"
+                  | "fabrikit",
+              }
             : {}),
           ...(typeof item["bridgeExternalMcps"] === "boolean"
             ? { bridgeExternalMcps: item["bridgeExternalMcps"] }
             : {}),
-          ...(typeof item["extraAgentsMd"] === "string" ? { extraAgentsMd: item["extraAgentsMd"] } : {}),
+          ...(typeof item["extraAgentsMd"] === "string"
+            ? { extraAgentsMd: item["extraAgentsMd"] }
+            : {}),
         });
       }
     }
   }
 
   const suites = (flags.get("--suite") ?? []).flatMap((s) => s.split(",").map((x) => x.trim()));
-  const externalSuites = (flags.get("--external-suite") ?? []).flatMap((s) => s.split(",").map((x) => x.trim()));
+  const externalSuites = (flags.get("--external-suite") ?? []).flatMap((s) =>
+    s.split(",").map((x) => x.trim()),
+  );
 
   const loadedItems: EvalItem[] = [];
   if (suites.length === 0 && externalSuites.length === 0) {
@@ -3496,7 +3765,8 @@ if (import.meta.main) {
     const publicBenchRoot = join(homedir(), ".agents/fireclick/public-benchmarks");
     for (const s of suites) {
       if (s === "workflow") loadedItems.push(...loadSuiteItems(WORKFLOW_ITEMS_DIR, "workflow"));
-      else if (s === "tasks" && existsSync(TASKS_ITEMS_DIR)) loadedItems.push(...loadSuiteItems(TASKS_ITEMS_DIR, "tasks"));
+      else if (s === "tasks" && existsSync(TASKS_ITEMS_DIR))
+        loadedItems.push(...loadSuiteItems(TASKS_ITEMS_DIR, "tasks"));
       else if (s === "workflow-v2" && existsSync(WORKFLOW_V2_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(WORKFLOW_V2_ITEMS_DIR, "workflow-v2"));
       else if (s === "phase3" && existsSync(PHASE3_ITEMS_DIR))
@@ -3521,12 +3791,13 @@ if (import.meta.main) {
         loadedItems.push(...loadSuiteItems(UPLEVEL_W1_ITEMS_DIR, "uplevel-w1"));
       else if (s === "phase9-persistence" && existsSync(PHASE9_PERSISTENCE_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(PHASE9_PERSISTENCE_ITEMS_DIR, "phase9-persistence"));
-      else if (s === "canary-8")
-        loadedItems.push(...loadCanary8SuiteItems());
+      else if (s === "canary-8") loadedItems.push(...loadCanary8SuiteItems());
       else if (s === "amb-memory-12" || s === "mcp-scale-120" || s === "polyglot-topologies") {
         const pubDir = join(publicBenchRoot, s);
         if (!existsSync(pubDir)) {
-          throw new Error(`Public benchmark suite "${s}" not staged at ${pubDir}; run \`node evals/import-public-benchmarks.ts --all\` first.`);
+          throw new Error(
+            `Public benchmark suite "${s}" not staged at ${pubDir}; run \`node evals/import-public-benchmarks.ts --all\` first.`,
+          );
         }
         loadedItems.push(...loadSuiteItems(pubDir, s));
       } else
@@ -3540,11 +3811,17 @@ if (import.meta.main) {
     }
   }
 
-  const itemFilter = flags.get("--items")?.[0]?.split(",").map((s) => s.trim()).filter(Boolean);
+  const itemFilter = flags
+    .get("--items")?.[0]
+    ?.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   const items = itemFilter ? loadedItems.filter((it) => itemFilter.includes(it.id)) : loadedItems;
 
   if (cmd === "list") {
-    console.log(`Arms (${String(Object.keys(ARM_SPECS).length)}): ${Object.keys(ARM_SPECS).join(", ")}`);
+    console.log(
+      `Arms (${String(Object.keys(ARM_SPECS).length)}): ${Object.keys(ARM_SPECS).join(", ")}`,
+    );
     console.log(`Items (${String(items.length)}):`);
     for (const it of items) {
       console.log(`  [${it.suite}] ${it.id} (${it.kind}, ${String(it.sessions.length)} sessions)`);
@@ -3553,9 +3830,10 @@ if (import.meta.main) {
   }
 
   if (cmd === "run") {
-    const rawArms =
-      flags.get("--arms")?.[0]?.split(",").map((s) => s.trim()) ??
-      ["fireclick-offline", "fireclick-jev"];
+    const rawArms = flags
+      .get("--arms")?.[0]
+      ?.split(",")
+      .map((s) => s.trim()) ?? ["fireclick-offline", "fireclick-jev"];
     const arms = rawArms.map((a) => {
       if (ARM_SPECS[a] === undefined) {
         throw new Error(`Unknown arm "${a}"; expected one of ${Object.keys(ARM_SPECS).join(", ")}`);
@@ -3568,7 +3846,9 @@ if (import.meta.main) {
     }
     const model = flags.get("--model")?.[0] ?? "claude-sonnet-4-6";
     const planRaw = flags.get("--session-plan")?.[0];
-    const outDir = resolve(flags.get("--out")?.[0] ?? mkdtempSync(join(tmpdir(), "as-parity-out-")));
+    const outDir = resolve(
+      flags.get("--out")?.[0] ?? mkdtempSync(join(tmpdir(), "as-parity-out-")),
+    );
     const fabrikitRoot = flags.get("--fabrikit-root")?.[0];
 
     const report = await runParityCampaign({
@@ -3599,7 +3879,9 @@ if (import.meta.main) {
       const lostSummary: string[] = [];
       for (const armStat of report.arms.slice(1)) {
         const lost = report.runs
-          .filter((r) => r.armId === armStat.armId && baseByBlock.get(r.blockId) === true && !r.passed)
+          .filter(
+            (r) => r.armId === armStat.armId && baseByBlock.get(r.blockId) === true && !r.passed,
+          )
           .map((r) => r.blockId);
         if (lost.length > 0) {
           lostSummary.push(`${armStat.armId} lost [${lost.join(", ")}] vs ${baseArm}`);
@@ -3614,9 +3896,10 @@ if (import.meta.main) {
   }
 
   if (cmd === "bandit") {
-    const rawArms =
-      flags.get("--arms")?.[0]?.split(",").map((s) => s.trim()) ??
-      ["fireclick-skill-prose-only", "fireclick-offline", "fireclick-jev"];
+    const rawArms = flags
+      .get("--arms")?.[0]
+      ?.split(",")
+      .map((s) => s.trim()) ?? ["fireclick-skill-prose-only", "fireclick-offline", "fireclick-jev"];
     const arms = rawArms.map((a) => {
       if (ARM_SPECS[a] === undefined) {
         throw new Error(`Unknown arm "${a}"; expected one of ${Object.keys(ARM_SPECS).join(", ")}`);
@@ -3663,7 +3946,9 @@ if (import.meta.main) {
     );
     const itemByKey = new Map(items.map((it) => [`${it.suite}/${it.id}`, it]));
 
-    const outDir = resolve(flags.get("--out")?.[0] ?? mkdtempSync(join(tmpdir(), "as-bandit-out-")));
+    const outDir = resolve(
+      flags.get("--out")?.[0] ?? mkdtempSync(join(tmpdir(), "as-bandit-out-")),
+    );
     const fabrikitRoot = flags.get("--fabrikit-root")?.[0];
     const cacheS1 = booleans.has("--cache-s1");
     const priorDiscount = Number(flags.get("--prior-discount")?.[0] ?? "1.0");
@@ -3706,10 +3991,14 @@ if (import.meta.main) {
             }
           }
           if (Array.isArray(qObj["handoffOnWeeklyCapProviders"])) {
-            localHandoff = qObj["handoffOnWeeklyCapProviders"].filter((x): x is ProviderId => typeof x === "string");
+            localHandoff = qObj["handoffOnWeeklyCapProviders"].filter(
+              (x): x is ProviderId => typeof x === "string",
+            );
           }
           if (Array.isArray(qObj["snapshots"])) {
-            localSnapshots = qObj["snapshots"].filter((x): x is ProviderQuotaSnapshot => isRecord(x) && typeof x["provider"] === "string");
+            localSnapshots = qObj["snapshots"].filter(
+              (x): x is ProviderQuotaSnapshot => isRecord(x) && typeof x["provider"] === "string",
+            );
           }
         }
       } catch {
@@ -3723,16 +4012,24 @@ if (import.meta.main) {
     };
     const mergedSubs: Partial<Record<ProviderId, string>> = { ...localSubs };
     if (subscriptionRaw !== undefined) {
-      for (const pair of subscriptionRaw.split(",").map((s) => s.trim()).filter(Boolean)) {
+      for (const pair of subscriptionRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)) {
         const idx = pair.indexOf(":");
-        if (idx > 0) mergedSubs[pair.slice(0, idx).trim() as ProviderId] = pair.slice(idx + 1).trim();
+        if (idx > 0)
+          mergedSubs[pair.slice(0, idx).trim() as ProviderId] = pair.slice(idx + 1).trim();
       }
     }
     const mergedHandoff: ProviderId[] =
       handoffProvidersRaw !== undefined
-        ? (handoffProvidersRaw.split(",").map((s) => s.trim()).filter(Boolean) as ProviderId[])
+        ? (handoffProvidersRaw
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean) as ProviderId[])
         : localHandoff;
-    const effectiveDefaultUtil = maxWindowUtilRaw !== undefined ? Number(maxWindowUtilRaw) : localMaxUtil;
+    const effectiveDefaultUtil =
+      maxWindowUtilRaw !== undefined ? Number(maxWindowUtilRaw) : localMaxUtil;
 
     const existing = booleans.has("--resume") ? loadBanditState(outDir) : null;
     const state =
@@ -3753,17 +4050,25 @@ if (import.meta.main) {
           confirmBlocks,
           efficiencyTiebreakMargin: Number(flags.get("--efficiency-margin")?.[0] ?? "0.20"),
           budget: {
-            ...(maxOpenrouterRaw !== undefined ? { maxOpenrouterUsd: Number(maxOpenrouterRaw) } : {}),
+            ...(maxOpenrouterRaw !== undefined
+              ? { maxOpenrouterUsd: Number(maxOpenrouterRaw) }
+              : {}),
             ...(maxListUsdRaw !== undefined ? { maxListUsd: Number(maxListUsdRaw) } : {}),
-            ...(maxRunsPerProviderRaw !== undefined ? { maxRunsPerProvider: Number(maxRunsPerProviderRaw) } : {}),
+            ...(maxRunsPerProviderRaw !== undefined
+              ? { maxRunsPerProvider: Number(maxRunsPerProviderRaw) }
+              : {}),
             ...(maxRunsByProviderRaw !== undefined
               ? { maxRunsByProvider: parseProviderCapMap(maxRunsByProviderRaw) }
               : {}),
             ...(maxListUsdByProviderRaw !== undefined
               ? { maxListUsdByProvider: parseProviderCapMap(maxListUsdByProviderRaw) }
               : {}),
-            ...(effectiveDefaultUtil !== undefined ? { defaultMaxWindowUtilization: effectiveDefaultUtil } : {}),
-            ...(Object.keys(mergedCapsByKey).length > 0 ? { maxWindowUtilizationByKey: mergedCapsByKey } : {}),
+            ...(effectiveDefaultUtil !== undefined
+              ? { defaultMaxWindowUtilization: effectiveDefaultUtil }
+              : {}),
+            ...(Object.keys(mergedCapsByKey).length > 0
+              ? { maxWindowUtilizationByKey: mergedCapsByKey }
+              : {}),
             ...(mergedHandoff.length > 0 ? { handoffOnWeeklyCapProviders: mergedHandoff } : {}),
           },
         },
@@ -3777,7 +4082,10 @@ if (import.meta.main) {
     }
 
     const banditCacheRoot = mkdtempSync(join(tmpdir(), "as-bandit-s1cache-"));
-    const sharedS1Snapshots = { cacheRoot: banditCacheRoot, map: new Map<string, S1CachedSnapshot>() };
+    const sharedS1Snapshots = {
+      cacheRoot: banditCacheRoot,
+      map: new Map<string, S1CachedSnapshot>(),
+    };
     let finished;
     try {
       finished = await runBanditCampaign({
@@ -3809,9 +4117,14 @@ if (import.meta.main) {
           const resA = sub.runs.find((r) => r.armId === armA);
           const resB = sub.runs.find((r) => r.armId === armB);
           if (resA === undefined || resB === undefined) {
-            throw new Error(`Missing paired run results for ${armA} vs ${armB} in round ${String(round)}`);
+            throw new Error(
+              `Missing paired run results for ${armA} vs ${armB} in round ${String(round)}`,
+            );
           }
-          return [parityRunToBanditOutcome(resA, cell), parityRunToBanditOutcome(resB, cell)] as const;
+          return [
+            parityRunToBanditOutcome(resA, cell),
+            parityRunToBanditOutcome(resB, cell),
+          ] as const;
         },
       });
     } finally {
@@ -3827,10 +4140,14 @@ if (import.meta.main) {
             }
             for (const [k, snap] of Object.entries(state.windowSnapshots)) {
               if (k.includes("/")) continue;
-              const normKey = snap.subscriptionId ? `${snap.provider}:${snap.subscriptionId}` : snap.provider;
+              const normKey = snap.subscriptionId
+                ? `${snap.provider}:${snap.subscriptionId}`
+                : snap.provider;
               byKey.set(normKey, {
                 provider: snap.provider,
-                ...(snap.subscriptionId !== undefined ? { subscriptionId: snap.subscriptionId } : {}),
+                ...(snap.subscriptionId !== undefined
+                  ? { subscriptionId: snap.subscriptionId }
+                  : {}),
                 ...(snap.fiveHour !== undefined ? { fiveHour: snap.fiveHour } : {}),
                 ...(snap.weekly !== undefined ? { weekly: snap.weekly } : {}),
               });

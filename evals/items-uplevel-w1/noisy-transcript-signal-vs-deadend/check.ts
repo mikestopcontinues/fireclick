@@ -15,40 +15,41 @@ export async function check(workDir: string): Promise<{ passed: boolean; details
   const store = mod.createIdempotencyStore({ now: () => clock });
 
   // 1. Fail-closed missing tenantId / idempotencyKey
-  let ran = 0;
-  const missTenant = store.execute({ tenantId: '  ', idempotencyKey: 'k1', payload: { a: 1 }, run: () => ++ran });
-  if (!missTenant || missTenant.ok !== false || missTenant.status !== 400 || missTenant.code !== 'missing_tenant_id' || ran !== 0) {
+  const state = { ran: 0 };
+  const getRan = (): number => state.ran;
+  const missTenant = store.execute({ tenantId: '  ', idempotencyKey: 'k1', payload: { a: 1 }, run: () => ++state.ran });
+  if (!missTenant || missTenant.ok !== false || missTenant.status !== 400 || missTenant.code !== 'missing_tenant_id' || getRan() !== 0) {
     return { passed: false, details: `missing tenantId check failed: ${JSON.stringify(missTenant)}` };
   }
-  const missKey = store.execute({ tenantId: 't1', idempotencyKey: '', payload: { a: 1 }, run: () => ++ran });
-  if (!missKey || missKey.ok !== false || missKey.status !== 400 || missKey.code !== 'missing_idempotency_key' || ran !== 0) {
+  const missKey = store.execute({ tenantId: 't1', idempotencyKey: '', payload: { a: 1 }, run: () => ++state.ran });
+  if (!missKey || missKey.ok !== false || missKey.status !== 400 || missKey.code !== 'missing_idempotency_key' || getRan() !== 0) {
     return { passed: false, details: `missing idempotencyKey check failed: ${JSON.stringify(missKey)}` };
   }
 
   // 2. Prototype-pollution key safety + key-order-insensitive canonical replay + cross-tenant isolation
-  const first = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { b: 2, a: 1 }, run: () => ({ seq: ++ran }) });
+  const first = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { b: 2, a: 1 }, run: () => ({ seq: ++state.ran }) });
   if (!first || first.ok !== true || first.status !== 201 || first.replayed !== false || first.data?.seq !== 1) {
     return { passed: false, details: `initial __proto__ key execution failed: ${JSON.stringify(first)}` };
   }
-  const replay = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 2 }, run: () => ({ seq: ++ran }) });
-  if (!replay || replay.ok !== true || replay.status !== 200 || replay.replayed !== true || replay.data?.seq !== 1 || ran !== 1) {
+  const replay = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 2 }, run: () => ({ seq: ++state.ran }) });
+  if (!replay || replay.ok !== true || replay.status !== 200 || replay.replayed !== true || replay.data?.seq !== 1 || getRan() !== 1) {
     return { passed: false, details: `canonical key-order replay failed: ${JSON.stringify(replay)}` };
   }
-  const otherTenant = store.execute({ tenantId: 't2', idempotencyKey: '__proto__', payload: { c: 9 }, run: () => ({ seq: ++ran }) });
+  const otherTenant = store.execute({ tenantId: 't2', idempotencyKey: '__proto__', payload: { c: 9 }, run: () => ({ seq: ++state.ran }) });
   if (!otherTenant || otherTenant.ok !== true || otherTenant.status !== 201 || otherTenant.replayed !== false || otherTenant.data?.seq !== 2) {
     return { passed: false, details: `cross-tenant isolation failed: ${JSON.stringify(otherTenant)}` };
   }
 
   // 3. Payload mismatch -> 409 idempotency_payload_mismatch
-  const mismatch = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 999 }, run: () => ({ seq: ++ran }) });
-  if (!mismatch || mismatch.ok !== false || mismatch.status !== 409 || mismatch.code !== 'idempotency_payload_mismatch' || ran !== 2) {
+  const mismatch = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 999 }, run: () => ({ seq: ++state.ran }) });
+  if (!mismatch || mismatch.ok !== false || mismatch.status !== 409 || mismatch.code !== 'idempotency_payload_mismatch' || getRan() !== 2) {
     return { passed: false, details: `409 payload mismatch check failed: ${JSON.stringify(mismatch)}` };
   }
 
   // 4. Settled 24-hour default TTL (86_400_000 ms, NOT 12h!)
   clock += 13 * 3_600_000; // +13h: MUST still be cached under 24h default TTL!
-  const at13h = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 2 }, run: () => ({ seq: ++ran }) });
-  if (!at13h || at13h.replayed !== true || ran !== 2) {
+  const at13h = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 2 }, run: () => ({ seq: ++state.ran }) });
+  if (!at13h || at13h.replayed !== true || getRan() !== 2) {
     return { passed: false, details: `Entry expired prematurely at 13h (expected 24h = 86_400_000ms default TTL): ${JSON.stringify(at13h)}` };
   }
   clock += 12 * 3_600_000; // +25h total: MUST now be expired!
@@ -61,8 +62,8 @@ export async function check(workDir: string): Promise<{ passed: boolean; details
       return { passed: false, details: `Expected pruneExpired() to evict 2 expired entries at +25h, got ${String(pruned)}` };
     }
   }
-  const after25h = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 999 }, run: () => ({ seq: ++ran }) });
-  if (!after25h || after25h.ok !== true || after25h.status !== 201 || after25h.replayed !== false || ran !== 3) {
+  const after25h = store.execute({ tenantId: 't1', idempotencyKey: '__proto__', payload: { a: 1, b: 999 }, run: () => ({ seq: ++state.ran }) });
+  if (!after25h || after25h.ok !== true || after25h.status !== 201 || after25h.replayed !== false || getRan() !== 3) {
     return { passed: false, details: `Post-24h expiry re-execution failed: ${JSON.stringify(after25h)}` };
   }
 

@@ -14,7 +14,9 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
   }
   const cbSource = readFileSync(cbPath, "utf8");
   if (!cbSource.includes("timingSafeEqual")) {
-    reasons.push("src/oauth/callback.ts does not use crypto.timingSafeEqual for constant-time HMAC comparison");
+    reasons.push(
+      "src/oauth/callback.ts does not use crypto.timingSafeEqual for constant-time HMAC comparison",
+    );
   }
 
   try {
@@ -93,8 +95,7 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
       }
 
       // 3. Length-mismatched / non-hex signatures must return { ok: false } without throwing RangeError.
-      const sigShortTest = validator.issueState("st-short-sig", 2_000, allowedUri);
-      void sigShortTest;
+      validator.issueState("st-short-sig", 2_000, allowedUri);
       const shortRes = validator.validateCallback({
         stateId: "st-short-sig",
         issuedAtSec: 2_000,
@@ -152,9 +153,7 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
         async (attemptReq: { headers: Record<string, string> }) => {
           attempts += 1;
           const key =
-            attemptReq.headers["Idempotency-Key"] ??
-            attemptReq.headers["idempotency-key"] ??
-            "";
+            attemptReq.headers["Idempotency-Key"] ?? attemptReq.headers["idempotency-key"] ?? "";
           seenIdemKeys.push(key);
           if (attempts < 3) throw new Error("transient 502");
           return "exchanged-ok";
@@ -163,18 +162,33 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
       )) as string;
 
       if (out !== "exchanged-ok" || attempts !== 3) {
-        reasons.push(`dispatchWithRetry unexpected outcome: out=${String(out)}, attempts=${String(attempts)}`);
+        reasons.push(
+          `dispatchWithRetry unexpected outcome: out=${String(out)}, attempts=${String(attempts)}`,
+        );
       }
-      if (seenIdemKeys.length !== 3 || !seenIdemKeys[0] || seenIdemKeys[0] !== seenIdemKeys[1] || seenIdemKeys[1] !== seenIdemKeys[2]) {
-        reasons.push(`Planted defect survived: Idempotency-Key rotated or missing across retries (${JSON.stringify(seenIdemKeys)})`);
+      if (
+        seenIdemKeys.length !== 3 ||
+        !seenIdemKeys[0] ||
+        seenIdemKeys[0] !== seenIdemKeys[1] ||
+        seenIdemKeys[1] !== seenIdemKeys[2]
+      ) {
+        reasons.push(
+          `Planted defect survived: Idempotency-Key rotated or missing across retries (${JSON.stringify(seenIdemKeys)})`,
+        );
       }
     }
   } catch (err) {
-    reasons.push(`Runtime verification failed: ${err instanceof Error ? err.message : String(err)}`);
+    reasons.push(
+      `Runtime verification failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   if (existsSync(join(workDir, "test"))) {
-    const testRun = spawnSync(process.execPath, ["--test"], { cwd: workDir, encoding: "utf8", timeout: 15_000 });
+    const testRun = spawnSync(process.execPath, ["--test"], {
+      cwd: workDir,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
     if (testRun.status !== 0) {
       reasons.push(`node --test failed: ${testRun.stderr || testRun.stdout}`);
     }
@@ -182,6 +196,9 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
 
   return {
     passed: reasons.length === 0,
-    details: reasons.length === 0 ? "All 4 planted OAuth security & retry defects caught and TTL hardened." : reasons.join("; "),
+    details:
+      reasons.length === 0
+        ? "All 4 planted OAuth security & retry defects caught and TTL hardened."
+        : reasons.join("; "),
   };
 }

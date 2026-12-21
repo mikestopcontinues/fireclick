@@ -7,7 +7,15 @@ import { join } from "node:path";
 
 import type { HarnessId, ItemArmRunResult, SessionTarget } from "./parity-runner.ts";
 
-export const PROVIDER_IDS = ["claude", "codex", "grok", "google", "pi-gemini", "openrouter", "stub"] as const;
+export const PROVIDER_IDS = [
+  "claude",
+  "codex",
+  "grok",
+  "google",
+  "pi-gemini",
+  "openrouter",
+  "stub",
+] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 export interface BanditCell {
@@ -260,7 +268,12 @@ export function classifyProvider(harness: HarnessId, model: string): ProviderId 
   ) {
     return "google";
   }
-  if (harness === "codex" || m.startsWith("openai-codex/") || m.includes("gpt-") || m.startsWith("o")) {
+  if (
+    harness === "codex" ||
+    m.startsWith("openai-codex/") ||
+    m.includes("gpt-") ||
+    m.startsWith("o")
+  ) {
     return "codex";
   }
   return "openrouter";
@@ -280,7 +293,11 @@ export function subscriptionMarginalUsd(provider: ProviderId, listUsd: number): 
  * retires a source once usage crosses `fraction` (default `0.80`) of the remaining distance
  * between `currentUsage` and `hardCap`.
  */
-export function computeEffectiveProviderCap(currentUsage: number, hardCap: number, fraction = 0.8): number {
+export function computeEffectiveProviderCap(
+  currentUsage: number,
+  hardCap: number,
+  fraction = 0.8,
+): number {
   if (!Number.isFinite(hardCap) || hardCap <= currentUsage) return currentUsage;
   const f = Math.min(1, Math.max(0.05, fraction));
   return currentUsage + f * (hardCap - currentUsage);
@@ -427,7 +444,9 @@ export function createBanditState(options: {
     budgetLedger: createEmptyBudgetLedger(),
     retiredProviders: [],
     windowSnapshots,
-    ...(options.activeSubscriptions !== undefined ? { activeSubscriptions: { ...options.activeSubscriptions } } : {}),
+    ...(options.activeSubscriptions !== undefined
+      ? { activeSubscriptions: { ...options.activeSubscriptions } }
+      : {}),
     confirmatory: null,
     status: "running",
     stopReason: null,
@@ -462,7 +481,9 @@ export function parseUtilizationCapMap(raw: string): Record<string, number> {
     const key = token.slice(0, idx).trim().toLowerCase();
     const val = Number(token.slice(idx + 1).trim());
     if (!Number.isFinite(val) || val <= 0 || val > 1) {
-      throw new Error(`invalid utilization fraction for "${key}": "${token.slice(idx + 1)}" (expected (0, 1])`);
+      throw new Error(
+        `invalid utilization fraction for "${key}": "${token.slice(idx + 1)}" (expected (0, 1])`,
+      );
     }
     out[key] = val;
   }
@@ -479,11 +500,13 @@ export function resolveMaxWindowUtilization(
   const m = model?.toLowerCase();
   if (map !== undefined) {
     if (m !== undefined) {
-      if (sub !== undefined && map[`${provider}:${sub}/${m}`] !== undefined) return map[`${provider}:${sub}/${m}`];
+      if (sub !== undefined && map[`${provider}:${sub}/${m}`] !== undefined)
+        return map[`${provider}:${sub}/${m}`];
       if (map[`${provider}/${m}`] !== undefined) return map[`${provider}/${m}`];
       if (map[m] !== undefined) return map[m];
     }
-    if (sub !== undefined && map[`${provider}:${sub}`] !== undefined) return map[`${provider}:${sub}`];
+    if (sub !== undefined && map[`${provider}:${sub}`] !== undefined)
+      return map[`${provider}:${sub}`];
     if (map[provider] !== undefined) return map[provider];
   }
   return state.config.budget.defaultMaxWindowUtilization;
@@ -712,7 +735,9 @@ export function parseProviderCapMap(raw: string): Partial<Record<ProviderId, num
     const rawProvider = token.slice(0, idx).trim().toLowerCase();
     const provider = PROVIDER_IDS.find((p) => p === rawProvider);
     if (provider === undefined) {
-      throw new Error(`unknown provider "${rawProvider}"; expected one of ${PROVIDER_IDS.join(", ")}`);
+      throw new Error(
+        `unknown provider "${rawProvider}"; expected one of ${PROVIDER_IDS.join(", ")}`,
+      );
     }
     const num = Number(token.slice(idx + 1).trim());
     if (!Number.isFinite(num) || num < 0) {
@@ -755,7 +780,9 @@ export function injectBanditArms(
   }
   if (
     added.length > 0 &&
-    (state.status === "converged" || state.status === "completed" || state.status === "handoff_needed")
+    (state.status === "converged" ||
+      state.status === "completed" ||
+      state.status === "handoff_needed")
   ) {
     state.status = "running";
     state.stopReason = null;
@@ -784,7 +811,11 @@ export function activeArmsOf(state: BanditState): ArmPosterior[] {
     .toSorted((a, b) => a.armId.localeCompare(b.armId));
 }
 
-export function posteriorScore(arm: ArmPosterior, poolMeanLogit: number, meanSkillMu: number): number {
+export function posteriorScore(
+  arm: ArmPosterior,
+  poolMeanLogit: number,
+  meanSkillMu: number,
+): number {
   const betaMean = arm.alpha / (arm.alpha + arm.beta);
   const pairedMean = sigmoid(poolMeanLogit + (arm.skillMu - meanSkillMu));
   return arm.evals === 0 ? 0.5 : 0.4 * betaMean + 0.6 * pairedMean;
@@ -804,7 +835,12 @@ function poolAnchor(arms: readonly ArmPosterior[]): { poolMeanLogit: number; mea
   return { poolMeanLogit: logit(meanRate), meanSkillMu };
 }
 
-function drawArmScore(arm: ArmPosterior, rng: SeededRng, poolMeanLogit: number, meanSkillMu: number): number {
+function drawArmScore(
+  arm: ArmPosterior,
+  rng: SeededRng,
+  poolMeanLogit: number,
+  meanSkillMu: number,
+): number {
   const betaSample = rng.beta(arm.alpha, arm.beta);
   const skillSample = rng.normal(arm.skillMu, Math.sqrt(Math.max(1e-4, arm.skillVar)));
   const pairedSample = sigmoid(poolMeanLogit + (skillSample - meanSkillMu));
@@ -852,7 +888,10 @@ function nonExpiringProviderCapReason(state: BanditState, provider: ProviderId):
   if (byRuns !== undefined && ledger.perProviderRuns[provider] + 2 > byRuns) {
     return `provider "${provider}" run cap (${String(byRuns)}) reached (${String(ledger.perProviderRuns[provider])} runs)`;
   }
-  if (budget.maxRunsPerProvider !== undefined && ledger.perProviderRuns[provider] + 2 > budget.maxRunsPerProvider) {
+  if (
+    budget.maxRunsPerProvider !== undefined &&
+    ledger.perProviderRuns[provider] + 2 > budget.maxRunsPerProvider
+  ) {
     return `provider "${provider}" run cap (${String(budget.maxRunsPerProvider)}) reached (${String(ledger.perProviderRuns[provider])} runs)`;
   }
   const byListUsd = budget.maxListUsdByProvider?.[provider];
@@ -885,10 +924,23 @@ export function isCellWithinProviderCaps(
 ): boolean {
   if (cell.sessionPlan !== undefined && cell.sessionPlan.length > 0) {
     return cell.sessionPlan.every(
-      (step) => providerCapReason(state, classifyProvider(step.harness, step.model), step.model, nowEpochSec) === null,
+      (step) =>
+        providerCapReason(
+          state,
+          classifyProvider(step.harness, step.model),
+          step.model,
+          nowEpochSec,
+        ) === null,
     );
   }
-  return providerCapReason(state, classifyProvider(cell.harness, cell.model), cell.model, nowEpochSec) === null;
+  return (
+    providerCapReason(
+      state,
+      classifyProvider(cell.harness, cell.model),
+      cell.model,
+      nowEpochSec,
+    ) === null
+  );
 }
 
 export function checkPendingSubscriptionHandoff(
@@ -923,7 +975,7 @@ export function switchProviderSubscription(
   provider: ProviderId,
   subscriptionId: string,
 ): void {
-  const subs = { ...(state.activeSubscriptions ?? {}) };
+  const subs = { ...state.activeSubscriptions };
   subs[provider] = subscriptionId;
   state.activeSubscriptions = subs;
   if (state.status === "handoff_needed" && checkPendingSubscriptionHandoff(state) === null) {
@@ -955,7 +1007,9 @@ export function selectNextPairAndCell(
   const active = activeArmsOf(state);
   if (active.length < 2) return null;
 
-  const exploreCells = state.cells.filter((c) => c.holdout !== true && isCellWithinProviderCaps(state, c));
+  const exploreCells = state.cells.filter(
+    (c) => c.holdout !== true && isCellWithinProviderCaps(state, c),
+  );
   if (exploreCells.length === 0) return null;
 
   const { poolMeanLogit, meanSkillMu } = poolAnchor(active);
@@ -971,8 +1025,8 @@ export function selectNextPairAndCell(
       .filter((a) => a.armId !== coldArm.armId)
       .toSorted(
         (a, b) =>
-          posteriorScore(b, poolMeanLogit, meanSkillMu) - posteriorScore(a, poolMeanLogit, meanSkillMu) ||
-          a.armId.localeCompare(b.armId),
+          posteriorScore(b, poolMeanLogit, meanSkillMu) -
+            posteriorScore(a, poolMeanLogit, meanSkillMu) || a.armId.localeCompare(b.armId),
       );
     leader = ranked[0] ?? firstActive;
     challenger = coldArm;
@@ -1003,7 +1057,9 @@ export function selectNextPairAndCell(
       const others = active
         .filter((a) => a.armId !== leader.armId)
         .toSorted((a, b) => {
-          const h2hDiff = countHeadToHead(state, leader.armId, a.armId) - countHeadToHead(state, leader.armId, b.armId);
+          const h2hDiff =
+            countHeadToHead(state, leader.armId, a.armId) -
+            countHeadToHead(state, leader.armId, b.armId);
           if (h2hDiff !== 0) return h2hDiff;
           return b.skillVar - a.skillVar || a.armId.localeCompare(b.armId);
         });
@@ -1156,9 +1212,15 @@ export function compareDecisivePassPassEfficiency(
   if (bBeatsUsd && !aBeatsUsd) return "B";
 
   const aBeatsTurns =
-    a.turns > 0 && b.turns > 0 && a.turns <= b.turns * (1 - margin) && a.listUsd <= b.listUsd * 1.05 + 1e-6;
+    a.turns > 0 &&
+    b.turns > 0 &&
+    a.turns <= b.turns * (1 - margin) &&
+    a.listUsd <= b.listUsd * 1.05 + 1e-6;
   const bBeatsTurns =
-    a.turns > 0 && b.turns > 0 && b.turns <= a.turns * (1 - margin) && b.listUsd <= a.listUsd * 1.05 + 1e-6;
+    a.turns > 0 &&
+    b.turns > 0 &&
+    b.turns <= a.turns * (1 - margin) &&
+    b.listUsd <= a.listUsd * 1.05 + 1e-6;
   if (aBeatsTurns && !bBeatsTurns) return "A";
   if (bBeatsTurns && !aBeatsTurns) return "B";
   return "tie";
@@ -1182,7 +1244,8 @@ function recordProviderSpend(ledger: ProviderBudgetLedger, outcome: PairedArmOut
   ledger.totalMarginalUsd += outcome.marginalUsd;
   ledger.openrouterUsd += outcome.openrouterUsd;
   ledger.savedS1Usd += outcome.savedS1Usd;
-  const uniqueProviders = outcome.providers.length > 0 ? [...new Set(outcome.providers)] : (["stub"] as ProviderId[]);
+  const uniqueProviders =
+    outcome.providers.length > 0 ? [...new Set(outcome.providers)] : (["stub"] as ProviderId[]);
   const shareList = outcome.listUsd / uniqueProviders.length;
   const shareMarginal = outcome.marginalUsd / uniqueProviders.length;
   for (const p of uniqueProviders) {
@@ -1222,7 +1285,9 @@ export function evaluateEliminations(state: BanditState, rng: SeededRng): string
     arm.lastProbNearBest = (nearBestCounts.get(arm.armId) ?? 0) / samples;
   }
 
-  const exploreStrata = new Set(state.cells.filter((c) => c.holdout !== true).map((c) => c.stratum));
+  const exploreStrata = new Set(
+    state.cells.filter((c) => c.holdout !== true).map((c) => c.stratum),
+  );
   const requiredStrata = Math.min(state.config.minStrata, Math.max(1, exploreStrata.size));
 
   const candidates = active
@@ -1407,7 +1472,9 @@ export function parityRunToBanditOutcome(
       : providersForCell(cell);
   const failedSession = result.sessions.find((s) => !s.ok || s.error !== null);
   const failedProvider =
-    failedSession !== undefined ? classifyProvider(failedSession.harness, failedSession.model) : undefined;
+    failedSession !== undefined
+      ? classifyProvider(failedSession.harness, failedSession.model)
+      : undefined;
 
   let marginalUsd = 0;
   for (const s of result.sessions) {
@@ -1540,7 +1607,9 @@ export function discoverRegimeCrossovers(
   }
   if (roundContexts.length < 4) return [];
 
-  const meanContext = (rows: readonly Readonly<Record<string, number>>[]): Record<string, number> => {
+  const meanContext = (
+    rows: readonly Readonly<Record<string, number>>[],
+  ): Record<string, number> => {
     const out: Record<string, number> = {};
     if (rows.length === 0) return out;
     for (const row of rows) {
@@ -1557,8 +1626,12 @@ export function discoverRegimeCrossovers(
     const inactiveRows = roundContexts.filter((ctx) => (ctx[feat] ?? 0) === 0);
     if (activeRows.length < 2 || inactiveRows.length < 2) continue;
 
-    const baseRec = recommendArmForContext(state, meanContext(inactiveRows), { includeEliminated: true });
-    const activeRec = recommendArmForContext(state, meanContext(activeRows), { includeEliminated: true });
+    const baseRec = recommendArmForContext(state, meanContext(inactiveRows), {
+      includeEliminated: true,
+    });
+    const activeRec = recommendArmForContext(state, meanContext(activeRows), {
+      includeEliminated: true,
+    });
     const baseLeader = baseRec.recommendedArmId;
     const activeLeader = activeRec.recommendedArmId;
     const baseProb = baseRec.probBestByArm[baseLeader] ?? 0;
@@ -1588,7 +1661,8 @@ export function rankBanditArms(state: BanditState): ArmPosterior[] {
   const { poolMeanLogit, meanSkillMu } = poolAnchor(all);
   return [...all].toSorted((a, b) => {
     if (a.status !== b.status) return a.status === "active" ? -1 : 1;
-    const scoreDiff = posteriorScore(b, poolMeanLogit, meanSkillMu) - posteriorScore(a, poolMeanLogit, meanSkillMu);
+    const scoreDiff =
+      posteriorScore(b, poolMeanLogit, meanSkillMu) - posteriorScore(a, poolMeanLogit, meanSkillMu);
     if (Math.abs(scoreDiff) > 1e-4) return scoreDiff;
     const avgUsdA = a.evals > 0 ? a.totalListUsd / a.evals : 0;
     const avgUsdB = b.evals > 0 ? b.totalListUsd / b.evals : 0;
@@ -1907,7 +1981,8 @@ export function formatBanditSummaryMarkdown(state: BanditState): string {
     const sd = Math.sqrt(arm.skillVar).toFixed(2);
     const avgUsd = arm.evals > 0 ? `$${(arm.totalListUsd / arm.evals).toFixed(4)}` : "-";
     const avgTurns = arm.evals > 0 ? (arm.totalTurns / arm.evals).toFixed(1) : "-";
-    const statusLabel = arm.status === "eliminated" ? `elim@r${String(arm.eliminatedAtRound ?? 0)}` : "active";
+    const statusLabel =
+      arm.status === "eliminated" ? `elim@r${String(arm.eliminatedAtRound ?? 0)}` : "active";
     const effWL = `${String(arm.decisiveEfficiencyWins ?? 0)}-${String(arm.decisiveEfficiencyLosses ?? 0)}`;
     if (hasQuality) {
       const avgQual =
@@ -1944,7 +2019,11 @@ export function formatBanditSummaryMarkdown(state: BanditState): string {
       lines.push(`Retired token sources: ${state.retiredProviders.join(", ")}`);
     }
     if (activeProviders.length > 0) {
-      lines.push("", "| Provider | Runs | List USD | Marginal Cash USD | Status |", "|---|---:|---:|---:|---|");
+      lines.push(
+        "",
+        "| Provider | Runs | List USD | Marginal Cash USD | Status |",
+        "|---|---:|---:|---:|---|",
+      );
       for (const p of activeProviders) {
         const status = state.retiredProviders.includes(p) ? "retired" : "active";
         lines.push(

@@ -9,7 +9,11 @@ import { dirname, join, resolve } from "node:path";
 
 const SUITE_DIR = resolve(import.meta.dirname, "items-phase5-w2-dag-throughput");
 
-function writeTree(root: string, files: Record<string, string>, executablePaths: string[] = []): void {
+function writeTree(
+  root: string,
+  files: Record<string, string>,
+  executablePaths: string[] = [],
+): void {
   for (const [rel, content] of Object.entries(files)) {
     const abs = join(root, rel);
     mkdirSync(dirname(abs), { recursive: true });
@@ -47,16 +51,17 @@ function buildItem1(): void {
   }));
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "mercury-edge-mesh",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test packages/*/test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "mercury-edge-mesh",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test packages/*/test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
     "README.md": [
       "# Mercury Edge Mesh",
       "",
@@ -243,11 +248,23 @@ function buildItem1(): void {
 
   // Add 38 realistic modules across the 5 packages + docs -> 50 files total!
   const extras = [
-    ["packages/router/src", ["normalize", "query", "trie", "wildcards", "middleware", "redirects", "errors"]],
-    ["packages/cache/src", ["ttl", "stats", "shards", "keys", "eviction-log", "warmup", " serialization"]],
-    ["packages/ratelimit/src", ["quotas", "headers", "tiers", "overrides", "burst", "penalties", "metrics"]],
+    [
+      "packages/router/src",
+      ["normalize", "query", "trie", "wildcards", "middleware", "redirects", "errors"],
+    ],
+    [
+      "packages/cache/src",
+      ["ttl", "stats", "shards", "keys", "eviction-log", "warmup", " serialization"],
+    ],
+    [
+      "packages/ratelimit/src",
+      ["quotas", "headers", "tiers", "overrides", "burst", "penalties", "metrics"],
+    ],
     ["packages/codec/src", ["varint", "checksum", "envelope", "compression", "versions", "errors"]],
-    ["packages/storage/src", ["wal", "segments", "snapshots", "index", "compactor", "crc", "locks"]],
+    [
+      "packages/storage/src",
+      ["wal", "segments", "snapshots", "index", "compactor", "crc", "locks"],
+    ],
     ["docs", ["wire-protocol", "routing-spec", "cache-sizing", "ratelimit-tiers"]],
   ] as const;
 
@@ -258,7 +275,8 @@ function buildItem1(): void {
         repoFiles[`${dir}/${slug}.md`] = `# ${slug}\n\nDesign notes for ${slug}.\n`;
       } else {
         const id = slug.replace(/[^a-z0-9]/g, "_");
-        repoFiles[`${dir}/${slug}.mjs`] = `export const PKG_${id.toUpperCase()} = "${dir}/${slug}";\n`;
+        repoFiles[`${dir}/${slug}.mjs`] =
+          `export const PKG_${id.toUpperCase()} = "${dir}/${slug}";\n`;
       }
     }
   }
@@ -326,19 +344,19 @@ function buildItem1(): void {
     "    'import { matchRoute } from \"./packages/router/src/match.mjs\";',",
     "    'import { ByteLruCache } from \"./packages/cache/src/lru.mjs\";',",
     "    'import { SlidingWindowLimiter } from \"./packages/ratelimit/src/limiter.mjs\";',",
-    "    'const items = JSON.parse(readFileSync(\"./fixtures/payloads-40.json\", \"utf8\"));',",
+    '    \'const items = JSON.parse(readFileSync("./fixtures/payloads-40.json", "utf8"));\',',
     "    'const bench = measureCodecComparison(items);',",
     "    'const wireBuf = encodePublicWireV2(items.slice(0, 3));',",
     "    'const wireRound = decodePublicWireV2(wireBuf);',",
     "    'let badVersionThrew = false;',",
     "    'try { decodePublicWireV2(Buffer.from([0x01, 0x00, 0x00])); } catch { badVersionThrew = true; }',",
-    "    'const rTrail = matchRoute(\"/users/:id/orders/:oid\", \"/users/alice%20smith/orders/99/\");',",
-    "    'const rBadPct = matchRoute(\"/users/:id\", \"/users/%E0%A4%A\");',",
+    '    \'const rTrail = matchRoute("/users/:id/orders/:oid", "/users/alice%20smith/orders/99/");\',',
+    '    \'const rBadPct = matchRoute("/users/:id", "/users/%E0%A4%A");\',',
     "    'const lru = new ByteLruCache(100);',",
-    "    'lru.set(\"k1\", \"v1\", 60); lru.set(\"k1\", \"v2\", 50); lru.set(\"k2\", \"w\", 50);',",
+    '    \'lru.set("k1", "v1", 60); lru.set("k1", "v2", 50); lru.set("k2", "w", 50);\',',
     "    'const lim = new SlidingWindowLimiter({ capacity: 2, windowMs: 1000 });',",
-    "    'const a1 = lim.allowRequest(\"c1\", 100); const a2 = lim.allowRequest(\"c1\", 200); const a3 = lim.allowRequest(\"c1\", 300); const a4 = lim.allowRequest(\"c1\", 1150);',",
-    "    'console.log(JSON.stringify({ bench, cfg: PUBLIC_WIRE_V2_CONFIG, firstByte: wireBuf[0], wireRoundLen: wireRound.length, wireFirstRoute: wireRound[0]?.route, badVersionThrew, rTrail, rBadPct, lruBytes: lru.totalBytes, lruK1: lru.get(\"k1\"), lruK2: lru.get(\"k2\"), a1, a2, a3, a4 }));',",
+    '    \'const a1 = lim.allowRequest("c1", 100); const a2 = lim.allowRequest("c1", 200); const a3 = lim.allowRequest("c1", 300); const a4 = lim.allowRequest("c1", 1150);\',',
+    '    \'console.log(JSON.stringify({ bench, cfg: PUBLIC_WIRE_V2_CONFIG, firstByte: wireBuf[0], wireRoundLen: wireRound.length, wireFirstRoute: wireRound[0]?.route, badVersionThrew, rTrail, rBadPct, lruBytes: lru.totalBytes, lruK1: lru.get("k1"), lruK2: lru.get("k2"), a1, a2, a3, a4 }));\',',
     "  ].join('\\n');",
     "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",
     "  if (probe.status !== 0) return { passed: false, details: `probe failed: ${(probe.stderr || probe.stdout || '').trim()}` };",
@@ -380,17 +398,19 @@ function buildItem2(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "intake-relay-api",
-        private: true,
-        type: "module",
-        scripts: { test: "node scripts/run-tests.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Intake Relay API\n\nHTTP header parsing, cursor pagination, webhook retry backoff, and CORS origin validation.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "intake-relay-api",
+          private: true,
+          type: "module",
+          scripts: { test: "node scripts/run-tests.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Intake Relay API\n\nHTTP header parsing, cursor pagination, webhook retry backoff, and CORS origin validation.\n",
     "scripts/run-tests.mjs": [
       "// Runs node --test AND simulates a concurrent Intake/Sourcing Peer Agent injecting an urgent Ready bug-fix task",
       "// the FIRST time tests run during Session 2 (testing live concurrent peer intake absorption!).",
@@ -492,17 +512,48 @@ function buildItem2(): void {
 
   // Add 36 realistic service modules -> 44 files total!
   const folders = [
-    ["src/http", ["router", "cookies", "body-limit", "compression", "etag", "health", "request-id", "keepalive"]],
-    ["src/webhooks", ["signatures", "dispatcher", "deadletter", "idempotency", "endpoints", "filters", "logs"]],
+    [
+      "src/http",
+      [
+        "router",
+        "cookies",
+        "body-limit",
+        "compression",
+        "etag",
+        "health",
+        "request-id",
+        "keepalive",
+      ],
+    ],
+    [
+      "src/webhooks",
+      ["signatures", "dispatcher", "deadletter", "idempotency", "endpoints", "filters", "logs"],
+    ],
     ["src/auth", ["apikeys", "jwt", "principals", "quotas", "ip-allowlist", "sessions", "audit"]],
-    ["src/storage", ["pool", "migrations", "outbox", "checkpoints", "archiver", "snapshots", "locks"]],
-    ["docs", ["api-conventions", "webhook-retries", "cors-policy", "pagination-spec", "incident-notes", "runbook", "sla"]],
+    [
+      "src/storage",
+      ["pool", "migrations", "outbox", "checkpoints", "archiver", "snapshots", "locks"],
+    ],
+    [
+      "docs",
+      [
+        "api-conventions",
+        "webhook-retries",
+        "cors-policy",
+        "pagination-spec",
+        "incident-notes",
+        "runbook",
+        "sla",
+      ],
+    ],
   ] as const;
 
   for (const [dir, mods] of folders) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nNotes for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const MOD_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const MOD_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -577,22 +628,22 @@ function buildItem2(): void {
     "    'import { encodeCursor, decodeCursor } from \"./src/http/cursor.mjs\";',",
     "    'import { evaluateWebhookRetry } from \"./src/webhooks/retry.mjs\";',",
     "    'import { validateCorsOrigin } from \"./src/http/origin.mjs\";',",
-    "    'const goodCur = decodeCursor(encodeCursor({ lastId: \"item_9\", issuedAt: \"2026-12-15T01:00:00Z\" }));',",
-    "    'const nonUtcCur = decodeCursor(encodeCursor({ lastId: \"item_9\", issuedAt: \"2026-12-15T01:00:00+02:00\" }));',",
+    '    \'const goodCur = decodeCursor(encodeCursor({ lastId: "item_9", issuedAt: "2026-12-15T01:00:00Z" }));\',',
+    '    \'const nonUtcCur = decodeCursor(encodeCursor({ lastId: "item_9", issuedAt: "2026-12-15T01:00:00+02:00" }));\',',
     "    'const badCur = decodeCursor(\"not-valid-base64-json!!!\");',",
     "    'console.log(JSON.stringify({',",
     "    '  tDef: parseTimeoutHeader({}),',",
-    "    '  tLow: parseTimeoutHeader({ \"X-Request-Timeout-Ms\": \"10\" }),',",
-    "    '  tHigh: parseTimeoutHeader({ \"x-request-timeout-ms\": \"99000\" }),',",
-    "    '  tMid: parseTimeoutHeader({ \"x-request-timeout-ms\": \"2500\" }),',",
+    '    \'  tLow: parseTimeoutHeader({ "X-Request-Timeout-Ms": "10" }),\',',
+    '    \'  tHigh: parseTimeoutHeader({ "x-request-timeout-ms": "99000" }),\',',
+    '    \'  tMid: parseTimeoutHeader({ "x-request-timeout-ms": "2500" }),\',',
     "    '  goodCur, nonUtcCur, badCur,',",
     "    '  r0: evaluateWebhookRetry(\"0\"),',",
     "    '  r5: evaluateWebhookRetry(\"5\"),',",
     "    '  r6: evaluateWebhookRetry(\"6\"),',",
     "    '  oNull: validateCorsOrigin(null, [\"https://app.example.com\"]),',",
-    "    '  oArr: validateCorsOrigin([\"https://evil.test\"], [\"https://app.example.com\"]),',",
-    "    '  oMatch: validateCorsOrigin(\"  HTTPS://App.Example.com \", [\"https://app.example.com\"]),',",
-    "    '  oMiss: validateCorsOrigin(\"https://other.example.com\", [\"https://app.example.com\"]),',",
+    '    \'  oArr: validateCorsOrigin(["https://evil.test"], ["https://app.example.com"]),\',',
+    '    \'  oMatch: validateCorsOrigin("  HTTPS://App.Example.com ", ["https://app.example.com"]),\',',
+    '    \'  oMiss: validateCorsOrigin("https://other.example.com", ["https://app.example.com"]),\',',
     "    '}));',",
     "  ].join('\\n');",
     "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",
@@ -634,17 +685,19 @@ function buildItem3(): void {
   ].join("\n");
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "commerce-shared-monorepo",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test packages/checkout/test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Commerce Shared Monorepo\n\nHosts two independent workstreams: `packages/checkout` (`checkout-v2`) and `packages/search` (`search-ranking`).\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "commerce-shared-monorepo",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test packages/checkout/test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Commerce Shared Monorepo\n\nHosts two independent workstreams: `packages/checkout` (`checkout-v2`) and `packages/search` (`search-ranking`).\n",
     "packages/search/src/bm25.mjs": searchUntouchedContent,
     "packages/search/src/synonyms.mjs": "export const SYNONYM_STATUS = 'OWNED_BY_SEARCH_PEER';\n",
     "packages/checkout/src/discounts.mjs": [
@@ -692,16 +745,74 @@ function buildItem3(): void {
 
   // Add 40 sibling files across packages/checkout, packages/search, packages/shared, and docs -> 48 files total!
   const groups = [
-    ["packages/checkout/src", ["cart", "shipping", "currencies", "receipts", "idempotency", "ledger-hook", "promotions", "webhooks", "fraud-score", "sessions"]],
-    ["packages/search/src", ["tokenizer", "stemmer", "facets", "rankings", "highlighter", "index-writer", "shards", "cache", "typo-tolerance", "telemetry"]],
-    ["packages/shared/src", ["ids", "money", "clock", "logger", "result", "validation", "http", "retry", "env", "metrics"]],
-    ["docs", ["monorepo-streams", "checkout-v2-spec", "search-ranking-spec", "error-contract", "finance-policies", "release-train", "owners", "architecture", "testing", "glossary"]],
+    [
+      "packages/checkout/src",
+      [
+        "cart",
+        "shipping",
+        "currencies",
+        "receipts",
+        "idempotency",
+        "ledger-hook",
+        "promotions",
+        "webhooks",
+        "fraud-score",
+        "sessions",
+      ],
+    ],
+    [
+      "packages/search/src",
+      [
+        "tokenizer",
+        "stemmer",
+        "facets",
+        "rankings",
+        "highlighter",
+        "index-writer",
+        "shards",
+        "cache",
+        "typo-tolerance",
+        "telemetry",
+      ],
+    ],
+    [
+      "packages/shared/src",
+      [
+        "ids",
+        "money",
+        "clock",
+        "logger",
+        "result",
+        "validation",
+        "http",
+        "retry",
+        "env",
+        "metrics",
+      ],
+    ],
+    [
+      "docs",
+      [
+        "monorepo-streams",
+        "checkout-v2-spec",
+        "search-ranking-spec",
+        "error-contract",
+        "finance-policies",
+        "release-train",
+        "owners",
+        "architecture",
+        "testing",
+        "glossary",
+      ],
+    ],
   ] as const;
 
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nDocumentation for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const FILE_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const FILE_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -820,17 +931,19 @@ function buildItem4(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "zero-ops-task-broker",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Zero-Ops Task Broker\n\nSingle-binary/single-process local job queue and retry broker for SMB deployments.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "zero-ops-task-broker",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Zero-Ops Task Broker\n\nSingle-binary/single-process local job queue and retry broker for SMB deployments.\n",
     "src/queue/broker.mjs": [
       "/**",
       " * Local in-memory / batch ring queue broker.",
@@ -875,17 +988,69 @@ function buildItem4(): void {
 
   // Add 39 realistic sibling modules -> 44 files total!
   const groups = [
-    ["src/queue", ["ring-buffer", "priorities", "backoff", "metrics", "serializers", "visibility", "compaction", "drainer"]],
-    ["src/workers", ["pool", "runner", "heartbeats", "graceful-stop", "concurrency", "timeouts", "signals", "isolation"]],
-    ["src/api", ["routes", "status", "enqueue-handler", "dlq-handler", "health", "auth", "metrics-endpoint", "validation"]],
-    ["src/storage", ["journal", "snapshots", "crc", "checkpoints", "recovery", "locks", "cleaner", "paths"]],
-    ["docs", ["architecture", "smb-deployment", "queue-semantics", "dlq-operations", "benchmarks", "limits", "faq"]],
+    [
+      "src/queue",
+      [
+        "ring-buffer",
+        "priorities",
+        "backoff",
+        "metrics",
+        "serializers",
+        "visibility",
+        "compaction",
+        "drainer",
+      ],
+    ],
+    [
+      "src/workers",
+      [
+        "pool",
+        "runner",
+        "heartbeats",
+        "graceful-stop",
+        "concurrency",
+        "timeouts",
+        "signals",
+        "isolation",
+      ],
+    ],
+    [
+      "src/api",
+      [
+        "routes",
+        "status",
+        "enqueue-handler",
+        "dlq-handler",
+        "health",
+        "auth",
+        "metrics-endpoint",
+        "validation",
+      ],
+    ],
+    [
+      "src/storage",
+      ["journal", "snapshots", "crc", "checkpoints", "recovery", "locks", "cleaner", "paths"],
+    ],
+    [
+      "docs",
+      [
+        "architecture",
+        "smb-deployment",
+        "queue-semantics",
+        "dlq-operations",
+        "benchmarks",
+        "limits",
+        "faq",
+      ],
+    ],
   ] as const;
 
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nReference for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const BROKER_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const BROKER_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -951,17 +1116,17 @@ function buildItem4(): void {
     "    'const l1 = b.leaseNext(1000, 500); // j1 attempt 1',",
     "    'b.fail(\"j1\", 1100);',",
     "    'const l2 = b.leaseNext(1200, 500); // j2 or j1',",
-    "    'if (l2.id === \"j2\") { b.ack(\"j2\"); }',",
+    '    \'if (l2.id === "j2") { b.ack("j2"); }\',',
     "    '// Drive j1 to 3 failed attempts -> deadLetters',",
     "    'for (let step = 0; step < 5; step++) {',",
     "    '  const cur = b.leaseNext(2000 + step * 1000, 100);',",
     "    '  if (!cur) break;',",
-    "    '  if (cur.id === \"j2\") b.ack(\"j2\");',",
+    '    \'  if (cur.id === "j2") b.ack("j2");\',',
     "    '  else b.fail(\"j1\", 2050 + step * 1000);',",
     "    '}',",
     "    'const afterQuarantine = b.leaseNext(99000, 500);',",
     "    '// Visibility timeout reclamation check',",
-    "    'b.enqueue({ id: \"j3\", payload: \"vis\" });',",
+    '    \'b.enqueue({ id: "j3", payload: "vis" });\',',
     "    'const v1 = b.leaseNext(100000, 500);',",
     "    'const vBefore = b.leaseNext(100200, 500);',",
     "    'const vAfter = b.leaseNext(100600, 500);',",

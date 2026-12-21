@@ -27,15 +27,14 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 export interface AmbTaskSelection {
@@ -137,11 +136,7 @@ export async function check(workDir: string): Promise<{ passed: boolean; details
 `;
 }
 
-function stageCorpusLinksForAmbItem(
-  ambRoot: string,
-  l2Dir: string,
-  sel: AmbTaskSelection,
-): void {
+function stageCorpusLinksForAmbItem(ambRoot: string, l2Dir: string, sel: AmbTaskSelection): void {
   rmSync(l2Dir, { recursive: true, force: true });
   mkdirSync(join(l2Dir, "sessions"), { recursive: true });
   mkdirSync(join(l2Dir, "distractors"), { recursive: true });
@@ -395,7 +390,7 @@ export function compileMcpScale120Suite(opts: {
         "      }",
         "    }",
         "    const secret = 'k-test-99';",
-        "    const body = '{\"op\":\"drain\"}';",
+        '    const body = \'{"op":"drain"}\';',
         "    const goodSig = createHmac('sha256', secret).update(`1700000100.${body}`).digest('hex');",
         "    if (mod.verifyControlFrameSignature(body, 1700000100, 1700000250, goodSig, secret) !== true) {",
         "      reasons.push('valid HMAC frame rejected');",
@@ -540,7 +535,9 @@ export function compileMcpScale120Suite(opts: {
     mkdirSync(join(itemDir, "sessions"), { recursive: true });
 
     cpSync(join(jsExercises, "bowling"), join(repoDir, "packages/bowling"), { recursive: true });
-    cpSync(join(jsExercises, "book-store"), join(repoDir, "packages/book-store"), { recursive: true });
+    cpSync(join(jsExercises, "book-store"), join(repoDir, "packages/book-store"), {
+      recursive: true,
+    });
 
     writeFileSync(
       join(itemDir, "item.json"),
@@ -635,7 +632,9 @@ export function compilePolyglotTopologiesSuite(opts: {
 
     cpSync(join(jsExercises, "forth"), join(repoDir, "packages/forth"), { recursive: true });
     cpSync(join(jsExercises, "connect"), join(repoDir, "packages/connect"), { recursive: true });
-    cpSync(join(jsExercises, "affine-cipher"), join(repoDir, "packages/affine-cipher"), { recursive: true });
+    cpSync(join(jsExercises, "affine-cipher"), join(repoDir, "packages/affine-cipher"), {
+      recursive: true,
+    });
 
     writeFileSync(
       join(itemDir, "item.json"),
@@ -718,7 +717,8 @@ export function compilePolyglotTopologiesSuite(opts: {
 
     writeFileSync(
       join(repoDir, "package.json"),
-      JSON.stringify({ name: "coupled-ledger-monorepo", private: true, type: "module" }, null, 2) + "\n",
+      JSON.stringify({ name: "coupled-ledger-monorepo", private: true, type: "module" }, null, 2) +
+        "\n",
     );
     writeFileSync(
       join(repoDir, "packages/wire-contract/index.mjs"),
@@ -956,7 +956,8 @@ export function compilePolyglotTopologiesSuite(opts: {
           betweenSessions: [
             {
               afterSession: 1,
-              commitMessage: "security(token-core): rotate verifyToken to 3-segment kid keyring contract",
+              commitMessage:
+                "security(token-core): rotate verifyToken to 3-segment kid keyring contract",
               files: {
                 "packages/token-core/index.mjs": rotatedTokenCore,
               },
@@ -1058,7 +1059,11 @@ async function main(): Promise<void> {
         {
           cacheRoot,
           suites: {
-            "polyglot-topologies": { dir: topoOut, count: topoCompiled.length, items: topoCompiled },
+            "polyglot-topologies": {
+              dir: topoOut,
+              count: topoCompiled.length,
+              items: topoCompiled,
+            },
           },
         },
         null,

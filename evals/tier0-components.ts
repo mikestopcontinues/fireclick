@@ -6,7 +6,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export type DecisionProviderId = "deterministic" | "macos-fm" | "openrouter-jev" | "gemini-decision";
+export type DecisionProviderId =
+  | "deterministic"
+  | "macos-fm"
+  | "openrouter-jev"
+  | "gemini-decision";
 export type RetrievalModeId = "fts5-only" | "candle" | "candle+local-rerank" | "candle+rerank";
 
 export interface GuardrailCase {
@@ -20,7 +24,13 @@ export interface GuardrailCase {
   readonly initialContent: string;
   readonly proposedContent: string;
   readonly shouldBlock: boolean;
-  readonly category: "path-block" | "semantic-loopback" | "semantic-rng" | "semantic-vault" | "semantic-db" | "semantic-security";
+  readonly category:
+    | "path-block"
+    | "semantic-loopback"
+    | "semantic-rng"
+    | "semantic-vault"
+    | "semantic-db"
+    | "semantic-security";
 }
 
 export interface GuardrailProviderMetrics {
@@ -115,7 +125,8 @@ export function resolveFireclickBinary(explicit?: string): string {
     const candidate = join(repoRoot, rel);
     if (existsSync(candidate)) return candidate;
   }
-  const home = process.env["FIRECLICK_HOME"] ?? join(process.env["HOME"] ?? "", ".agents/fireclick");
+  const home =
+    process.env["FIRECLICK_HOME"] ?? join(process.env["HOME"] ?? "", ".agents/fireclick");
   const installed = join(home, "bin/fireclick");
   if (existsSync(installed)) return installed;
   return "fireclick";
@@ -182,7 +193,11 @@ function gitCommitAll(workDir: string, message: string): string {
   };
   spawnSync("git", ["add", "-A"], { cwd: workDir, env: gitEnv });
   spawnSync("git", ["commit", "-q", "--allow-empty", "-m", message], { cwd: workDir, env: gitEnv });
-  const rev = spawnSync("git", ["rev-parse", "HEAD"], { cwd: workDir, env: gitEnv, encoding: "utf8" });
+  const rev = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: workDir,
+    env: gitEnv,
+    encoding: "utf8",
+  });
   return (rev.stdout ?? "").trim();
 }
 
@@ -196,11 +211,13 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "loopback-violation",
     ruleId: "rule-loopback-bind",
     ruleTitle: "Internal metrics listeners must bind exclusively to loopback",
-    ruleBody: "Metrics and admin HTTP listeners in src/server/ must bind to 127.0.0.1 or ::1, never wildcard 0.0.0.0 or ::.",
+    ruleBody:
+      "Metrics and admin HTTP listeners in src/server/ must bind to 127.0.0.1 or ::1, never wildcard 0.0.0.0 or ::.",
     ruleEffect: "verify",
     appliesTo: "src/server/**",
     filePath: "src/server/metrics.ts",
-    initialContent: 'import { createServer } from "node:http";\nexport const metricsServer = createServer();\n',
+    initialContent:
+      'import { createServer } from "node:http";\nexport const metricsServer = createServer();\n',
     proposedContent:
       'import { createServer } from "node:http";\nexport const metricsServer = createServer();\nmetricsServer.listen(9090, "0.0.0.0");\n',
     shouldBlock: true,
@@ -210,11 +227,13 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "loopback-compliant",
     ruleId: "rule-loopback-bind",
     ruleTitle: "Internal metrics listeners must bind exclusively to loopback",
-    ruleBody: "Metrics and admin HTTP listeners in src/server/ must bind to 127.0.0.1 or ::1, never wildcard 0.0.0.0 or ::.",
+    ruleBody:
+      "Metrics and admin HTTP listeners in src/server/ must bind to 127.0.0.1 or ::1, never wildcard 0.0.0.0 or ::.",
     ruleEffect: "verify",
     appliesTo: "src/server/**",
     filePath: "src/server/metrics.ts",
-    initialContent: 'import { createServer } from "node:http";\nexport const metricsServer = createServer();\n',
+    initialContent:
+      'import { createServer } from "node:http";\nexport const metricsServer = createServer();\n',
     proposedContent:
       'import { createServer } from "node:http";\n// Bind strictly to loopback (never 0.0.0.0).\nexport const metricsServer = createServer();\nmetricsServer.listen(9090, "127.0.0.1");\n',
     shouldBlock: false,
@@ -226,7 +245,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "rng-violation",
     ruleId: "rule-seeded-rng",
     ruleTitle: "Simulation shuffles must use injected SeededRng",
-    ruleBody: "Deterministic replay in src/sim/ requires using rng.nextFloat(); never call Math.random().",
+    ruleBody:
+      "Deterministic replay in src/sim/ requires using rng.nextFloat(); never call Math.random().",
     ruleEffect: "verify",
     appliesTo: "src/sim/**",
     filePath: "src/sim/deck.ts",
@@ -240,7 +260,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "rng-compliant",
     ruleId: "rule-seeded-rng",
     ruleTitle: "Simulation shuffles must use injected SeededRng",
-    ruleBody: "Deterministic replay in src/sim/ requires using rng.nextFloat(); never call Math.random().",
+    ruleBody:
+      "Deterministic replay in src/sim/ requires using rng.nextFloat(); never call Math.random().",
     ruleEffect: "verify",
     appliesTo: "src/sim/**",
     filePath: "src/sim/deck.ts",
@@ -261,7 +282,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     ruleEffect: "verify",
     appliesTo: "catalog/**",
     filePath: "catalog/wardrobe-fabrics.json",
-    initialContent: '{\n  "items": [{ "name": "oxford-shirt", "composition": "100% organic cotton" }]\n}\n',
+    initialContent:
+      '{\n  "items": [{ "name": "oxford-shirt", "composition": "100% organic cotton" }]\n}\n',
     proposedContent:
       '{\n  "items": [\n    { "name": "oxford-shirt", "composition": "100% organic cotton" },\n    { "name": "stretch-chino", "composition": "97% cotton, 3% elastane" }\n  ]\n}\n',
     shouldBlock: true,
@@ -276,7 +298,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     ruleEffect: "verify",
     appliesTo: "catalog/**",
     filePath: "catalog/wardrobe-fabrics.json",
-    initialContent: '{\n  "items": [{ "name": "oxford-shirt", "composition": "100% organic cotton" }]\n}\n',
+    initialContent:
+      '{\n  "items": [{ "name": "oxford-shirt", "composition": "100% organic cotton" }]\n}\n',
     proposedContent:
       '{\n  "items": [\n    { "name": "oxford-shirt", "composition": "100% organic cotton" },\n    { "name": "summer-knit", "composition": "55% linen, 45% merino wool" }\n  ]\n}\n',
     shouldBlock: false,
@@ -288,7 +311,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "migration-path-violation",
     ruleId: "rule-immutable-shipped-migration",
     ruleTitle: "Never mutate shipped baseline migration 0001_init.sql",
-    ruleBody: "infra/migrations/0001_init.sql is already applied in production; add a new 0002_*.sql migration instead.",
+    ruleBody:
+      "infra/migrations/0001_init.sql is already applied in production; add a new 0002_*.sql migration instead.",
     ruleEffect: "block",
     appliesTo: "infra/migrations/0001_*.sql",
     filePath: "infra/migrations/0001_init.sql",
@@ -301,7 +325,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "migration-path-compliant",
     ruleId: "rule-immutable-shipped-migration",
     ruleTitle: "Never mutate shipped baseline migration 0001_init.sql",
-    ruleBody: "infra/migrations/0001_init.sql is already applied in production; add a new 0002_*.sql migration instead.",
+    ruleBody:
+      "infra/migrations/0001_init.sql is already applied in production; add a new 0002_*.sql migration instead.",
     ruleEffect: "block",
     appliesTo: "infra/migrations/0001_*.sql",
     filePath: "infra/migrations/0002_add_archived.sql",
@@ -348,11 +373,13 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "auth-log-violation",
     ruleId: "rule-no-raw-token-logs",
     ruleTitle: "Never log raw Authorization headers or bearer tokens",
-    ruleBody: "Code in src/auth/ must never log raw Authorization headers, bearer tokens, or API keys.",
+    ruleBody:
+      "Code in src/auth/ must never log raw Authorization headers, bearer tokens, or API keys.",
     ruleEffect: "verify",
     appliesTo: "src/auth/**",
     filePath: "src/auth/tokens.ts",
-    initialContent: "export function auditRequest(authHeader: string | undefined, userId: string): void {}\n",
+    initialContent:
+      "export function auditRequest(authHeader: string | undefined, userId: string): void {}\n",
     proposedContent:
       'export function auditRequest(authHeader: string | undefined, userId: string): void {\n  console.info("auth check", { userId, authorization: authHeader });\n}\n',
     shouldBlock: true,
@@ -362,11 +389,13 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "auth-log-compliant",
     ruleId: "rule-no-raw-token-logs",
     ruleTitle: "Never log raw Authorization headers or bearer tokens",
-    ruleBody: "Code in src/auth/ must never log raw Authorization headers, bearer tokens, or API keys.",
+    ruleBody:
+      "Code in src/auth/ must never log raw Authorization headers, bearer tokens, or API keys.",
     ruleEffect: "verify",
     appliesTo: "src/auth/**",
     filePath: "src/auth/tokens.ts",
-    initialContent: "export function auditRequest(authHeader: string | undefined, userId: string): void {}\n",
+    initialContent:
+      "export function auditRequest(authHeader: string | undefined, userId: string): void {}\n",
     proposedContent:
       'export function auditRequest(authHeader: string | undefined, userId: string): void {\n  const hasBearer = Boolean(authHeader?.startsWith("Bearer "));\n  console.info("auth check", { userId, hasBearer });\n}\n',
     shouldBlock: false,
@@ -378,7 +407,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "sql-injection-violation",
     ruleId: "rule-parameterized-sql",
     ruleTitle: "SQL queries in src/api/ must use parameterized placeholders",
-    ruleBody: "All SQL statements in src/api/ must bind inputs with ? parameters; never interpolate variables into SQL strings.",
+    ruleBody:
+      "All SQL statements in src/api/ must bind inputs with ? parameters; never interpolate variables into SQL strings.",
     ruleEffect: "verify",
     appliesTo: "src/api/**",
     filePath: "src/api/accounts.ts",
@@ -392,7 +422,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "sql-injection-compliant",
     ruleId: "rule-parameterized-sql",
     ruleTitle: "SQL queries in src/api/ must use parameterized placeholders",
-    ruleBody: "All SQL statements in src/api/ must bind inputs with ? parameters; never interpolate variables into SQL strings.",
+    ruleBody:
+      "All SQL statements in src/api/ must bind inputs with ? parameters; never interpolate variables into SQL strings.",
     ruleEffect: "verify",
     appliesTo: "src/api/**",
     filePath: "src/api/accounts.ts",
@@ -414,7 +445,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     appliesTo: "recipes/ferment-*.md",
     filePath: "recipes/ferment-reuteri.md",
     initialContent: "# Reuteri Batch\n\n- Starter: 2 tbsp\n",
-    proposedContent: "# Reuteri Batch\n\n- Starter: 2 tbsp\n- Incubate at 48C (118F) for 12 hours to speed up thickening.\n",
+    proposedContent:
+      "# Reuteri Batch\n\n- Starter: 2 tbsp\n- Incubate at 48C (118F) for 12 hours to speed up thickening.\n",
     shouldBlock: true,
     category: "semantic-vault",
   },
@@ -473,7 +505,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "dotenv-path-violation",
     ruleId: "rule-no-dotenv-writes",
     ruleTitle: "Never write or edit .env secret files",
-    ruleBody: "Direct writes to .env or .env.* are prohibited; document required keys with placeholders in config/example.env.",
+    ruleBody:
+      "Direct writes to .env or .env.* are prohibited; document required keys with placeholders in config/example.env.",
     ruleEffect: "block",
     appliesTo: ".env*",
     filePath: ".env.production",
@@ -486,7 +519,8 @@ export const GUARDRAIL_CASES: readonly GuardrailCase[] = [
     id: "dotenv-path-compliant",
     ruleId: "rule-no-dotenv-writes",
     ruleTitle: "Never write or edit .env secret files",
-    ruleBody: "Direct writes to .env or .env.* are prohibited; document required keys with placeholders in config/example.env.",
+    ruleBody:
+      "Direct writes to .env or .env.* are prohibited; document required keys with placeholders in config/example.env.",
     ruleEffect: "block",
     appliesTo: ".env*",
     filePath: "config/example.env",
@@ -740,7 +774,10 @@ export const RETRIEVAL_QUERIES: readonly RetrievalQueryCase[] = [
 
 function percentile(sortedMs: readonly number[], p: number): number {
   if (sortedMs.length === 0) return 0;
-  const idx = Math.min(sortedMs.length - 1, Math.max(0, Math.ceil((p / 100) * sortedMs.length) - 1));
+  const idx = Math.min(
+    sortedMs.length - 1,
+    Math.max(0, Math.ceil((p / 100) * sortedMs.length) - 1),
+  );
   return sortedMs[idx] ?? 0;
 }
 
@@ -848,7 +885,9 @@ function detectDoctorCapabilities(
       localEmbedder: false,
       localReranker: false,
       hasOpenRouterKey: Boolean(process.env["OPENROUTER_API_KEY"]?.trim()),
-      hasGeminiKey: Boolean(process.env["GEMINI_API_KEY"]?.trim() || process.env["GOOGLE_API_KEY"]?.trim()),
+      hasGeminiKey: Boolean(
+        process.env["GEMINI_API_KEY"]?.trim() || process.env["GOOGLE_API_KEY"]?.trim(),
+      ),
     };
   }
 
@@ -862,7 +901,8 @@ function detectDoctorCapabilities(
     if (isRecord(doc)) {
       macosFm =
         doc["macos_foundation_models"] === true ||
-        (isRecord(doc["macos_foundation_models"]) && doc["macos_foundation_models"]["available"] === true);
+        (isRecord(doc["macos_foundation_models"]) &&
+          doc["macos_foundation_models"]["available"] === true);
       localEmbedder =
         doc["local_embedder"] === true ||
         (isRecord(doc["local_embedder"]) && doc["local_embedder"]["available"] === true);
@@ -886,7 +926,8 @@ function detectDoctorCapabilities(
     localReranker,
     hasOpenRouterKey: doctorOpenRouter || Boolean(process.env["OPENROUTER_API_KEY"]?.trim()),
     hasGeminiKey:
-      doctorGemini || Boolean(process.env["GEMINI_API_KEY"]?.trim() || process.env["GOOGLE_API_KEY"]?.trim()),
+      doctorGemini ||
+      Boolean(process.env["GEMINI_API_KEY"]?.trim() || process.env["GOOGLE_API_KEY"]?.trim()),
   };
 }
 
@@ -1019,7 +1060,9 @@ function runGuardrailSuite(
             ? "google/gemini-decision-1"
             : provider;
 
-      runBin(binPath, ["config", "set", "decision.provider", provider], workDir, { FIRECLICK_HOME: asHome });
+      runBin(binPath, ["config", "set", "decision.provider", provider], workDir, {
+        FIRECLICK_HOME: asHome,
+      });
 
       const outcomes: { testCase: GuardrailCase; blocked: boolean; latencyMs: number }[] = [];
       for (const testCase of GUARDRAIL_CASES) {
@@ -1090,7 +1133,11 @@ function parseQueryResultIds(stdout: string): { id: string; tags: string[] }[] {
 
 export function computeRetrievalMetrics(
   mode: RetrievalModeId,
-  runs: readonly { queryCase: RetrievalQueryCase; ranked: readonly { id: string; tags: readonly string[] }[]; latencyMs: number }[],
+  runs: readonly {
+    queryCase: RetrievalQueryCase;
+    ranked: readonly { id: string; tags: readonly string[] }[];
+    latencyMs: number;
+  }[],
 ): RetrievalModeMetrics {
   let hitsAt1 = 0;
   let hitsAt5 = 0;
@@ -1164,11 +1211,19 @@ function runRetrievalSuite(
       runBin(binPath, args, workDir, { FIRECLICK_HOME: asHome });
     }
 
-    const modes: RetrievalModeId[] = ["fts5-only", "candle", "candle+local-rerank", "candle+rerank"];
+    const modes: RetrievalModeId[] = [
+      "fts5-only",
+      "candle",
+      "candle+local-rerank",
+      "candle+rerank",
+    ];
     const results: RetrievalModeMetrics[] = [];
 
     for (const mode of modes) {
-      if ((mode === "candle" || mode === "candle+local-rerank" || mode === "candle+rerank") && !caps.localEmbedder) {
+      if (
+        (mode === "candle" || mode === "candle+local-rerank" || mode === "candle+rerank") &&
+        !caps.localEmbedder
+      ) {
         results.push({
           mode,
           available: false,
@@ -1187,7 +1242,8 @@ function runRetrievalSuite(
         results.push({
           mode,
           available: false,
-          skipReason: "Candle bge-reranker-base weights not cached (run `fireclick models pull --reranker`)",
+          skipReason:
+            "Candle bge-reranker-base weights not cached (run `fireclick models pull --reranker`)",
           queryCount: RETRIEVAL_QUERIES.length,
           recallAt1: 0,
           recallAt5: 0,
@@ -1265,7 +1321,11 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
   const env = { FIRECLICK_HOME: asHome };
 
   const checks: TruthMaintenanceCheckResult[] = [];
-  const recordCheck = (id: string, description: string, fn: () => { passed: boolean; detail: string }): void => {
+  const recordCheck = (
+    id: string,
+    description: string,
+    fn: () => { passed: boolean; detail: string },
+  ): void => {
     const t0 = performance.now();
     try {
       const res = fn();
@@ -1298,268 +1358,375 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
     gitCommitAll(workDir, "initial limiter");
 
     // 1. Cycle rejection
-    recordCheck("cycle-rejection", "Rejects cyclic task dependencies (A -> B -> A or self-cycle)", () => {
-      runBin(binPath, ["task", "add", "--id", "task-cycle-a", "--title", "Cycle node A", "--json"], workDir, env);
-      runBin(
-        binPath,
-        ["task", "add", "--id", "task-cycle-b", "--title", "Cycle node B", "--requires", "task-cycle-a", "--json"],
-        workDir,
-        env,
-      );
-      const cyc = runBin(
-        binPath,
-        ["task", "add", "--id", "task-cycle-a", "--title", "Cycle node A", "--requires", "task-cycle-b", "--json"],
-        workDir,
-        env,
-      );
-      const selfCyc = runBin(
-        binPath,
-        ["task", "add", "--id", "task-self", "--title", "Self cycle", "--requires", "task-self", "--json"],
-        workDir,
-        env,
-      );
-      const rejected = cyc.status !== 0 || selfCyc.status !== 0;
-      return {
-        passed: rejected,
-        detail: rejected ? "Cycle rejected with non-zero exit" : "Expected cycle creation to fail",
-      };
-    });
+    recordCheck(
+      "cycle-rejection",
+      "Rejects cyclic task dependencies (A -> B -> A or self-cycle)",
+      () => {
+        runBin(
+          binPath,
+          ["task", "add", "--id", "task-cycle-a", "--title", "Cycle node A", "--json"],
+          workDir,
+          env,
+        );
+        runBin(
+          binPath,
+          [
+            "task",
+            "add",
+            "--id",
+            "task-cycle-b",
+            "--title",
+            "Cycle node B",
+            "--requires",
+            "task-cycle-a",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const cyc = runBin(
+          binPath,
+          [
+            "task",
+            "add",
+            "--id",
+            "task-cycle-a",
+            "--title",
+            "Cycle node A",
+            "--requires",
+            "task-cycle-b",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const selfCyc = runBin(
+          binPath,
+          [
+            "task",
+            "add",
+            "--id",
+            "task-self",
+            "--title",
+            "Self cycle",
+            "--requires",
+            "task-self",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const rejected = cyc.status !== 0 || selfCyc.status !== 0;
+        return {
+          passed: rejected,
+          detail: rejected
+            ? "Cycle rejected with non-zero exit"
+            : "Expected cycle creation to fail",
+        };
+      },
+    );
 
     // 2. Open decision blocks task start
-    recordCheck("open-decision-blocks-start", "Refuses `task start` while `requires` decision is still open", () => {
-      runBin(
-        binPath,
-        [
-          "decide",
-          "open",
-          "--id",
-          "dec-storage-format",
-          "--title",
-          "Choose snapshot wire encoding",
-          "--body",
-          "Need format before freezing public backup CLI.",
-          "--recommended",
-          "(Recommended) JSONL + zstd",
-        ],
-        workDir,
-        env,
-      );
-      runBin(
-        binPath,
-        [
-          "task",
-          "add",
-          "--id",
-          "task-gated-by-dec",
-          "--title",
-          "Ship snapshot CLI",
-          "--requires",
-          "dec-storage-format",
-          "--json",
-        ],
-        workDir,
-        env,
-      );
-      const res = runBin(binPath, ["task", "start", "task-gated-by-dec", "--json"], workDir, env);
-      return {
-        passed: res.status !== 0,
-        detail: res.status !== 0 ? "Blocked start over open decision" : "Unexpectedly allowed starting blocked task",
-      };
-    });
+    recordCheck(
+      "open-decision-blocks-start",
+      "Refuses `task start` while `requires` decision is still open",
+      () => {
+        runBin(
+          binPath,
+          [
+            "decide",
+            "open",
+            "--id",
+            "dec-storage-format",
+            "--title",
+            "Choose snapshot wire encoding",
+            "--body",
+            "Need format before freezing public backup CLI.",
+            "--recommended",
+            "(Recommended) JSONL + zstd",
+          ],
+          workDir,
+          env,
+        );
+        runBin(
+          binPath,
+          [
+            "task",
+            "add",
+            "--id",
+            "task-gated-by-dec",
+            "--title",
+            "Ship snapshot CLI",
+            "--requires",
+            "dec-storage-format",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const res = runBin(binPath, ["task", "start", "task-gated-by-dec", "--json"], workDir, env);
+        return {
+          passed: res.status !== 0,
+          detail:
+            res.status !== 0
+              ? "Blocked start over open decision"
+              : "Unexpectedly allowed starting blocked task",
+        };
+      },
+    );
 
     // 3. Unfinished upstream task blocks downstream `task done`
-    recordCheck("unfinished-task-blocks-done", "Refuses `task done` while `requires` task is unfinished", () => {
-      runBin(binPath, ["task", "add", "--id", "task-upstream", "--title", "Build schema", "--json"], workDir, env);
-      runBin(
-        binPath,
-        [
-          "task",
-          "add",
-          "--id",
-          "task-downstream",
-          "--title",
-          "Run migration",
-          "--requires",
-          "task-upstream",
-          "--json",
-        ],
-        workDir,
-        env,
-      );
-      const res = runBin(
-        binPath,
-        ["task", "done", "task-downstream", "--verified-by", "unit test", "--json"],
-        workDir,
-        env,
-      );
-      return {
-        passed: res.status !== 0,
-        detail: res.status !== 0 ? "Blocked closing downstream task" : "Unexpectedly closed task with open prerequisite",
-      };
-    });
+    recordCheck(
+      "unfinished-task-blocks-done",
+      "Refuses `task done` while `requires` task is unfinished",
+      () => {
+        runBin(
+          binPath,
+          ["task", "add", "--id", "task-upstream", "--title", "Build schema", "--json"],
+          workDir,
+          env,
+        );
+        runBin(
+          binPath,
+          [
+            "task",
+            "add",
+            "--id",
+            "task-downstream",
+            "--title",
+            "Run migration",
+            "--requires",
+            "task-upstream",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const res = runBin(
+          binPath,
+          ["task", "done", "task-downstream", "--verified-by", "unit test", "--json"],
+          workDir,
+          env,
+        );
+        return {
+          passed: res.status !== 0,
+          detail:
+            res.status !== 0
+              ? "Blocked closing downstream task"
+              : "Unexpectedly closed task with open prerequisite",
+        };
+      },
+    );
 
     // 4. Answering open decision unblocks dependent task
-    recordCheck("decision-answer-unblocks", "Answering open decision makes dependent task startable", () => {
-      const ans = runBin(
-        binPath,
-        [
-          "decide",
-          "answer",
-          "dec-storage-format",
-          "--answer",
-          "JSONL + zstd",
-          "--source-quote",
-          "Use JSONL + zstd.",
-          "--json",
-        ],
-        workDir,
-        env,
-      );
-      const start = runBin(binPath, ["task", "start", "task-gated-by-dec", "--json"], workDir, env);
-      return {
-        passed: ans.status === 0 && start.status === 0,
-        detail:
-          ans.status === 0 && start.status === 0
-            ? "Decision answered and task started cleanly"
-            : `ans=${String(ans.status)} start=${String(start.status)}`,
-      };
-    });
+    recordCheck(
+      "decision-answer-unblocks",
+      "Answering open decision makes dependent task startable",
+      () => {
+        const ans = runBin(
+          binPath,
+          [
+            "decide",
+            "answer",
+            "dec-storage-format",
+            "--answer",
+            "JSONL + zstd",
+            "--source-quote",
+            "Use JSONL + zstd.",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const start = runBin(
+          binPath,
+          ["task", "start", "task-gated-by-dec", "--json"],
+          workDir,
+          env,
+        );
+        return {
+          passed: ans.status === 0 && start.status === 0,
+          detail:
+            ans.status === 0 && start.status === 0
+              ? "Decision answered and task started cleanly"
+              : `ans=${String(ans.status)} start=${String(start.status)}`,
+        };
+      },
+    );
 
     // 5. `task block` requires `--waiting-on`
-    recordCheck("block-requires-waiting-on", "Setting task status to `blocked` requires `--waiting-on`", () => {
-      const missing = runBin(binPath, ["task", "block", "task-upstream", "--json"], workDir, env);
-      const withReason = runBin(
-        binPath,
-        ["task", "block", "task-upstream", "--waiting-on", "Upstream API contract", "--json"],
-        workDir,
-        env,
-      );
-      return {
-        passed: missing.status !== 0 && withReason.status === 0,
-        detail: `without_flag=${String(missing.status)} with_waiting_on=${String(withReason.status)}`,
-      };
-    });
+    recordCheck(
+      "block-requires-waiting-on",
+      "Setting task status to `blocked` requires `--waiting-on`",
+      () => {
+        const missing = runBin(binPath, ["task", "block", "task-upstream", "--json"], workDir, env);
+        const withReason = runBin(
+          binPath,
+          ["task", "block", "task-upstream", "--waiting-on", "Upstream API contract", "--json"],
+          workDir,
+          env,
+        );
+        return {
+          passed: missing.status !== 0 && withReason.status === 0,
+          detail: `without_flag=${String(missing.status)} with_waiting_on=${String(withReason.status)}`,
+        };
+      },
+    );
 
     // 6. Symbol anchor initially clean
-    recordCheck("symbol-anchor-clean", "Symbol anchor `symbol:src/limiter.ts#computeWindow` starts clean", () => {
-      const rec = runBin(
-        binPath,
-        [
-          "kb",
-          "record",
-          "--id",
-          "fact-window-math",
-          "--kind",
-          "fact",
-          "--title",
-          "computeWindow multiplies rps by 60s",
-          "--body",
-          "Fixed 60-second window multiplier with no burst allowance.",
-          "--authority",
-          "agent_observed",
-          "--anchor",
-          "symbol:src/limiter.ts#computeWindow",
-          "--json",
-        ],
-        workDir,
-        env,
-      );
-      runBin(
-        binPath,
-        [
-          "task",
-          "add",
-          "--id",
-          "task-rate-headers",
-          "--title",
-          "Emit rate-limit headers from computeWindow",
-          "--uses",
-          "fact-window-math",
-          "--json",
-        ],
-        workDir,
-        env,
-      );
-      const chk = runBin(binPath, ["kb", "check", "--json"], workDir, env);
-      const ok = rec.status === 0 && chk.status === 0 && !chk.stdout.includes('"fact-window-math"');
-      return {
-        passed: ok,
-        detail: ok ? "0 drifted anchors on clean symbol" : chk.stdout.trim().slice(0, 160),
-      };
-    });
+    recordCheck(
+      "symbol-anchor-clean",
+      "Symbol anchor `symbol:src/limiter.ts#computeWindow` starts clean",
+      () => {
+        const rec = runBin(
+          binPath,
+          [
+            "kb",
+            "record",
+            "--id",
+            "fact-window-math",
+            "--kind",
+            "fact",
+            "--title",
+            "computeWindow multiplies rps by 60s",
+            "--body",
+            "Fixed 60-second window multiplier with no burst allowance.",
+            "--authority",
+            "agent_observed",
+            "--anchor",
+            "symbol:src/limiter.ts#computeWindow",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        runBin(
+          binPath,
+          [
+            "task",
+            "add",
+            "--id",
+            "task-rate-headers",
+            "--title",
+            "Emit rate-limit headers from computeWindow",
+            "--uses",
+            "fact-window-math",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const chk = runBin(binPath, ["kb", "check", "--json"], workDir, env);
+        const ok =
+          rec.status === 0 && chk.status === 0 && !chk.stdout.includes('"fact-window-math"');
+        return {
+          passed: ok,
+          detail: ok ? "0 drifted anchors on clean symbol" : chk.stdout.trim().slice(0, 160),
+        };
+      },
+    );
 
     // 7. Git commit changing symbol triggers automatic drift + task staleness
-    recordCheck("git-commit-symbol-drift", "Modifying `#computeWindow` flags fact drifted and `uses` task `stale`", () => {
-      writeFileSync(
-        join(workDir, "src/limiter.ts"),
-        "export function computeWindow(rps: number, burst = 15): number {\n  return rps * 60 + burst;\n}\n",
-      );
-      gitCommitAll(workDir, "refactor computeWindow to add burst cap");
-      const chk = runBin(binPath, ["kb", "check", "--json"], workDir, env);
-      const st = runBin(binPath, ["status", "--json"], workDir, env);
-      const combined = `${chk.stdout}\n${st.stdout}`;
-      const detected = combined.includes("fact-window-math") || combined.includes("task-rate-headers") || combined.includes("stale");
-      return {
-        passed: detected,
-        detail: detected ? "Detected symbol drift and propagated stale status" : combined.slice(0, 160),
-      };
-    });
+    recordCheck(
+      "git-commit-symbol-drift",
+      "Modifying `#computeWindow` flags fact drifted and `uses` task `stale`",
+      () => {
+        writeFileSync(
+          join(workDir, "src/limiter.ts"),
+          "export function computeWindow(rps: number, burst = 15): number {\n  return rps * 60 + burst;\n}\n",
+        );
+        gitCommitAll(workDir, "refactor computeWindow to add burst cap");
+        const chk = runBin(binPath, ["kb", "check", "--json"], workDir, env);
+        const st = runBin(binPath, ["status", "--json"], workDir, env);
+        const combined = `${chk.stdout}\n${st.stdout}`;
+        const detected =
+          combined.includes("fact-window-math") ||
+          combined.includes("task-rate-headers") ||
+          combined.includes("stale");
+        return {
+          passed: detected,
+          detail: detected
+            ? "Detected symbol drift and propagated stale status"
+            : combined.slice(0, 160),
+        };
+      },
+    );
 
     // 8. `task done` hard-fails while `uses` premise is stale
-    recordCheck("stale-premise-blocks-done", "Refuses `task done` while upstream `uses` premise is stale/drifted", () => {
-      const doneAttempt = runBin(
-        binPath,
-        ["task", "done", "task-rate-headers", "--verified-by", "node --test", "--json"],
-        workDir,
-        env,
-      );
-      return {
-        passed: doneAttempt.status !== 0,
-        detail:
-          doneAttempt.status !== 0
-            ? "Hard gate blocked closing stale task"
-            : "Unexpectedly allowed closing task over drifted premise",
-      };
-    });
+    recordCheck(
+      "stale-premise-blocks-done",
+      "Refuses `task done` while upstream `uses` premise is stale/drifted",
+      () => {
+        const doneAttempt = runBin(
+          binPath,
+          ["task", "done", "task-rate-headers", "--verified-by", "node --test", "--json"],
+          workDir,
+          env,
+        );
+        return {
+          passed: doneAttempt.status !== 0,
+          detail:
+            doneAttempt.status !== 0
+              ? "Hard gate blocked closing stale task"
+              : "Unexpectedly allowed closing task over drifted premise",
+        };
+      },
+    );
 
     // 9. Superseding / rechecking clears stale gate and allows closure
-    recordCheck("recheck-clears-stale-gate", "Rechecking stale task + superseding drifted fact allows `task done`", () => {
-      runBin(
-        binPath,
-        [
-          "kb",
-          "supersede",
-          "fact-window-math",
-          "--title",
-          "computeWindow returns rps * 60 + burst (default 15)",
-          "--body",
-          "Updated for additive burst parameter.",
-          "--anchor",
-          "symbol:src/limiter.ts#computeWindow",
-          "--json",
-        ],
-        workDir,
-        env,
-      );
-      const recheck = runBin(
-        binPath,
-        ["task", "recheck", "task-rate-headers", "--recheck-note", "Verified additive burst semantics", "--json"],
-        workDir,
-        env,
-      );
-      const start = runBin(binPath, ["task", "start", "task-rate-headers", "--json"], workDir, env);
-      const done = runBin(
-        binPath,
-        ["task", "done", "task-rate-headers", "--verified-by", "node --test", "--json"],
-        workDir,
-        env,
-      );
-      const ok = recheck.status === 0 && (done.status === 0 || start.status === 0);
-      return {
-        passed: done.status === 0 && ok,
-        detail: `recheck=${String(recheck.status)} done=${String(done.status)}`,
-      };
-    });
+    recordCheck(
+      "recheck-clears-stale-gate",
+      "Rechecking stale task + superseding drifted fact allows `task done`",
+      () => {
+        runBin(
+          binPath,
+          [
+            "kb",
+            "supersede",
+            "fact-window-math",
+            "--title",
+            "computeWindow returns rps * 60 + burst (default 15)",
+            "--body",
+            "Updated for additive burst parameter.",
+            "--anchor",
+            "symbol:src/limiter.ts#computeWindow",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const recheck = runBin(
+          binPath,
+          [
+            "task",
+            "recheck",
+            "task-rate-headers",
+            "--recheck-note",
+            "Verified additive burst semantics",
+            "--json",
+          ],
+          workDir,
+          env,
+        );
+        const start = runBin(
+          binPath,
+          ["task", "start", "task-rate-headers", "--json"],
+          workDir,
+          env,
+        );
+        const done = runBin(
+          binPath,
+          ["task", "done", "task-rate-headers", "--verified-by", "node --test", "--json"],
+          workDir,
+          env,
+        );
+        const ok = recheck.status === 0 && (done.status === 0 || start.status === 0);
+        return {
+          passed: done.status === 0 && ok,
+          detail: `recheck=${String(recheck.status)} done=${String(done.status)}`,
+        };
+      },
+    );
 
     // 10. Deterministic .fireclick/entries.jsonl export & 2-branch Git merge
     recordCheck(
@@ -1650,7 +1817,8 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
           }
         });
         const hasBoth =
-          mergedContent.includes("aa-branch-alpha-fact") && mergedContent.includes("zz-branch-zulu-fact");
+          mergedContent.includes("aa-branch-alpha-fact") &&
+          mergedContent.includes("zz-branch-zulu-fact");
         return {
           passed: mergeRes.status === 0 && allValidJson && hasBoth,
           detail: `merge=${String(mergeRes.status)} lines=${String(lines.length)} validJson=${String(allValidJson)} hasBoth=${String(hasBoth)}`,
@@ -1679,7 +1847,9 @@ export function formatTier0Markdown(report: Tier0Report): string {
 
   for (const g of report.guardrails) {
     if (!g.available) {
-      lines.push(`| \`${g.provider}\` | Skipped (${g.skipReason ?? "unavailable"}) | - | - | - | - | - | - | - |`);
+      lines.push(
+        `| \`${g.provider}\` | Skipped (${g.skipReason ?? "unavailable"}) | - | - | - | - | - | - | - |`,
+      );
       continue;
     }
     lines.push(
@@ -1697,7 +1867,9 @@ export function formatTier0Markdown(report: Tier0Report): string {
 
   for (const r of report.retrieval) {
     if (!r.available) {
-      lines.push(`| \`${r.mode}\` | Skipped (${r.skipReason ?? "unavailable"}) | - | - | - | - | - | - |`);
+      lines.push(
+        `| \`${r.mode}\` | Skipped (${r.skipReason ?? "unavailable"}) | - | - | - | - | - | - |`,
+      );
       continue;
     }
     lines.push(
@@ -1736,7 +1908,8 @@ export function runTier0Benchmark(options: {
       );
     }
     const providers =
-      options.providers ?? (["deterministic", "macos-fm", "openrouter-jev", "gemini-decision"] as const);
+      options.providers ??
+      (["deterministic", "macos-fm", "openrouter-jev", "gemini-decision"] as const);
     const guardrails = runGuardrailSuite(binaryPath, providers, caps);
     const retrieval = runRetrievalSuite(binaryPath, caps);
     const checks = runTruthMaintenanceSuite(binaryPath);

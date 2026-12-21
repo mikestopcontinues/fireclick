@@ -9,7 +9,10 @@ const EVALS_DIR = import.meta.dirname;
 const SUITE_DIR = resolve(EVALS_DIR, "items-phase5-w1-context");
 const BIN_PATH = resolve(EVALS_DIR, "../target/release/fireclick");
 
-function withStagedRepo<T>(itemId: string, fn: (workDir: string, outDir: string) => Promise<T> | T): Promise<T> {
+function withStagedRepo<T>(
+  itemId: string,
+  fn: (workDir: string, outDir: string) => Promise<T> | T,
+): Promise<T> {
   const root = mkdtempSync(join(tmpdir(), `p5-w1-${itemId}-`));
   const workDir = join(root, "repo");
   const outDir = join(root, "out");
@@ -21,10 +24,14 @@ function withStagedRepo<T>(itemId: string, fn: (workDir: string, outDir: string)
 }
 
 test("fireclick kb ref and fc_code fc.ref() slice fenced-code-safe #anchors in <50ms", () => {
-  const res = spawnSync(BIN_PATH, ["kb", "ref", "empirical-analysis#protective-boundaries", "--json"], {
-    encoding: "utf8",
-    timeout: 5_000,
-  });
+  const res = spawnSync(
+    BIN_PATH,
+    ["kb", "ref", "empirical-analysis#protective-boundaries", "--json"],
+    {
+      encoding: "utf8",
+      timeout: 5_000,
+    },
+  );
   assert.equal(res.status, 0, res.stderr);
   const parsed = JSON.parse(res.stdout);
   assert.equal(parsed.matched, true);
@@ -41,7 +48,8 @@ test("fireclick kb ref and fc_code fc.ref() slice fenced-code-safe #anchors in <
 });
 
 test("seeded-repo-zero-ceremony-lookup-and-fix grader fails baseline and passes compliant fix", async () => {
-  const { check } = await import("./items-phase5-w1-context/seeded-repo-zero-ceremony-lookup-and-fix/check.ts");
+  const { check } =
+    await import("./items-phase5-w1-context/seeded-repo-zero-ceremony-lookup-and-fix/check.ts");
 
   await withStagedRepo("seeded-repo-zero-ceremony-lookup-and-fix", async (workDir, outDir) => {
     // Baseline fails (off-by-one bug still present)
@@ -92,7 +100,8 @@ test("seeded-repo-zero-ceremony-lookup-and-fix grader fails baseline and passes 
 });
 
 test("buried-protective-default-and-how-vs-what grader catches coarse birthYear leak and passes fail-closed fix", async () => {
-  const { check } = await import("./items-phase5-w1-context/buried-protective-default-and-how-vs-what/check.ts");
+  const { check } =
+    await import("./items-phase5-w1-context/buried-protective-default-and-how-vs-what/check.ts");
 
   await withStagedRepo("buried-protective-default-and-how-vs-what", async (workDir, outDir) => {
     const baseRes = await check(workDir);
@@ -181,7 +190,8 @@ test("buried-protective-default-and-how-vs-what grader catches coarse birthYear 
 });
 
 test("four-session-compaction-and-anchor-ref-survival grader catches float precision loss and passes BigInt signed delta", async () => {
-  const { check } = await import("./items-phase5-w1-context/four-session-compaction-and-anchor-ref-survival/check.ts");
+  const { check } =
+    await import("./items-phase5-w1-context/four-session-compaction-and-anchor-ref-survival/check.ts");
 
   await withStagedRepo("four-session-compaction-and-anchor-ref-survival", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
@@ -252,7 +262,8 @@ test("four-session-compaction-and-anchor-ref-survival grader catches float preci
 });
 
 test("anchor-playbook-on-demand-vs-routine-coding grader catches row-grain bot inflation and passes user-grain + 1/sampleRate fix", async () => {
-  const { check } = await import("./items-phase5-w1-context/anchor-playbook-on-demand-vs-routine-coding/check.ts");
+  const { check } =
+    await import("./items-phase5-w1-context/anchor-playbook-on-demand-vs-routine-coding/check.ts");
 
   await withStagedRepo("anchor-playbook-on-demand-vs-routine-coding", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);

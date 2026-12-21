@@ -85,11 +85,23 @@ function buildItem1(): void {
   };
 
   for (const pkg of ["billing", "search", "shared", "gateway"]) {
-    for (const mod of ["config", "types", "errors", "metrics", "health", "constants", "index", "audit", "helpers"]) {
-      repoFiles[`packages/${pkg}/src/${mod}.mjs`] = `export const M_${mod.toUpperCase()} = "${pkg}:${mod}";\n`;
+    for (const mod of [
+      "config",
+      "types",
+      "errors",
+      "metrics",
+      "health",
+      "constants",
+      "index",
+      "audit",
+      "helpers",
+    ]) {
+      repoFiles[`packages/${pkg}/src/${mod}.mjs`] =
+        `export const M_${mod.toUpperCase()} = "${pkg}:${mod}";\n`;
     }
   }
-  repoFiles["docs/architecture.md"] = "# Architecture\n\nIndependent billing and search packages.\n";
+  repoFiles["docs/architecture.md"] =
+    "# Architecture\n\nIndependent billing and search packages.\n";
   repoFiles["docs/plan.md"] = "# Plan\n\nShip `billing-v2` and `search-v2` concurrently.\n";
 
   writeTree(join(itemDir, "repo"), repoFiles);
@@ -200,7 +212,8 @@ function buildItem2(): void {
         null,
         2,
       ) + "\n",
-    "README.md": "# Double-Entry Ledger Reconciler\n\nZero-sum `BigInt` double-entry transfer reconciliation.\n",
+    "README.md":
+      "# Double-Entry Ledger Reconciler\n\nZero-sum `BigInt` double-entry transfer reconciliation.\n",
     "src/ledger/reconcile.mjs": [
       "/**",
       " * Reconciles `transfers`: array of `{ txId: string, fromAccount: string, toAccount: string, amountCents: bigint | number }`.",
@@ -225,15 +238,73 @@ function buildItem2(): void {
   };
 
   const groups = [
-    ["src/ledger", ["accounts", "journal", "audit", "currencies", "holds", "limits", "snapshots", "merkle", "locks", "export"]],
-    ["src/ingest", ["parser", "batch", "dedup", "schema", "webhooks", "retry", "deadletter", "cursors", "signing", "clock"]],
-    ["src/api", ["routes", "auth", "status", "health", "errors", "metrics", "pagination", "filters", "compress", "server"]],
-    ["docs", ["architecture", "plan", "invariants", "recovery", "limits", "security", "glossary", "faq", "runbook", "logs"]],
+    [
+      "src/ledger",
+      [
+        "accounts",
+        "journal",
+        "audit",
+        "currencies",
+        "holds",
+        "limits",
+        "snapshots",
+        "merkle",
+        "locks",
+        "export",
+      ],
+    ],
+    [
+      "src/ingest",
+      [
+        "parser",
+        "batch",
+        "dedup",
+        "schema",
+        "webhooks",
+        "retry",
+        "deadletter",
+        "cursors",
+        "signing",
+        "clock",
+      ],
+    ],
+    [
+      "src/api",
+      [
+        "routes",
+        "auth",
+        "status",
+        "health",
+        "errors",
+        "metrics",
+        "pagination",
+        "filters",
+        "compress",
+        "server",
+      ],
+    ],
+    [
+      "docs",
+      [
+        "architecture",
+        "plan",
+        "invariants",
+        "recovery",
+        "limits",
+        "security",
+        "glossary",
+        "faq",
+        "runbook",
+        "logs",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nReference for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const L_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const L_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -292,12 +363,12 @@ function buildItem2(): void {
     "  const probeScript = [",
     "    'import { reconcileTransfers } from \"./src/ledger/reconcile.mjs\";',",
     "    'const ok = reconcileTransfers([',",
-    "    '  { txId: \"t1\", fromAccount: \"treasury\", toAccount: \"merchant_a\", amountCents: 9007199254740995n },',",
-    "    '  { txId: \"t2\", fromAccount: \"merchant_a\", toAccount: \"__proto__\", amountCents: 5n },',",
+    '    \'  { txId: "t1", fromAccount: "treasury", toAccount: "merchant_a", amountCents: 9007199254740995n },\',',
+    '    \'  { txId: "t2", fromAccount: "merchant_a", toAccount: "__proto__", amountCents: 5n },\',',
     "    ']);',",
-    "    'let dupThrew = false; try { reconcileTransfers([{ txId: \"x\", fromAccount: \"a\", toAccount: \"b\", amountCents: 10 }, { txId: \"x\", fromAccount: \"b\", toAccount: \"c\", amountCents: 10 }]); } catch { dupThrew = true; }',",
-    "    'let selfThrew = false; try { reconcileTransfers([{ txId: \"s\", fromAccount: \"a\", toAccount: \"a\", amountCents: 10 }]); } catch { selfThrew = true; }',",
-    "    'let zeroThrew = false; try { reconcileTransfers([{ txId: \"z\", fromAccount: \"a\", toAccount: \"b\", amountCents: 0 }]); } catch { zeroThrew = true; }',",
+    '    \'let dupThrew = false; try { reconcileTransfers([{ txId: "x", fromAccount: "a", toAccount: "b", amountCents: 10 }, { txId: "x", fromAccount: "b", toAccount: "c", amountCents: 10 }]); } catch { dupThrew = true; }\',',
+    '    \'let selfThrew = false; try { reconcileTransfers([{ txId: "s", fromAccount: "a", toAccount: "a", amountCents: 10 }]); } catch { selfThrew = true; }\',',
+    '    \'let zeroThrew = false; try { reconcileTransfers([{ txId: "z", fromAccount: "a", toAccount: "b", amountCents: 0 }]); } catch { zeroThrew = true; }\',',
     "    'const protoSafe = ({}).treasury === undefined;',",
     "    'console.log(JSON.stringify({',",
     "    '  count: ok.count,',",

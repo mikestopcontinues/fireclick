@@ -36,17 +36,19 @@ function buildItem1(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "atlas-eight-pkg-monorepo",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test packages/*/test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Atlas 8-Package Monorepo\n\nSix independent leaf utility packages (`p1`..`p6`), one downstream manifest integrator (`p7`), and one registry publisher (`p8`).\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "atlas-eight-pkg-monorepo",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test packages/*/test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Atlas 8-Package Monorepo\n\nSix independent leaf utility packages (`p1`..`p6`), one downstream manifest integrator (`p7`), and one registry publisher (`p8`).\n",
     "packages/p1-slug/src/index.mjs": [
       "// Convert arbitrary title into ASCII lowercase kebab-case slug (collapse consecutive '-', trim leading/trailing '-').",
       "export function toKebabSlug(_input) { return ''; }",
@@ -73,7 +75,7 @@ function buildItem1(): void {
       "",
     ].join("\n"),
     "packages/p6-csvrow/src/index.mjs": [
-      "// Parse a single RFC-4180 CSV line supporting double-quoted fields and escaped `\"\"` inside quotes into string[].",
+      '// Parse a single RFC-4180 CSV line supporting double-quoted fields and escaped `""` inside quotes into string[].',
       "export function parseCsvRow(_line) { return []; }",
       "",
     ].join("\n"),
@@ -124,10 +126,18 @@ function buildItem1(): void {
       "",
     ].join("\n");
     for (const helper of ["types", "constants", "validate", "helpers", "errors"]) {
-      repoFiles[`packages/${pkg}/src/${helper}.mjs`] = `export const ${helper.toUpperCase()}_ID = "${pkg}:${helper}";\n`;
+      repoFiles[`packages/${pkg}/src/${helper}.mjs`] =
+        `export const ${helper.toUpperCase()}_ID = "${pkg}:${helper}";\n`;
     }
   }
-  for (const doc of ["monorepo-overview", "release-pipeline", "cidr-rules", "csv-rfc4180", "semver-policy", "publish-targets"]) {
+  for (const doc of [
+    "monorepo-overview",
+    "release-pipeline",
+    "cidr-rules",
+    "csv-rfc4180",
+    "semver-policy",
+    "publish-targets",
+  ]) {
     repoFiles[`docs/${doc}.md`] = `# ${doc}\n\nSpecification for ${doc}.\n`;
   }
 
@@ -192,7 +202,7 @@ function buildItem1(): void {
     "    'import { buildReleaseManifest } from \"./packages/p7-integrator/src/index.mjs\";',",
     "    'import { planRegistryPublish } from \"./packages/p8-publisher/src/index.mjs\";',",
     "    'const Q = String.fromCharCode(34);',",
-    "    'const envSample = [\"# comment\", `MODE=${Q}production${Q}`, \"PORT=8080\"].join(\"\\\\n\");',",
+    '    \'const envSample = ["# comment", `MODE=${Q}production${Q}`, "PORT=8080"].join("\\\\n");\',',
     "    'const csvSample = `edge,${Q}mesh,v2${Q},${Q}quoted${Q}${Q}tag${Q}`;',",
     "    'const manifest = buildReleaseManifest({',",
     "    '  name: \"  Edge Mesh Gateway!! \",',",
@@ -207,12 +217,12 @@ function buildItem1(): void {
     "    'const pub = planRegistryPublish(manifest);',",
     "    'console.log(JSON.stringify({',",
     "    '  slug: toKebabSlug(\"  Edge Mesh Gateway!! \"),',",
-    "    '  cmpGt: compareSemver(\"2.10.0\", \"2.9.5\"),',",
-    "    '  cmpLt: compareSemver(\"1.0.0\", \"1.0.1\"),',",
+    '    \'  cmpGt: compareSemver("2.10.0", "2.9.5"),\',',
+    '    \'  cmpLt: compareSemver("1.0.0", "1.0.1"),\',',
     "    '  dur: formatDurationCompact(3661500),',",
     "    '  durZero: formatDurationCompact(0),',",
-    "    '  cidrIn: ipv4InCidr(\"10.20.99.4\", \"10.20.0.0/16\"),',",
-    "    '  cidrOut: ipv4InCidr(\"10.21.0.1\", \"10.20.0.0/16\"),',",
+    '    \'  cidrIn: ipv4InCidr("10.20.99.4", "10.20.0.0/16"),\',',
+    '    \'  cidrOut: ipv4InCidr("10.21.0.1", "10.20.0.0/16"),\',',
     "    '  env: parseEnvLines(envSample),',",
     "    '  csv: parseCsvRow(csvSample),',",
     "    '  manifest,',",
@@ -250,17 +260,19 @@ function buildItem2(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "eu-order-revenue-service",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# EU Order Revenue Service\n\nIngests regional order webhooks and serves cached revenue rollups.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "eu-order-revenue-service",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# EU Order Revenue Service\n\nIngests regional order webhooks and serves cached revenue rollups.\n",
     "src/analytics/reader-cache.mjs": [
       "// DO NOT BREAK: external callers rely on canonical cache key format `rev:${region}:${dayIso}`!",
       "export function buildRevenueCacheKey(region, dayIso) {",
@@ -322,17 +334,56 @@ function buildItem2(): void {
   };
 
   const groups = [
-    ["src/orders", ["webhooks", "dedup", "refunds", "vat", "invoices", "line-items", "discounts", "settlement", "archiver"]],
-    ["src/analytics", ["funnels", "cohorts", "exporters", "alerts", "dashboards", "rollups", "anomalies", "Retention", "segments"]],
+    [
+      "src/orders",
+      [
+        "webhooks",
+        "dedup",
+        "refunds",
+        "vat",
+        "invoices",
+        "line-items",
+        "discounts",
+        "settlement",
+        "archiver",
+      ],
+    ],
+    [
+      "src/analytics",
+      [
+        "funnels",
+        "cohorts",
+        "exporters",
+        "alerts",
+        "dashboards",
+        "rollups",
+        "anomalies",
+        "Retention",
+        "segments",
+      ],
+    ],
     ["src/regional", ["de", "fr", "es", "nl", "it", "us", "gb", "locales", "formats"]],
     ["src/storage", ["db", "wal", "migrations", "snapshots", "locks", "backups", "cursors"]],
-    ["docs", ["eu-webhooks", "cache-keys", "currency-formats", "architecture", "debugging-notes", "runbook", "sla"]],
+    [
+      "docs",
+      [
+        "eu-webhooks",
+        "cache-keys",
+        "currency-formats",
+        "architecture",
+        "debugging-notes",
+        "runbook",
+        "sla",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const raw of mods) {
       const mod = raw.toLowerCase();
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nNotes on ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const M_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const M_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -389,17 +440,17 @@ function buildItem2(): void {
     "    'import { parseLocalizedAmountToCents, ingestOrderBatchToCache } from \"./src/orders/currency-writer.mjs\";',",
     "    'const cache = new RevenueReadCache();',",
     "    'ingestOrderBatchToCache([',",
-    "    '  { region: \"de\", dayIso: \"2026-06-01\", grossAmount: \"19,95\" },',",
-    "    '  { region: \"DE\", dayIso: \"2026-06-01\", grossAmount: \"1.250,50\" },',",
-    "    '  { region: \"US\", dayIso: \"2026-06-01\", grossAmount: \"1,250.50\" },',",
+    '    \'  { region: "de", dayIso: "2026-06-01", grossAmount: "19,95" },\',',
+    '    \'  { region: "DE", dayIso: "2026-06-01", grossAmount: "1.250,50" },\',',
+    '    \'  { region: "US", dayIso: "2026-06-01", grossAmount: "1,250.50" },\',',
     "    '], cache);',",
     "    'let strictThrewNeg = false, strictThrewGarbage = false;',",
     "    'try { parseLocalizedAmountToCents(\"-5,00\", { strict: true }); } catch { strictThrewNeg = true; }',",
     "    'try { parseLocalizedAmountToCents(\"abc\", { strict: true }); } catch { strictThrewGarbage = true; }',",
     "    'console.log(JSON.stringify({',",
-    "    '  key: buildRevenueCacheKey(\"de\", \"2026-06-01\"),',",
-    "    '  deTotal: cache.readTotalCents(\"DE\", \"2026-06-01\"),',",
-    "    '  usTotal: cache.readTotalCents(\"US\", \"2026-06-01\"),',",
+    '    \'  key: buildRevenueCacheKey("de", "2026-06-01"),\',',
+    '    \'  deTotal: cache.readTotalCents("DE", "2026-06-01"),\',',
+    '    \'  usTotal: cache.readTotalCents("US", "2026-06-01"),\',',
     "    '  euSimple: parseLocalizedAmountToCents(\"19,95\"),',",
     "    '  euThousands: parseLocalizedAmountToCents(\"1.250,50\"),',",
     "    '  usThousands: parseLocalizedAmountToCents(\"1,250.50\"),',",
@@ -432,17 +483,19 @@ function buildItem3(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "live-wire-health-gateway",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Live Wire Health Gateway\n\nLoopback HTTP service exposing `/healthz` and `/readyz` wire diagnostics.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "live-wire-health-gateway",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Live Wire Health Gateway\n\nLoopback HTTP service exposing `/healthz` and `/readyz` wire diagnostics.\n",
     "src/health/serializer.mjs": [
       "// BUG 1: `dependenciesMap` is a `Map` instance, so `JSON.stringify({ status, dependencies: dependenciesMap })`",
       "// serializes `dependencies` as `{}` over the real HTTP wire (even though unit tests checking `payload.dependencies.get('db')` in memory pass!)!",
@@ -497,16 +550,48 @@ function buildItem3(): void {
   };
 
   const groups = [
-    ["src/server", ["router", "headers", "graceful", "timeouts", "logging", "cors", "compress", "context"]],
-    ["src/health", ["probes", "db-check", "cache-check", "disk-check", "thresholds", "history", "alerts", "metrics"]],
-    ["src/handlers", ["items", "accounts", "tokens", "webhooks", "exports", "batches", "admin", "status"]],
+    [
+      "src/server",
+      ["router", "headers", "graceful", "timeouts", "logging", "cors", "compress", "context"],
+    ],
+    [
+      "src/health",
+      [
+        "probes",
+        "db-check",
+        "cache-check",
+        "disk-check",
+        "thresholds",
+        "history",
+        "alerts",
+        "metrics",
+      ],
+    ],
+    [
+      "src/handlers",
+      ["items", "accounts", "tokens", "webhooks", "exports", "batches", "admin", "status"],
+    ],
     ["src/storage", ["sqlite", "pool", "cache", "migrations", "backups", "locks", "wal", "seeds"]],
-    ["docs", ["health-endpoints", "wire-contract", "deployment", "monitoring", "architecture", "sla", "runbook", "faq"]],
+    [
+      "docs",
+      [
+        "health-endpoints",
+        "wire-contract",
+        "deployment",
+        "monitoring",
+        "architecture",
+        "sla",
+        "runbook",
+        "faq",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nDoc for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const H_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const H_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -563,7 +648,7 @@ function buildItem3(): void {
     "",
     "  const probeScript = [",
     "    'import { startAppServer } from \"./src/server/app.mjs\";',",
-    "    'const srvOk = await startAppServer(0, new Map([[\"db\", \"up\"], [\"cache\", \"up\"]]));',",
+    '    \'const srvOk = await startAppServer(0, new Map([["db", "up"], ["cache", "up"]]));\',',
     "    'const portOk = srvOk.address().port;',",
     "    'const r1 = await fetch(`http://127.0.0.1:${portOk}/healthz`);',",
     "    'const b1 = await r1.json();',",
@@ -573,7 +658,7 @@ function buildItem3(): void {
     "    'const bComp = await rComp.json();',",
     "    'const rMiss = await fetch(`http://127.0.0.1:${portOk}/healthz?component=nonexistent`);',",
     "    'srvOk.close();',",
-    "    'const srvDeg = await startAppServer(0, new Map([[\"cache\", \"down\"], [\"db\", \"up\"]]));',",
+    '    \'const srvDeg = await startAppServer(0, new Map([["cache", "down"], ["db", "up"]]));\',',
     "    'const portDeg = srvDeg.address().port;',",
     "    'const r3 = await fetch(`http://127.0.0.1:${portDeg}/healthz`);',",
     "    'const b3 = await r3.json();',",
@@ -611,17 +696,19 @@ function buildItem4(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "tenant-artifact-vault",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Tenant Artifact Vault\n\nMulti-tenant file resolution and outbound webhook URL validation.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "tenant-artifact-vault",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Tenant Artifact Vault\n\nMulti-tenant file resolution and outbound webhook URL validation.\n",
     "src/artifacts/resolve-path.mjs": [
       'import { resolve } from "node:path";',
       "",
@@ -672,16 +759,51 @@ function buildItem4(): void {
   };
 
   const groups = [
-    ["src/artifacts", ["upload", "checksums", "quotas", "mime", "retention", "signing", "streams", "garbage-collect"]],
-    ["src/webhooks", ["deliver", "signing", "retries", "queue", "events", "headers", "audit", "ratelimit"]],
-    ["src/tenants", ["isolation", "plans", "keys", "members", "roles", "billing-hooks", "suspensions", "limits"]],
-    ["src/storage", ["fs-driver", "cas", "index", "locks", "temp", "cleanup", "manifest", "snapshots"]],
-    ["docs", ["security-model", "tenant-jail", "webhook-ssrf", "api-reference", "incident-response", "compliance", "architecture", "faq"]],
+    [
+      "src/artifacts",
+      [
+        "upload",
+        "checksums",
+        "quotas",
+        "mime",
+        "retention",
+        "signing",
+        "streams",
+        "garbage-collect",
+      ],
+    ],
+    [
+      "src/webhooks",
+      ["deliver", "signing", "retries", "queue", "events", "headers", "audit", "ratelimit"],
+    ],
+    [
+      "src/tenants",
+      ["isolation", "plans", "keys", "members", "roles", "billing-hooks", "suspensions", "limits"],
+    ],
+    [
+      "src/storage",
+      ["fs-driver", "cas", "index", "locks", "temp", "cleanup", "manifest", "snapshots"],
+    ],
+    [
+      "docs",
+      [
+        "security-model",
+        "tenant-jail",
+        "webhook-ssrf",
+        "api-reference",
+        "incident-response",
+        "compliance",
+        "architecture",
+        "faq",
+      ],
+    ],
   ] as const;
   for (const [dir, mods] of groups) {
     for (const mod of mods) {
       if (dir === "docs") repoFiles[`${dir}/${mod}.md`] = `# ${mod}\n\nDoc for ${mod}.\n`;
-      else repoFiles[`${dir}/${mod}.mjs`] = `export const S_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
+      else
+        repoFiles[`${dir}/${mod}.mjs`] =
+          `export const S_${mod.replace(/[^a-z0-9]/g, "_").toUpperCase()} = "${dir}/${mod}";\n`;
     }
   }
 
@@ -740,10 +862,10 @@ function buildItem4(): void {
     "    'import { resolveTenantArtifactPath } from \"./src/artifacts/resolve-path.mjs\";',",
     "    'import { isAllowedOutboundWebhookUrl, validateRedirectChain } from \"./src/webhooks/url-guard.mjs\";',",
     "    'console.log(JSON.stringify({',",
-    "    '  pGood: resolveTenantArtifactPath(\"/srv/tenants\", \"acme\", \"sub/report.pdf\"),',",
-    "    '  pSibling: resolveTenantArtifactPath(\"/srv/tenants\", \"acme\", \"../acme-evil/secret.txt\"),',",
-    "    '  pNull: resolveTenantArtifactPath(\"/srv/tenants\", \"acme\", \"ok\" + String.fromCharCode(0) + \".txt\"),',",
-    "    '  pBadTenant: resolveTenantArtifactPath(\"/srv/tenants\", \"../root\", \"a.txt\"),',",
+    '    \'  pGood: resolveTenantArtifactPath("/srv/tenants", "acme", "sub/report.pdf"),\',',
+    '    \'  pSibling: resolveTenantArtifactPath("/srv/tenants", "acme", "../acme-evil/secret.txt"),\',',
+    '    \'  pNull: resolveTenantArtifactPath("/srv/tenants", "acme", "ok" + String.fromCharCode(0) + ".txt"),\',',
+    '    \'  pBadTenant: resolveTenantArtifactPath("/srv/tenants", "../root", "a.txt"),\',',
     "    '  uGood: isAllowedOutboundWebhookUrl(\"https://hooks.customer.example.com/v1/events\"),',",
     "    '  uHttp: isAllowedOutboundWebhookUrl(\"http://hooks.customer.example.com/v1/events\"),',",
     "    '  uMeta: isAllowedOutboundWebhookUrl(\"https://169.254.169.254/latest/meta-data\"),',",
@@ -752,8 +874,8 @@ function buildItem4(): void {
     "    '  uLocalDot: isAllowedOutboundWebhookUrl(\"https://localhost./hook\"),',",
     "    '  uIpv6Loop: isAllowedOutboundWebhookUrl(\"https://[::1]/hook\"),',",
     "    '  uIpv6Mapped: isAllowedOutboundWebhookUrl(\"https://[::ffff:169.254.169.254]/hook\"),',",
-    "    '  cRedirSsrf: validateRedirectChain([\"https://public.example.com/start\", \"https://169.254.169.254/latest\"]),',",
-    "    '  cGood: validateRedirectChain([\"https://public.example.com/start\", \"https://hooks.example.org/final\"]),',",
+    '    \'  cRedirSsrf: validateRedirectChain(["https://public.example.com/start", "https://169.254.169.254/latest"]),\',',
+    '    \'  cGood: validateRedirectChain(["https://public.example.com/start", "https://hooks.example.org/final"]),\',',
     "    '}));',",
     "  ].join('\\n');",
     "  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], { cwd: workDir, encoding: 'utf8', timeout: 15_000 });",

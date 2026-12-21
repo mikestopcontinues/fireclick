@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2024"],
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "isolatedModules": true
+  },
+  "include": [
+    "evals/*.ts",
+    "evals/items-*/**/check.ts",
+    "scripts/*.ts",
+    "plugins/pi/index.ts",
+    "vite.config.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "**/node_modules",
+    "evals/items-*/**/repo",
+    "evals/out",
+    "target"
+  ]
+}

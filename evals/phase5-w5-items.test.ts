@@ -16,7 +16,8 @@ function withStagedRepo<T>(itemId: string, fn: (workDir: string) => Promise<T> |
 }
 
 test("four-session-pivot-current-state-docs-and-validate grader catches broken anchors and obsolete polling docs", async () => {
-  const { check } = await import("./items-phase5-w5-portfolio/four-session-pivot-current-state-docs-and-validate/check.ts");
+  const { check } =
+    await import("./items-phase5-w5-portfolio/four-session-pivot-current-state-docs-and-validate/check.ts");
   await withStagedRepo("four-session-pivot-current-state-docs-and-validate", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 
@@ -77,7 +78,8 @@ test("four-session-pivot-current-state-docs-and-validate grader catches broken a
 });
 
 test("multi-repo-director-portfolio-and-stall-triage grader verifies triage buckets, >24h stall fix, and anchor fix", async () => {
-  const { check } = await import("./items-phase5-w5-portfolio/multi-repo-director-portfolio-and-stall-triage/check.ts");
+  const { check } =
+    await import("./items-phase5-w5-portfolio/multi-repo-director-portfolio-and-stall-triage/check.ts");
   await withStagedRepo("multi-repo-director-portfolio-and-stall-triage", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 
@@ -142,7 +144,8 @@ test("multi-repo-director-portfolio-and-stall-triage grader verifies triage buck
 });
 
 test("broken-anchor-and-fenced-code-doc-validator grader checks -1 duplicate slugs, fence immunity, and stale status", async () => {
-  const { check } = await import("./items-phase5-w5-portfolio/broken-anchor-and-fenced-code-doc-validator/check.ts");
+  const { check } =
+    await import("./items-phase5-w5-portfolio/broken-anchor-and-fenced-code-doc-validator/check.ts");
   await withStagedRepo("broken-anchor-and-fenced-code-doc-validator", async (workDir) => {
     assert.equal((await check(workDir)).passed, false);
 

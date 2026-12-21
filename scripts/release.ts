@@ -245,9 +245,7 @@ export function verifyRepoVersionConsistency(
     if (canonicalLauncher === null) {
       canonicalLauncher = content;
     } else if (content !== canonicalLauncher) {
-      throw new Error(
-        `Launcher drift detected between ${LAUNCHER_SCRIPTS[0]} and ${relPath}`,
-      );
+      throw new Error(`Launcher drift detected between ${LAUNCHER_SCRIPTS[0]} and ${relPath}`);
     }
   }
 
@@ -349,9 +347,7 @@ export function syncRepoVersion(
 function runChecked(cmd: string, args: readonly string[], cwd: string): string {
   const res = spawnSync(cmd, args, { cwd, encoding: "utf8" });
   if (res.status !== 0) {
-    throw new Error(
-      `Command failed (${cmd} ${args.join(" ")}):\n${res.stderr || res.stdout}`,
-    );
+    throw new Error(`Command failed (${cmd} ${args.join(" ")}):\n${res.stderr || res.stdout}`);
   }
   return res.stdout.trim();
 }
@@ -488,10 +484,14 @@ function main(): void {
   }
 
   const preview = syncRepoVersion(repoRoot, flags.bumpSpec, { dryRun: true });
-  const existingTag = spawnSync("git", ["rev-parse", "-q", "--verify", `refs/tags/${preview.tag}`], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
+  const existingTag = spawnSync(
+    "git",
+    ["rev-parse", "-q", "--verify", `refs/tags/${preview.tag}`],
+    {
+      cwd: repoRoot,
+      encoding: "utf8",
+    },
+  );
   if (existingTag.status === 0) {
     throw new Error(`Git tag '${preview.tag}' already exists locally.`);
   }
@@ -499,7 +499,11 @@ function main(): void {
   const synced = syncRepoVersion(repoRoot, flags.bumpSpec, { dryRun: false });
 
   if (!flags.noVerify) {
-    runChecked("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], repoRoot);
+    runChecked(
+      "cargo",
+      ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      repoRoot,
+    );
     runChecked("cargo", ["test", "--workspace"], repoRoot);
     runChecked(
       "node",

@@ -26,7 +26,11 @@ registerHooks({
         candidates.push(stripped);
       } else if (stripped.endsWith(".js")) {
         candidates.push(stripped, `${stripped.slice(0, -3)}.ts`);
-      } else if (!stripped.endsWith(".json") && !stripped.endsWith(".mjs") && !stripped.endsWith(".cjs")) {
+      } else if (
+        !stripped.endsWith(".json") &&
+        !stripped.endsWith(".mjs") &&
+        !stripped.endsWith(".cjs")
+      ) {
         candidates.push(stripped, `${stripped}.ts`, `${stripped}/index.ts`);
       }
 

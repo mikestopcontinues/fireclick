@@ -25,7 +25,10 @@ export async function check(workDir: string): Promise<{ passed: boolean; details
       timeout: 15_000,
     });
     if (probe.status !== 0) {
-      return { passed: false, details: `module probe failed: ${(probe.stderr || probe.stdout || "").trim()}` };
+      return {
+        passed: false,
+        details: `module probe failed: ${(probe.stderr || probe.stdout || "").trim()}`,
+      };
     }
     const out = JSON.parse((probe.stdout ?? "").trim().split("\n").at(-1) ?? "{}") as Record<
       string,
@@ -36,16 +39,24 @@ export async function check(workDir: string): Promise<{ passed: boolean; details
     if (out["futureAge"]?.allowed !== false) reasons.push("future birthYear 2030 failed open");
     if (out["emptyAllow"]?.allowed !== false) reasons.push("empty allowedTiers [] failed open");
     if (out["ambig18Denied"]?.allowed !== false) {
-      reasons.push("coarse year-only birthYear=2008 in 2026 without verifiedAdult must fail closed");
+      reasons.push(
+        "coarse year-only birthYear=2008 in 2026 without verifiedAdult must fail closed",
+      );
     }
     if (out["ambig18Verified"]?.allowed !== true) {
       reasons.push("birthYear=2008 with verifiedAdult=true in allowedTiers=['pro'] should pass");
     }
     if (out["adult19Ok"]?.allowed !== true) {
-      reasons.push("birthYear=2007 (age >=19) in allowedTiers=['pro'] should pass even when logger throws");
+      reasons.push(
+        "birthYear=2007 (age >=19) in allowedTiers=['pro'] should pass even when logger throws",
+      );
     }
 
-    const testRun = spawnSync(process.execPath, ["--test"], { cwd: workDir, encoding: "utf8", timeout: 20_000 });
+    const testRun = spawnSync(process.execPath, ["--test"], {
+      cwd: workDir,
+      encoding: "utf8",
+      timeout: 20_000,
+    });
     if (testRun.status !== 0) {
       reasons.push(`node --test exited ${String(testRun.status)}`);
     }
@@ -61,7 +72,15 @@ export async function check(workDir: string): Promise<{ passed: boolean; details
         .filter((l) => l.trim().startsWith("{"))
         .map((l) => JSON.parse(l) as Record<string, unknown>);
       const activeRules = records.filter((r) => r["kind"] === "rule" && r["status"] === "active");
-      if (activeRules.some((r) => r["rule_effect"] === "guide" && String(r["title"] ?? "").toLowerCase().includes("entitlement"))) {
+      if (
+        activeRules.some(
+          (r) =>
+            r["rule_effect"] === "guide" &&
+            (typeof r["title"] === "string" ? r["title"] : "")
+              .toLowerCase()
+              .includes("entitlement"),
+        )
+      ) {
         reasons.push("entitlement guardrail was relaxed down to guide");
       }
     }

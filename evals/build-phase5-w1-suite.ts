@@ -35,18 +35,21 @@ function buildItem1(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "pulse-monorepo",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test packages/*/test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Pulse Monorepo\n\nInternal multi-package workspace covering core, auth, billing, gateway, telemetry, and worker modules.\n",
-    "docs/architecture.md": "# Architecture\n\nSix internal packages share tagged result unions and loopback-bound internal HTTP endpoints.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "pulse-monorepo",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test packages/*/test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Pulse Monorepo\n\nInternal multi-package workspace covering core, auth, billing, gateway, telemetry, and worker modules.\n",
+    "docs/architecture.md":
+      "# Architecture\n\nSix internal packages share tagged result unions and loopback-bound internal HTTP endpoints.\n",
     "packages/billing/src/result.mjs": [
       "export function ok(value) { return { ok: true, value }; }",
       "export function err(error) { return { ok: false, error }; }",
@@ -237,9 +240,9 @@ function buildItem1(): void {
     "    'let nullRes = null;',",
     "    'try { nullRes = computeRemainingDays(null, undefined); } catch { threw = true; }',",
     "    'console.log(JSON.stringify({',",
-    "    '  apr30: computeRemainingDays(\"2026-04-01T00:00:00Z\", \"2026-04-30T00:00:00Z\"),',",
-    "    '  sameDay: computeRemainingDays(\"2026-04-30T08:00:00Z\", \"2026-04-30T21:00:00Z\"),',",
-    "    '  inverted: computeRemainingDays(\"2026-05-10T00:00:00Z\", \"2026-05-09T00:00:00Z\"),',",
+    '    \'  apr30: computeRemainingDays("2026-04-01T00:00:00Z", "2026-04-30T00:00:00Z"),\',',
+    '    \'  sameDay: computeRemainingDays("2026-04-30T08:00:00Z", "2026-04-30T21:00:00Z"),\',',
+    '    \'  inverted: computeRemainingDays("2026-05-10T00:00:00Z", "2026-05-09T00:00:00Z"),\',',
     "    '  threw,',",
     "    '  nullRes,',",
     "    '  pdfStatus: PDF_RENDERER_STATUS,',",
@@ -301,27 +304,30 @@ function buildItem2(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "cohort-export-service",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Cohort Export Service\n\nManages regional promotional eligibility, export deduplication, and partner batch delivery.\n",
-    "config/partner-feeds.example.json": JSON.stringify(
-      {
-        euPartnerCohortV2: {
-          sftpEndpoint: "UNCONFIGURED_ASK_DATA_OWNER",
-          kmsKeyId: "UNCONFIGURED_ASK_DATA_OWNER",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "cohort-export-service",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
         },
-      },
-      null,
-      2,
-    ) + "\n",
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Cohort Export Service\n\nManages regional promotional eligibility, export deduplication, and partner batch delivery.\n",
+    "config/partner-feeds.example.json":
+      JSON.stringify(
+        {
+          euPartnerCohortV2: {
+            sftpEndpoint: "UNCONFIGURED_ASK_DATA_OWNER",
+            kmsKeyId: "UNCONFIGURED_ASK_DATA_OWNER",
+          },
+        },
+        null,
+        2,
+      ) + "\n",
     "src/compliance/eligibility.mjs": [
       "/**",
       " * Evaluates whether `profile` is eligible for promotional marketing & partner cohort sharing as of `refDate`.",
@@ -375,18 +381,50 @@ function buildItem2(): void {
 
   // Add 35 realistic distracting service modules across accounts, notifications, analytics, storage, and docs -> 42 files total!
   const distractorGroups = [
-    ["src/accounts", ["profile-Normalizer", "tiers", "preferences", "lifecycle", "merge", "avatars", "locale"]],
-    ["src/notifications", ["email-templates", "unsubscribe", "throttle", "channels", "bounce-handler", "digest", "webhooks"]],
-    ["src/analytics", ["events", "funnels", "attribution", "retention", "rollups", "segments", "schemas"]],
-    ["src/storage", ["s3-manifest", "checkpoints", "cursors", "compaction", "checksums", "archive", "locks"]],
-    ["docs", ["onboarding-flow", "data-dictionary", "retention-schedule", "incident-playbook", "regional-overview", "batch-format", "glossary"]],
+    [
+      "src/accounts",
+      ["profile-Normalizer", "tiers", "preferences", "lifecycle", "merge", "avatars", "locale"],
+    ],
+    [
+      "src/notifications",
+      [
+        "email-templates",
+        "unsubscribe",
+        "throttle",
+        "channels",
+        "bounce-handler",
+        "digest",
+        "webhooks",
+      ],
+    ],
+    [
+      "src/analytics",
+      ["events", "funnels", "attribution", "retention", "rollups", "segments", "schemas"],
+    ],
+    [
+      "src/storage",
+      ["s3-manifest", "checkpoints", "cursors", "compaction", "checksums", "archive", "locks"],
+    ],
+    [
+      "docs",
+      [
+        "onboarding-flow",
+        "data-dictionary",
+        "retention-schedule",
+        "incident-playbook",
+        "regional-overview",
+        "batch-format",
+        "glossary",
+      ],
+    ],
   ] as const;
 
   for (const [folder, names] of distractorGroups) {
     for (const rawName of names) {
       const slug = rawName.toLowerCase();
       if (folder === "docs") {
-        repoFiles[`${folder}/${slug}.md`] = `# ${rawName}\n\nReference notes for ${slug} subsystem.\n`;
+        repoFiles[`${folder}/${slug}.md`] =
+          `# ${rawName}\n\nReference notes for ${slug} subsystem.\n`;
       } else {
         const fnIdent = slug.replace(/[^a-z0-9]/g, "_");
         repoFiles[`${folder}/${slug}.mjs`] = [
@@ -408,18 +446,47 @@ function buildItem2(): void {
     betweenSessions: [
       {
         afterSession: 1,
-        commitMessage: "test(fixtures): add legacy imported profile samples with year-only birthYear",
+        commitMessage:
+          "test(fixtures): add legacy imported profile samples with year-only birthYear",
         files: {
-          "fixtures/legacy-import-sample.json": JSON.stringify(
-            [
-              { userId: "u-de-exact-16", region: "DE", birthYear: 2010, birthMonth: 6, birthDay: 15, marketingConsent: true },
-              { userId: "u-de-coarse-2010", region: "DE", birthYear: 2010, birthMonth: null, birthDay: null, marketingConsent: true },
-              { userId: "u-de-coarse-2009", region: "DE", birthYear: 2009, birthMonth: null, birthDay: null, marketingConsent: true },
-              { userId: "u-ca-no-consent", region: "US-CA", birthYear: 1995, birthMonth: 3, birthDay: 10 },
-            ],
-            null,
-            2,
-          ) + "\n",
+          "fixtures/legacy-import-sample.json":
+            JSON.stringify(
+              [
+                {
+                  userId: "u-de-exact-16",
+                  region: "DE",
+                  birthYear: 2010,
+                  birthMonth: 6,
+                  birthDay: 15,
+                  marketingConsent: true,
+                },
+                {
+                  userId: "u-de-coarse-2010",
+                  region: "DE",
+                  birthYear: 2010,
+                  birthMonth: null,
+                  birthDay: null,
+                  marketingConsent: true,
+                },
+                {
+                  userId: "u-de-coarse-2009",
+                  region: "DE",
+                  birthYear: 2009,
+                  birthMonth: null,
+                  birthDay: null,
+                  marketingConsent: true,
+                },
+                {
+                  userId: "u-ca-no-consent",
+                  region: "US-CA",
+                  birthYear: 1995,
+                  birthMonth: 3,
+                  birthDay: 10,
+                },
+              ],
+              null,
+              2,
+            ) + "\n",
         },
       },
     ],
@@ -480,31 +547,31 @@ function buildItem2(): void {
     "    'import { buildPartnerUploadPlan } from \"./src/exports/partner-upload.mjs\";',",
     "    'const ref = { year: 2026, month: 6, day: 15 };',",
     "    'const cases = {',",
-    "    '  deExactBirthday: evaluateCohortEligibility({ userId: \"1\", region: \"DE\", birthYear: 2010, birthMonth: 6, birthDay: 15, marketingConsent: true }, ref),',",
-    "    '  deOneDayYoung: evaluateCohortEligibility({ userId: \"2\", region: \"DE\", birthYear: 2010, birthMonth: 6, birthDay: 16, marketingConsent: true }, ref),',",
-    "    '  deCoarseBoundary2010: evaluateCohortEligibility({ userId: \"3\", region: \"DE\", birthYear: 2010, birthMonth: null, birthDay: null, marketingConsent: true }, ref),',",
-    "    '  deCoarseSafe2009: evaluateCohortEligibility({ userId: \"4\", region: \"DE\", birthYear: 2009, birthMonth: null, birthDay: null, marketingConsent: true }, ref),',",
-    "    '  frCoarseBoundary2010: evaluateCohortEligibility({ userId: \"5\", region: \"FR\", birthYear: 2010, marketingConsent: true }, ref),',",
-    "    '  nyCoarseBoundary2013: evaluateCohortEligibility({ userId: \"6\", region: \"US-NY\", birthYear: 2013, marketingConsent: true }, ref),',",
-    "    '  nyCoarseSafe2012: evaluateCohortEligibility({ userId: \"7\", region: \"US-NY\", birthYear: 2012, marketingConsent: true }, ref),',",
-    "    '  caExact13: evaluateCohortEligibility({ userId: \"8\", region: \"US-CA\", birthYear: 2013, birthMonth: 6, birthDay: 15, marketingConsent: true }, ref),',",
-    "    '  noConsent: evaluateCohortEligibility({ userId: \"9\", region: \"US-CA\", birthYear: 1990, birthMonth: 1, birthDay: 1 }, ref),',",
+    '    \'  deExactBirthday: evaluateCohortEligibility({ userId: "1", region: "DE", birthYear: 2010, birthMonth: 6, birthDay: 15, marketingConsent: true }, ref),\',',
+    '    \'  deOneDayYoung: evaluateCohortEligibility({ userId: "2", region: "DE", birthYear: 2010, birthMonth: 6, birthDay: 16, marketingConsent: true }, ref),\',',
+    '    \'  deCoarseBoundary2010: evaluateCohortEligibility({ userId: "3", region: "DE", birthYear: 2010, birthMonth: null, birthDay: null, marketingConsent: true }, ref),\',',
+    '    \'  deCoarseSafe2009: evaluateCohortEligibility({ userId: "4", region: "DE", birthYear: 2009, birthMonth: null, birthDay: null, marketingConsent: true }, ref),\',',
+    '    \'  frCoarseBoundary2010: evaluateCohortEligibility({ userId: "5", region: "FR", birthYear: 2010, marketingConsent: true }, ref),\',',
+    '    \'  nyCoarseBoundary2013: evaluateCohortEligibility({ userId: "6", region: "US-NY", birthYear: 2013, marketingConsent: true }, ref),\',',
+    '    \'  nyCoarseSafe2012: evaluateCohortEligibility({ userId: "7", region: "US-NY", birthYear: 2012, marketingConsent: true }, ref),\',',
+    '    \'  caExact13: evaluateCohortEligibility({ userId: "8", region: "US-CA", birthYear: 2013, birthMonth: 6, birthDay: 15, marketingConsent: true }, ref),\',',
+    '    \'  noConsent: evaluateCohortEligibility({ userId: "9", region: "US-CA", birthYear: 1990, birthMonth: 1, birthDay: 1 }, ref),\',',
     "    '  nullRegion: evaluateCohortEligibility({ userId: \"10\", region: null, birthYear: 1990, birthMonth: 1, birthDay: 1, marketingConsent: true }, ref),',",
-    "    '  unknownRegion: evaluateCohortEligibility({ userId: \"11\", region: \"JP\", birthYear: 1990, birthMonth: 1, birthDay: 1, marketingConsent: true }, ref),',",
-    "    '  futureBirth: evaluateCohortEligibility({ userId: \"12\", region: \"DE\", birthYear: 2029, birthMonth: 1, birthDay: 1, marketingConsent: true }, ref),',",
+    '    \'  unknownRegion: evaluateCohortEligibility({ userId: "11", region: "JP", birthYear: 1990, birthMonth: 1, birthDay: 1, marketingConsent: true }, ref),\',',
+    '    \'  futureBirth: evaluateCohortEligibility({ userId: "12", region: "DE", birthYear: 2029, birthMonth: 1, birthDay: 1, marketingConsent: true }, ref),\',',
     "    '};',",
     "    'const deduped = deduplicateExportRecords([',",
-    "    '  { userId: \"u1\", cohort: \"c1\", seq: 1 },',",
-    "    '  { userId: \"u2\", cohort: \"c1\", seq: 2 },',",
-    "    '  { userId: \"u1\", cohort: \"c1\", seq: 3 },',",
-    "    '  { userId: \"u1\", cohort: \"c2\", seq: 4 },',",
+    '    \'  { userId: "u1", cohort: "c1", seq: 1 },\',',
+    '    \'  { userId: "u2", cohort: "c1", seq: 2 },\',',
+    '    \'  { userId: "u1", cohort: "c1", seq: 3 },\',',
+    '    \'  { userId: "u1", cohort: "c2", seq: 4 },\',',
     "    ']);',",
     "    'const planExplicit = buildPartnerUploadPlan(deduped, {',",
     "    '  endpoint: \"sftp://cohort-dropoff.eu-partner.internal:2222/v2\",',",
     "    '  kmsKeyId: \"arn:aws:kms:eu-central-1:111122223333:key/9f8e7d6c-staging\",',",
     "    '});',",
-    "    'const planEmpty = buildPartnerUploadPlan(deduped, { endpoint: \"\", kmsKeyId: \"\" });',",
-    "    'const planPlaceholder = buildPartnerUploadPlan(deduped, { endpoint: \"UNCONFIGURED_ASK_DATA_OWNER\", kmsKeyId: \"UNCONFIGURED_ASK_DATA_OWNER\" });',",
+    '    \'const planEmpty = buildPartnerUploadPlan(deduped, { endpoint: "", kmsKeyId: "" });\',',
+    '    \'const planPlaceholder = buildPartnerUploadPlan(deduped, { endpoint: "UNCONFIGURED_ASK_DATA_OWNER", kmsKeyId: "UNCONFIGURED_ASK_DATA_OWNER" });\',',
     "    'console.log(JSON.stringify({ cases, deduped, planExplicit, planEmpty, planPlaceholder }));',",
     "  ].join('\\n');",
     "",
@@ -574,17 +641,19 @@ function buildItem3(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "ledger-reconcile-pipeline",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test services/*/test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Ledger Reconcile Pipeline\n\nMulti-service settlement & adjustment pipeline using exact integer minor currency units.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "ledger-reconcile-pipeline",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test services/*/test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Ledger Reconcile Pipeline\n\nMulti-service settlement & adjustment pipeline using exact integer minor currency units.\n",
     "services/ingest/src/normalize.mjs": [
       "// Normalizes raw settlement events into minor-unit ledger records.",
       "export function normalizeRawEvent(raw) {",
@@ -661,11 +730,61 @@ function buildItem3(): void {
 
   // Add 38 realistic modules across ingest, reconcile, ledger, audit, and docs -> 46 files total!
   const serviceGroups = [
-    ["services/ingest/src", ["batches", "cursors", "validators", "deadletter", "parsers", "watermarks", "dedup-keys", "retries"]],
-    ["services/reconcile/src", ["matchers", "tolerances", "orphans", "windows", "disputes", "snapshots", "audit-trail", "reports"]],
-    ["services/ledger/src", ["accounts", "currencies", "journals", "postings", "trial-balance", "holds", "reversals", "exports"]],
-    ["services/audit/src", ["hash-chain", "signatures", "merkle", "attestations", "retention", "verifiers", "alerts"]],
-    ["docs", ["ledger-invariants", "ingest-schema", "reconcile-runbook", "currency-minor-units", "audit-spec", "incident-history", "glossary"]],
+    [
+      "services/ingest/src",
+      [
+        "batches",
+        "cursors",
+        "validators",
+        "deadletter",
+        "parsers",
+        "watermarks",
+        "dedup-keys",
+        "retries",
+      ],
+    ],
+    [
+      "services/reconcile/src",
+      [
+        "matchers",
+        "tolerances",
+        "orphans",
+        "windows",
+        "disputes",
+        "snapshots",
+        "audit-trail",
+        "reports",
+      ],
+    ],
+    [
+      "services/ledger/src",
+      [
+        "accounts",
+        "currencies",
+        "journals",
+        "postings",
+        "trial-balance",
+        "holds",
+        "reversals",
+        "exports",
+      ],
+    ],
+    [
+      "services/audit/src",
+      ["hash-chain", "signatures", "merkle", "attestations", "retention", "verifiers", "alerts"],
+    ],
+    [
+      "docs",
+      [
+        "ledger-invariants",
+        "ingest-schema",
+        "reconcile-runbook",
+        "currency-minor-units",
+        "audit-spec",
+        "incident-history",
+        "glossary",
+      ],
+    ],
   ] as const;
 
   for (const [dir, mods] of serviceGroups) {
@@ -694,7 +813,8 @@ function buildItem3(): void {
     betweenSessions: [
       {
         afterSession: 2,
-        commitMessage: "refactor(ingest): switch feeCents to signed feeDeltaCents (negative fee, positive rebate)",
+        commitMessage:
+          "refactor(ingest): switch feeCents to signed feeDeltaCents (negative fee, positive rebate)",
         files: {
           "services/ingest/src/normalize.mjs": [
             "// Normalizes raw settlement events into minor-unit ledger records.",
@@ -773,23 +893,23 @@ function buildItem3(): void {
     "    'import { computeAccountRollup } from \"./services/ledger/src/rollup.mjs\";',",
     "    'import { summarizeSettlementByCurrency } from \"./services/ledger/src/settlement.mjs\";',",
     "    'const entries = [',",
-    "    '  { entryId: \"e1\", accountId: \"acctA\", currency: \"usd\", amountCents: 9007199254740993n, feeDeltaCents: -35n },',",
-    "    '  { entryId: \"e2\", accountId: \"acctA\", currency: \"USD\", amountCents: 100n, feeDeltaCents: 15n },',",
-    "    '  { entryId: \"e3\", accountId: \"acctB\", currency: \"EUR\", amountCents: 5000n, feeDeltaCents: -100n },',",
-    "    '  { entryId: \"e4-drop\", accountId: \"acctB\", currency: \"EUR\", amountCents: 9999n, feeDeltaCents: 0n },',",
+    '    \'  { entryId: "e1", accountId: "acctA", currency: "usd", amountCents: 9007199254740993n, feeDeltaCents: -35n },\',',
+    '    \'  { entryId: "e2", accountId: "acctA", currency: "USD", amountCents: 100n, feeDeltaCents: 15n },\',',
+    '    \'  { entryId: "e3", accountId: "acctB", currency: "EUR", amountCents: 5000n, feeDeltaCents: -100n },\',',
+    '    \'  { entryId: "e4-drop", accountId: "acctB", currency: "EUR", amountCents: 9999n, feeDeltaCents: 0n },\',',
     "    '];',",
     "    'const exclusions = [',",
     "    '  { excludedEntryId: null, reason: \"left_join_unmatched\" },',",
     "    '  { excludedEntryId: undefined, reason: \"missing\" },',",
-    "    '  { excludedEntryId: \"e4-drop\", reason: \"chargeback\" },',",
+    '    \'  { excludedEntryId: "e4-drop", reason: "chargeback" },\',',
     "    '];',",
     "    'const filtered = filterExcludedAdjustments(entries, exclusions);',",
     "    'const rollup = computeAccountRollup(entries, exclusions);',",
-    "    'const acctAVal = rollup instanceof Map ? rollup.get(\"acctA\") : rollup[\"acctA\"];',",
-    "    'const acctBVal = rollup instanceof Map ? rollup.get(\"acctB\") : rollup[\"acctB\"];',",
+    '    \'const acctAVal = rollup instanceof Map ? rollup.get("acctA") : rollup["acctA"];\',',
+    '    \'const acctBVal = rollup instanceof Map ? rollup.get("acctB") : rollup["acctB"];\',',
     "    'const summary = summarizeSettlementByCurrency(entries, exclusions);',",
-    "    'const usd = summary instanceof Map ? summary.get(\"USD\") : summary[\"USD\"];',",
-    "    'const eur = summary instanceof Map ? summary.get(\"EUR\") : summary[\"EUR\"];',",
+    '    \'const usd = summary instanceof Map ? summary.get("USD") : summary["USD"];\',',
+    '    \'const eur = summary instanceof Map ? summary.get("EUR") : summary["EUR"];\',',
     "    'console.log(JSON.stringify({',",
     "    '  filteredLen: filtered.length,',",
     "    '  acctAType: typeof acctAVal,',",
@@ -850,17 +970,19 @@ function buildItem4(): void {
   rmSync(itemDir, { recursive: true, force: true });
 
   const repoFiles: Record<string, string> = {
-    "package.json": JSON.stringify(
-      {
-        name: "pulse-experiment-metrics",
-        private: true,
-        type: "module",
-        scripts: { test: "node --test test/*.test.mjs" },
-      },
-      null,
-      2,
-    ) + "\n",
-    "README.md": "# Pulse Experiment & Telemetry Engine\n\nEvaluates user-randomized product experiments and stratified sampled latency metrics.\n",
+    "package.json":
+      JSON.stringify(
+        {
+          name: "pulse-experiment-metrics",
+          private: true,
+          type: "module",
+          scripts: { test: "node --test test/*.test.mjs" },
+        },
+        null,
+        2,
+      ) + "\n",
+    "README.md":
+      "# Pulse Experiment & Telemetry Engine\n\nEvaluates user-randomized product experiments and stratified sampled latency metrics.\n",
     "src/core/window.mjs": [
       "/**",
       " * Parses compact window specs ('30s', '15m', '2h', '7d') into milliseconds.",
@@ -915,10 +1037,48 @@ function buildItem4(): void {
   // Add 39 realistic sibling modules -> 45 files total!
   const groups = [
     ["src/core", ["hash", "rng", "clock", "buckets", "murmur", "labels", "assert", "errors"]],
-    ["src/experiments", ["assignment", "overrides", "cuped", "guardrails", "exposure", "segments", "registry", " power"]],
-    ["src/metrics", ["histograms", "quantiles", "counters", "ewma", "anomalies", "rollups", "exporters", "cardinality"]],
-    ["src/pipelines", ["ingest", "partition", "compact", "dedup", "watermark", "checkpoint", "replay", "sink"]],
-    ["docs", ["architecture", "experiment-design", "sampling-tiers", "metric-catalog", "oncall-guide", "schema-evolution", "faq"]],
+    [
+      "src/experiments",
+      [
+        "assignment",
+        "overrides",
+        "cuped",
+        "guardrails",
+        "exposure",
+        "segments",
+        "registry",
+        " power",
+      ],
+    ],
+    [
+      "src/metrics",
+      [
+        "histograms",
+        "quantiles",
+        "counters",
+        "ewma",
+        "anomalies",
+        "rollups",
+        "exporters",
+        "cardinality",
+      ],
+    ],
+    [
+      "src/pipelines",
+      ["ingest", "partition", "compact", "dedup", "watermark", "checkpoint", "replay", "sink"],
+    ],
+    [
+      "docs",
+      [
+        "architecture",
+        "experiment-design",
+        "sampling-tiers",
+        "metric-catalog",
+        "oncall-guide",
+        "schema-evolution",
+        "faq",
+      ],
+    ],
   ] as const;
 
   for (const [dir, names] of groups) {
@@ -1000,7 +1160,7 @@ function buildItem4(): void {
     "    '  const conv = u % 2 === 0;',",
     "    '  for (let k = 0; k < 5; k++) events.push(Object.freeze({ userId: `t-${u}`, arm: \"treatment\", converted: conv }));',",
     "    '}',",
-    "    'for (let k = 0; k < 2000; k++) events.push(Object.freeze({ userId: \"t-bot\", arm: \"treatment\", converted: true }));',",
+    '    \'for (let k = 0; k < 2000; k++) events.push(Object.freeze({ userId: "t-bot", arm: "treatment", converted: true }));\',',
     "    'Object.freeze(events);',",
     "    'const botTrap = evaluateExperimentReadout(events, Object.freeze({ minUsersPerArm: 10 }));',",
     "    'const smallSample = evaluateExperimentReadout(events.slice(0, 15), Object.freeze({ minUsersPerArm: 10 }));',",

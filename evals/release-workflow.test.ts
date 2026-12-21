@@ -69,7 +69,11 @@ function isExecutable(filePath: string): boolean {
   }
 }
 
-function hostLauncherTarget(): { os: "darwin" | "linux"; arch: "aarch64" | "x86_64"; rustTarget: string } {
+function hostLauncherTarget(): {
+  os: "darwin" | "linux";
+  arch: "aarch64" | "x86_64";
+  rustTarget: string;
+} {
   const plat = nodePlatform();
   const cpu = nodeArch();
   const os = plat === "darwin" ? "darwin" : plat === "linux" ? "linux" : null;
@@ -77,8 +81,7 @@ function hostLauncherTarget(): { os: "darwin" | "linux"; arch: "aarch64" | "x86_
   if (os === null || arch === null) {
     throw new Error(`Unsupported host platform/arch for release bootstrap test: ${plat}/${cpu}`);
   }
-  const rustTarget =
-    os === "darwin" ? `${arch}-apple-darwin` : `${arch}-unknown-linux-musl`;
+  const rustTarget = os === "darwin" ? `${arch}-apple-darwin` : `${arch}-unknown-linux-musl`;
   return { os, arch, rustTarget };
 }
 
@@ -216,7 +219,10 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.match(yaml, /sha256sum -c SHA256SUMS/);
 
     // Build provenance attestation & tag-gated GitHub Release publishing.
-    assert.match(yaml, /permissions:\s*\n\s*contents:\s*write\s*\n\s*id-token:\s*write\s*\n\s*attestations:\s*write/);
+    assert.match(
+      yaml,
+      /permissions:\s*\n\s*contents:\s*write\s*\n\s*id-token:\s*write\s*\n\s*attestations:\s*write/,
+    );
     assert.match(yaml, /actions\/attest-build-provenance@v2/);
     assert.match(yaml, /dist\/\*\.tar\.gz/);
     assert.match(yaml, /dist\/SHA256SUMS/);
@@ -235,7 +241,11 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
 
     for (const relPath of HARNESS_LAUNCHERS.slice(1)) {
       const content = readFileSync(join(REPO_ROOT, relPath), "utf8");
-      assert.equal(content, canonical, `Launcher drift between ${HARNESS_LAUNCHERS[0]} and ${relPath}`);
+      assert.equal(
+        content,
+        canonical,
+        `Launcher drift between ${HARNESS_LAUNCHERS[0]} and ${relPath}`,
+      );
     }
   });
 
@@ -394,9 +404,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         { encoding: "utf8" },
       );
       assert.equal(sumsStep.status, 0, `Consolidated SHA256SUMS check failed:\n${sumsStep.stderr}`);
-      const sumsLines = readFileSync(join(distDir, "SHA256SUMS"), "utf8")
-        .trim()
-        .split("\n");
+      const sumsLines = readFileSync(join(distDir, "SHA256SUMS"), "utf8").trim().split("\n");
       assert.equal(sumsLines.length, 4);
       assert.deepEqual(
         sumsLines.map((line) => line.split(/\s+/)[1]),

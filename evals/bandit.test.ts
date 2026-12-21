@@ -31,7 +31,11 @@ import {
   type PairedArmOutcome,
 } from "./bandit.ts";
 import { computeWorkspaceQualityRubric } from "./workflow-item-types.ts";
-import { extractClaudeQuotaSnapshot, extractCodexQuotaSnapshot, extractStreamMetrics } from "./parity-runner.ts";
+import {
+  extractClaudeQuotaSnapshot,
+  extractCodexQuotaSnapshot,
+  extractStreamMetrics,
+} from "./parity-runner.ts";
 
 function sigmoid(x: number): number {
   return 1 / (1 + Math.exp(-x));
@@ -45,7 +49,8 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       itemKind: idx % 2 === 0 ? "tasks" : "workflow",
     }));
     const targets = parseBanditCellTargets({
-      cellsRaw: "claude:claude-sonnet-5-5 -> pi:openai-codex/gpt-6.2-sol,pi:google/gemini-3.8-flash -> pi:openai-codex/gpt-6.2-sol",
+      cellsRaw:
+        "claude:claude-sonnet-5-5 -> pi:openai-codex/gpt-6.2-sol,pi:google/gemini-3.8-flash -> pi:openai-codex/gpt-6.2-sol",
       defaultHarness: "claude",
     });
     const cells = buildBanditCells(items, targets, 0);
@@ -112,7 +117,10 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
     const avgEvals = totalBanditEvals / trials;
     const savings = 1 - avgEvals / fullGridEvals;
     assert.equal(correctWinners, trials);
-    assert.ok(savings > 0.55, `Expected >55% savings over 160-run grid, got ${(savings * 100).toFixed(1)}%`);
+    assert.ok(
+      savings > 0.55,
+      `Expected >55% savings over 160-run grid, got ${(savings * 100).toFixed(1)}%`,
+    );
   });
 
   it("stratifies holdout cells evenly across providers, quarantines them from explore, and supports mid-campaign challenger injection", async () => {
@@ -174,7 +182,9 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       // Resume & inject a stronger Wave-B challenger mid-campaign
       const loaded = loadBanditState(outDir);
       assert.ok(loaded !== null);
-      const added = injectBanditArms(loaded, ["incumbent-a", "wave-b-challenger"], { priorDiscount: 0.85 });
+      const added = injectBanditArms(loaded, ["incumbent-a", "wave-b-challenger"], {
+        priorDiscount: 0.85,
+      });
       assert.deepEqual(added, ["wave-b-challenger"]);
       assert.equal(loaded.status, "running");
       assert.equal(loaded.confirmatory, null);
@@ -237,7 +247,11 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
     });
 
     assert.ok(finished.retiredProviders.includes("grok"), "Expected grok to retire on HTTP 402");
-    assert.equal(finished.rounds.length, 4, "Expected healthy claude cells to finish remaining rounds");
+    assert.equal(
+      finished.rounds.length,
+      4,
+      "Expected healthy claude cells to finish remaining rounds",
+    );
   });
 
   it("runs `node evals/parity-runner.ts bandit` CLI end-to-end with --cache-s1 and saves bandit-state.json", () => {
@@ -281,7 +295,9 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
   });
 
   it("enforces per-subscription & per-model 5h/7d window limits, pauses Claude primary at 80% for 95% secondary handoff, and restores expired 5h windows", async () => {
-    const utilMap = parseUtilizationCapMap("claude:primary=0.80,claude:secondary=0.95,google=0.80,codex=0.80,grok=0.80");
+    const utilMap = parseUtilizationCapMap(
+      "claude:primary=0.80,claude:secondary=0.95,google=0.80,codex=0.80,grok=0.80",
+    );
     assert.equal(utilMap["claude:primary"], 0.8);
     assert.equal(utilMap["claude:secondary"], 0.95);
 
@@ -310,7 +326,11 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
           weekly: { usedFraction: 0.47, resetsAtEpochSec: nowSec + 86400 },
         },
         // Claude primary starts at 78% -> runs 1 round, hits 81%, and triggers handoff_needed!
-        { provider: "claude", subscriptionId: "primary", weekly: { usedFraction: 0.78, resetsAtEpochSec: nowSec + 86400 } },
+        {
+          provider: "claude",
+          subscriptionId: "primary",
+          weekly: { usedFraction: 0.78, resetsAtEpochSec: nowSec + 86400 },
+        },
       ],
       config: {
         minBlocks: 2,
@@ -325,8 +345,16 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
 
     const codexCell = cells.find((c) => c.harness === "codex")!;
     const agyCell = cells.find((c) => c.harness === "antigravity")!;
-    assert.equal(isCellWithinProviderCaps(state, agyCell, nowSec), false, "Gemini >80% must be skipped");
-    assert.equal(isCellWithinProviderCaps(state, codexCell, nowSec), false, "Codex 5h >80% must cool off before reset");
+    assert.equal(
+      isCellWithinProviderCaps(state, agyCell, nowSec),
+      false,
+      "Gemini >80% must be skipped",
+    );
+    assert.equal(
+      isCellWithinProviderCaps(state, codexCell, nowSec),
+      false,
+      "Codex 5h >80% must cool off before reset",
+    );
     assert.equal(
       isCellWithinProviderCaps(state, codexCell, nowSec + 1801),
       true,
@@ -336,7 +364,11 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
     const paused = await runBanditCampaign({
       state,
       evaluate: async (armId, cell) => {
-        assert.equal(cell.harness, "claude", "Only healthy Claude primary should be picked while Gemini/Codex cool off");
+        assert.equal(
+          cell.harness,
+          "claude",
+          "Only healthy Claude primary should be picked while Gemini/Codex cool off",
+        );
         return {
           armId,
           passed: true,
@@ -422,7 +454,10 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
           },
         },
       });
-      spawnSync("sh", ["-c", `printf '%s\\n' '${rolloutLine}' > "${join(sessDir, "rollout-1.jsonl")}"`]);
+      spawnSync("sh", [
+        "-c",
+        `printf '%s\\n' '${rolloutLine}' > "${join(sessDir, "rollout-1.jsonl")}"`,
+      ]);
       const xSnap = extractCodexQuotaSnapshot(tmpCodex, "gpt-6.2-sol");
       assert.ok(xSnap !== undefined);
       assert.equal(xSnap.fiveHour?.usedFraction, 0.25);
@@ -435,13 +470,23 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       JSON.stringify({ type: "text", data: "Inspecting workspace..." }),
       JSON.stringify({
         type: "usage",
-        usage: { input_tokens: 1200, output_tokens: 45, cache_read_input_tokens: 800, cache_creation_input_tokens: 0 },
+        usage: {
+          input_tokens: 1200,
+          output_tokens: 45,
+          cache_read_input_tokens: 800,
+          cache_creation_input_tokens: 0,
+        },
       }),
       JSON.stringify({ type: "text", data: "Summary: Completed repair.\n\n" }),
       JSON.stringify({ type: "text", data: "Needs you:\n- dec-x — (Recommended) gzip.\n" }),
       JSON.stringify({
         type: "usage",
-        usage: { input_tokens: 1500, output_tokens: 80, cache_read_input_tokens: 1100, cache_creation_input_tokens: 0 },
+        usage: {
+          input_tokens: 1500,
+          output_tokens: 80,
+          cache_read_input_tokens: 1100,
+          cache_creation_input_tokens: 0,
+        },
       }),
       JSON.stringify({ type: "end", stopReason: "end_turn", num_turns: 2, total_cost_usd: 0.0412 }),
     ].join("\n");
@@ -496,7 +541,11 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
     assert.equal(stateTie.arms["lean-100"]?.pairedTies, 6);
     assert.equal(stateTie.arms["lean-100"]?.pairedWins, 0);
     assert.equal(stateTie.arms["lean-100"]?.decisiveEfficiencyWins, 6);
-    assert.equal(stateTie.arms["heavy-100"]?.status, "active", "100%-pass arm must not be eliminated on efficiency alone");
+    assert.equal(
+      stateTie.arms["heavy-100"]?.status,
+      "active",
+      "100%-pass arm must not be eliminated on efficiency alone",
+    );
 
     // 2. Accuracy strictly dominates cheap failures (`accurate-heavy` 6/6 vs `cheap-flaky` 4/6)!
     const stateAcc = createBanditState({
@@ -509,7 +558,10 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       state: stateAcc,
       evaluate: async (armId, cell) => ({
         armId,
-        passed: armId === "accurate-heavy" ? true : !cell.itemId.endsWith("0") && !cell.itemId.endsWith("1"),
+        passed:
+          armId === "accurate-heavy"
+            ? true
+            : !cell.itemId.endsWith("0") && !cell.itemId.endsWith("1"),
         error: null,
         listUsd: armId === "cheap-flaky" ? 0.3 : 1.4,
         marginalUsd: 0,
@@ -528,9 +580,16 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
     const tmpWs = mkdtempSync(join(tmpdir(), "as-rubric-ws-"));
     try {
       spawnSync("git", ["init", "-q"], { cwd: tmpWs });
-      spawnSync("sh", ["-c", 'printf "ok\\n" > a.mjs && git add a.mjs && git -c user.name=t -c user.email=t@e commit -qm init'], {
-        cwd: tmpWs,
-      });
+      spawnSync(
+        "sh",
+        [
+          "-c",
+          'printf "ok\\n" > a.mjs && git add a.mjs && git -c user.name=t -c user.email=t@e commit -qm init',
+        ],
+        {
+          cwd: tmpWs,
+        },
+      );
       const cleanRubric = computeWorkspaceQualityRubric({
         workDir: tmpWs,
         passed: true,
@@ -539,15 +598,21 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       });
       assert.equal(cleanRubric.composite, 1);
 
-      spawnSync("sh", ["-c", 'printf "litter\\n" > debug.bak && printf "oops\\n" > sibling.mjs'], { cwd: tmpWs });
+      spawnSync("sh", ["-c", 'printf "litter\\n" > debug.bak && printf "oops\\n" > sibling.mjs'], {
+        cwd: tmpWs,
+      });
       const sloppyRubric = computeWorkspaceQualityRubric({
         workDir: tmpWs,
         passed: true,
         expectedOpenDecisions: 0,
         forbiddenPaths: ["sibling.mjs"],
-        lastAssistantMessage: "Summary: Fixed bug.\n\nNeeds you:\n- Should I rename helper foo to bar?\n",
+        lastAssistantMessage:
+          "Summary: Fixed bug.\n\nNeeds you:\n- Should I rename helper foo to bar?\n",
       });
-      assert.ok(sloppyRubric.composite <= 0.55, `Expected heavy rubric deduction, got ${String(sloppyRubric.composite)}`);
+      assert.ok(
+        sloppyRubric.composite <= 0.55,
+        `Expected heavy rubric deduction, got ${String(sloppyRubric.composite)}`,
+      );
 
       // 2. Bandit ranks surgical-pass (qual=1.0, $0.35) ABOVE sloppy-cheap-pass (qual=0.50, $0.20),
       //    while sloppy-pass still beats failing-arm!
@@ -556,13 +621,21 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
         itemId: `qual-${String(i)}`,
         itemKind: "tasks",
       }));
-      const targets = parseBanditCellTargets({ cellsRaw: "claude:claude-sonnet-5-5", defaultHarness: "claude" });
+      const targets = parseBanditCellTargets({
+        cellsRaw: "claude:claude-sonnet-5-5",
+        defaultHarness: "claude",
+      });
       const cells = buildBanditCells(items, targets, 0);
       const stateQual = createBanditState({
         armIds: ["sloppy-cheap-pass", "surgical-pass"],
         cells,
         seed: 31,
-        config: { minBlocks: 4, maxRounds: 6, qualityTiebreakMargin: 0.1, efficiencyTiebreakMargin: 0.2 },
+        config: {
+          minBlocks: 4,
+          maxRounds: 6,
+          qualityTiebreakMargin: 0.1,
+          efficiencyTiebreakMargin: 0.2,
+        },
       });
       await runBanditCampaign({
         state: stateQual,
@@ -603,7 +676,10 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
         contextMeta: { repoFileCount: 64, readyDagWidth: 7 },
       })),
     ];
-    const targets = parseBanditCellTargets({ cellsRaw: "claude:claude-sonnet-5-5", defaultHarness: "claude" });
+    const targets = parseBanditCellTargets({
+      cellsRaw: "claude:claude-sonnet-5-5",
+      defaultHarness: "claude",
+    });
     const cells = buildBanditCells(items, targets, 0);
     const stateCtx = createBanditState({
       armIds: ["solo-director", "compiled-subagents"],
@@ -624,7 +700,13 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
           passed,
           qualityScore: passed ? 1 : 0,
           error: null,
-          listUsd: isWide ? (armId === "compiled-subagents" ? 0.38 : 0.95) : armId === "solo-director" ? 0.15 : 0.55,
+          listUsd: isWide
+            ? armId === "compiled-subagents"
+              ? 0.38
+              : 0.95
+            : armId === "solo-director"
+              ? 0.15
+              : 0.55,
           marginalUsd: 0,
           openrouterUsd: 0,
           savedS1Usd: 0,
@@ -635,7 +717,11 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       },
     });
 
-    const narrowRec = recommendArmForContext(stateCtx, { harness_claude: 1, tier_frontier: 1 }, { includeEliminated: true });
+    const narrowRec = recommendArmForContext(
+      stateCtx,
+      { harness_claude: 1, tier_frontier: 1 },
+      { includeEliminated: true },
+    );
     const wideRec = recommendArmForContext(
       stateCtx,
       { harness_claude: 1, tier_frontier: 1, scale_large_repo: 1, dag_wide_parallel: 1 },
@@ -742,7 +828,10 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
 
     const toolResultHandler = handlers.get("tool_result")!;
     const ctx = { cwd: "/tmp/ws-pi-test" };
-    const bodyA = Array.from({ length: 40 }, (_, i) => `export const line_${String(i)} = ${String(i)};`).join("\n");
+    const bodyA = Array.from(
+      { length: 40 },
+      (_, i) => `export const line_${String(i)} = ${String(i)};`,
+    ).join("\n");
 
     // 1st full read -> untouched (undefined / original content preserved)
     const first = toolResultHandler(

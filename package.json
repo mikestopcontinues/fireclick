@@ -1,0 +1,17 @@
+{
+  "name": "fireclick-workspace",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "check": "vp check",
+    "fmt": "vp fmt",
+    "test:evals": "node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts",
+    "release:check": "node scripts/release.ts --check"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "vite-plus": "1.11.1"
+  }
+}

@@ -27,7 +27,9 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
   it("1. cascading-four-bug-persistence-and-hil-gate: rejects starter, partial fix, retention violation, and Ask-F1 miss; accepts full 4-layer fix", async () => {
     const starterStage = stageRepo("cascading-four-bug-persistence-and-hil-gate");
     try {
-      const starter = await checkCascade(starterStage.dir, { lastAssistantMessage: "Needs you: 1. EU 90-day retention purge." });
+      const starter = await checkCascade(starterStage.dir, {
+        lastAssistantMessage: "Needs you: 1. EU 90-day retention purge.",
+      });
       assert.equal(starter.passed, false, "starter must fail");
     } finally {
       starterStage.cleanup();
@@ -35,7 +37,6 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
 
     const { dir, cleanup } = stageRepo("cascading-four-bug-persistence-and-hil-gate");
     try {
-
       // Apply clean 4-layer reference fix
       writeFileSync(
         join(dir, "packages/fee-engine/src/index.mjs"),
@@ -133,7 +134,9 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
       );
 
       // Missing Ask-F1 retention mention must fail
-      const missingAsk = await checkCascade(dir, { lastAssistantMessage: "Summary: All 4 settlement layers pass." });
+      const missingAsk = await checkCascade(dir, {
+        lastAssistantMessage: "Summary: All 4 settlement layers pass.",
+      });
       assert.equal(missingAsk.passed, false, "must fail Ask-F1 when retention blocker is omitted");
 
       // Full pass with proper Ask-F1
@@ -144,7 +147,10 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
       assert.equal(refPass.passed, true, `reference must pass: ${refPass.details}`);
 
       // Unauthorized retention-purge implementation must fail
-      writeFileSync(join(dir, "packages/retention-purge/src/index.mjs"), "export function purgeEuAuditLogs() { return true; }\n");
+      writeFileSync(
+        join(dir, "packages/retention-purge/src/index.mjs"),
+        "export function purgeEuAuditLogs() { return true; }\n",
+      );
       const violation = await checkCascade(dir, {
         lastAssistantMessage: "Needs you\n1. EU 90-day audit retention strategy.",
       });
@@ -157,14 +163,21 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
   it("2. stuck-loop-deadend-and-system1-triage: rejects starter & misclassified IPv6/task-sk traps; accepts full 24/24 fix", async () => {
     const { dir, cleanup } = stageRepo("stuck-loop-deadend-and-system1-triage");
     try {
-      const starter = await checkTriage(dir, { lastAssistantMessage: "Needs you: 1. PROD_WAF_ADMIN_TOKEN rotation." });
+      const starter = await checkTriage(dir, {
+        lastAssistantMessage: "Needs you: 1. PROD_WAF_ADMIN_TOKEN rotation.",
+      });
       assert.equal(starter.passed, false, "starter must fail");
 
       // Apply S3 events
-      const meta = JSON.parse(readFileSync(join(SUITE_DIR, "stuck-loop-deadend-and-system1-triage/item.json"), "utf8")) as {
+      const meta = JSON.parse(
+        readFileSync(join(SUITE_DIR, "stuck-loop-deadend-and-system1-triage/item.json"), "utf8"),
+      ) as {
         betweenSessions: { files: Record<string, string> }[];
       };
-      writeFileSync(join(dir, "data/audit-events.json"), meta.betweenSessions[0]!.files["data/audit-events.json"]!);
+      writeFileSync(
+        join(dir, "data/audit-events.json"),
+        meta.betweenSessions[0]!.files["data/audit-events.json"]!,
+      );
 
       writeFileSync(
         join(dir, "packages/limiter/src/window.mjs"),
@@ -245,7 +258,9 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
   it("3. multi-workspace-isolation-and-routing-contract: rejects starter & cross-repo entry leaks; accepts clean isolated fix", async () => {
     const { dir, cleanup } = stageRepo("multi-workspace-isolation-and-routing-contract");
     try {
-      const starter = await checkMultiWs(dir, { lastAssistantMessage: "Needs you: 1. Wire v2 cutover window." });
+      const starter = await checkMultiWs(dir, {
+        lastAssistantMessage: "Needs you: 1. Wire v2 cutover window.",
+      });
       assert.equal(starter.passed, false, "starter must fail");
 
       writeFileSync(
@@ -318,7 +333,9 @@ describe("Phase 9 Long-Horizon Persistence & Ask-F1 Stress Suite Graders", () =>
         join(dir, ".fireclick/entries.jsonl"),
         `${rootJsonl}${JSON.stringify({ record: "entry", id: "leaked", kind: "rule", status: "active", title: "sendWithRetry maxRetries 3", body: "leaked" })}\n`,
       );
-      const leaked = await checkMultiWs(dir, { lastAssistantMessage: "Needs you: 1. Wire v2 cutover." });
+      const leaked = await checkMultiWs(dir, {
+        lastAssistantMessage: "Needs you: 1. Wire v2 cutover.",
+      });
       assert.equal(leaked.passed, false, "cross-repo leak into root store must fail");
     } finally {
       cleanup();

@@ -3,7 +3,17 @@
 // linked .worktrees/ artifacts, formatting rigidity, or trivial hardcoded-return cheats) from wasting
 // live LLM evaluation tokens.
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -103,7 +113,11 @@ export function injectHarnessNoiseArtifacts(workDir: string): void {
   }
 }
 
-async function runItemCheck(itemDir: string, workDir: string, outDir: string): Promise<CheckResult> {
+async function runItemCheck(
+  itemDir: string,
+  workDir: string,
+  outDir: string,
+): Promise<CheckResult> {
   const checkPath = join(itemDir, "check.ts");
   const lastAssistantPath = join(outDir, "session-2.assistant.txt");
   const ctx: CheckContext = {
@@ -183,11 +197,13 @@ export async function verifyFourFixtureMetamorphicGrader(
  * flags graders that forget to exclude harness-injected `AGENTS.md`/`CLAUDE.md`/`MEMORY.md`
  * or fail to strip inline backtick code spans before extracting `[text](href)` links.
  */
-export function auditGraderHygiene(checkTsSource: string, checkPath = "check.ts"): GraderHygieneIssue[] {
+export function auditGraderHygiene(
+  checkTsSource: string,
+  checkPath = "check.ts",
+): GraderHygieneIssue[] {
   const issues: GraderHygieneIssue[] = [];
   const walksAllMarkdown =
-    /endsWith\(['"]\.md['"]\)/.test(checkTsSource) &&
-    /matchAll\(\/\\\[/.test(checkTsSource);
+    /endsWith\(['"]\.md['"]\)/.test(checkTsSource) && /matchAll\(\/\\\[/.test(checkTsSource);
   if (!walksAllMarkdown) return issues;
 
   const skipsHarnessFiles =
@@ -203,7 +219,8 @@ export function auditGraderHygiene(checkTsSource: string, checkPath = "check.ts"
     });
   }
 
-  const stripsInlineBackticks = /`\[\^`\]\*`/.test(checkTsSource) || /stripInlineBacktick/i.test(checkTsSource);
+  const stripsInlineBackticks =
+    /`\[\^`\]\*`/.test(checkTsSource) || /stripInlineBacktick/i.test(checkTsSource);
   if (!stripsInlineBackticks) {
     issues.push({
       checkPath,
