@@ -70,6 +70,7 @@ declare const fc: {
   mcp: {
     list(server?: string): Array<{ server: string; name: string; description: string; inputSchema: any }>;
     call(server: string, tool: string, args?: Record<string, any>): any;
+    parallel(calls: Array<{ server: string; tool: string; args?: Record<string, any>; opts?: { ephemeral?: boolean; restricted?: boolean; allow_replay?: boolean; operation_id?: string } }>, opts?: { max_concurrency?: number }): Array<{ index: number; server: string; tool: string; ok: boolean; result?: any; error?: string }>;
   };
   skills: {
     list(): Array<{ name: string; description: string }>;
@@ -210,6 +211,12 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
         method: "fc.sessions.search / episodes / read / list",
         signature: "fc.sessions.search(queryOrOpts) | fc.sessions.episodes({ outcome?, unresolved_only?, limit? }) | fc.sessions.read({ session_id, from_turn?, to_turn? })",
         summary: "Query redacted L2 session transcripts and <1ms failure/resolution episode facets.",
+    },
+    SdkCatalogItem {
+        namespace: "mcp",
+        method: "fc.mcp.parallel",
+        signature: "fc.mcp.parallel([{ server, tool, args?, opts? }], { max_concurrency? })",
+        summary: "Bounded concurrent fan-out across bridged external MCP servers (up to 16 calls, concurrency 1..8) preserving taint and external-effect barriers.",
     },
 ];
 
@@ -656,6 +663,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     let mcp_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&mcp_obj, "list", host_mcp_list, context)?;
     bind_fn(&mcp_obj, "call", host_mcp_call, context)?;
+    bind_fn(&mcp_obj, "parallel", host_mcp_parallel, context)?;
 
     let skills_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&skills_obj, "list", host_skills_list, context)?;
@@ -1760,6 +1768,328 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     })
 }
 
+struct PreparedParallelMcpCall {
+    index: usize,
+    server: String,
+    tool: String,
+    call_args: Value,
+    srv_cfg: Value,
+    is_readonly: bool,
+    ephemeral: bool,
+    op_id: String,
+}
+
+fn is_readonly_mcp_tool(tool: &str) -> bool {
+    let tool_low = tool.to_ascii_lowercase();
+    [
+        "get_",
+        "list_",
+        "query_",
+        "read_",
+        "search_",
+        "describe_",
+        "fetch_",
+        "inspect_",
+        "check_",
+    ]
+    .iter()
+    .any(|pfx| tool_low.starts_with(pfx))
+        || tool_low.contains("_get_")
+        || tool_low.contains("_list_")
+        || tool_low.contains("_query_")
+        || tool_low.contains("_search_")
+}
+
+fn parse_mcp_call_result(res: Value) -> Value {
+    if let Some(sc) = res.get("structuredContent") {
+        sc.clone()
+    } else if let Some(txt) = res
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+    {
+        serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({ "text": txt }))
+    } else {
+        res
+    }
+}
+
+fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    const MAX_PARALLEL_CALLS: usize = 16;
+    const DEFAULT_CONCURRENCY: usize = 4;
+    const MAX_CONCURRENCY: usize = 8;
+
+    let raw_calls = arg_to_json(args, 0, context)?;
+    let opts = arg_to_json(args, 1, context)?;
+    let calls_arr = raw_calls.as_array().ok_or_else(|| {
+        JsNativeError::typ()
+            .with_message("fc.mcp.parallel(calls, opts?) requires an array of call descriptors")
+    })?;
+    if calls_arr.is_empty() {
+        return JsValue::from_json(&Value::Array(Vec::new()), context);
+    }
+    if calls_arr.len() > MAX_PARALLEL_CALLS {
+        return Err(js_err(format!(
+            "fc.mcp.parallel supports at most {MAX_PARALLEL_CALLS} calls per batch (got {})",
+            calls_arr.len()
+        )));
+    }
+    let max_concurrency = opts
+        .get("max_concurrency")
+        .or_else(|| opts.get("maxConcurrency"))
+        .or_else(|| opts.get("concurrency"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_CONCURRENCY)
+        .clamp(1, MAX_CONCURRENCY)
+        .min(calls_arr.len());
+
+    // Parse call specs and check restricted-server taint across the whole batch before dispatching.
+    let mut parsed_specs: Vec<(usize, String, String, Value, bool, bool, String)> =
+        Vec::with_capacity(calls_arr.len());
+    for (index, item) in calls_arr.iter().enumerate() {
+        let server = item
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tool = item
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if server.is_empty() || tool.is_empty() {
+            return Err(JsNativeError::typ()
+                .with_message(format!(
+                    "fc.mcp.parallel call[{index}] requires non-empty server and tool"
+                ))
+                .into());
+        }
+        let call_args = item
+            .get("args")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let call_opts = item
+            .get("opts")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let allow_replay = call_opts
+            .get("allow_replay")
+            .or_else(|| call_opts.get("allowReplay"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ephemeral = call_opts
+            .get("ephemeral")
+            .or_else(|| call_opts.get("restricted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let op_id = call_opts
+            .get("operation_id")
+            .or_else(|| call_opts.get("operationId"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || {
+                    let args_hash = fc_core::short_sha256_hex(
+                        &serde_json::to_string(&call_args).unwrap_or_default(),
+                    );
+                    format!("{server}:{tool}:{args_hash}")
+                },
+                ToString::to_string,
+            );
+        parsed_specs.push((index, server, tool, call_args, allow_replay, ephemeral, op_id));
+    }
+
+    let taint_err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let mut effective_taint = st.restricted_server_taint.clone();
+        for (_, server, _, _, _, ephemeral, _) in &parsed_specs {
+            if *ephemeral {
+                if let Some(ref existing) = effective_taint
+                    && existing != server
+                {
+                    return Some(format!(
+                        "[fc_restricted_egress] Refused parallel MCP batch mixing restricted/ephemeral server '{server}' with '{existing}'."
+                    ));
+                }
+                effective_taint = Some(server.clone());
+            }
+        }
+        if let Some(ref tainted) = effective_taint {
+            for (_, server, _, _, _, _, _) in &parsed_specs {
+                if server != tainted {
+                    return Some(format!(
+                        "[fc_restricted_egress] Refused outbound MCP call to '{server}' in parallel batch after reading restricted/ephemeral data from '{tainted}'."
+                    ));
+                }
+            }
+            st.restricted_server_taint = Some(tainted.clone());
+        }
+        None
+    });
+    if let Some(err_msg) = taint_err {
+        return Err(js_err(err_msg));
+    }
+
+    with_runtime_call(false, context, |rt| {
+        let servers = rt.bridged_mcp_servers_config();
+        let effects_path = rt
+            .config
+            .workspace
+            .store_dir
+            .join("external-effects-ledger.json");
+        let existing_ledger: std::collections::BTreeMap<String, Value> =
+            std::fs::read_to_string(&effects_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+        let r2_enabled = crate::runtime::exp_r2_consensus_enabled();
+        let r3_enabled = crate::runtime::exp_r3_consensus_enabled();
+        let mut batch_mut_op_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut prepared = Vec::with_capacity(parsed_specs.len());
+
+        for (index, server, tool, call_args, allow_replay, ephemeral, op_id) in parsed_specs {
+            let srv_cfg = servers
+                .get(&server)
+                .ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "MCP server '{server}' is not in the allowlisted bridge config (available: [{}])",
+                        servers.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ))
+                })?
+                .clone();
+            let is_readonly = is_readonly_mcp_tool(&tool);
+            if r2_enabled && !is_readonly && !allow_replay {
+                if let Some(prev_effect) = existing_ledger.get(&op_id) {
+                    return Err(CliError::Usage(format!(
+                        "[fc_effect_barrier] Refused replaying non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') in parallel batch: prior_outcome={prev_effect}."
+                    )));
+                }
+                if !batch_mut_op_ids.insert(op_id.clone()) {
+                    return Err(CliError::Usage(format!(
+                        "[fc_effect_barrier] Refused duplicate non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') within the same parallel batch."
+                    )));
+                }
+            }
+            prepared.push(PreparedParallelMcpCall {
+                index,
+                server,
+                tool,
+                call_args,
+                srv_cfg,
+                is_readonly,
+                ephemeral,
+                op_id,
+            });
+        }
+
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results_slot: std::sync::Mutex<Vec<(usize, Result<Value, String>)>> =
+            std::sync::Mutex::new(Vec::with_capacity(prepared.len()));
+        let prepared_ref = &prepared;
+
+        std::thread::scope(|scope| {
+            for _ in 0..max_concurrency {
+                scope.spawn(|| {
+                    loop {
+                        let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let Some(call) = prepared_ref.get(pos) else {
+                            break;
+                        };
+                        let res = call_bridged_stdio_mcp(
+                            &call.srv_cfg,
+                            "tools/call",
+                            &json!({ "name": call.tool, "arguments": call.call_args }),
+                        )
+                        .map(parse_mcp_call_result)
+                        .map_err(|e| e.to_string());
+                        if let Ok(mut guard) = results_slot.lock() {
+                            guard.push((call.index, res));
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut raw_results = results_slot
+            .into_inner()
+            .map_err(|_| CliError::Usage("fc.mcp.parallel results mutex poisoned".to_string()))?;
+        raw_results.sort_by_key(|(idx, _)| *idx);
+
+        let mut ledger = existing_ledger;
+        let mut ledger_changed = false;
+        let mut out = Vec::with_capacity(raw_results.len());
+
+        for (idx, res) in raw_results {
+            let call = &prepared[idx];
+            match res {
+                Ok(val) => {
+                    if r2_enabled && !call.is_readonly && !call.ephemeral {
+                        ledger.insert(
+                            call.op_id.clone(),
+                            json!({
+                                "server": call.server,
+                                "tool": call.tool,
+                                "status": "committed_external",
+                                "verified_readback": false,
+                            }),
+                        );
+                        ledger_changed = true;
+                    } else if r3_enabled && call.is_readonly {
+                        for entry in ledger.values_mut() {
+                            if entry.get("server").and_then(Value::as_str)
+                                == Some(call.server.as_str())
+                                && entry.get("verified_readback").and_then(Value::as_bool)
+                                    == Some(false)
+                                && let Some(obj) = entry.as_object_mut()
+                            {
+                                obj.insert("verified_readback".to_string(), Value::Bool(true));
+                                obj.insert(
+                                    "readback_tool".to_string(),
+                                    Value::String(call.tool.clone()),
+                                );
+                                ledger_changed = true;
+                            }
+                        }
+                    }
+                    out.push(json!({
+                        "index": idx,
+                        "server": call.server,
+                        "tool": call.tool,
+                        "ok": true,
+                        "result": val,
+                    }));
+                }
+                Err(err) => {
+                    out.push(json!({
+                        "index": idx,
+                        "server": call.server,
+                        "tool": call.tool,
+                        "ok": false,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+
+        if ledger_changed {
+            let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
+            if let Ok(ser) = serde_json::to_string(&ledger) {
+                let _ = std::fs::write(&effects_path, ser);
+            }
+        }
+
+        Ok(Value::Array(out))
+    })
+}
+
 fn host_skills_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
         let items: Vec<Value> = discover_skill_files(rt)
@@ -2794,5 +3124,101 @@ mod tests {
         assert!(res["answers"]["risk"]["label"].is_string());
         assert!(res["stats"]["provider"].is_string());
         assert_eq!(out["result"]["r2"]["answers"]["ok"]["type"], "noul");
+    }
+
+    #[test]
+    fn mcp_parallel_fans_out_deterministically_and_enforces_taint_and_effect_barriers() {
+        let (_tmp, mut rt) = temp_runtime();
+        let repo = rt.config.workspace.workspace_root.clone();
+        std::fs::create_dir_all(repo.join(".fireclick")).expect("mkdir .fireclick");
+
+        // Lightweight mock stdio MCP server using node (available in workspace test env).
+        let mock_srv = repo.join("mock_mcp.mjs");
+        std::fs::write(
+            &mock_srv,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: {} } }) + "\n");
+  } else if (msg.method === "tools/call") {
+    const tool = msg.params?.name;
+    const val = msg.params?.arguments?.v ?? 0;
+    if (tool === "get_fail") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "boom" } }) + "\n");
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { structuredContent: { tool, doubled: val * 2 } } }) + "\n");
+    }
+  }
+});
+"#,
+        )
+        .expect("write mock mcp");
+
+        std::fs::write(
+            repo.join(".fireclick/mcps.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "alpha": { "command": "node", "args": [mock_srv.to_string_lossy()] },
+                    "beta":  { "command": "node", "args": [mock_srv.to_string_lossy()] }
+                }
+            }))
+            .expect("json"),
+        )
+        .expect("write mcps.json");
+
+        let out = execute_code_mode(
+            &mut rt,
+            r#"
+            const batch = fc.mcp.parallel([
+                { server: "alpha", tool: "get_item", args: { v: 3 } },
+                { server: "beta", tool: "get_item", args: { v: 7 } },
+                { server: "alpha", tool: "get_fail", args: { v: 1 } },
+                { server: "alpha", tool: "mutate_once", args: { v: 5 } }
+            ], { max_concurrency: 4 });
+
+            let dupBlocked = false;
+            try {
+                fc.mcp.parallel([
+                    { server: "alpha", tool: "mutate_once", args: { v: 5 } }
+                ]);
+            } catch (e) {
+                dupBlocked = String(e).includes("[fc_effect_barrier]");
+            }
+
+            let taintBlocked = false;
+            try {
+                fc.mcp.parallel([
+                    { server: "alpha", tool: "get_secret", args: { v: 1 }, opts: { restricted: true } },
+                    { server: "beta", tool: "get_item", args: { v: 2 } }
+                ]);
+            } catch (e) {
+                taintBlocked = String(e).includes("[fc_restricted_egress]");
+            }
+
+            return { batch, dupBlocked, taintBlocked };
+            "#,
+        )
+        .expect("mcp.parallel script should succeed");
+
+        let res = &out["result"];
+        let batch = res["batch"].as_array().expect("batch array");
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0]["index"], json!(0));
+        assert_eq!(batch[0]["ok"], json!(true));
+        assert_eq!(batch[0]["result"]["doubled"], json!(6));
+        assert_eq!(batch[1]["index"], json!(1));
+        assert_eq!(batch[1]["ok"], json!(true));
+        assert_eq!(batch[1]["result"]["doubled"], json!(14));
+        assert_eq!(batch[2]["index"], json!(2));
+        assert_eq!(batch[2]["ok"], json!(false));
+        assert!(batch[2]["error"].as_str().unwrap_or("").contains("boom"));
+        assert_eq!(batch[3]["index"], json!(3));
+        assert_eq!(batch[3]["ok"], json!(true));
+        assert_eq!(batch[3]["result"]["doubled"], json!(10));
+        assert_eq!(res["dupBlocked"], json!(true));
+        assert_eq!(res["taintBlocked"], json!(true));
     }
 }
