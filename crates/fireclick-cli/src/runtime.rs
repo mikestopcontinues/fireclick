@@ -3593,6 +3593,7 @@ impl AppRuntime {
                 require_verified_by: None,
                 soft_claim_paths: claim_paths,
                 force: None,
+                lease_fence: None,
             },
         )?;
 
@@ -4062,6 +4063,7 @@ impl AppRuntime {
                 require_verified_by: None,
                 soft_claim_paths: None,
                 force: None,
+                lease_fence: None,
             },
         )?;
 

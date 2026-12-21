@@ -85,6 +85,47 @@ pub enum TaskGateError {
     #[error("transitioning task '{task_id}' to done requires a non-empty verified_by value")]
     MissingVerifiedBy { task_id: String },
 
+    #[error("{0}")]
+    LeaseFence(#[from] LeaseFenceError),
+
     #[error("storage failure during task operation: {0}")]
+    Storage(String),
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum LeaseFenceError {
+    #[error("[fc_lease_fence] lease '{lease_id}' is missing or expired")]
+    LeaseMissingOrExpired { lease_id: String },
+
+    #[error(
+        "[fc_lease_fence] stale lease_epoch for '{lease_id}': caller epoch {caller_epoch} != current epoch {current_epoch} (held by '{current_owner}')"
+    )]
+    StaleEpoch {
+        lease_id: String,
+        caller_epoch: u64,
+        current_epoch: u64,
+        current_owner: String,
+    },
+
+    #[error(
+        "[fc_lease_fence] writer mismatch for '{lease_id}': caller '{caller_writer}' is outside owner tree '{current_owner}'"
+    )]
+    WriterMismatch {
+        lease_id: String,
+        caller_writer: String,
+        current_owner: String,
+    },
+
+    #[error(
+        "[fc_lease_fence] non-monotonic op_seq for '{lease_id}' (epoch {lease_epoch}): caller op_seq {caller_op_seq} <= last_op_seq {last_op_seq}"
+    )]
+    NonMonotonicOpSeq {
+        lease_id: String,
+        lease_epoch: u64,
+        caller_op_seq: u64,
+        last_op_seq: u64,
+    },
+
+    #[error("lease fence storage failure: {0}")]
     Storage(String),
 }

@@ -4,7 +4,10 @@ use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
     js_string, object::FunctionObjectBuilder, property::Attribute, vm::RuntimeLimits,
 };
-use fc_core::{KnowledgeStore, Layer, SessionArchive};
+use fc_core::{
+    ExternalEffectLedger, ExternalEffectOutcome, KnowledgeStore, Layer, LeaseFenceToken,
+    NewExternalEffectIntent, SessionArchive,
+};
 use serde_json::{Value, json};
 
 use crate::mcp::invoke_mcp_tool;
@@ -55,6 +58,7 @@ declare const fc: {
   };
   leases: {
     acquire(l: { task_id?: string; owner: string; paths: string[]; ttl_secs?: number }): Lease;
+    fence(token: { lease_id: string; writer: string; lease_epoch: number; op_seq: number }): Lease;
     release(leaseOrTaskId: string): { released: number };
     list(): Lease[];
   };
@@ -69,8 +73,10 @@ declare const fc: {
   };
   mcp: {
     list(server?: string): Array<{ server: string; name: string; description: string; inputSchema: any }>;
-    call(server: string, tool: string, args?: Record<string, any>): any;
-    parallel(calls: Array<{ server: string; tool: string; args?: Record<string, any>; opts?: { ephemeral?: boolean; restricted?: boolean; allow_replay?: boolean; operation_id?: string } }>, opts?: { max_concurrency?: number }): Array<{ index: number; server: string; tool: string; ok: boolean; result?: any; error?: string }>;
+    call(server: string, tool: string, args?: Record<string, any>, opts?: { ephemeral?: boolean; restricted?: boolean; allow_replay?: boolean; operation_id?: string; fence?: { lease_id: string; writer: string; lease_epoch: number; op_seq: number } }): any;
+    parallel(calls: Array<{ server: string; tool: string; args?: Record<string, any>; opts?: { ephemeral?: boolean; restricted?: boolean; allow_replay?: boolean; operation_id?: string; fence?: { lease_id: string; writer: string; lease_epoch: number; op_seq: number } } }>, opts?: { max_concurrency?: number }): Array<{ index: number; server: string; tool: string; ok: boolean; result?: any; error?: string }>;
+    effects(): Record<string, any>;
+    reconcile(operationId: string, outcome: "committed" | "failed", note?: string): any;
   };
   skills: {
     list(): Array<{ name: string; description: string }>;
@@ -202,9 +208,9 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
     },
     SdkCatalogItem {
         namespace: "leases",
-        method: "fc.leases.acquire / release / list",
-        signature: "fc.leases.acquire({ task_id?, owner, paths, ttl_secs? }) | fc.leases.release(idOrTask) | fc.leases.list()",
-        summary: "Manage ephemeral SQLite-only earlier-claim-leads subtree leases (never exported to Git entries.jsonl).",
+        method: "fc.leases.acquire / fence / release / list",
+        signature: "fc.leases.acquire({ task_id?, owner, paths, ttl_secs? }) | fc.leases.fence({ lease_id, writer, lease_epoch, op_seq }) | fc.leases.release(idOrTask) | fc.leases.list()",
+        summary: "Manage ephemeral SQLite-only earlier-claim-leads subtree leases with (writer, lease_epoch, op_seq) CAS fencing.",
     },
     SdkCatalogItem {
         namespace: "sessions",
@@ -214,9 +220,9 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
     },
     SdkCatalogItem {
         namespace: "mcp",
-        method: "fc.mcp.parallel",
-        signature: "fc.mcp.parallel([{ server, tool, args?, opts? }], { max_concurrency? })",
-        summary: "Bounded concurrent fan-out across bridged external MCP servers (up to 16 calls, concurrency 1..8) preserving taint and external-effect barriers.",
+        method: "fc.mcp.parallel / effects / reconcile",
+        signature: "fc.mcp.parallel([{ server, tool, args?, opts? }], { max_concurrency? }) | fc.mcp.effects() | fc.mcp.reconcile(opId, 'committed'|'failed', note?)",
+        summary: "Bounded concurrent fan-out across bridged external MCP servers (up to 16 calls, concurrency 1..8) with tri-state pending/committed/unknown/failed effect ledger and CAS fencing.",
     },
 ];
 
@@ -648,6 +654,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
 
     let leases_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&leases_obj, "acquire", host_leases_acquire, context)?;
+    bind_fn(&leases_obj, "fence", host_leases_fence, context)?;
     bind_fn(&leases_obj, "release", host_leases_release, context)?;
     bind_fn(&leases_obj, "list", host_leases_list, context)?;
 
@@ -664,6 +671,8 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     bind_fn(&mcp_obj, "list", host_mcp_list, context)?;
     bind_fn(&mcp_obj, "call", host_mcp_call, context)?;
     bind_fn(&mcp_obj, "parallel", host_mcp_parallel, context)?;
+    bind_fn(&mcp_obj, "effects", host_mcp_effects, context)?;
+    bind_fn(&mcp_obj, "reconcile", host_mcp_reconcile, context)?;
 
     let skills_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&skills_obj, "list", host_skills_list, context)?;
@@ -1187,6 +1196,56 @@ fn host_leases_release(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
     })
 }
 
+fn parse_lease_fence_token(val: &Value) -> Option<LeaseFenceToken> {
+    let obj = val.as_object()?;
+    let lease_id = obj
+        .get("lease_id")
+        .or_else(|| obj.get("leaseId"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let writer = obj
+        .get("writer")
+        .or_else(|| obj.get("owner"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let lease_epoch = obj
+        .get("lease_epoch")
+        .or_else(|| obj.get("leaseEpoch"))
+        .or_else(|| obj.get("generation"))
+        .and_then(Value::as_u64)?;
+    let op_seq = obj
+        .get("op_seq")
+        .or_else(|| obj.get("opSeq"))
+        .and_then(Value::as_u64)?;
+    if lease_id.is_empty() || writer.is_empty() {
+        return None;
+    }
+    Some(LeaseFenceToken {
+        lease_id,
+        writer,
+        lease_epoch,
+        op_seq,
+    })
+}
+
+fn host_leases_fence(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    let Some(token) = parse_lease_fence_token(&payload) else {
+        return Err(JsNativeError::typ()
+            .with_message("fc.leases.fence requires { lease_id, writer, lease_epoch, op_seq }")
+            .into());
+    };
+    with_runtime_call(true, context, |rt| {
+        let lease = rt
+            .store
+            .verify_and_advance_lease_fence(&token)
+            .map_err(|e| CliError::Usage(e.to_string()))?;
+        Ok(serde_json::to_value(lease)?)
+    })
+}
+
 fn host_leases_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
         let leases = rt.store.list_active_workstream_leases()?;
@@ -1647,24 +1706,7 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             ))
         })?;
 
-        let tool_low = tool.to_ascii_lowercase();
-        let is_readonly = [
-            "get_",
-            "list_",
-            "query_",
-            "read_",
-            "search_",
-            "describe_",
-            "fetch_",
-            "inspect_",
-            "check_",
-        ]
-        .iter()
-        .any(|pfx| tool_low.starts_with(pfx))
-            || tool_low.contains("_get_")
-            || tool_low.contains("_list_")
-            || tool_low.contains("_query_")
-            || tool_low.contains("_search_");
+        let is_readonly = is_readonly_mcp_tool(&tool);
         let allow_replay = call_opts
             .get("allow_replay")
             .or_else(|| call_opts.get("allowReplay"))
@@ -1675,97 +1717,121 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             .or_else(|| call_opts.get("restricted"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let fence = call_opts.get("fence").and_then(parse_lease_fence_token);
         let op_id = call_opts
             .get("operation_id")
             .or_else(|| call_opts.get("operationId"))
-            .and_then(Value::as_str).map_or_else(|| {
-                let args_hash = fc_core::short_sha256_hex(
-                    &serde_json::to_string(&call_args).unwrap_or_default(),
-                );
-                format!("{server}:{tool}:{args_hash}")
-            }, ToString::to_string);
-        let effects_path = rt
-            .config
-            .workspace
-            .store_dir
-            .join("external-effects-ledger.json");
+            .and_then(Value::as_str)
+            .map_or_else(
+                || {
+                    let args_hash = fc_core::short_sha256_hex(
+                        &serde_json::to_string(&call_args).unwrap_or_default(),
+                    );
+                    format!("{server}:{tool}:{args_hash}")
+                },
+                ToString::to_string,
+            );
+        let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
 
-        if crate::runtime::exp_r2_consensus_enabled() && !is_readonly && !allow_replay {
-            let existing: std::collections::BTreeMap<String, Value> =
-                std::fs::read_to_string(&effects_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-            if let Some(prev_effect) = existing.get(&op_id) {
-                return Err(CliError::Usage(format!(
-                    "[fc_effect_barrier] Refused replaying non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') that already executed outside the SQLite rollback boundary: prior_outcome={prev_effect}. Reconcile via readback or pass `{{ allow_replay: true }}` if intentional."
-                )));
-            }
+        if let Some(ref token) = fence {
+            rt.store
+                .verify_and_advance_lease_fence(token)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
         }
 
-        let res = call_bridged_stdio_mcp(
+        let track_effect = crate::runtime::exp_r2_consensus_enabled() && !is_readonly && !ephemeral;
+        if track_effect {
+            ledger
+                .begin_intent(
+                    NewExternalEffectIntent {
+                        operation_id: op_id.clone(),
+                        server: server.clone(),
+                        tool: tool.clone(),
+                        fence,
+                    },
+                    allow_replay,
+                )
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+        }
+
+        let res = match call_bridged_stdio_mcp(
             srv_cfg,
             "tools/call",
             &json!({ "name": tool, "arguments": call_args }),
-        )?;
-        let parsed_out = if let Some(sc) = res.get("structuredContent") {
-            sc.clone()
-        } else if let Some(txt) = res
-            .get("content")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-        {
-            serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({ "text": txt }))
-        } else {
-            res
-        };
-
-        if crate::runtime::exp_r2_consensus_enabled() && !is_readonly && !ephemeral {
-            let mut ledger: std::collections::BTreeMap<String, Value> =
-                std::fs::read_to_string(&effects_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-            ledger.insert(
-                op_id,
-                json!({
-                    "server": server,
-                    "tool": tool,
-                    "status": "committed_external",
-                    "verified_readback": false,
-                }),
-            );
-            let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
-            if let Ok(ser) = serde_json::to_string(&ledger) {
-                let _ = std::fs::write(&effects_path, ser);
-            }
-        } else if crate::runtime::exp_r3_consensus_enabled()
-            && is_readonly
-            && effects_path.is_file()
-            && let Ok(raw_led) = std::fs::read_to_string(&effects_path)
-            && let Ok(mut ledger) =
-                serde_json::from_str::<std::collections::BTreeMap<String, Value>>(&raw_led)
-        {
-            let mut changed = false;
-            for val in ledger.values_mut() {
-                if val.get("server").and_then(Value::as_str) == Some(server.as_str())
-                    && val.get("verified_readback").and_then(Value::as_bool) == Some(false)
-                    && let Some(obj) = val.as_object_mut()
-                {
-                    obj.insert("verified_readback".to_string(), Value::Bool(true));
-                    obj.insert("readback_tool".to_string(), Value::String(tool.clone()));
-                    changed = true;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if track_effect {
+                    let _ = ledger.mark_error(&op_id, &err.to_string());
                 }
+                return Err(err);
             }
-            if changed && let Ok(ser) = serde_json::to_string(&ledger) {
-                let _ = std::fs::write(&effects_path, ser);
-            }
+        };
+        let parsed_out = parse_mcp_call_result(res);
+
+        if track_effect {
+            let _ = ledger.mark_committed(&op_id);
+        } else if crate::runtime::exp_r3_consensus_enabled() && is_readonly {
+            let _ = ledger.mark_server_readback_verified(&server, &tool);
         }
 
         Ok(parsed_out)
     })
+}
+
+fn host_mcp_effects(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    with_runtime_call(false, context, |rt| {
+        let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
+        let _ = ledger.recover_crashed_intents();
+        let records = ledger.load_records()?;
+        Ok(serde_json::to_value(records)?)
+    })
+}
+
+fn host_mcp_reconcile(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let op_id = arg_to_json(args, 0, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let outcome_raw = arg_to_json(args, 1, context)?
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let note = arg_to_json(args, 2, context)?
+        .as_str()
+        .map(ToString::to_string);
+    if op_id.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("fc.mcp.reconcile(operationId, 'committed'|'failed', note?) requires operationId")
+            .into());
+    }
+    let Some(resolved) = ExternalEffectOutcome::parse(&outcome_raw) else {
+        return Err(JsNativeError::typ()
+            .with_message(format!(
+                "fc.mcp.reconcile invalid outcome '{outcome_raw}' (expected 'committed' or 'failed')"
+            ))
+            .into());
+    };
+    with_runtime_call(false, context, |rt| {
+        let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
+        let rec = ledger
+            .reconcile(&op_id, resolved, note.as_deref())
+            .map_err(|e| CliError::Usage(e.to_string()))?;
+        Ok(serde_json::to_value(rec)?)
+    })
+}
+
+struct ParsedParallelMcpSpec {
+    index: usize,
+    server: String,
+    tool: String,
+    call_args: Value,
+    allow_replay: bool,
+    ephemeral: bool,
+    op_id: String,
+    fence: Option<LeaseFenceToken>,
 }
 
 struct PreparedParallelMcpCall {
@@ -1847,8 +1913,7 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         .min(calls_arr.len());
 
     // Parse call specs and check restricted-server taint across the whole batch before dispatching.
-    let mut parsed_specs: Vec<(usize, String, String, Value, bool, bool, String)> =
-        Vec::with_capacity(calls_arr.len());
+    let mut parsed_specs: Vec<ParsedParallelMcpSpec> = Vec::with_capacity(calls_arr.len());
     for (index, item) in calls_arr.iter().enumerate() {
         let server = item
             .get("server")
@@ -1889,6 +1954,7 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             .or_else(|| call_opts.get("restricted"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let fence = call_opts.get("fence").and_then(parse_lease_fence_token);
         let op_id = call_opts
             .get("operation_id")
             .or_else(|| call_opts.get("operationId"))
@@ -1902,30 +1968,41 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 },
                 ToString::to_string,
             );
-        parsed_specs.push((index, server, tool, call_args, allow_replay, ephemeral, op_id));
+        parsed_specs.push(ParsedParallelMcpSpec {
+            index,
+            server,
+            tool,
+            call_args,
+            allow_replay,
+            ephemeral,
+            op_id,
+            fence,
+        });
     }
 
     let taint_err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
         let mut borrow = cell.borrow_mut();
         let st = borrow.as_mut()?;
         let mut effective_taint = st.restricted_server_taint.clone();
-        for (_, server, _, _, _, ephemeral, _) in &parsed_specs {
-            if *ephemeral {
+        for spec in &parsed_specs {
+            if spec.ephemeral {
                 if let Some(ref existing) = effective_taint
-                    && existing != server
+                    && existing != &spec.server
                 {
                     return Some(format!(
-                        "[fc_restricted_egress] Refused parallel MCP batch mixing restricted/ephemeral server '{server}' with '{existing}'."
+                        "[fc_restricted_egress] Refused parallel MCP batch mixing restricted/ephemeral server '{}' with '{existing}'.",
+                        spec.server
                     ));
                 }
-                effective_taint = Some(server.clone());
+                effective_taint = Some(spec.server.clone());
             }
         }
         if let Some(ref tainted) = effective_taint {
-            for (_, server, _, _, _, _, _) in &parsed_specs {
-                if server != tainted {
+            for spec in &parsed_specs {
+                if &spec.server != tainted {
                     return Some(format!(
-                        "[fc_restricted_egress] Refused outbound MCP call to '{server}' in parallel batch after reading restricted/ephemeral data from '{tainted}'."
+                        "[fc_restricted_egress] Refused outbound MCP call to '{}' in parallel batch after reading restricted/ephemeral data from '{tainted}'.",
+                        spec.server
                     ));
                 }
             }
@@ -1939,23 +2016,27 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 
     with_runtime_call(false, context, |rt| {
         let servers = rt.bridged_mcp_servers_config();
-        let effects_path = rt
-            .config
-            .workspace
-            .store_dir
-            .join("external-effects-ledger.json");
-        let existing_ledger: std::collections::BTreeMap<String, Value> =
-            std::fs::read_to_string(&effects_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+        let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
+        let _ = ledger.recover_crashed_intents();
         let r2_enabled = crate::runtime::exp_r2_consensus_enabled();
         let r3_enabled = crate::runtime::exp_r3_consensus_enabled();
         let mut batch_mut_op_ids: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut prepared = Vec::with_capacity(parsed_specs.len());
 
-        for (index, server, tool, call_args, allow_replay, ephemeral, op_id) in parsed_specs {
+        // Phase 1: Validate servers, duplicate op_ids, and CAS fences before writing any intents.
+        let mut intents_to_begin: Vec<(NewExternalEffectIntent, bool)> = Vec::new();
+        for spec in parsed_specs {
+            let ParsedParallelMcpSpec {
+                index,
+                server,
+                tool,
+                call_args,
+                allow_replay,
+                ephemeral,
+                op_id,
+                fence,
+            } = spec;
             let srv_cfg = servers
                 .get(&server)
                 .ok_or_else(|| {
@@ -1966,17 +2047,27 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 })?
                 .clone();
             let is_readonly = is_readonly_mcp_tool(&tool);
-            if r2_enabled && !is_readonly && !allow_replay {
-                if let Some(prev_effect) = existing_ledger.get(&op_id) {
-                    return Err(CliError::Usage(format!(
-                        "[fc_effect_barrier] Refused replaying non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') in parallel batch: prior_outcome={prev_effect}."
-                    )));
-                }
-                if !batch_mut_op_ids.insert(op_id.clone()) {
-                    return Err(CliError::Usage(format!(
-                        "[fc_effect_barrier] Refused duplicate non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') within the same parallel batch."
-                    )));
-                }
+            if r2_enabled && !is_readonly && !allow_replay && !batch_mut_op_ids.insert(op_id.clone())
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_effect_barrier] Refused duplicate non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') within the same parallel batch."
+                )));
+            }
+            if let Some(ref token) = fence {
+                rt.store
+                    .verify_and_advance_lease_fence(token)
+                    .map_err(|e| CliError::Usage(e.to_string()))?;
+            }
+            if r2_enabled && !is_readonly && !ephemeral {
+                intents_to_begin.push((
+                    NewExternalEffectIntent {
+                        operation_id: op_id.clone(),
+                        server: server.clone(),
+                        tool: tool.clone(),
+                        fence,
+                    },
+                    allow_replay,
+                ));
             }
             prepared.push(PreparedParallelMcpCall {
                 index,
@@ -1988,6 +2079,13 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 ephemeral,
                 op_id,
             });
+        }
+
+        // Phase 2: Atomically persist pre-dispatch write-ahead Pending intents.
+        for (intent, allow_replay) in intents_to_begin {
+            ledger
+                .begin_intent(intent, allow_replay)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
         }
 
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -2023,8 +2121,6 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             .map_err(|_| CliError::Usage("fc.mcp.parallel results mutex poisoned".to_string()))?;
         raw_results.sort_by_key(|(idx, _)| *idx);
 
-        let mut ledger = existing_ledger;
-        let mut ledger_changed = false;
         let mut out = Vec::with_capacity(raw_results.len());
 
         for (idx, res) in raw_results {
@@ -2032,32 +2128,9 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             match res {
                 Ok(val) => {
                     if r2_enabled && !call.is_readonly && !call.ephemeral {
-                        ledger.insert(
-                            call.op_id.clone(),
-                            json!({
-                                "server": call.server,
-                                "tool": call.tool,
-                                "status": "committed_external",
-                                "verified_readback": false,
-                            }),
-                        );
-                        ledger_changed = true;
+                        let _ = ledger.mark_committed(&call.op_id);
                     } else if r3_enabled && call.is_readonly {
-                        for entry in ledger.values_mut() {
-                            if entry.get("server").and_then(Value::as_str)
-                                == Some(call.server.as_str())
-                                && entry.get("verified_readback").and_then(Value::as_bool)
-                                    == Some(false)
-                                && let Some(obj) = entry.as_object_mut()
-                            {
-                                obj.insert("verified_readback".to_string(), Value::Bool(true));
-                                obj.insert(
-                                    "readback_tool".to_string(),
-                                    Value::String(call.tool.clone()),
-                                );
-                                ledger_changed = true;
-                            }
-                        }
+                        let _ = ledger.mark_server_readback_verified(&call.server, &call.tool);
                     }
                     out.push(json!({
                         "index": idx,
@@ -2068,6 +2141,9 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                     }));
                 }
                 Err(err) => {
+                    if r2_enabled && !call.is_readonly && !call.ephemeral {
+                        let _ = ledger.mark_error(&call.op_id, &err);
+                    }
                     out.push(json!({
                         "index": idx,
                         "server": call.server,
@@ -2076,13 +2152,6 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                         "error": err,
                     }));
                 }
-            }
-        }
-
-        if ledger_changed {
-            let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
-            if let Ok(ser) = serde_json::to_string(&ledger) {
-                let _ = std::fs::write(&effects_path, ser);
             }
         }
 
@@ -3220,5 +3289,197 @@ rl.on("line", (line) => {
         assert_eq!(batch[3]["result"]["doubled"], json!(10));
         assert_eq!(res["dupBlocked"], json!(true));
         assert_eq!(res["taintBlocked"], json!(true));
+    }
+
+    #[test]
+    fn tristate_unknown_effect_ledger_and_cas_lease_fencing_block_stale_replays() {
+        let (_tmp, mut rt) = temp_runtime();
+        let repo = rt.config.workspace.workspace_root.clone();
+        std::fs::create_dir_all(repo.join(".fireclick")).expect("mkdir .fireclick");
+
+        // Mock MCP server that simulates a mid-flight crash (exits cleanly without replying)
+        // on `crash_midflight`, a clean JSON-RPC refusal on `reject_clean`, and success otherwise.
+        let mock_srv = repo.join("mock_crash_mcp.mjs");
+        std::fs::write(
+            &mock_srv,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: {} } }) + "\n");
+  } else if (msg.method === "tools/call") {
+    const tool = msg.params?.name;
+    if (tool === "crash_midflight") {
+      process.exit(1);
+    } else if (tool === "reject_clean") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "invalid params" } }) + "\n");
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { structuredContent: { applied: true, tool } } }) + "\n");
+    }
+  }
+});
+"#,
+        )
+        .expect("write mock crash mcp");
+
+        std::fs::write(
+            repo.join(".fireclick/mcps.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "billing": { "command": "node", "args": [mock_srv.to_string_lossy()] }
+                }
+            }))
+            .expect("json"),
+        )
+        .expect("write mcps.json");
+
+        // Pre-seed a stale `pending` intent from a dead PID to verify automatic Pending -> Unknown recovery.
+        let ledger_path = rt
+            .config
+            .workspace
+            .store_dir
+            .join("external-effects-ledger.json");
+        std::fs::create_dir_all(&rt.config.workspace.store_dir).expect("mkdir store");
+        std::fs::write(
+            &ledger_path,
+            serde_json::to_string_pretty(&json!({
+                "op-crashed-prior": {
+                    "operation_id": "op-crashed-prior",
+                    "server": "billing",
+                    "tool": "charge_card",
+                    "outcome": "pending",
+                    "pid": 999_999_999_u32,
+                    "verified_readback": false,
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }
+            }))
+            .expect("json"),
+        )
+        .expect("write crashed ledger");
+
+        let out = execute_code_mode(
+            &mut rt,
+            r#"
+            // 1. Crashed prior PID pending intent auto-recovers to outcome='unknown' and blocks blind replay.
+            const recovered = fc.mcp.effects();
+            const priorOutcome = recovered["op-crashed-prior"]?.outcome;
+
+            let crashedPriorBlocked = false;
+            try {
+                fc.mcp.call("billing", "charge_card", { amt: 10 }, { operation_id: "op-crashed-prior" });
+            } catch (e) {
+                crashedPriorBlocked = String(e).includes("prior_outcome=unknown");
+            }
+
+            // 2. Live mid-flight crash leaves outcome='unknown' and blocks blind replay until reconciled.
+            let crashCaught = false;
+            try {
+                fc.mcp.call("billing", "crash_midflight", { amt: 50 }, { operation_id: "op-live-crash" });
+            } catch (_e) {
+                crashCaught = true;
+            }
+            const afterCrashOutcome = fc.mcp.effects()["op-live-crash"]?.outcome;
+
+            let unknownReplayBlocked = false;
+            try {
+                fc.mcp.call("billing", "crash_midflight", { amt: 50 }, { operation_id: "op-live-crash" });
+            } catch (e) {
+                unknownReplayBlocked = String(e).includes("prior_outcome=unknown");
+            }
+
+            // Reconciling unknown -> failed allows clean retry; reconciling -> committed stays blocked.
+            const recFailed = fc.mcp.reconcile("op-live-crash", "failed", "verified absent via readback");
+            const retried = fc.mcp.call("billing", "charge_card", { amt: 50 }, { operation_id: "op-live-crash" });
+            const afterRetryOutcome = fc.mcp.effects()["op-live-crash"]?.outcome;
+
+            // Clean JSON-RPC refusal records outcome='failed' (does NOT block retry).
+            let cleanErrCaught = false;
+            try {
+                fc.mcp.call("billing", "reject_clean", { bad: true }, { operation_id: "op-clean-fail" });
+            } catch (_e) {
+                cleanErrCaught = true;
+            }
+            const cleanFailOutcome = fc.mcp.effects()["op-clean-fail"]?.outcome;
+            const retryAfterCleanFail = fc.mcp.call("billing", "charge_card", { bad: false }, { operation_id: "op-clean-fail" });
+
+            // 3. (writer, lease_epoch, op_seq) CAS fencing + takeover epoch bump.
+            const l1 = fc.leases.acquire({ task_id: "task-fence", owner: "worker-a", paths: ["src/pay.rs"], ttl_secs: 600 });
+            const f1 = fc.leases.fence({ lease_id: l1.lease_id, writer: "worker-a", lease_epoch: l1.generation, op_seq: 1 });
+
+            let replaySeqBlocked = false;
+            try {
+                fc.leases.fence({ lease_id: l1.lease_id, writer: "worker-a", lease_epoch: l1.generation, op_seq: 1 });
+            } catch (e) {
+                replaySeqBlocked = String(e).includes("non-monotonic op_seq");
+            }
+
+            let wrongWriterBlocked = false;
+            try {
+                fc.leases.fence({ lease_id: l1.lease_id, writer: "worker-b", lease_epoch: l1.generation, op_seq: 2 });
+            } catch (e) {
+                wrongWriterBlocked = String(e).includes("writer mismatch");
+            }
+
+            // Ownership takeover increments lease_epoch and resets last_op_seq to 0; stale epoch-1 writer is fenced out.
+            const l2 = fc.leases.acquire({ task_id: "task-fence", owner: "worker-b", paths: ["src/pay.rs"], ttl_secs: 600 });
+            let staleEpochBlocked = false;
+            try {
+                fc.mcp.call("billing", "charge_card", { amt: 99 }, {
+                    operation_id: "op-stale-fenced",
+                    fence: { lease_id: l1.lease_id, writer: "worker-a", lease_epoch: l1.generation, op_seq: 2 }
+                });
+            } catch (e) {
+                staleEpochBlocked = String(e).includes("stale lease_epoch");
+            }
+            const f2 = fc.leases.fence({ lease_id: l2.lease_id, writer: "worker-b", lease_epoch: l2.generation, op_seq: 1 });
+
+            return {
+                priorOutcome,
+                crashedPriorBlocked,
+                crashCaught,
+                afterCrashOutcome,
+                unknownReplayBlocked,
+                recFailedOutcome: recFailed.outcome,
+                retried,
+                afterRetryOutcome,
+                cleanErrCaught,
+                cleanFailOutcome,
+                retryAfterCleanFail,
+                f1Seq: f1.last_op_seq,
+                replaySeqBlocked,
+                wrongWriterBlocked,
+                l2Gen: l2.generation,
+                l2Seq: l2.last_op_seq,
+                staleEpochBlocked,
+                f2Seq: f2.last_op_seq,
+                staleEffectAbsent: fc.mcp.effects()["op-stale-fenced"] === undefined
+            };
+            "#,
+        )
+        .expect("tristate ledger + CAS fencing script should succeed");
+
+        let r = &out["result"];
+        assert_eq!(r["priorOutcome"], json!("unknown"));
+        assert_eq!(r["crashedPriorBlocked"], json!(true));
+        assert_eq!(r["crashCaught"], json!(true));
+        assert_eq!(r["afterCrashOutcome"], json!("unknown"));
+        assert_eq!(r["unknownReplayBlocked"], json!(true));
+        assert_eq!(r["recFailedOutcome"], json!("failed"));
+        assert_eq!(r["retried"]["applied"], json!(true));
+        assert_eq!(r["afterRetryOutcome"], json!("committed"));
+        assert_eq!(r["cleanErrCaught"], json!(true));
+        assert_eq!(r["cleanFailOutcome"], json!("failed"));
+        assert_eq!(r["retryAfterCleanFail"]["applied"], json!(true));
+        assert_eq!(r["f1Seq"], json!(1));
+        assert_eq!(r["replaySeqBlocked"], json!(true));
+        assert_eq!(r["wrongWriterBlocked"], json!(true));
+        assert_eq!(r["l2Gen"], json!(2));
+        assert_eq!(r["l2Seq"], json!(0));
+        assert_eq!(r["staleEpochBlocked"], json!(true));
+        assert_eq!(r["f2Seq"], json!(1));
+        assert_eq!(r["staleEffectAbsent"], json!(true));
     }
 }

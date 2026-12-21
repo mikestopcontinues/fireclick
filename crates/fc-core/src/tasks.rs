@@ -4,7 +4,7 @@ use crate::db::{DbConn, DbResult, DbRow, OptionalRowExt as _};
 use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CoreError, CoreResult, TaskGateError};
+use crate::error::{CoreError, CoreResult, LeaseFenceError, TaskGateError};
 use crate::glob::{glob_matches, normalize_rel_path};
 use crate::redact::redact_secrets;
 use crate::store::{KnowledgeStore, next_timestamp_rfc3339, timestamp_is_after};
@@ -45,6 +45,14 @@ impl NewTask {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseFenceToken {
+    pub lease_id: String,
+    pub writer: String,
+    pub lease_epoch: u64,
+    pub op_seq: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TransitionOptions {
     pub owner: Option<String>,
@@ -54,6 +62,7 @@ pub struct TransitionOptions {
     pub require_verified_by: Option<bool>,
     pub soft_claim_paths: Option<Vec<String>>,
     pub force: Option<String>,
+    pub lease_fence: Option<LeaseFenceToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +105,16 @@ pub struct WorkstreamLease {
     pub path_globs: Vec<String>,
     pub acquired_at: String,
     pub expires_at: String,
-    #[serde(default = "default_lease_generation")]
+    #[serde(default = "default_lease_generation", alias = "lease_epoch")]
     pub generation: u64,
+    #[serde(default)]
+    pub last_op_seq: u64,
+}
+
+impl WorkstreamLease {
+    pub const fn lease_epoch(&self) -> u64 {
+        self.generation
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +640,10 @@ impl KnowledgeStore {
             .map_err(|e| TaskGateError::Storage(e.to_string()))?
             .ok_or_else(|| TaskGateError::TaskNotFound(task_id.to_string()))?;
 
+        if let Some(ref fence) = opts.lease_fence {
+            self.verify_and_advance_lease_fence(fence)?;
+        }
+
         let ts = next_timestamp_rfc3339();
         let is_forced = opts
             .force
@@ -904,26 +925,28 @@ impl KnowledgeStore {
             },
         };
 
-        // Preserve original acquired_at & generation when renewing a still-active lease in the same owner tree;
-        // increment monotonic generation fence whenever reclaiming an expired lease or transferring ownership.
-        let existing_row: Option<(String, String, String, i64)> = self
+        // Preserve original acquired_at, generation, and last_op_seq when renewing a still-active
+        // lease in the same owner tree; increment monotonic generation fence and reset last_op_seq
+        // to 0 whenever reclaiming an expired lease or transferring ownership.
+        let existing_row: Option<(String, String, String, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT acquired_at, expires_at, owner, generation FROM workstream_leases WHERE lease_id = ?1",
+                "SELECT acquired_at, expires_at, owner, generation, last_op_seq FROM workstream_leases WHERE lease_id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let (acquired_at, generation) = match existing_row {
-            Some((prev_acq, prev_exp, prev_owner, prev_gen)) => {
+        let (acquired_at, generation, last_op_seq) = match existing_row {
+            Some((prev_acq, prev_exp, prev_owner, prev_gen, prev_seq)) => {
                 let g = u64::try_from(prev_gen.max(1)).unwrap_or(1);
+                let seq = u64::try_from(prev_seq.max(0)).unwrap_or(0);
                 if prev_exp > now_str && same_owner_tree(&prev_owner, &clean_owner) {
-                    (prev_acq, g)
+                    (prev_acq, g, seq)
                 } else {
-                    (now_str.clone(), g.saturating_add(1))
+                    (now_str.clone(), g.saturating_add(1), 0)
                 }
             }
-            None => (now_str.clone(), 1),
+            None => (now_str.clone(), 1, 0),
         };
         if let Some(ref tid) = clean_task {
             let _ = self.conn.execute(
@@ -934,8 +957,8 @@ impl KnowledgeStore {
 
         self.conn.execute(
             "INSERT INTO workstream_leases (
-                lease_id, task_id, owner, session_id, path_globs_json, acquired_at, expires_at, generation
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                lease_id, task_id, owner, session_id, path_globs_json, acquired_at, expires_at, generation, last_op_seq
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(lease_id) DO UPDATE SET
                 task_id = excluded.task_id,
                 owner = excluded.owner,
@@ -943,7 +966,8 @@ impl KnowledgeStore {
                 path_globs_json = excluded.path_globs_json,
                 acquired_at = excluded.acquired_at,
                 expires_at = excluded.expires_at,
-                generation = excluded.generation",
+                generation = excluded.generation,
+                last_op_seq = excluded.last_op_seq",
             params![
                 id,
                 clean_task,
@@ -953,6 +977,7 @@ impl KnowledgeStore {
                 acquired_at,
                 expires,
                 i64::try_from(generation).unwrap_or(1),
+                i64::try_from(last_op_seq).unwrap_or(0),
             ],
         )?;
 
@@ -965,7 +990,127 @@ impl KnowledgeStore {
             acquired_at,
             expires_at: expires,
             generation,
+            last_op_seq,
         })
+    }
+
+    /// Atomically verifies `(writer, lease_epoch, op_seq)` against the live `workstream_leases`
+    /// row using SQLite compare-and-swap inside a `SAVEPOINT` and advances `last_op_seq = op_seq`.
+    /// Rejects stale epochs, non-monotonic `op_seq`, writer mismatches, or expired/missing leases.
+    pub fn verify_and_advance_lease_fence(
+        &self,
+        token: &LeaseFenceToken,
+    ) -> Result<WorkstreamLease, LeaseFenceError> {
+        let lease_id = token.lease_id.trim();
+        let writer = token.writer.trim();
+        if lease_id.is_empty() {
+            return Err(LeaseFenceError::LeaseMissingOrExpired {
+                lease_id: String::new(),
+            });
+        }
+        let now_str = jiff::Timestamp::now().to_string();
+        let tx = self
+            .savepoint()
+            .map_err(|e| LeaseFenceError::Storage(e.to_string()))?;
+
+        let row_opt = tx
+            .query_row(
+                "SELECT task_id, owner, session_id, path_globs_json, acquired_at, expires_at, generation, last_op_seq
+                 FROM workstream_leases
+                 WHERE lease_id = ?1",
+                params![lease_id],
+                |r| {
+                    let globs_raw: String = r.get(3)?;
+                    let path_globs: Vec<String> =
+                        serde_json::from_str(&globs_raw).unwrap_or_default();
+                    let gen_raw: i64 = r.get(6)?;
+                    let seq_raw: i64 = r.get(7)?;
+                    Ok((
+                        WorkstreamLease {
+                            lease_id: lease_id.to_string(),
+                            task_id: r.get(0)?,
+                            owner: r.get(1)?,
+                            session_id: r.get(2)?,
+                            path_globs,
+                            acquired_at: r.get(4)?,
+                            expires_at: r.get(5)?,
+                            generation: u64::try_from(gen_raw.max(1)).unwrap_or(1),
+                            last_op_seq: u64::try_from(seq_raw.max(0)).unwrap_or(0),
+                        },
+                        gen_raw,
+                        seq_raw,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| LeaseFenceError::Storage(e.to_string()))?;
+
+        let Some((mut lease, gen_raw, seq_raw)) = row_opt else {
+            return Err(LeaseFenceError::LeaseMissingOrExpired {
+                lease_id: lease_id.to_string(),
+            });
+        };
+
+        if lease.expires_at <= now_str {
+            return Err(LeaseFenceError::LeaseMissingOrExpired {
+                lease_id: lease_id.to_string(),
+            });
+        }
+
+        let current_epoch = lease.generation;
+        let current_seq = lease.last_op_seq;
+
+        if token.lease_epoch != current_epoch {
+            return Err(LeaseFenceError::StaleEpoch {
+                lease_id: lease_id.to_string(),
+                caller_epoch: token.lease_epoch,
+                current_epoch,
+                current_owner: lease.owner,
+            });
+        }
+        if !same_owner_tree(writer, &lease.owner) {
+            return Err(LeaseFenceError::WriterMismatch {
+                lease_id: lease_id.to_string(),
+                caller_writer: writer.to_string(),
+                current_owner: lease.owner,
+            });
+        }
+        if token.op_seq <= current_seq {
+            return Err(LeaseFenceError::NonMonotonicOpSeq {
+                lease_id: lease_id.to_string(),
+                lease_epoch: current_epoch,
+                caller_op_seq: token.op_seq,
+                last_op_seq: current_seq,
+            });
+        }
+
+        let next_seq_i64 = i64::try_from(token.op_seq).map_err(|_| {
+            LeaseFenceError::Storage(format!("op_seq overflow: {}", token.op_seq))
+        })?;
+        let changed = tx
+            .execute(
+                "UPDATE workstream_leases
+                 SET last_op_seq = ?1
+                 WHERE lease_id = ?2
+                   AND generation = ?3
+                   AND last_op_seq = ?4
+                   AND expires_at > ?5",
+                params![next_seq_i64, lease_id, gen_raw, seq_raw, now_str],
+            )
+            .map_err(|e| LeaseFenceError::Storage(e.to_string()))?;
+        if changed != 1 {
+            return Err(LeaseFenceError::StaleEpoch {
+                lease_id: lease_id.to_string(),
+                caller_epoch: token.lease_epoch,
+                current_epoch,
+                current_owner: lease.owner,
+            });
+        }
+        tx.commit()
+            .map_err(|e| LeaseFenceError::Storage(e.to_string()))?;
+
+        lease.last_op_seq = token.op_seq;
+        Ok(lease)
     }
 
     pub fn release_workstream_lease(&self, lease_or_task_id: &str) -> CoreResult<usize> {
@@ -984,7 +1129,7 @@ impl KnowledgeStore {
         let now_str = jiff::Timestamp::now().to_string();
 
         let mut stmt = self.conn.prepare(
-            "SELECT lease_id, task_id, owner, session_id, path_globs_json, acquired_at, expires_at, generation
+            "SELECT lease_id, task_id, owner, session_id, path_globs_json, acquired_at, expires_at, generation, last_op_seq
              FROM workstream_leases
              WHERE expires_at > ?1
              ORDER BY acquired_at ASC, lease_id ASC",
@@ -993,6 +1138,7 @@ impl KnowledgeStore {
             let globs_raw: String = row.get(4)?;
             let path_globs: Vec<String> = serde_json::from_str(&globs_raw).unwrap_or_default();
             let gen_raw: i64 = row.get(7)?;
+            let seq_raw: i64 = row.get(8)?;
             Ok(WorkstreamLease {
                 lease_id: row.get(0)?,
                 task_id: row.get(1)?,
@@ -1002,6 +1148,7 @@ impl KnowledgeStore {
                 acquired_at: row.get(5)?,
                 expires_at: row.get(6)?,
                 generation: u64::try_from(gen_raw.max(1)).unwrap_or(1),
+                last_op_seq: u64::try_from(seq_raw.max(0)).unwrap_or(0),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)

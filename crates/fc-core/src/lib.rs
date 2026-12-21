@@ -3,6 +3,7 @@
 pub mod anchors;
 pub mod config;
 pub mod db;
+pub mod effects;
 pub mod error;
 pub mod glob;
 pub mod import_claude;
@@ -26,7 +27,11 @@ pub use config::{
     sanitize_vault_dir_prefix, sanitize_vault_rel_path, short_sha256_hex, store_file_secret,
     store_keychain_secret, store_secret_with_options,
 };
-pub use error::{CoreError, CoreResult, TaskGateError};
+pub use effects::{
+    ExternalEffectLedger, ExternalEffectOutcome, ExternalEffectRecord, NewExternalEffectIntent,
+    classify_dispatch_error_outcome,
+};
+pub use error::{CoreError, CoreResult, LeaseFenceError, TaskGateError};
 pub use glob::{glob_matches, glob_to_regex, normalize_rel_path};
 pub use import_claude::{
     ClaudeImportOptions, ClaudeImportReport, LocalSessionsImportReport, import_claude_export,
@@ -49,8 +54,8 @@ pub use store::{
     SqlCounter, SqlSnapshot, StoreSavepoint, SupersedeEntry, infer_and_apply_lens,
 };
 pub use tasks::{
-    ClaimConflict, FrontierSummary, LeaseConflict, NewTask, TransitionOptions, WorkstreamLease,
-    same_owner_tree,
+    ClaimConflict, FrontierSummary, LeaseConflict, LeaseFenceToken, NewTask, TransitionOptions,
+    WorkstreamLease, same_owner_tree,
 };
 pub use types::*;
 pub use vault::{

@@ -901,6 +901,7 @@ pub fn execute_local_op(
                     require_verified_by: None,
                     soft_claim_paths: (!claim_paths.is_empty()).then_some(claim_paths),
                     force: force_reason,
+                    lease_fence: None,
                 },
             )?;
             if task.status == TaskStatus::InProgress

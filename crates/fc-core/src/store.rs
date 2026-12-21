@@ -554,7 +554,8 @@ impl KnowledgeStore {
                 path_globs_json TEXT NOT NULL DEFAULT '[]',
                 acquired_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
-                generation INTEGER NOT NULL DEFAULT 1
+                generation INTEGER NOT NULL DEFAULT 1,
+                last_op_seq INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_workstream_leases_expires
@@ -604,6 +605,10 @@ impl KnowledgeStore {
         )?;
         let _ = self.conn.execute(
             "ALTER TABLE workstream_leases ADD COLUMN generation INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE workstream_leases ADD COLUMN last_op_seq INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = self

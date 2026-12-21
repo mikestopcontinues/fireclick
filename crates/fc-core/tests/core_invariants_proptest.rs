@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use fc_core::{
-    Authority, EntryKind, KnowledgeStore, Link, LinkRelation, NewEntry, NewTask, ScopeRef,
-    SupersedeEntry, TargetKind, TaskStatus, glob_matches, normalize_rel_path, redact_secrets,
-    same_owner_tree,
+    Authority, EntryKind, KnowledgeStore, LeaseFenceToken, Link, LinkRelation, NewEntry, NewTask,
+    ScopeRef, SupersedeEntry, TargetKind, TaskStatus, glob_matches, normalize_rel_path,
+    redact_secrets, same_owner_tree,
 };
 use proptest::prelude::*;
 
@@ -295,5 +295,95 @@ proptest! {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lease_fence_cas_enforces_strict_monotonic_op_seq_and_epoch_isolation(
+        seq_attempts in prop::collection::vec(0u64..12u64, 4..=16),
+    ) {
+        let store = match KnowledgeStore::open_in_memory() {
+            Ok(s) => s,
+            Err(e) => {
+                prop_assert!(false, "failed to open store: {}", e);
+                unreachable!();
+            }
+        };
+        let lease1 = match store.acquire_workstream_lease(
+            Some("lease:prop-cas"),
+            Some("task-prop-cas"),
+            "worker-alpha",
+            Some("sess-a"),
+            &["src/lib.rs".to_string()],
+            600,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                prop_assert!(false, "acquire failed: {}", e);
+                unreachable!();
+            }
+        };
+        prop_assert_eq!(lease1.lease_epoch(), 1);
+        prop_assert_eq!(lease1.last_op_seq, 0);
+
+        let mut high_water = 0u64;
+        for op_seq in seq_attempts {
+            let res = store.verify_and_advance_lease_fence(&LeaseFenceToken {
+                lease_id: lease1.lease_id.clone(),
+                writer: "worker-alpha".to_string(),
+                lease_epoch: lease1.lease_epoch(),
+                op_seq,
+            });
+            if op_seq > high_water {
+                prop_assert!(
+                    res.is_ok(),
+                    "strictly increasing op_seq {} > {} must succeed: {:?}",
+                    op_seq,
+                    high_water,
+                    res
+                );
+                high_water = op_seq;
+            } else {
+                prop_assert!(
+                    res.is_err(),
+                    "non-monotonic op_seq {} <= {} must be rejected",
+                    op_seq,
+                    high_water
+                );
+            }
+        }
+
+        // Takeover by worker-beta must increment epoch and permanently fence out epoch 1.
+        let lease2 = match store.acquire_workstream_lease(
+            Some("lease:prop-cas"),
+            Some("task-prop-cas"),
+            "worker-beta",
+            Some("sess-b"),
+            &["src/lib.rs".to_string()],
+            600,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                prop_assert!(false, "takeover acquire failed: {}", e);
+                unreachable!();
+            }
+        };
+        prop_assert_eq!(lease2.lease_epoch(), 2);
+        prop_assert_eq!(lease2.last_op_seq, 0);
+
+        let stale = store.verify_and_advance_lease_fence(&LeaseFenceToken {
+            lease_id: lease1.lease_id.clone(),
+            writer: "worker-alpha".to_string(),
+            lease_epoch: 1,
+            op_seq: high_water + 1,
+        });
+        prop_assert!(stale.is_err(), "stale epoch 1 writer must be rejected after takeover");
+
+        let fresh = store.verify_and_advance_lease_fence(&LeaseFenceToken {
+            lease_id: lease2.lease_id,
+            writer: "worker-beta".to_string(),
+            lease_epoch: 2,
+            op_seq: 1,
+        });
+        prop_assert!(fresh.is_ok(), "fresh epoch 2 writer op_seq=1 must succeed: {:?}", fresh);
     }
 }
