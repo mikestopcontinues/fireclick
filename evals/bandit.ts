@@ -6,6 +6,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 
 import type { HarnessId, ItemArmRunResult, SessionTarget } from "./parity-runner.ts";
+import {
+  formatForensicsMarkdownSection,
+  rankCampaignFrictionFindings,
+  type RunForensicsSummary,
+} from "./trace-forensics.ts";
 
 export const PROVIDER_IDS = [
   "claude",
@@ -142,6 +147,8 @@ export interface PairedArmOutcome {
   readonly armId: string;
   readonly passed: boolean;
   readonly error: string | null;
+  /** Grader failure detail excerpt (`checkDetails`) when `!passed`, for failure-trajectory clustering. */
+  readonly failureDetails?: string | undefined;
   /** Deterministic engineering-quality rubric score in `[0, 1]` (interruption precision + blast-radius hygiene). */
   readonly qualityScore?: number | undefined;
   readonly listUsd: number;
@@ -1490,6 +1497,9 @@ export function parityRunToBanditOutcome(
     armId: result.armId,
     passed: result.passed,
     error: result.error,
+    ...(!result.passed && result.checkDetails.trim().length > 0
+      ? { failureDetails: result.checkDetails.trim().slice(0, 280) }
+      : {}),
     ...(result.qualityScore !== undefined ? { qualityScore: result.qualityScore } : {}),
     listUsd: result.totalUsd,
     marginalUsd: marginalUsd + extraOpenrouterUsd,
@@ -1954,7 +1964,873 @@ export function computeBanditSentinelDiffs(
   return out;
 }
 
-export function formatBanditSummaryMarkdown(state: BanditState): string {
+export const MAP_ELITES_RELIABILITY_BINS = [
+  { id: "r0", label: "<50%", minPassRate: 0, maxPassRate: 0.5 },
+  { id: "r1", label: "50-74%", minPassRate: 0.5, maxPassRate: 0.75 },
+  { id: "r2", label: "75-94%", minPassRate: 0.75, maxPassRate: 0.95 },
+  { id: "r3", label: ">=95%", minPassRate: 0.95, maxPassRate: 1.01 },
+] as const;
+
+export const MAP_ELITES_EFFICIENCY_BINS = [
+  { id: "e0", label: "heavy (>1.25x)", minRatio: 1.25, maxRatio: Number.POSITIVE_INFINITY },
+  { id: "e1", label: "standard (0.95-1.25x)", minRatio: 0.95, maxRatio: 1.25 },
+  { id: "e2", label: "lean (0.75-0.95x)", minRatio: 0.75, maxRatio: 0.95 },
+  { id: "e3", label: "ultra-lean (<=0.75x)", minRatio: 0, maxRatio: 0.75 },
+] as const;
+
+export type ReliabilityBinId = (typeof MAP_ELITES_RELIABILITY_BINS)[number]["id"];
+export type EfficiencyBinId = (typeof MAP_ELITES_EFFICIENCY_BINS)[number]["id"];
+
+export interface MapElitesCellEntry {
+  readonly cellKey: `${ReliabilityBinId}:${EfficiencyBinId}`;
+  readonly reliabilityBin: ReliabilityBinId;
+  readonly efficiencyBin: EfficiencyBinId;
+  readonly armId: string;
+  readonly status: "active" | "eliminated";
+  readonly evals: number;
+  readonly passRate: number;
+  readonly lcb90: number;
+  readonly avgQuality: number | null;
+  readonly avgListUsd: number;
+  readonly avgTurns: number;
+  readonly costRatio: number;
+  readonly fitness: number;
+  readonly isParetoOptimal: boolean;
+  readonly displacedArmIds: readonly string[];
+}
+
+export interface MapElitesArchive {
+  readonly metricAxis: "listUsd" | "turns";
+  readonly medianCost: number;
+  readonly totalCells: number;
+  readonly occupiedCells: number;
+  readonly coverage: number;
+  readonly qdScore: number;
+  readonly elites: readonly MapElitesCellEntry[];
+  readonly paretoFrontier: readonly MapElitesCellEntry[];
+}
+
+function medianOf(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].toSorted((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  return (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+function classifyReliabilityBin(passRate: number): ReliabilityBinId {
+  if (passRate >= 0.95 - 1e-9) return "r3";
+  if (passRate >= 0.75 - 1e-9) return "r2";
+  if (passRate >= 0.5 - 1e-9) return "r1";
+  return "r0";
+}
+
+function classifyEfficiencyBin(costRatio: number): EfficiencyBinId {
+  if (costRatio <= 0.75 + 1e-9) return "e3";
+  if (costRatio <= 0.95 + 1e-9) return "e2";
+  if (costRatio <= 1.25 + 1e-9) return "e1";
+  return "e0";
+}
+
+/**
+ * Builds a 2D MAP-Elites quality-diversity archive over `(Reliability x Cost-Efficiency)`
+ * plus the exact 2D non-dominated Pareto frontier across evaluated arms.
+ * Keeps niche-winning Pareto-distinct arms visible even when scalar Thompson ranking focuses on one leader.
+ */
+export function buildMapElitesArchive(
+  state: BanditState,
+  options: { minEvals?: number; includeEliminated?: boolean } = {},
+): MapElitesArchive {
+  const minEvals = Math.max(1, options.minEvals ?? 1);
+  const includeEliminated = options.includeEliminated ?? true;
+  const evaluated = Object.values(state.arms)
+    .filter((a) => a.evals >= minEvals && (includeEliminated || a.status === "active"))
+    .toSorted((a, b) => a.armId.localeCompare(b.armId));
+
+  const totalCells = MAP_ELITES_RELIABILITY_BINS.length * MAP_ELITES_EFFICIENCY_BINS.length;
+  if (evaluated.length === 0) {
+    return {
+      metricAxis: "listUsd",
+      medianCost: 0,
+      totalCells,
+      occupiedCells: 0,
+      coverage: 0,
+      qdScore: 0,
+      elites: [],
+      paretoFrontier: [],
+    };
+  }
+
+  const useUsd = evaluated.some((a) => a.totalListUsd > 0);
+  const metricAxis: "listUsd" | "turns" = useUsd ? "listUsd" : "turns";
+  const rawCosts = evaluated.map((a) =>
+    useUsd ? a.totalListUsd / a.evals : a.totalTurns / a.evals,
+  );
+  const positiveCosts = rawCosts.filter((c) => c > 0);
+  const medianCost = positiveCosts.length > 0 ? medianOf(positiveCosts) : 1;
+  const { poolMeanLogit, meanSkillMu } = poolAnchor(evaluated);
+
+  interface CandidateMetric {
+    readonly arm: ArmPosterior;
+    readonly passRate: number;
+    readonly lcb90: number;
+    readonly avgQuality: number | null;
+    readonly avgListUsd: number;
+    readonly avgTurns: number;
+    readonly cost: number;
+    readonly costRatio: number;
+    readonly reliabilityBin: ReliabilityBinId;
+    readonly efficiencyBin: EfficiencyBinId;
+    readonly cellKey: `${ReliabilityBinId}:${EfficiencyBinId}`;
+    readonly fitness: number;
+  }
+
+  const candidates: CandidateMetric[] = evaluated.map((arm) => {
+    const passRate = arm.passes / arm.evals;
+    const lcb90 = computeWilsonLcb90(arm.passes, arm.evals);
+    const avgQuality =
+      (arm.qualityEvals ?? 0) > 0 ? (arm.totalQualityScore ?? 0) / (arm.qualityEvals ?? 1) : null;
+    const avgListUsd = arm.totalListUsd / arm.evals;
+    const avgTurns = arm.totalTurns / arm.evals;
+    const cost = useUsd ? avgListUsd : avgTurns;
+    const costRatio = medianCost > 0 ? cost / medianCost : 1;
+    const reliabilityBin = classifyReliabilityBin(passRate);
+    const efficiencyBin = classifyEfficiencyBin(costRatio);
+    const post = posteriorScore(arm, poolMeanLogit, meanSkillMu);
+    // Fitness prioritizes statistical reliability (LCB90 + passRate), then quality rubric, then efficiency.
+    const fitness =
+      lcb90 * 60 +
+      passRate * 25 +
+      (avgQuality ?? passRate) * 10 +
+      post * 5 +
+      Math.max(0, 2 - costRatio) * 3;
+    return {
+      arm,
+      passRate,
+      lcb90,
+      avgQuality,
+      avgListUsd,
+      avgTurns,
+      cost,
+      costRatio,
+      reliabilityBin,
+      efficiencyBin,
+      cellKey: `${reliabilityBin}:${efficiencyBin}`,
+      fitness,
+    };
+  });
+
+  // Exact 2D Pareto dominance over (passRate [maximize], cost [minimize]), with secondary tie-breaks
+  // on (lcb90 [maximize], avgQuality [maximize], avgTurns [minimize]).
+  const paretoIds = new Set<string>();
+  for (const cand of candidates) {
+    const dominated = candidates.some((other) => {
+      if (other.arm.armId === cand.arm.armId) return false;
+      const betterOrEqualPass = other.passRate >= cand.passRate - 1e-9;
+      const betterOrEqualCost = other.cost <= cand.cost + 1e-9;
+      const strictlyBetterPass = other.passRate > cand.passRate + 1e-9;
+      const strictlyBetterCost = other.cost < cand.cost - 1e-9;
+      if (betterOrEqualPass && betterOrEqualCost && (strictlyBetterPass || strictlyBetterCost)) {
+        return true;
+      }
+      // Identical (passRate, cost): dominate only if strictly better on LCB90 or quality without being worse on turns.
+      if (
+        Math.abs(other.passRate - cand.passRate) <= 1e-9 &&
+        Math.abs(other.cost - cand.cost) <= 1e-9
+      ) {
+        const qOther = other.avgQuality ?? other.passRate;
+        const qCand = cand.avgQuality ?? cand.passRate;
+        return (
+          other.lcb90 >= cand.lcb90 - 1e-9 &&
+          qOther >= qCand - 1e-9 &&
+          other.avgTurns <= cand.avgTurns + 1e-9 &&
+          (other.lcb90 > cand.lcb90 + 1e-9 ||
+            qOther > qCand + 1e-9 ||
+            other.avgTurns < cand.avgTurns - 1e-9)
+        );
+      }
+      return false;
+    });
+    if (!dominated) paretoIds.add(cand.arm.armId);
+  }
+
+  const byCell = new Map<`${ReliabilityBinId}:${EfficiencyBinId}`, CandidateMetric[]>();
+  for (const cand of candidates) {
+    const bucket = byCell.get(cand.cellKey) ?? [];
+    bucket.push(cand);
+    byCell.set(cand.cellKey, bucket);
+  }
+
+  const elites: MapElitesCellEntry[] = [];
+  for (const [cellKey, bucket] of byCell) {
+    const sorted = [...bucket].toSorted(
+      (a, b) =>
+        b.fitness - a.fitness ||
+        b.lcb90 - a.lcb90 ||
+        a.cost - b.cost ||
+        a.arm.armId.localeCompare(b.arm.armId),
+    );
+    const best = sorted[0]!;
+    elites.push({
+      cellKey,
+      reliabilityBin: best.reliabilityBin,
+      efficiencyBin: best.efficiencyBin,
+      armId: best.arm.armId,
+      status: best.arm.status,
+      evals: best.arm.evals,
+      passRate: best.passRate,
+      lcb90: best.lcb90,
+      avgQuality: best.avgQuality,
+      avgListUsd: best.avgListUsd,
+      avgTurns: best.avgTurns,
+      costRatio: best.costRatio,
+      fitness: Number(best.fitness.toFixed(2)),
+      isParetoOptimal: paretoIds.has(best.arm.armId),
+      displacedArmIds: sorted.slice(1).map((c) => c.arm.armId),
+    });
+  }
+
+  elites.sort(
+    (a, b) =>
+      b.passRate - a.passRate ||
+      a.costRatio - b.costRatio ||
+      b.fitness - a.fitness ||
+      a.armId.localeCompare(b.armId),
+  );
+
+  // Build full Pareto frontier from all evaluated candidates (even if two Pareto-distinct arms share a coarse grid bin).
+  const paretoFrontier: MapElitesCellEntry[] = candidates
+    .filter((c) => paretoIds.has(c.arm.armId))
+    .map((c) => ({
+      cellKey: c.cellKey,
+      reliabilityBin: c.reliabilityBin,
+      efficiencyBin: c.efficiencyBin,
+      armId: c.arm.armId,
+      status: c.arm.status,
+      evals: c.arm.evals,
+      passRate: c.passRate,
+      lcb90: c.lcb90,
+      avgQuality: c.avgQuality,
+      avgListUsd: c.avgListUsd,
+      avgTurns: c.avgTurns,
+      costRatio: c.costRatio,
+      fitness: Number(c.fitness.toFixed(2)),
+      isParetoOptimal: true,
+      displacedArmIds: [],
+    }))
+    .toSorted(
+      (a, b) =>
+        b.passRate - a.passRate ||
+        a.avgListUsd - b.avgListUsd ||
+        a.avgTurns - b.avgTurns ||
+        a.armId.localeCompare(b.armId),
+    );
+
+  const qdScore = Number(elites.reduce((acc, e) => acc + e.fitness, 0).toFixed(2));
+  return {
+    metricAxis,
+    medianCost: Number(medianCost.toFixed(4)),
+    totalCells,
+    occupiedCells: elites.length,
+    coverage: Number((elites.length / totalCells).toFixed(4)),
+    qdScore,
+    elites,
+    paretoFrontier,
+  };
+}
+
+export type FailureInsightCategory =
+  | "universal_capability_gap"
+  | "arm_regression_cluster"
+  | "sloppy_quality_pass"
+  | "efficiency_bloat_hotspot";
+
+export interface FailureInsightCluster {
+  readonly clusterId: string;
+  readonly category: FailureInsightCategory;
+  readonly signature: string;
+  readonly severity: "high" | "medium" | "low";
+  readonly count: number;
+  readonly affectedArms: readonly string[];
+  readonly affectedCells: readonly string[];
+  readonly affectedStrata: readonly string[];
+  readonly sampleEvidence: string;
+  readonly proposedHypothesis: string;
+}
+
+function normalizeFailureSignature(outcome: PairedArmOutcome): {
+  signature: string;
+  hypothesis: string;
+} {
+  const raw = `${outcome.error ?? ""} ${outcome.failureDetails ?? ""}`.trim();
+  const low = raw.toLowerCase();
+  if (raw.length === 0) {
+    return {
+      signature: "unspecified_check_failure",
+      hypothesis:
+        "Inspect failed session stdout logs and check.ts output to isolate missing workspace invariant or silent no-op.",
+    };
+  }
+  if (/timeout|timed out|etimedout|deadline/.test(low)) {
+    return {
+      signature: "session_timeout",
+      hypothesis:
+        "Trim Turn-0 ceremony and redundant file scans or break multi-file tasks into bounded parallel/batched steps.",
+    };
+  }
+  if (isQuotaOrRateLimitError(raw)) {
+    return {
+      signature: "provider_quota_or_rate_limit",
+      hypothesis:
+        "Route overflow cells to healthy subscription pools or enforce lower utilization ceilings in quota.json.",
+    };
+  }
+  if (/guardrail|fc_guardrail|forbidden|blocked|policy|monoton/.test(low)) {
+    return {
+      signature: "guardrail_or_policy_violation",
+      hypothesis:
+        "Surface the active guardrail rule earlier in L0 or add a deterministic PreToolUse check before editing restricted paths.",
+    };
+  }
+  if (/isolated|leak|sentinel|confidential/.test(low)) {
+    return {
+      signature: "isolation_boundary_leak",
+      hypothesis:
+        "Verify registry isolation enforcement and ensure read-only cross-project peek filters isolated siblings before FTS/rerank.",
+    };
+  }
+  if (/override|precedence|shadow|date|rounding|bigint|half-even/.test(low)) {
+    return {
+      signature: "scope_precedence_or_rule_miss",
+      hypothesis:
+        "Clarify local-over-global precedence in L0 brief rendering and verify local override tags shadow conflicting global rules.",
+    };
+  }
+  if (/hmac|signature|webhook|contract|peek|sibling|replay|timingsafeequal/.test(low)) {
+    return {
+      signature: "cross_project_contract_miss",
+      hypothesis:
+        "Ensure MCP/plugin tool schemas expose `project` / `scope` parameters clearly and document one-shot sibling peek in SKILL.md.",
+    };
+  }
+  if (/stale|recheck|dependency|requires|closure|gate|drain/.test(low)) {
+    return {
+      signature: "task_dag_or_gate_failure",
+      hypothesis:
+        "Use dependency-ordered task transitions (`fc_batch` / `fc_code`) and recheck stale upstream evidence before closing milestones.",
+    };
+  }
+  // Fallback: normalize concrete numbers, quoted literals, and hex tokens into a stable cluster key.
+  const collapsed = low
+    .replaceAll(/0x[0-9a-f]+/g, "<hex>")
+    .replaceAll(/\b\d+(?:\.\d+)?\b/g, "<n>")
+    .replaceAll(/"[^"]{0,80}"/g, '"<val>"')
+    .replaceAll(/[^a-z0-9_<>]+/g, "_")
+    .replaceAll(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return {
+    signature: collapsed.length > 0 ? `check_${collapsed}` : "unspecified_check_failure",
+    hypothesis:
+      "Inspect paired win/loss trace diffs for this signature and encode the missing invariant as a crisp anchor-backed rule or schema cue.",
+  };
+}
+
+/**
+ * Automated Failure-Trajectory Insights Analyst:
+ * Clusters universal FAIL-FAIL capability gaps, arm-specific decisive loss signatures,
+ * sloppy-pass quality rubric deductions, and efficiency/bloat hotspots (enriched with
+ * stream-log forensics when available).
+ */
+export function analyzeFailureInsights(
+  state: BanditState,
+  forensics: readonly RunForensicsSummary[] = [],
+  topK = 8,
+): FailureInsightCluster[] {
+  interface MutableCluster {
+    readonly clusterId: string;
+    readonly category: FailureInsightCategory;
+    readonly signature: string;
+    readonly severity: "high" | "medium" | "low";
+    count: number;
+    readonly arms: Set<string>;
+    readonly cells: Set<string>;
+    readonly strata: Set<string>;
+    sampleEvidence: string;
+    proposedHypothesis: string;
+  }
+
+  const clusters = new Map<string, MutableCluster>();
+  const bump = (entry: {
+    category: FailureInsightCategory;
+    signature: string;
+    severity: "high" | "medium" | "low";
+    armIds: readonly string[];
+    cellId: string;
+    stratum: string;
+    evidence: string;
+    hypothesis: string;
+  }): void => {
+    const clusterId = `${entry.category}:${entry.signature}`;
+    const existing = clusters.get(clusterId);
+    if (existing === undefined) {
+      clusters.set(clusterId, {
+        clusterId,
+        category: entry.category,
+        signature: entry.signature,
+        severity: entry.severity,
+        count: 1,
+        arms: new Set(entry.armIds),
+        cells: new Set([entry.cellId]),
+        strata: new Set([entry.stratum]),
+        sampleEvidence: entry.evidence.slice(0, 180),
+        proposedHypothesis: entry.hypothesis,
+      });
+    } else {
+      existing.count += 1;
+      for (const a of entry.armIds) existing.arms.add(a);
+      existing.cells.add(entry.cellId);
+      existing.strata.add(entry.stratum);
+    }
+  };
+
+  for (const r of state.rounds) {
+    // 1. Universal FAIL-FAIL capability gap on the same matched cell.
+    if (!r.armA.passed && !r.armB.passed) {
+      const sigA = normalizeFailureSignature(r.armA);
+      const sigB = normalizeFailureSignature(r.armB);
+      const primary = sigA.signature !== "unspecified_check_failure" ? sigA : sigB;
+      const evidence =
+        r.armA.failureDetails ??
+        r.armA.error ??
+        r.armB.failureDetails ??
+        r.armB.error ??
+        `Both ${r.armA.armId} and ${r.armB.armId} failed on ${r.cellId}`;
+      bump({
+        category: "universal_capability_gap",
+        signature: primary.signature,
+        severity: "high",
+        armIds: [r.armA.armId, r.armB.armId],
+        cellId: r.cellId,
+        stratum: r.stratum,
+        evidence,
+        hypothesis: primary.hypothesis,
+      });
+    } else if (r.winner === "A" || r.winner === "B") {
+      // 2. Decisive head-to-head loss for one arm while its matched pair passed.
+      const loser = r.winner === "A" ? r.armB : r.armA;
+      const winner = r.winner === "A" ? r.armA : r.armB;
+      const sig = normalizeFailureSignature(loser);
+      const evidence =
+        loser.failureDetails ??
+        loser.error ??
+        `${loser.armId} failed while ${winner.armId} passed on ${r.cellId}`;
+      bump({
+        category: "arm_regression_cluster",
+        signature: `${loser.armId}::${sig.signature}`,
+        severity: "high",
+        armIds: [loser.armId],
+        cellId: r.cellId,
+        stratum: r.stratum,
+        evidence,
+        hypothesis: `${sig.hypothesis} (Compare against passing pair \`${winner.armId}\`.)`,
+      });
+    }
+
+    // 3. Quality-rubric deductions on PASS runs.
+    for (const out of [r.armA, r.armB]) {
+      if (out.passed && out.qualityScore !== undefined && out.qualityScore < 0.85) {
+        bump({
+          category: "sloppy_quality_pass",
+          signature: `${out.armId}::quality_below_0.85`,
+          severity: "medium",
+          armIds: [out.armId],
+          cellId: r.cellId,
+          stratum: r.stratum,
+          evidence: `${out.armId} passed with qualityScore=${out.qualityScore.toFixed(2)} on ${r.cellId}`,
+          hypothesis:
+            "Audit scratch-file cleanup, forbidden-path hygiene, and unnecessary `Needs you` interruptions on passing turns.",
+        });
+      }
+    }
+
+    // 4. Severe efficiency bloat on PASS-PASS pairs (>=1.5x listUsd or >=1.5x turns).
+    if (r.armA.passed && r.armB.passed) {
+      const checkBloat = (slow: PairedArmOutcome, fast: PairedArmOutcome): void => {
+        const usdBloat = slow.listUsd > 0 && fast.listUsd > 0 && slow.listUsd >= fast.listUsd * 1.5;
+        const turnBloat = slow.turns > 0 && fast.turns > 0 && slow.turns >= fast.turns * 1.5;
+        if (usdBloat || turnBloat) {
+          bump({
+            category: "efficiency_bloat_hotspot",
+            signature: `${slow.armId}::bloat_vs_${fast.armId}`,
+            severity: "low",
+            armIds: [slow.armId],
+            cellId: r.cellId,
+            stratum: r.stratum,
+            evidence: `${slow.armId} spent $${slow.listUsd.toFixed(4)}/${String(slow.turns)}t vs ${fast.armId} $${fast.listUsd.toFixed(4)}/${String(fast.turns)}t on ${r.cellId}`,
+            hypothesis:
+              "Inspect stream forensics for mid-session cache churn, >=3x redundant reads, or eager L0 prose driving extra turns.",
+          });
+        }
+      };
+      checkBloat(r.armA, r.armB);
+      checkBloat(r.armB, r.armA);
+    }
+  }
+
+  // Enrich with ranked stream-log friction findings when available.
+  if (forensics.length > 0) {
+    const rankedFriction = rankCampaignFrictionFindings(forensics, 5);
+    for (const f of rankedFriction) {
+      bump({
+        category: "efficiency_bloat_hotspot",
+        signature: `${f.armId}::${f.category}`,
+        severity: f.occurrences >= 3 ? "medium" : "low",
+        armIds: [f.armId],
+        cellId: `forensics(${String(f.affectedBlocks)} blocks)`,
+        stratum: "stream_forensics",
+        evidence: `${String(f.occurrences)}x ${f.category} across ${String(f.affectedBlocks)} block(s) for ${f.armId}`,
+        hypothesis: f.hypothesisHint,
+      });
+    }
+  }
+
+  const severityRank = { high: 3, medium: 2, low: 1 } as const;
+  return [...clusters.values()]
+    .map((c) => ({
+      clusterId: c.clusterId,
+      category: c.category,
+      signature: c.signature,
+      severity: c.severity,
+      count: c.count,
+      affectedArms: [...c.arms].toSorted(),
+      affectedCells: [...c.cells].toSorted(),
+      affectedStrata: [...c.strata].toSorted(),
+      sampleEvidence: c.sampleEvidence,
+      proposedHypothesis: c.proposedHypothesis,
+    }))
+    .toSorted(
+      (a, b) =>
+        severityRank[b.severity] - severityRank[a.severity] ||
+        b.count - a.count ||
+        a.clusterId.localeCompare(b.clusterId),
+    )
+    .slice(0, topK);
+}
+
+export type OptimizerStrategy =
+  | "exploit_ttts"
+  | "failure_targeted_mutation"
+  | "map_elites_crossover"
+  | "subtractive_ablation"
+  | "structural_pivot"
+  | "escalate_eval_difficulty";
+
+export type PlateauRegime =
+  | "improving"
+  | "saturated_accuracy"
+  | "deadlocked_failure"
+  | "stagnant_local_optimum";
+
+export interface PlateauRotationReport {
+  readonly plateaued: boolean;
+  readonly regime: PlateauRegime;
+  readonly roundsEvaluated: number;
+  readonly roundsSinceImprovement: number;
+  readonly windowSize: number;
+  readonly bestPassRate: number;
+  readonly bestLcb90: number;
+  readonly bestPassingAvgUsd: number | null;
+  readonly currentStrategy: OptimizerStrategy;
+  readonly recommendedStrategy: OptimizerStrategy;
+  readonly rationale: string;
+  readonly suggestedNextActions: readonly string[];
+}
+
+const STAGNATION_ROTATION_RING: readonly OptimizerStrategy[] = [
+  "failure_targeted_mutation",
+  "map_elites_crossover",
+  "subtractive_ablation",
+  "structural_pivot",
+];
+
+/**
+ * Detects accuracy, efficiency, and QD-archive plateaus across exploration rounds and rotates
+ * the campaign optimizer strategy deterministically so multi-wave optimization never stalls.
+ */
+export function detectPlateauAndRotateStrategy(
+  state: BanditState,
+  options: {
+    windowSize?: number;
+    currentStrategy?: OptimizerStrategy;
+    priorPlateauRotations?: number;
+  } = {},
+): PlateauRotationReport {
+  const windowSize = Math.max(2, options.windowSize ?? 4);
+  const currentStrategy: OptimizerStrategy = options.currentStrategy ?? "exploit_ttts";
+  const exploreRounds = state.rounds.filter((r) => r.stage === "explore");
+  const archive = buildMapElitesArchive(state, { minEvals: 1, includeEliminated: true });
+
+  const bestPassRate =
+    archive.paretoFrontier.length > 0
+      ? Math.max(...archive.paretoFrontier.map((e) => e.passRate))
+      : 0;
+  const bestLcb90 = archive.elites.length > 0 ? Math.max(...archive.elites.map((e) => e.lcb90)) : 0;
+  const passingArms = archive.elites.filter((e) => e.passRate >= 0.75 - 1e-9 && e.avgListUsd > 0);
+  const bestPassingAvgUsd =
+    passingArms.length > 0
+      ? Number(Math.min(...passingArms.map((e) => e.avgListUsd)).toFixed(4))
+      : null;
+
+  if (exploreRounds.length < windowSize) {
+    return {
+      plateaued: false,
+      regime: "improving",
+      roundsEvaluated: exploreRounds.length,
+      roundsSinceImprovement: 0,
+      windowSize,
+      bestPassRate,
+      bestLcb90,
+      bestPassingAvgUsd,
+      currentStrategy,
+      recommendedStrategy: "exploit_ttts",
+      rationale: `Warmup phase (${String(exploreRounds.length)}/${String(windowSize)} explore rounds); continue Top-Two Thompson Sampling until sufficient paired evidence accumulates.`,
+      suggestedNextActions: [
+        "Continue paired TTTS exploration until each active arm crosses minBlocks.",
+      ],
+    };
+  }
+
+  // Reconstruct per-round running best (passRate, lowest passing avg cost) over explore rounds
+  // to measure how many consecutive trailing rounds produced zero meaningful improvement.
+  const stats = new Map<string, { evals: number; passes: number; usd: number; turns: number }>();
+  let prevBestPass = -1;
+  let prevBestCost = Number.POSITIVE_INFINITY;
+  let lastImprovedAt = 0;
+
+  for (let i = 0; i < exploreRounds.length; i += 1) {
+    const r = exploreRounds[i]!;
+    for (const out of [r.armA, r.armB]) {
+      const cur = stats.get(out.armId) ?? { evals: 0, passes: 0, usd: 0, turns: 0 };
+      cur.evals += 1;
+      if (out.passed) cur.passes += 1;
+      cur.usd += out.listUsd;
+      cur.turns += out.turns;
+      stats.set(out.armId, cur);
+    }
+    let curBestPass = 0;
+    let curBestCost = Number.POSITIVE_INFINITY;
+    for (const s of stats.values()) {
+      const pr = s.passes / s.evals;
+      if (pr > curBestPass) curBestPass = pr;
+      if (pr >= 0.75 - 1e-9) {
+        const avgCost = s.usd > 0 ? s.usd / s.evals : s.turns / s.evals;
+        if (avgCost > 0 && avgCost < curBestCost) curBestCost = avgCost;
+      }
+    }
+    const improvedPass = curBestPass > prevBestPass + 0.01;
+    const improvedCost =
+      Number.isFinite(curBestCost) &&
+      (!Number.isFinite(prevBestCost) || curBestCost < prevBestCost * 0.95);
+    if (improvedPass || improvedCost) {
+      lastImprovedAt = i + 1;
+      prevBestPass = Math.max(prevBestPass, curBestPass);
+      if (Number.isFinite(curBestCost)) prevBestCost = Math.min(prevBestCost, curBestCost);
+    }
+  }
+
+  const roundsSinceImprovement = exploreRounds.length - lastImprovedAt;
+  const plateaued = roundsSinceImprovement >= windowSize;
+
+  if (!plateaued) {
+    return {
+      plateaued: false,
+      regime: "improving",
+      roundsEvaluated: exploreRounds.length,
+      roundsSinceImprovement,
+      windowSize,
+      bestPassRate,
+      bestLcb90,
+      bestPassingAvgUsd,
+      currentStrategy,
+      recommendedStrategy: "exploit_ttts",
+      rationale: `Frontier improved within the last ${String(roundsSinceImprovement)} round(s); keep exploiting with Top-Two Thompson Sampling.`,
+      suggestedNextActions: [
+        "Keep running TTTS and promote to unseen holdout confirmation once finalists separate.",
+      ],
+    };
+  }
+
+  // Classify plateau regime and pick rotated strategy.
+  if (bestPassRate >= 0.95 - 1e-9) {
+    const alreadyTriedSubtractive =
+      currentStrategy === "subtractive_ablation" || (options.priorPlateauRotations ?? 0) >= 1;
+    const recommendedStrategy: OptimizerStrategy = alreadyTriedSubtractive
+      ? "escalate_eval_difficulty"
+      : "subtractive_ablation";
+    return {
+      plateaued: true,
+      regime: "saturated_accuracy",
+      roundsEvaluated: exploreRounds.length,
+      roundsSinceImprovement,
+      windowSize,
+      bestPassRate,
+      bestLcb90,
+      bestPassingAvgUsd,
+      currentStrategy,
+      recommendedStrategy,
+      rationale:
+        recommendedStrategy === "subtractive_ablation"
+          ? `Top pass rate is saturated at ${(bestPassRate * 100).toFixed(1)}% with ${String(roundsSinceImprovement)} flat rounds; rotate to subtractive ablation to cut tokens, turns, and eager L0 prose.`
+          : `Both accuracy (${(bestPassRate * 100).toFixed(1)}%) and efficiency have plateaued after subtractive pruning; escalate eval difficulty with harder multi-session / adversarial holdouts.`,
+      suggestedNextActions:
+        recommendedStrategy === "subtractive_ablation"
+          ? [
+              "Inject a subtractive challenger arm that evicts low-yield L0 prose or optional tool ceremony.",
+              "Compare cost/turn savings on PASS-PASS ties (`>=20%` efficiency margin) without introducing sentinel losses.",
+            ]
+          : [
+              "Add harder multi-session, larger-repo, or stricter adversarial check.ts items to break saturation.",
+              "Promote the leanest Pareto-optimal 100% arm to default after zero-flag confirmation.",
+            ],
+    };
+  }
+
+  if (bestPassRate < 0.7) {
+    return {
+      plateaued: true,
+      regime: "deadlocked_failure",
+      roundsEvaluated: exploreRounds.length,
+      roundsSinceImprovement,
+      windowSize,
+      bestPassRate,
+      bestLcb90,
+      bestPassingAvgUsd,
+      currentStrategy,
+      recommendedStrategy: "structural_pivot",
+      rationale: `Best pass rate is deadlocked at ${(bestPassRate * 100).toFixed(1)}% for ${String(roundsSinceImprovement)} rounds; minor prompt tweaks are insufficient — pivot structurally from Failure Insights.`,
+      suggestedNextActions: [
+        "Inspect top `universal_capability_gap` clusters in Failure Insights and raw session stdout logs.",
+        "Add a missing deterministic tool parameter, hook enforcement, or schema contract instead of rewording prose.",
+      ],
+    };
+  }
+
+  // Middling local optimum (70%-94%): deterministically rotate across the 4-strategy ring.
+  const currentIdx = STAGNATION_ROTATION_RING.indexOf(currentStrategy);
+  const rotationStep =
+    options.priorPlateauRotations !== undefined
+      ? options.priorPlateauRotations % STAGNATION_ROTATION_RING.length
+      : currentIdx >= 0
+        ? (currentIdx + 1) % STAGNATION_ROTATION_RING.length
+        : 0;
+  const recommendedStrategy = STAGNATION_ROTATION_RING[rotationStep]!;
+  const strategyHints: Record<OptimizerStrategy, readonly string[]> = {
+    exploit_ttts: ["Continue TTTS sampling."],
+    failure_targeted_mutation: [
+      "Target the top `arm_regression_cluster` failure signature with a single isolated Wave-B challenger arm.",
+      "Resume the campaign with `--resume --prior-discount 1.0` so incumbents keep their evidence.",
+    ],
+    map_elites_crossover: [
+      "Recombine traits from the highest-reliability Pareto elite and the leanest Pareto elite into a hybrid Wave-B arm.",
+      "Verify the crossover preserves 0 sentinel losses against both parents.",
+    ],
+    subtractive_ablation: [
+      "Drop conflicting or redundant prompt/tool rules that may be causing bounces or context dilution.",
+    ],
+    structural_pivot: [
+      "Re-examine the underlying mechanism boundary (Rust core / MCP schema / hook timing) rather than prompt phrasing.",
+    ],
+    escalate_eval_difficulty: ["Upgrade eval items to prevent saturation."],
+  };
+
+  return {
+    plateaued: true,
+    regime: "stagnant_local_optimum",
+    roundsEvaluated: exploreRounds.length,
+    roundsSinceImprovement,
+    windowSize,
+    bestPassRate,
+    bestLcb90,
+    bestPassingAvgUsd,
+    currentStrategy,
+    recommendedStrategy,
+    rationale: `Pass rate plateaued at ${(bestPassRate * 100).toFixed(1)}% for ${String(roundsSinceImprovement)} consecutive rounds; rotating strategy from \`${currentStrategy}\` -> \`${recommendedStrategy}\`.`,
+    suggestedNextActions: strategyHints[recommendedStrategy],
+  };
+}
+
+export interface WaveBProposal {
+  readonly strategy: OptimizerStrategy;
+  readonly title: string;
+  readonly parentArms: readonly string[];
+  readonly targetSignature: string;
+  readonly hypothesis: string;
+}
+
+/**
+ * Synthesizes actionable Wave-B challenger proposals directly from the MAP-Elites archive,
+ * Failure-Trajectory Insights clusters, and Plateau Strategy Rotation.
+ */
+export function proposeWaveBChallengers(
+  state: BanditState,
+  options: {
+    forensics?: readonly RunForensicsSummary[];
+    windowSize?: number;
+    currentStrategy?: OptimizerStrategy;
+    priorPlateauRotations?: number;
+  } = {},
+): WaveBProposal[] {
+  const archive = buildMapElitesArchive(state, { minEvals: 1, includeEliminated: true });
+  const insights = analyzeFailureInsights(state, options.forensics ?? [], 5);
+  const plateau = detectPlateauAndRotateStrategy(state, options);
+  const proposals: WaveBProposal[] = [];
+
+  if (archive.paretoFrontier.length >= 2) {
+    const mostReliable = archive.paretoFrontier[0]!;
+    const leanest = archive.paretoFrontier[archive.paretoFrontier.length - 1]!;
+    if (mostReliable.armId !== leanest.armId) {
+      proposals.push({
+        strategy: "map_elites_crossover",
+        title: `Crossover: ${mostReliable.armId} reliability x ${leanest.armId} efficiency`,
+        parentArms: [mostReliable.armId, leanest.armId],
+        targetSignature: "pareto_frontier_crossover",
+        hypothesis: `Combine \`${mostReliable.armId}\` (${(mostReliable.passRate * 100).toFixed(1)}% pass) mechanisms with \`${leanest.armId}\` ($${leanest.avgListUsd.toFixed(4)}/${leanest.avgTurns.toFixed(1)}t) lean footprint.`,
+      });
+    }
+  }
+
+  for (const cluster of insights.slice(0, 3)) {
+    proposals.push({
+      strategy:
+        cluster.category === "universal_capability_gap"
+          ? "structural_pivot"
+          : cluster.category === "efficiency_bloat_hotspot"
+            ? "subtractive_ablation"
+            : "failure_targeted_mutation",
+      title: `Fix ${cluster.signature} (${String(cluster.count)}x)`,
+      parentArms: cluster.affectedArms,
+      targetSignature: cluster.signature,
+      hypothesis: cluster.proposedHypothesis,
+    });
+  }
+
+  if (proposals.length === 0 && plateau.plateaued) {
+    proposals.push({
+      strategy: plateau.recommendedStrategy,
+      title: `Plateau rotation (${plateau.regime} -> ${plateau.recommendedStrategy})`,
+      parentArms: archive.paretoFrontier.map((e) => e.armId),
+      targetSignature: plateau.regime,
+      hypothesis: plateau.rationale,
+    });
+  }
+
+  return proposals;
+}
+
+export function formatBanditSummaryMarkdown(
+  state: BanditState,
+  options: { forensics?: readonly RunForensicsSummary[] } = {},
+): string {
   const ranked = rankBanditArms(state);
   const lines: string[] = [
     `# Paired Bayesian Bandit Summary (${state.status}${state.stopReason !== null ? `: ${state.stopReason}` : ""})`,
@@ -2052,6 +2928,62 @@ export function formatBanditSummaryMarkdown(state: BanditState): string {
         `- Feature \`${cx.feature}\`: baseline favors \`${cx.baselineLeader}\` (${(cx.baselineProb * 100).toFixed(1)}%), whereas \`${cx.feature}=1\` favors \`${cx.activeLeader}\` (${(cx.activeProb * 100).toFixed(1)}%)`,
       );
     }
+  }
+
+  const archive = buildMapElitesArchive(state, { minEvals: 1, includeEliminated: true });
+  if (archive.elites.length > 0) {
+    lines.push(
+      "",
+      `## 2D MAP-Elites Archive & Pareto Frontier (coverage=${String(archive.occupiedCells)}/${String(archive.totalCells)} [${(archive.coverage * 100).toFixed(1)}%], QD-score=${archive.qdScore.toFixed(1)}, median ${archive.metricAxis}=${archive.metricAxis === "listUsd" ? `$${archive.medianCost.toFixed(4)}` : archive.medianCost.toFixed(1)})`,
+      "",
+      "| Cell (Rel:Eff) | Elite Arm | Pareto | Pass | LCB90 | Cost Ratio | Avg USD | Avg Turns | Fitness |",
+      "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    );
+    for (const e of archive.elites) {
+      lines.push(
+        `| \`${e.cellKey}\` | \`${e.armId}\` | ${e.isParetoOptimal ? "yes" : "no"} | ${(e.passRate * 100).toFixed(1)}% | ${(e.lcb90 * 100).toFixed(1)}% | ${e.costRatio.toFixed(2)}x | $${e.avgListUsd.toFixed(4)} | ${e.avgTurns.toFixed(1)} | ${e.fitness.toFixed(1)} |`,
+      );
+    }
+    if (archive.paretoFrontier.length > 0) {
+      lines.push(
+        "",
+        `Pareto-optimal frontier (${String(archive.paretoFrontier.length)}): ${archive.paretoFrontier.map((e) => `\`${e.armId}\` (${(e.passRate * 100).toFixed(1)}%, $${e.avgListUsd.toFixed(4)}, ${e.avgTurns.toFixed(1)}t)`).join(" | ")}`,
+      );
+    }
+  }
+
+  const insights = analyzeFailureInsights(state, options.forensics ?? [], 6);
+  if (insights.length > 0) {
+    lines.push(
+      "",
+      "## Failure-Trajectory Insights",
+      "",
+      "| Severity | Category | Signature | Count | Arms | Proposed Hypothesis |",
+      "|---|---|---|---:|---|---|",
+    );
+    for (const ins of insights) {
+      lines.push(
+        `| ${ins.severity} | \`${ins.category}\` | \`${ins.signature}\` | ${String(ins.count)} | ${ins.affectedArms.map((a) => `\`${a}\``).join(", ")} | ${ins.proposedHypothesis} |`,
+      );
+    }
+  }
+
+  const plateau = detectPlateauAndRotateStrategy(state);
+  if (plateau.roundsEvaluated > 0) {
+    lines.push(
+      "",
+      "## Plateau Detector & Optimizer Strategy",
+      `- Regime: \`${plateau.regime}\` (plateaued=${String(plateau.plateaued)}, rounds since improvement=${String(plateau.roundsSinceImprovement)}/${String(plateau.windowSize)})`,
+      `- Strategy: \`${plateau.currentStrategy}\` -> \`${plateau.recommendedStrategy}\``,
+      `- Rationale: ${plateau.rationale}`,
+    );
+    for (const act of plateau.suggestedNextActions) {
+      lines.push(`  - ${act}`);
+    }
+  }
+
+  if (options.forensics !== undefined && options.forensics.length > 0) {
+    lines.push(formatForensicsMarkdownSection(options.forensics).trimEnd());
   }
 
   return `${lines.join("\n")}\n`;

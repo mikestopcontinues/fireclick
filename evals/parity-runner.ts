@@ -4303,7 +4303,35 @@ if (import.meta.main) {
       }
     }
 
-    process.stdout.write(formatBanditSummaryMarkdown(finished));
+    const collectCampaignForensics = (): RunForensicsSummary[] => {
+      const roundsDir = join(outDir, "rounds");
+      if (!existsSync(roundsDir)) return [];
+      const out: RunForensicsSummary[] = [];
+      for (const entry of readdirSync(roundsDir).toSorted()) {
+        const summaryPath = join(roundsDir, entry, "summary.json");
+        if (!existsSync(summaryPath)) continue;
+        try {
+          const parsed: unknown = JSON.parse(readFileSync(summaryPath, "utf8"));
+          if (isRecord(parsed) && Array.isArray(parsed["forensics"])) {
+            for (const f of parsed["forensics"]) {
+              if (isRecord(f) && typeof f["armId"] === "string") {
+                out.push(f as unknown as RunForensicsSummary);
+              }
+            }
+          }
+        } catch {
+          // Ignore unreadable round summary.
+        }
+      }
+      return out;
+    };
+
+    const campaignForensics = collectCampaignForensics();
+    const enrichedSummary = formatBanditSummaryMarkdown(finished, {
+      forensics: campaignForensics,
+    });
+    writeFileSync(join(outDir, "bandit-summary.md"), enrichedSummary);
+    process.stdout.write(enrichedSummary);
     console.log(`\nBandit state & summary saved to: ${outDir}`);
     if (booleans.has("--fail-on-lost")) {
       const diffs = computeBanditSentinelDiffs(finished).filter((d) => d.lostCells.length > 0);

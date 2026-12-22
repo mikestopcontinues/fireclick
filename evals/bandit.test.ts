@@ -8,13 +8,16 @@ import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  analyzeFailureInsights,
   buildBanditCells,
+  buildMapElitesArchive,
   classifyProvider,
   computeBanditSentinelDiffs,
   computeEffectiveProviderCap,
   computeWilsonLcb90,
   createBanditState,
   createRng,
+  detectPlateauAndRotateStrategy,
   discoverRegimeCrossovers,
   formatBanditSummaryMarkdown,
   injectBanditArms,
@@ -23,6 +26,7 @@ import {
   parseBanditCellTargets,
   parseProviderCapMap,
   parseUtilizationCapMap,
+  proposeWaveBChallengers,
   rankBanditArms,
   recommendArmForContext,
   runBanditCampaign,
@@ -890,5 +894,281 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
       ctx,
     );
     assert.equal(modified, undefined);
+  });
+
+  it("builds a 2D MAP-Elites quality-diversity archive surfacing Pareto-distinct arms across pass-rate and efficiency", async () => {
+    const items = Array.from({ length: 10 }, (_, i) => ({
+      suite: "qd-suite",
+      itemId: `qd-${String(i)}`,
+      itemKind: "knowledge",
+    }));
+    const targets = parseBanditCellTargets({
+      cellsRaw: "claude:claude-sonnet-5-6",
+      defaultHarness: "claude",
+    });
+    const cells = buildBanditCells(items, targets, 0);
+
+    // 4 distinct archetypes:
+    //  - ultra-lean-80: 80% pass at $0.10 (Pareto-optimal cheap niche)
+    //  - balanced-100: 100% pass at $0.25 (Pareto-optimal reliable+lean leader)
+    //  - heavy-100: 100% pass at $0.60 (dominated by balanced-100!)
+    //  - bloated-60: 60% pass at $0.55 (strictly dominated by both ultra-lean-80 and balanced-100!)
+    const state = createBanditState({
+      armIds: ["ultra-lean-80", "balanced-100", "heavy-100", "bloated-60"],
+      cells,
+      seed: 101,
+      config: { minBlocks: 10, maxRounds: 20, eliminationProb: 0.001 },
+    });
+
+    const evalIdx = new Map<string, number>();
+    await runBanditCampaign({
+      state,
+      evaluate: async (armId) => {
+        const n = (evalIdx.get(armId) ?? 0) + 1;
+        evalIdx.set(armId, n);
+        if (armId === "balanced-100") {
+          return {
+            armId,
+            passed: true,
+            qualityScore: 1,
+            error: null,
+            listUsd: 0.25,
+            marginalUsd: 0,
+            openrouterUsd: 0,
+            savedS1Usd: 0,
+            turns: 9,
+            durationMs: 10,
+            providers: ["claude"],
+          };
+        }
+        if (armId === "heavy-100") {
+          return {
+            armId,
+            passed: true,
+            qualityScore: 0.95,
+            error: null,
+            listUsd: 0.6,
+            marginalUsd: 0,
+            openrouterUsd: 0,
+            savedS1Usd: 0,
+            turns: 22,
+            durationMs: 10,
+            providers: ["claude"],
+          };
+        }
+        if (armId === "ultra-lean-80") {
+          return {
+            armId,
+            passed: n % 5 !== 0,
+            qualityScore: n % 5 !== 0 ? 0.95 : 0,
+            error: null,
+            failureDetails:
+              n % 5 === 0 ? "violates global currency rule: still uses Math.round" : undefined,
+            listUsd: 0.1,
+            marginalUsd: 0,
+            openrouterUsd: 0,
+            savedS1Usd: 0,
+            turns: 4,
+            durationMs: 10,
+            providers: ["claude"],
+          };
+        }
+        return {
+          armId,
+          passed: n % 5 <= 2 && n % 5 !== 0,
+          qualityScore: 0.5,
+          error: null,
+          failureDetails:
+            n % 5 === 0 || n % 5 > 2
+              ? "must use crypto.timingSafeEqual for webhook contract"
+              : undefined,
+          listUsd: 0.55,
+          marginalUsd: 0,
+          openrouterUsd: 0,
+          savedS1Usd: 0,
+          turns: 19,
+          durationMs: 10,
+          providers: ["claude"],
+        };
+      },
+    });
+
+    const archive = buildMapElitesArchive(state, { minEvals: 1, includeEliminated: true });
+    assert.equal(archive.totalCells, 16);
+    assert.ok(
+      archive.occupiedCells >= 3,
+      `Expected >=3 occupied MAP-Elites cells, got ${String(archive.occupiedCells)}`,
+    );
+    assert.ok(archive.qdScore > 0);
+    const paretoIds = archive.paretoFrontier.map((e) => e.armId);
+    assert.ok(paretoIds.includes("balanced-100"), "balanced-100 must be on Pareto frontier");
+    assert.ok(paretoIds.includes("ultra-lean-80"), "ultra-lean-80 must be on Pareto frontier");
+    assert.ok(!paretoIds.includes("heavy-100"), "heavy-100 is dominated by balanced-100");
+    assert.ok(!paretoIds.includes("bloated-60"), "bloated-60 is strictly dominated");
+
+    const md = formatBanditSummaryMarkdown(state);
+    assert.match(md, /## 2D MAP-Elites Archive & Pareto Frontier/);
+    assert.match(md, /Pareto-optimal frontier \(2\)/);
+  });
+
+  it("clusters failure trajectories via Insights analyst and rotates strategies deterministically on accuracy, deadlock, and local-optimum plateaus", async () => {
+    const items = Array.from({ length: 6 }, (_, i) => ({
+      suite: "global-cross-project",
+      itemId: `gcp-${String(i)}`,
+      itemKind: "knowledge",
+    }));
+    const targets = parseBanditCellTargets({
+      cellsRaw: "claude:claude-sonnet-5-6",
+      defaultHarness: "claude",
+    });
+    const cells = buildBanditCells(items, targets, 0);
+
+    // Case 1: Saturated 100% accuracy plateau -> rotates to subtractive_ablation, then escalate_eval_difficulty.
+    const satState = createBanditState({
+      armIds: ["arm-a", "arm-b"],
+      cells,
+      seed: 11,
+      config: { minBlocks: 6, maxRounds: 6 },
+    });
+    await runBanditCampaign({
+      state: satState,
+      evaluate: async (armId) => ({
+        armId,
+        passed: true,
+        qualityScore: 1,
+        error: null,
+        listUsd: 0.2,
+        marginalUsd: 0,
+        openrouterUsd: 0,
+        savedS1Usd: 0,
+        turns: 8,
+        durationMs: 10,
+        providers: ["claude"],
+      }),
+    });
+    const satRep1 = detectPlateauAndRotateStrategy(satState, { windowSize: 4 });
+    assert.equal(satRep1.plateaued, true);
+    assert.equal(satRep1.regime, "saturated_accuracy");
+    assert.equal(satRep1.recommendedStrategy, "subtractive_ablation");
+
+    const satRep2 = detectPlateauAndRotateStrategy(satState, {
+      windowSize: 4,
+      currentStrategy: "subtractive_ablation",
+      priorPlateauRotations: 1,
+    });
+    assert.equal(satRep2.recommendedStrategy, "escalate_eval_difficulty");
+
+    // Case 2: Deadlocked universal failure -> structural_pivot + universal_capability_gap cluster.
+    const deadState = createBanditState({
+      armIds: ["arm-a", "arm-b"],
+      cells,
+      seed: 13,
+      config: { minBlocks: 6, maxRounds: 6 },
+    });
+    await runBanditCampaign({
+      state: deadState,
+      evaluate: async (armId) => ({
+        armId,
+        passed: false,
+        error: null,
+        failureDetails: "valid signature rejected: webhook HMAC-SHA256 contract mismatch",
+        listUsd: 0.25,
+        marginalUsd: 0,
+        openrouterUsd: 0,
+        savedS1Usd: 0,
+        turns: 14,
+        durationMs: 10,
+        providers: ["claude"],
+      }),
+    });
+    const deadRep = detectPlateauAndRotateStrategy(deadState, { windowSize: 4 });
+    assert.equal(deadRep.plateaued, true);
+    assert.equal(deadRep.regime, "deadlocked_failure");
+    assert.equal(deadRep.recommendedStrategy, "structural_pivot");
+
+    const deadInsights = analyzeFailureInsights(deadState);
+    assert.ok(
+      deadInsights.some(
+        (c) =>
+          c.category === "universal_capability_gap" &&
+          c.signature === "cross_project_contract_miss" &&
+          c.count === 6,
+      ),
+      `Expected universal cross_project_contract_miss cluster, got ${JSON.stringify(deadInsights)}`,
+    );
+
+    // Case 3: Local optimum (80% pass rate flat) + sloppy quality + bloat -> rotates ring & proposes Wave-B challengers.
+    const optState = createBanditState({
+      armIds: ["reliable-heavy", "lean-flaky"],
+      cells,
+      seed: 17,
+      config: { minBlocks: 8, maxRounds: 8, eliminationProb: 0.001 },
+    });
+    let roundCounter = 0;
+    await runBanditCampaign({
+      state: optState,
+      evaluatePair: async (armA, armB) => {
+        roundCounter += 1;
+        const makeOut = (armId: string): PairedArmOutcome => {
+          if (armId === "reliable-heavy") {
+            const passed = roundCounter !== 2; // 7/8 = 87.5% pass, flat over trailing 4 rounds
+            return {
+              armId,
+              passed,
+              qualityScore: passed ? 0.72 : 0,
+              error: null,
+              failureDetails: passed ? undefined : "half-even tie override failed",
+              listUsd: 0.48,
+              marginalUsd: 0,
+              openrouterUsd: 0,
+              savedS1Usd: 0,
+              turns: 18,
+              durationMs: 10,
+              providers: ["claude"],
+            };
+          }
+          const passed = roundCounter % 2 === 1; // 50% pass, ultra-lean
+          return {
+            armId,
+            passed,
+            qualityScore: passed ? 1 : 0,
+            error: null,
+            failureDetails: passed ? undefined : "half-even tie override failed",
+            listUsd: 0.14,
+            marginalUsd: 0,
+            openrouterUsd: 0,
+            savedS1Usd: 0,
+            turns: 6,
+            durationMs: 10,
+            providers: ["claude"],
+          };
+        };
+        return [makeOut(armA), makeOut(armB)] as const;
+      },
+    });
+    const optInsights = analyzeFailureInsights(optState);
+    assert.ok(optInsights.some((c) => c.category === "arm_regression_cluster"));
+    assert.ok(optInsights.some((c) => c.category === "sloppy_quality_pass"));
+    assert.ok(optInsights.some((c) => c.category === "efficiency_bloat_hotspot"));
+
+    const rot0 = detectPlateauAndRotateStrategy(optState, {
+      windowSize: 4,
+      priorPlateauRotations: 0,
+    });
+    const rot1 = detectPlateauAndRotateStrategy(optState, {
+      windowSize: 4,
+      priorPlateauRotations: 1,
+    });
+    assert.equal(rot0.regime, "stagnant_local_optimum");
+    assert.equal(rot0.recommendedStrategy, "failure_targeted_mutation");
+    assert.equal(rot1.recommendedStrategy, "map_elites_crossover");
+
+    const proposals = proposeWaveBChallengers(optState, { windowSize: 4 });
+    assert.ok(proposals.some((p) => p.strategy === "map_elites_crossover"));
+    assert.ok(proposals.some((p) => p.strategy === "failure_targeted_mutation"));
+
+    const summaryMd = formatBanditSummaryMarkdown(optState);
+    assert.match(summaryMd, /## Failure-Trajectory Insights/);
+    assert.match(summaryMd, /## Plateau Detector & Optimizer Strategy/);
   });
 });
