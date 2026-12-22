@@ -169,6 +169,8 @@ export interface EvalItem {
   readonly forbiddenPaths?: readonly string[] | undefined;
   readonly wipeCentralDbAfterSession?: number | undefined;
   readonly seedJsonPath?: string | undefined;
+  readonly globalSeedJsonPath?: string | undefined;
+  readonly siblingSeedJsonPath?: string | undefined;
   readonly seedL2SessionsDir?: string | undefined;
   readonly clutterMcpTools?: number | undefined;
   readonly clutterScenario?: string | undefined;
@@ -284,6 +286,10 @@ export const PHASE5_W4_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w4
 export const PHASE5_W5_ITEMS_DIR = resolve(import.meta.dirname, "items-phase5-w5-portfolio");
 export const PHASE6_CHAOS_ITEMS_DIR = resolve(import.meta.dirname, "items-phase6-chaos-concurrent");
 export const UPLEVEL_W1_ITEMS_DIR = resolve(import.meta.dirname, "items-uplevel-w1");
+export const GLOBAL_CROSS_PROJECT_ITEMS_DIR = resolve(
+  import.meta.dirname,
+  "items-global-cross-project",
+);
 export const PHASE9_PERSISTENCE_ITEMS_DIR = resolve(
   import.meta.dirname,
   "items-phase9-persistence",
@@ -1483,6 +1489,8 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
     : undefined;
 
   const seedCandidate = join(dir, "seed.json");
+  const globalSeedCandidate = join(dir, "global-seed.json");
+  const siblingSeedCandidate = join(dir, "sibling-seed.json");
   const l2SessionsCandidate =
     typeof raw["seedL2SessionsDir"] === "string" &&
     existsSync(resolve(dir, raw["seedL2SessionsDir"]))
@@ -1516,6 +1524,8 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
       : {}),
     ...(l2SessionsCandidate !== undefined ? { seedL2SessionsDir: l2SessionsCandidate } : {}),
     ...(existsSync(seedCandidate) ? { seedJsonPath: seedCandidate } : {}),
+    ...(existsSync(globalSeedCandidate) ? { globalSeedJsonPath: globalSeedCandidate } : {}),
+    ...(existsSync(siblingSeedCandidate) ? { siblingSeedJsonPath: siblingSeedCandidate } : {}),
   };
 }
 
@@ -2971,6 +2981,10 @@ export async function runParityCampaign(options: {
         mkdirSync(runOutDir, { recursive: true });
 
         const sandbox = mkdtempSync(join(tmpdir(), "as-parity-run-"));
+        const siblingSandbox =
+          item.siblingSeedJsonPath !== undefined
+            ? mkdtempSync(join(tmpdir(), "as-parity-sibs-"))
+            : undefined;
         const workDir = join(sandbox, "work");
         const asHomeDir = join(sandbox, "as-home");
         mkdirSync(workDir, { recursive: true });
@@ -3015,7 +3029,12 @@ export async function runParityCampaign(options: {
             }
             configureArmInWorkspace(arm, workDir, options.fabrikitRoot, item.seedJsonPath);
             initRepoGit(workDir);
-            if (item.seedL2SessionsDir !== undefined && isFireclickPluginArm(arm)) {
+            if (
+              (item.seedL2SessionsDir !== undefined ||
+                item.globalSeedJsonPath !== undefined ||
+                item.siblingSeedJsonPath !== undefined) &&
+              isFireclickPluginArm(arm)
+            ) {
               const binCandidates = [
                 process.env["FIRECLICK_BIN"],
                 join(REPO_ROOT, "target/release/fireclick"),
@@ -3023,22 +3042,138 @@ export async function runParityCampaign(options: {
               ].filter((p): p is string => typeof p === "string" && p.length > 0 && existsSync(p));
               if (binCandidates.length === 0) {
                 throw new Error(
-                  `seedL2SessionsDir specified (${item.seedL2SessionsDir}) but no fireclick binary found`,
+                  `Eval item ${item.id} requires fireclick binary for seeding, but none was found`,
                 );
               }
-              const ingestRes = spawnSync(
-                binCandidates[0]!,
-                ["--cwd", workDir, "sessions", "ingest-dir", item.seedL2SessionsDir, "--json"],
-                {
-                  cwd: workDir,
-                  encoding: "utf8",
-                  env: { ...process.env, FIRECLICK_HOME: asHomeDir, NO_COLOR: "1" },
-                },
-              );
-              if (ingestRes.status !== 0) {
-                throw new Error(
-                  `sessions ingest-dir failed (rc=${String(ingestRes.status)}) for ${item.id}: ${(ingestRes.stderr || ingestRes.stdout || "").trim()}`,
+              const fcBin = binCandidates[0]!;
+              const fcEnv: NodeJS.ProcessEnv = {
+                ...process.env,
+                FIRECLICK_HOME: asHomeDir,
+                NO_COLOR: "1",
+              };
+              if (item.seedL2SessionsDir !== undefined) {
+                const ingestRes = spawnSync(
+                  fcBin,
+                  ["--cwd", workDir, "sessions", "ingest-dir", item.seedL2SessionsDir, "--json"],
+                  {
+                    cwd: workDir,
+                    encoding: "utf8",
+                    env: fcEnv,
+                  },
                 );
+                if (ingestRes.status !== 0) {
+                  throw new Error(
+                    `sessions ingest-dir failed (rc=${String(ingestRes.status)}) for ${item.id}: ${(ingestRes.stderr || ingestRes.stdout || "").trim()}`,
+                  );
+                }
+              }
+              if (item.globalSeedJsonPath !== undefined) {
+                const rawGlobal: unknown = JSON.parse(
+                  readFileSync(item.globalSeedJsonPath, "utf8"),
+                );
+                if (Array.isArray(rawGlobal)) {
+                  for (const rec of rawGlobal) {
+                    if (!isRecord(rec)) continue;
+                    const recArgs = [
+                      "--cwd",
+                      workDir,
+                      "kb",
+                      "record",
+                      "--scope",
+                      "user",
+                      "--kind",
+                      typeof rec["kind"] === "string" ? rec["kind"] : "rule",
+                      "--title",
+                      typeof rec["title"] === "string" ? rec["title"] : "",
+                      "--body",
+                      typeof rec["body"] === "string" ? rec["body"] : "",
+                      "--json",
+                    ];
+                    if (typeof rec["id"] === "string") recArgs.push("--id", rec["id"]);
+                    if (typeof rec["authority"] === "string") {
+                      recArgs.push("--authority", rec["authority"]);
+                    }
+                    if (typeof rec["source_quote"] === "string") {
+                      recArgs.push("--source-quote", rec["source_quote"]);
+                    }
+                    if (rec["always_include"] === true) recArgs.push("--always-include");
+                    if (Array.isArray(rec["tags"])) {
+                      for (const t of rec["tags"]) {
+                        if (typeof t === "string") recArgs.push("--tag", t);
+                      }
+                    }
+                    const r = spawnSync(fcBin, recArgs, {
+                      cwd: workDir,
+                      encoding: "utf8",
+                      env: fcEnv,
+                    });
+                    if (r.status !== 0) {
+                      throw new Error(
+                        `global-seed record failed for ${item.id}: ${(r.stderr || r.stdout || "").trim()}`,
+                      );
+                    }
+                  }
+                }
+              }
+              if (item.siblingSeedJsonPath !== undefined) {
+                const rawSib: unknown = JSON.parse(readFileSync(item.siblingSeedJsonPath, "utf8"));
+                if (isRecord(rawSib)) {
+                  const seedSibling = (spec: unknown, isolated: boolean): void => {
+                    if (!isRecord(spec) || typeof spec["slug"] !== "string") return;
+                    const sibRoot = siblingSandbox ?? join(sandbox, "siblings");
+                    const sibDir = join(sibRoot, spec["slug"]);
+                    mkdirSync(join(sibDir, ".fireclick"), { recursive: true });
+                    writeFileSync(join(sibDir, "README.md"), `# ${spec["slug"]}\n`);
+                    writeFileSync(
+                      join(sibDir, ".fireclick/config.toml"),
+                      isolated
+                        ? '[llm]\nmode = "off"\n[memory]\nisolated = true\n'
+                        : '[llm]\nmode = "off"\n',
+                    );
+                    initRepoGit(sibDir);
+                    const entriesList = Array.isArray(spec["entries"]) ? spec["entries"] : [];
+                    for (const rec of entriesList) {
+                      if (!isRecord(rec)) continue;
+                      const recArgs = [
+                        "--cwd",
+                        sibDir,
+                        "kb",
+                        "record",
+                        "--kind",
+                        typeof rec["kind"] === "string" ? rec["kind"] : "fact",
+                        "--title",
+                        typeof rec["title"] === "string" ? rec["title"] : "",
+                        "--body",
+                        typeof rec["body"] === "string" ? rec["body"] : "",
+                        "--json",
+                      ];
+                      if (typeof rec["id"] === "string") recArgs.push("--id", rec["id"]);
+                      if (typeof rec["authority"] === "string") {
+                        recArgs.push("--authority", rec["authority"]);
+                      }
+                      if (typeof rec["source_quote"] === "string") {
+                        recArgs.push("--source-quote", rec["source_quote"]);
+                      }
+                      if (Array.isArray(rec["tags"])) {
+                        for (const t of rec["tags"]) {
+                          if (typeof t === "string") recArgs.push("--tag", t);
+                        }
+                      }
+                      const r = spawnSync(fcBin, recArgs, {
+                        cwd: sibDir,
+                        encoding: "utf8",
+                        env: fcEnv,
+                      });
+                      if (r.status !== 0) {
+                        throw new Error(
+                          `sibling-seed record failed for ${spec["slug"]}: ${(r.stderr || r.stdout || "").trim()}`,
+                        );
+                      }
+                    }
+                  };
+                  seedSibling(rawSib["peekable"], false);
+                  seedSibling(rawSib["isolated"], true);
+                }
               }
             }
           }
@@ -3281,6 +3416,9 @@ export async function runParityCampaign(options: {
           allRuns.push(runResult);
         } finally {
           rmSync(sandbox, { recursive: true, force: true });
+          if (siblingSandbox !== undefined) {
+            rmSync(siblingSandbox, { recursive: true, force: true });
+          }
         }
       }
 
@@ -3789,6 +3927,8 @@ if (import.meta.main) {
         loadedItems.push(...loadSuiteItems(PHASE6_CHAOS_ITEMS_DIR, "phase6-chaos"));
       else if (s === "uplevel-w1" && existsSync(UPLEVEL_W1_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(UPLEVEL_W1_ITEMS_DIR, "uplevel-w1"));
+      else if (s === "global-cross-project" && existsSync(GLOBAL_CROSS_PROJECT_ITEMS_DIR))
+        loadedItems.push(...loadSuiteItems(GLOBAL_CROSS_PROJECT_ITEMS_DIR, "global-cross-project"));
       else if (s === "phase9-persistence" && existsSync(PHASE9_PERSISTENCE_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(PHASE9_PERSISTENCE_ITEMS_DIR, "phase9-persistence"));
       else if (s === "canary-8") loadedItems.push(...loadCanary8SuiteItems());

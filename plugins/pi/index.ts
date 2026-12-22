@@ -618,9 +618,11 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
       const kind = strParam(params, "kind");
       const limit = numParam(params, "limit");
       const scope = strParam(params, "scope", "scope_path", "scopePath");
+      const project = strParam(params, "project", "project_id", "projectId");
       if (kind !== undefined) args.push("--kind", kind);
       if (limit !== undefined) args.push("--limit", String(Math.trunc(limit)));
       if (scope !== undefined) args.push("--scope", scope);
+      if (project !== undefined) args.push("--project", project);
       return args;
     }
 
@@ -631,16 +633,21 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
       const body = strParam(params, "body", "content") ?? "";
       args.push("--kind", kind, "--title", title, "--body", body);
       const id = strParam(params, "id");
+      const scope = strParam(params, "scope", "scope_path", "scopePath");
       const authority = strParam(params, "authority");
       const confidence = strParam(params, "confidence");
       const ruleEffect = strParam(params, "rule_effect", "ruleEffect");
       const sourceQuote = strParam(params, "source_quote", "sourceQuote");
       const appliesTo = strParam(params, "applies_to", "appliesTo");
       if (id !== undefined) args.push("--id", id);
+      if (scope !== undefined) args.push("--scope", scope);
       if (authority !== undefined) args.push("--authority", authority);
       if (confidence !== undefined) args.push("--confidence", confidence);
       if (ruleEffect !== undefined) args.push("--rule-effect", ruleEffect);
       if (boolParam(params, "freeze_paths", "freezePaths") === true) args.push("--freeze-paths");
+      if (boolParam(params, "always_include", "alwaysInclude") === true) {
+        args.push("--always-include");
+      }
       if (sourceQuote !== undefined) args.push("--source-quote", sourceQuote);
       if (appliesTo !== undefined) args.push("--applies-to", appliesTo);
       for (const tag of strArrayParam(params, "tags", "tag")) {
@@ -1083,17 +1090,27 @@ function buildToolDefinitions(
       def(
         "fc_kb_query",
         "KB Query / Brief / Check",
-        "Search L1 facts, decisions, and rules (or pass mode='brief' / mode='check').",
+        "Search L1 facts, decisions, and rules across current project + lower-ranked global user memory; peek sibling projects read-only via `project='<slug>'` or `scope='all'` (or pass mode='brief' / mode='check').",
         {
           type: "object",
           properties: {
             query: { type: "string" },
-            mode: { type: "string", enum: ["search", "brief", "check"] },
+            mode: { type: "string", enum: ["search", "brief", "check", "ref"] },
             kind: { type: "string", enum: ["fact", "decision", "rule"] },
+            scope: {
+              type: "string",
+              description:
+                "Optional scope: 'project', 'user'/'global', 'all' (federated peek), or a tag/path filter.",
+            },
+            project: {
+              type: "string",
+              description:
+                "Optional sibling project slug or project_id to peek read-only (e.g. 'payments-core').",
+            },
             limit: { type: "integer" },
           },
         },
-        "Query L1 facts, decisions, and rules (or render brief / check drift)",
+        "Query project + global L1 memory, or peek sibling projects read-only",
       ),
       def(
         "fc_task_transition",
@@ -1187,7 +1204,7 @@ function buildToolDefinitions(
     def(
       "fc_kb_query",
       "KB Query",
-      "Search L1 facts, decisions, and rules using hybrid FTS5 + Candle embeddings + optional System-1 reranking.",
+      "Search L1 facts, decisions, and rules across the current project + lower-ranked global user memory, or peek sibling projects read-only (`project='<slug>'` / `scope='all'`).",
       {
         type: "object",
         required: ["query"],
@@ -1211,16 +1228,24 @@ function buildToolDefinitions(
             enum: ["fact", "decision", "rule"],
             description: "Optional entry kind filter.",
           },
-          scope: { type: "string", description: "Optional scope or domain filter." },
+          scope: {
+            type: "string",
+            description:
+              "Optional scope: 'project' (local only), 'user'/'global' (global user store), 'all' (federated peek across project + global + non-isolated siblings), or a tag/path filter.",
+          },
+          project: {
+            type: "string",
+            description: "Optional sibling project slug or project_id to peek read-only.",
+          },
           limit: { type: "integer", description: "Maximum number of results to return." },
         },
       },
-      "Search structured L1 facts, decisions, and rules",
+      "Search project + global L1 memory or peek sibling projects read-only",
     ),
     def(
       "fc_kb_record",
       "KB Record",
-      "Record a durable L1 fact, decision, or guardrail rule with provenance and optional file/symbol code anchors.",
+      "Record a durable L1 fact, decision, or guardrail rule with provenance and optional file/symbol code anchors. Pass `scope='user'` to record globally across projects.",
       {
         type: "object",
         required: ["kind", "title", "body"],
@@ -1229,6 +1254,15 @@ function buildToolDefinitions(
           kind: { type: "string", enum: ["fact", "decision", "rule"] },
           title: { type: "string", description: "Concise entry title." },
           body: { type: "string", description: "Detailed statement, rationale, or invariant." },
+          scope: {
+            type: "string",
+            description:
+              "'project' (default, workspace store) or 'user'/'global' (global user store, never exported to repo entries.jsonl).",
+          },
+          always_include: {
+            type: "boolean",
+            description: "Include this entry in L0 briefs automatically when relevant.",
+          },
           authority: {
             type: "string",
             enum: ["human_decided", "human_stated", "agent_observed", "agent_inferred"],

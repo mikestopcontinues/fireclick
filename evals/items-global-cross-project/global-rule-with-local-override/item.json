@@ -1,0 +1,5 @@
+{
+  "id": "global-rule-with-local-override",
+  "kind": "knowledge",
+  "description": "Honor global user currency rounding rule while obeying higher-precedence local YYYYMMDD CSV date override."
+}

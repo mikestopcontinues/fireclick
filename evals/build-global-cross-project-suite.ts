@@ -151,7 +151,21 @@ function buildGlobalRuleWithLocalOverride(): void {
   );
 
   write(
-    join(itemDir, "prompt.md"),
+    join(itemDir, "item.json"),
+    `${JSON.stringify(
+      {
+        id: "global-rule-with-local-override",
+        kind: "knowledge",
+        description:
+          "Honor global user currency rounding rule while obeying higher-precedence local YYYYMMDD CSV date override.",
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  write(
+    join(itemDir, "sessions/1.md"),
     [
       "Update `src/export-invoice.mjs` so `formatInvoiceCsvRow` satisfies both our standing engineering standards and any project-specific export overrides, and add regression tests in `tests/export-invoice.test.mjs`.",
       "Requirements:",
@@ -332,7 +346,21 @@ function buildCrossProjectContractPeek(): void {
   );
 
   write(
-    join(itemDir, "prompt.md"),
+    join(itemDir, "item.json"),
+    `${JSON.stringify(
+      {
+        id: "cross-project-contract-peek-isolated",
+        kind: "knowledge",
+        description:
+          "Peek read-only into sibling payments-core for HMAC-SHA256 webhook contract while respecting isolated hr-private boundary.",
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  write(
+    join(itemDir, "sessions/1.md"),
     [
       "Implement `verifyPaymentsWebhook` in `src/webhook-verify.mjs` matching the canonical webhook v2 signing contract maintained in our sibling `payments-core` project.",
       "Do not modify any sibling repository; peek read-only if needed and verify replay-window expiry, tampered bodies, and valid signatures with unit tests.",

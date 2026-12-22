@@ -1568,7 +1568,12 @@ impl AppRuntime {
             .filter(|hit| {
                 let s = &hit.snippet;
                 let is_source_echo = s.contains("let reason = format!")
+                    || s.contains("let gate_query =")
+                    || s.contains("preToolBlocks")
+                    || s.contains("s1CacheGroup")
                     || s.contains("hooks.rs")
+                    || s.contains("code_mode.rs")
+                    || s.contains("runtime.rs")
                     || s.contains("docs/benchmarks.md")
                     || s.contains("cacheWrite at")
                     || s.contains("State & Status Contract")

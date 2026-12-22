@@ -15,8 +15,10 @@ Every harness shares one workspace truth store backed by local SQLite (`~/.agent
    - Injected automatically at turn start (zero bytes emitted on empty unseeded workspaces) and refreshed as delta updates only when project state or touched file anchors change.
    - Filtered by active **domain lenses** and ranked by hybrid `FTS5` + `candle` embeddings + System-1 Decision scoring.
    - **Rule:** Act directly on `L0` when it answers your question without re-querying `L1` or `L2`.
-2. **`L1` Structured Store (`fact` | `decision` | `rule`):**
-   - Query via `fc_kb_query` (or `fc.kb.query` inside `fc_code`) when `L0` does not already cover the target module.
+2. **`L1` Structured Store (`fact` | `decision` | `rule`) + Global User Memory & Cross-Project Peek:**
+   - Query via `fc_kb_query` (or `fc.kb.query` inside `fc_code`) when `L0` does not already cover the target module. Default queries search the active workspace plus lower-ranked global user memory (`stores/user/store.db`), with active local overrides shadowing conflicting global entries.
+   - **Cross-project read-only peek:** When a task references a contract, decision, or convention maintained in another repository, peek it read-only via `fc_kb_query({ query, project: '<slug>' })` or `fc_kb_query({ query, scope: 'all' })` (and list registered non-isolated projects via `fc.projects.list()` in `fc_code`) instead of crawling sibling filesystem paths.
+   - **Global vs. project capture:** Pass `scope: 'user'` on `fc_kb_record` only for truly cross-project standing preferences/rules (never exported to repo `.fireclick/entries.jsonl`); keep repo-specific invariants in the default `project` scope.
    - Batch durable findings, architectural decisions, and invariants in one turn via `fc_batch` or `fc_code` (`{ ephemeral: true }` for temporary read-only probes; external MCP tools bridged in `.fireclick/mcps.json` are searchable via `fc.catalog.search` and callable via `fc.mcp.call`).
 3. **`L2` Redacted Session Archive (`sessions.db` — Episodic Envelopes & Verbatim Fallback):**
    - On cold `L1` workspaces with archived history, `L0` surfaces newest-first **Episodic Session Envelopes** (`Scope (#t0)` + `Settled outcome`). Check `Scope (#t0)` first (ignore sessions governing adjacent subsystems), and treat newer dated service-wide conventions as superseding older package-specific notes.

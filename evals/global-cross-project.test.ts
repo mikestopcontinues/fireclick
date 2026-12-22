@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { auditSuiteGraderHygiene, injectHarnessNoiseArtifacts } from "./grader-fuzz.ts";
+import { GLOBAL_CROSS_PROJECT_ITEMS_DIR, loadSuiteItems } from "./parity-runner.ts";
 
 const EVALS_DIR = import.meta.dirname;
 const SUITE_DIR = resolve(EVALS_DIR, "items-global-cross-project");
@@ -36,6 +37,13 @@ test("global-cross-project suite passes static grader hygiene audit", () => {
   ensureBuiltSuite();
   const violations = auditSuiteGraderHygiene(SUITE_DIR);
   assert.deepEqual(violations, [], `Hygiene violations: ${JSON.stringify(violations)}`);
+  const loaded = loadSuiteItems(GLOBAL_CROSS_PROJECT_ITEMS_DIR, "global-cross-project");
+  assert.deepEqual(
+    loaded.map((i) => i.id),
+    ["cross-project-contract-peek-isolated", "global-rule-with-local-override"],
+  );
+  assert.ok(loaded[0]!.siblingSeedJsonPath?.endsWith("sibling-seed.json"));
+  assert.ok(loaded[1]!.globalSeedJsonPath?.endsWith("global-seed.json"));
 });
 
 test("global-rule-with-local-override rejects starter, float shortcut, and ISO-only shortcut; accepts BigInt half-even + local YYYYMMDD", async () => {

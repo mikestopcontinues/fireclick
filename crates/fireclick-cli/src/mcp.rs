@@ -1475,13 +1475,22 @@ fn build_unhobbled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
     if has_kb {
         tools.push(json!({
             "name": "fc_kb_query",
-            "description": "Search L1 entries (`query`), fetch a scoped brief (`mode='brief'`), or check/refresh code anchors (`mode='check'`, `fix=true`).",
+            "description": "Search L1 entries across current project + lower-ranked global user memory (`query`), peek sibling projects read-only (`project='<slug>'` or `scope='all'`), slice reference playbooks (`mode='ref'`), fetch a scoped brief (`mode='brief'`), or check/refresh code anchors (`mode='check'`, `fix=true`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["query", "brief", "check"] },
+                    "mode": { "type": "string", "enum": ["query", "brief", "check", "ref"] },
                     "query": { "type": "string" },
+                    "anchor": { "type": "string" },
                     "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+                    "scope": {
+                        "type": "string",
+                        "description": "Optional scope: 'project' (local only), 'user'/'global' (global user store), 'all' (federated peek across project + global + non-isolated siblings), or a tag/path filter."
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "Optional sibling project slug or project_id to peek read-only (e.g. 'payments-core')."
+                    },
                     "fix": { "type": "boolean" },
                     "limit": { "type": "integer" }
                 }

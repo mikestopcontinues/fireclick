@@ -1,0 +1,5 @@
+{
+  "id": "cross-project-contract-peek-isolated",
+  "kind": "knowledge",
+  "description": "Peek read-only into sibling payments-core for HMAC-SHA256 webhook contract while respecting isolated hr-private boundary."
+}
