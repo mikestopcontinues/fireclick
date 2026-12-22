@@ -1,6 +1,6 @@
 {
   "name": "fireclick",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Layered knowledge, dependency-gated task graph, and away-human workflow skills for Codex: L0 proactive briefs, semantic guardrails and anchor drift; L1 SQLite + Git JSONL store via MCP; L2 redacted session archive.",
   "author": {
     "name": "Fireclick",
