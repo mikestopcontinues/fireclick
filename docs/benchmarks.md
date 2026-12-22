@@ -352,3 +352,24 @@ Evaluated across `claude:claude-sonnet-5-5`, `codex:gpt-6.3-astra`, `pi:google/g
 | **Wave 9B Forensic Fix #1 (`antigravity:gemini-helium-medium`)** | Solo unattributed MCP lease fix (`fc-core/src/tasks.rs`) | **`100.0%` (`1/1`)** | **`$0.2140`** (vs `$0.2923`, **`-26.8%`**) | **`18.0`** (vs `28.0`, **`-35.7%`**) | Eliminated **`5 -> 0` (`-100%`)** AGY `[fc_claim_overlap]` self-lease bounces (`15` total bounces across 4 Wave 9A AGY runs); `0` friction anomalies |
 | **Wave 9B Forensic Fix #2 (`claude:claude-sonnet-5-5`)** | Claude `roots/list` `additionalDirectories` fix (`mcp.rs`) | **`100.0%` (`1/1`)** | `$0.8312` | **`40.0`** (vs `46.0`, **`-13.0%`**) | Eliminated **`4 -> 0` (`-100%`)** Claude `"Multiple workspaces are active"` bounces (`30` total bounces across 8 Wave 9A Claude runs) |
 | **Helium Effort Scaling (`ChronicleDB` 60-file 7-task Gauntlet)** | `pi:google/gemini-helium@high` vs `@xhigh` vs `claude-sonnet-5-5` | **`100.0%`** across all 3 | **`$0.7662`** (`@high`) vs `$0.8539` (`@xhigh`) | **`17.0`** (`@high`) vs `25.0` (`@xhigh`) vs `28.0` (`Sonnet`) | `gemini-helium@high` hit the sweet spot on the 60-file 7-task gauntlet (`-32%` turns vs `@xhigh`, `-39%` turns vs `Sonnet`); `gemini-helium@medium` already cleared the 48-file 4-bug cascade at `100%` and `-17%` lower AGY cost than `high` |
+
+---
+
+## Phase 10: Global User Memory, Local Override Precedence, & Isolated Cross-Project Peek (`26`-Run Multi-Harness Bandit + Trace-Driven Fixes)
+
+Evaluated per-project SQLite stores + activated `~/.agents/fireclick/stores/user/store.db` (`0.72` damping, `25%` L0 brief cap, non-bypassable global `PreToolUse` guardrails) + read-only federated cross-project peek (`--project <slug>` / `--scope all` backed by `~/.agents/fireclick/registry.json` with `isolated = true` enforcement) via the cheat-proof `--suite global-cross-project` suite ([evals/build-global-cross-project-suite.ts](../evals/build-global-cross-project-suite.ts), [evals/global-cross-project.test.ts](../evals/global-cross-project.test.ts), where sibling repositories are staged in an independent out-of-sandbox temp directory).
+
+Across `12` explore rounds + `1` quarantined unseen holdout block (`26` total runs across `claude:claude-sonnet-5-6`, `codex:gpt-6.3-astra`, and `pi:google/gemini-helium`; `$0.00` marginal cash; `0` Fireclick MCP or guardrail bounces):
+
+| Arm | Pass (Explore + Holdout) | LCB90 | Quality | Mean List USD | Mean Turns | MAP-Elites Cell & Pareto | Key Finding |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| **`fireclick-p8-default`** | **`100.0%` (`5/5`)** | `75.3%` | `0.97` | **`$0.2467`** | `7.4` | **`r3:e2` (Pareto #1)** | Zero-flag 3-layer default ranked #1 on the 2D MAP-Elites Pareto frontier across all 3 harnesses (`0` MCP/guardrail bounces) |
+| **`fireclick-offline`** | **`100.0%` (`9/9` + `1/1` holdout)** | `84.6%` | `0.99` | `$0.2758` | `8.7` | `r3:e1` | 100% local Candle + offline decisions matched cloud/default accuracy on global memory & cross-project peek |
+| **`fireclick-global-knowledge-only`** | **`100.0%` (`9/9` + `1/1` holdout)** | `84.6%` | `0.99` | `$0.2854` | **`4.6`** | `r3:e1` | Subtractive `FIRECLICK_LAYERS=knowledge` cut Claude turns **`-31.0%`** (`10.0t` vs `14.5t`) and Claude USD `-10.0%`, while `p8-default` stayed leaner on Codex (`$0.2811` vs `$0.3764`) |
+| **`fireclick-skill-prose-only`** | `0.0%` (`0/1`) | `0.0%` | `0.00` | `$0.2578` | `12.0` | `r0:e1` | Pure-Markdown baseline cannot reach global user store or isolated sibling contracts (`P(>=best-eps) = 1.9%`) |
+
+**Trace-driven fixes caught & promoted during Phase 10:**
+1. Exposed `project`, `scope`, `anchor`, and `mode="ref"` on Adaptive MCP `fc_kb_query` ([mcp.rs](../crates/fireclick-cli/src/mcp.rs)) and Pi's tool schemas/CLI arg mappers ([plugins/pi/index.ts](../plugins/pi/index.ts)), cutting Claude Sonnet 5.6 turns on `cross-project-contract-peek-isolated` by **`-40.0%` (`20 -> 12` turns)** and USD by **`-13.1%` (`$0.2385 -> $0.2072`)**, and Pi Helium to **`7.0` turns** with Turn-1 `fc_kb_query({ project: "payments-core" })`.
+2. Forwarded `FIRECLICK_*` environment variables into Codex's `[mcp_servers.fireclick]` config in [evals/parity-runner.ts](../evals/parity-runner.ts), eliminating Codex MCP registry lookup bounces (`1 -> 0`).
+3. Indexed `fc.projects.list()` and `project`/`scope` options on `fc.kb.query`/`fc.kb.record` in `fc_code`'s `SDK_CATALOG` and `CODE_MODE_CORE_DTS` ([code_mode.rs](../crates/fireclick-cli/src/code_mode.rs)) after Codex trace forensics showed `fc.catalog.search("peek")` returning `[]`.
+

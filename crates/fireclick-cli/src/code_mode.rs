@@ -29,12 +29,15 @@ declare const fc: {
   batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; transitions?: TaskTransition[] }): BatchResult;
   kb: {
     brief(opts?: string | { query?: string; files?: string[]; role?: "director"|"worker"|"critic"; task_id?: string; lens?: "security"|"skeptic"|"verifier"; max_tokens?: number }): { brief: string };
-    query(q: string | { query: string; mode?: "query"|"brief"|"check"|"ref"; kind?: "fact"|"decision"|"rule"; files?: string[]; tags?: string[]; limit?: number; rerank?: boolean }): { count: number; entries: Entry[] };
-    record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"verify"|"block"; freeze_paths?: boolean; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string }): { entry: Entry };
+    query(q: string | { query: string; mode?: "query"|"brief"|"check"|"ref"; kind?: "fact"|"decision"|"rule"; scope?: "project"|"user"|"all"; project?: string; files?: string[]; tags?: string[]; limit?: number; rerank?: boolean }): { count: number; entries: Entry[] };
+    record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; scope?: "project"|"user"; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"verify"|"block"; freeze_paths?: boolean; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string }): { entry: Entry };
     supersede(upd: { id: string; new_id?: string; title: string; body: string; authority?: string; source_quote?: string; anchors?: string[]; tags?: string[] }): { entry: Entry; superseded_id: string };
     withdraw(id: string): { entry: Entry };
     check(opts?: { fix?: boolean }): KbCheckReport;
     consolidate(): ConsolidationReport;
+  };
+  projects: {
+    list(): { projects: Array<{ slug: string; project_id: string; path: string; isolated: boolean; active_entries: number; open_tasks: number }> };
   };
   decisions: {
     open(d: { id?: string; ref?: string; title: string; body?: string; recommended?: string; options?: string[]; requires?: string[]; blocks?: string[]; anchors?: string[] }): { decision: Entry };
@@ -120,14 +123,20 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
     SdkCatalogItem {
         namespace: "kb",
         method: "fc.kb.query",
-        signature: "fc.kb.query(queryOrOpts: string | { query, kind?, files?, tags?, limit?, rerank? })",
-        summary: "Hybrid FTS5 + embedding + optional cross-encoder search over active L1 facts, decisions, and rules.",
+        signature: "fc.kb.query(queryOrOpts: string | { query, kind?, scope?: 'project'|'user'|'all', project?: string, files?, tags?, limit?, rerank? })",
+        summary: "Hybrid FTS5 + embedding + cross-encoder search over active project + global user L1 entries, or read-only cross-project sibling peek via project='<slug>' / scope='all'.",
     },
     SdkCatalogItem {
         namespace: "kb",
         method: "fc.kb.record",
-        signature: "fc.kb.record({ id?, kind: 'fact'|'decision'|'rule', title, body, authority?, rule_effect?: 'guide'|'verify'|'block', freeze_paths?, source_quote?, anchors?: ['file:path' | 'symbol:path#Name'], tags? })",
-        summary: "Record a durable L1 fact, decision, or guardrail rule (code-anchored rules default to semantic 'verify' unless freeze_paths=true).",
+        signature: "fc.kb.record({ id?, kind: 'fact'|'decision'|'rule', title, body, scope?: 'project'|'user', authority?, rule_effect?: 'guide'|'verify'|'block', freeze_paths?, source_quote?, anchors?: ['file:path' | 'symbol:path#Name'], tags? })",
+        summary: "Record a durable project or global user-scoped L1 fact, decision, or guardrail rule (code-anchored rules default to semantic 'verify' unless freeze_paths=true).",
+    },
+    SdkCatalogItem {
+        namespace: "projects",
+        method: "fc.projects.list",
+        signature: "fc.projects.list(): { projects: RegisteredProject[] }",
+        summary: "List registered sibling projects discoverable for read-only cross-project peek (respecting isolated=true opt-outs).",
     },
     SdkCatalogItem {
         namespace: "kb",
@@ -3666,5 +3675,29 @@ rl.on("line", (line) => {
         assert_eq!(r["goodBuild"]["valid"], json!(true));
         assert_eq!(r["badResearch"]["valid"], json!(false));
         assert_eq!(r["goodResearch"]["valid"], json!(true));
+    }
+
+    #[test]
+    fn sdk_catalog_and_dts_expose_cross_project_peek_and_projects_list() {
+        assert!(CODE_MODE_CORE_DTS.contains("projects: {"));
+        assert!(CODE_MODE_CORE_DTS.contains("project?: string"));
+        assert!(CODE_MODE_CORE_DTS.contains("scope?: \"project\"|\"user\"|\"all\""));
+
+        let peek_hits: Vec<&str> = SDK_CATALOG
+            .iter()
+            .filter(|item| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    item.namespace, item.method, item.signature, item.summary
+                )
+                .to_lowercase();
+                hay.contains("peek")
+            })
+            .map(|item| item.method)
+            .collect();
+        assert!(
+            peek_hits.contains(&"fc.kb.query") && peek_hits.contains(&"fc.projects.list"),
+            "expected fc.kb.query and fc.projects.list in peek catalog hits, got {peek_hits:?}"
+        );
     }
 }
