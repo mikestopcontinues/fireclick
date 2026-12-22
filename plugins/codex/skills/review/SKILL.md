@@ -5,7 +5,7 @@ description: "Review code, architecture, or plans through risk-selected lenses (
 
 # Workflow Layer: Risk-Selected Review Lenses
 
-Select **at most one** primary lens matched to the highest-risk surface of the actual `git diff` (skip extra review passes on low-risk routine edits). On high-stakes auth, crypto, concurrency, or wire-format milestones — **after** a passing test/dry-run — optionally run a bounded (`<= 2` rounds) read-only fresh-context Critic (`fc_kb_brief(role='critic')`) tasked strictly with falsifying concrete defects (`path:line` + end-to-end misuse path) rather than style commentary. Run `fireclick models route --role critic --task security --current-model <current>` to select an allowed **cross-family ("alt")** CLI/model from the live Pareto frontier so the critic avoids self-preference bias and correlated blind spots.
+Select **at most one** primary lens matched to the highest-risk surface of the actual `git diff` (skip extra review passes on low-risk routine edits). On high-stakes auth, crypto, concurrency, or wire-format milestones — **after** a passing test/dry-run — optionally run a bounded (`<= 2` rounds) read-only fresh-context Critic (`fc_search({ target: 'brief', role: 'critic' })`) tasked strictly with falsifying concrete defects (`path:line` + end-to-end misuse path) rather than style commentary. Run `fireclick models route --role critic --task security --current-model <current>` to select an allowed **cross-family ("alt")** CLI/model from the live Pareto frontier so the critic avoids self-preference bias and correlated blind spots.
 
 ## Review Discipline
 

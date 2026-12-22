@@ -17,7 +17,6 @@ use fireclick_cli::backend::{
     AnyBackend, BackendSelectionOverrides, ExecutionContext, SkillBackend, open_backend,
     remote_auth_status, run_remote_oauth_login, validate_and_normalize_remote_mcp_url,
 };
-use fireclick_cli::capfs::materialize_capfs;
 use fireclick_cli::code_mode::execute_code_mode;
 use fireclick_cli::eval_replay::generate_field_replay_suite;
 use fireclick_cli::hooks::{HookTarget, handle_hook, run_after_stop_worker_file};
@@ -176,14 +175,7 @@ enum Commands {
     /// Run fast 0-output-token System-1 classification/decisions (`noul`, `choice`, `score`) over text or stdin.
     Classify(ClassifyArgs),
 
-    /// Materialize a user-space `mcpfs`-style capability directory (tools/, resources/, skills/).
-    Capfs {
-        /// Destination directory (defaults to `<workspace_store>/capfs`).
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
-
-    /// Invoke a single MCP tool handler directly from CLI/capfs wrappers.
+    /// Invoke a single MCP tool handler directly from CLI wrappers.
     #[command(hide = true)]
     McpCall {
         tool: String,
@@ -1249,18 +1241,6 @@ fn run_command(
             print_json(out.as_json())
         }
         Commands::Classify(args) => run_classify_command(args, explicit_cwd, as_json),
-        Commands::Capfs { dir } => {
-            ensure_not_forced_remote("capfs", overrides)?;
-            let cwd = resolve_effective_cwd(explicit_cwd, None);
-            let rt = AppRuntime::open(&cwd)?;
-            let root = materialize_capfs(&rt, dir.as_deref())?;
-            if as_json {
-                print_json(&json!({ "capfs_dir": root }))?;
-            } else {
-                println!("{}", root.display());
-            }
-            Ok(())
-        }
         Commands::McpCall { tool, args_json } => {
             let parsed: Value = serde_json::from_str(args_json.trim())
                 .map_err(|e| CliError::Usage(format!("invalid MCP tool JSON args: {e}")))?;

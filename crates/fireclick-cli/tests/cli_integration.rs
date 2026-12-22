@@ -1246,11 +1246,7 @@ fn phase2_factorial_m1_m2_m3_mechanisms_end_to_end() -> TestResult {
     );
 
     // -----------------------------------------------------------------------
-    // M2 (`FIRECLICK_EXP_UNHOBBLED_BATCH=1`):
-    //   - `tools/list` exposes exactly 6 consolidated tools (`fc_batch`, `fc_status`, `fc_kb_query`, `fc_task_transition`, `fc_decide`, `fc_sessions_search`)
-    //   - `fireclick batch --payload` executes atomic multi-record + task mutations
-    //   - Intra-session TurnStart (`UserPromptSubmit`) skips duplicate unchanged L0 re-delivery!
-    // -----------------------------------------------------------------------
+    // M2 (`fc_batch` atomic mutations + Core4 4-tool surface + intra-session L0 skip):
     let m2_env = [("FIRECLICK_EXP_UNHOBBLED_BATCH", "1")];
     let list_req = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}).to_string(),
@@ -1271,8 +1267,8 @@ fn phase2_factorial_m1_m2_m3_mechanisms_end_to_end() -> TestResult {
         .ok_or("missing m2 tools")?;
     assert_eq!(
         m2_tools.len(),
-        6,
-        "M2 unhobbled surface must expose 6 tools"
+        4,
+        "Core4 default surface must expose 4 orthogonal tools"
     );
 
     let batch_out = run_cli(
@@ -1891,7 +1887,7 @@ fn phase3_factorial_w1_w2_k2_cli_and_hooks() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn phase4a_tool_architectures_code_mode_lazy_cache_and_capfs() -> TestResult {
+fn core4_and_hot3_tool_architectures_with_code_mode_sandbox() -> TestResult {
     let tmp = TempDir::new()?;
     let repo = tmp.path().join("repo");
     let fc_home = tmp.path().join("as-home");
@@ -1903,8 +1899,9 @@ fn phase4a_tool_architectures_code_mode_lazy_cache_and_capfs() -> TestResult {
     )?;
     git_commit_all(&repo, "init codec")?;
 
-    // 1. Pure Code Mode (`code-pure`): exposes 1 tool (`fc_code`), executes TS + SAVEPOINT rollback.
-    let pure_rpc = [
+    // 1. Default Core4 exposes 4 orthogonal tools (`fc_status`, `fc_search`, `fc_batch`, `fc_code`)
+    //    and `fc_code` executes TypeScript atomically with `fc.help()` introspection.
+    let core4_rpc = [
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
         json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -1919,113 +1916,33 @@ fn phase4a_tool_architectures_code_mode_lazy_cache_and_capfs() -> TestResult {
     ]
     .join("\n")
         + "\n";
-    let pure_out = run_cli(
-        &repo,
-        &fc_home,
-        &["mcp"],
-        &[("FIRECLICK_EXP_TOOL_ARCH", "code-pure")],
-        Some(&pure_rpc),
-    )?;
-    assert_eq!(pure_out.code, 0, "stderr: {}", pure_out.stderr);
-    let pure_lines: Vec<Value> = pure_out
+    let core4_out = run_cli(&repo, &fc_home, &["mcp"], &[], Some(&core4_rpc))?;
+    assert_eq!(core4_out.code, 0, "stderr: {}", core4_out.stderr);
+    let core4_lines: Vec<Value> = core4_out
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(
-        pure_lines[0]["result"]["tools"].as_array().map(Vec::len),
-        Some(1)
+        core4_lines[0]["result"]["tools"].as_array().map(Vec::len),
+        Some(4)
     );
-    assert_eq!(pure_lines[0]["result"]["tools"][0]["name"], "fc_code");
     assert_eq!(
-        pure_lines[1]["result"]["structuredContent"]["result"]["ready"],
+        core4_lines[1]["result"]["structuredContent"]["result"]["ready"],
         json!(["task-codec"])
     );
 
-    // 2. Hybrid Code Mode (`code-hybrid`): exposes 2 tools (`fc_status`, `fc_code`).
-    let hyb_out = run_cli(
+    // 2. Optional `code-hot3` exposes 3 tools (`fc_status`, `fc_batch`, `fc_code`).
+    let hot3_out = run_cli(
         &repo,
         &fc_home,
         &["mcp"],
-        &[("FIRECLICK_EXP_TOOL_ARCH", "code-hybrid")],
+        &[("FIRECLICK_EXP_TOOL_ARCH", "code-hot3")],
         Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n"),
     )?;
-    let hyb_val: Value = serde_json::from_str(hyb_out.stdout.trim())?;
-    assert_eq!(hyb_val["result"]["tools"].as_array().map(Vec::len), Some(2));
-
-    // 3. Lazy L1 Tool Cache (`lazy-cache`): starts with 3 hot tools, promotes `fc_decide` + emits `list_changed` when a decision opens!
-    let lazy_rpc = [
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
-        json!({
-            "jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{
-                "name":"fc_batch",
-                "arguments":{
-                    "decisions":[{"action":"open","id":"dec-wire","title":"Choose compression"}]
-                }
-            }
-        })
-        .to_string(),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}).to_string(),
-    ]
-    .join("\n")
-        + "\n";
-    let lazy_out = run_cli(
-        &repo,
-        &fc_home,
-        &["mcp"],
-        &[("FIRECLICK_EXP_TOOL_ARCH", "lazy-cache")],
-        Some(&lazy_rpc),
-    )?;
-    assert_eq!(lazy_out.code, 0);
-    let lazy_lines: Vec<Value> = lazy_out
-        .stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(serde_json::from_str)
-        .collect::<Result<Vec<_>, _>>()?;
-    // Line 0: initial tools/list (4 hot tools: fc_status, fc_batch, fc_task_transition, fc_kb_query)
-    assert_eq!(
-        lazy_lines[0]["result"]["tools"].as_array().map(Vec::len),
-        Some(4)
-    );
-    // Line 2: notifications/tools/list_changed emitted right after fc_batch opened dec-wire!
-    assert_eq!(lazy_lines[2]["method"], "notifications/tools/list_changed");
-    // Line 3: promoted tools/list now includes `fc_decide` (5 tools)!
-    assert_eq!(
-        lazy_lines[3]["result"]["tools"].as_array().map(Vec::len),
-        Some(5)
-    );
-
-    // 4. User-Space `mcpfs` Capability Filesystem (`capfs`): 0 MCP schemas, materializes executable tools!
-    let cap_mcp = run_cli(
-        &repo,
-        &fc_home,
-        &["mcp"],
-        &[("FIRECLICK_EXP_TOOL_ARCH", "capfs")],
-        Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n"),
-    )?;
-    let cap_mcp_val: Value = serde_json::from_str(cap_mcp.stdout.trim())?;
-    assert_eq!(
-        cap_mcp_val["result"]["tools"].as_array().map(Vec::len),
-        Some(0)
-    );
-
-    let cap_mount = run_cli(&repo, &fc_home, &["capfs"], &[], None)?;
-    assert_eq!(cap_mount.code, 0);
-    let cap_dir = PathBuf::from(cap_mount.stdout.trim());
-    assert!(cap_dir.join("resources/api.d.ts").is_file());
-    assert!(cap_dir.join("tools/code").is_file());
-
-    let tool_exec = Command::new(cap_dir.join("tools/code"))
-        .arg("{\"code\":\"return fc.status().done_count;\"}")
-        .env("FIRECLICK_HOME", &fc_home)
-        .env("FIRECLICK_BIN", bin_path())
-        .output()?;
-    assert!(tool_exec.status.success());
-    let tool_val: Value = serde_json::from_str(&String::from_utf8_lossy(&tool_exec.stdout))?;
-    assert_eq!(tool_val["ok"], json!(true));
+    let hot3_val: Value = serde_json::from_str(hot3_out.stdout.trim())?;
+    assert_eq!(hot3_val["result"]["tools"].as_array().map(Vec::len), Some(3));
 
     Ok(())
 }
@@ -6740,6 +6657,185 @@ fn core4_exposes_compact_orthogonal_schemas_and_dispatch_end_to_end()
     assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("t-core4"));
     assert_eq!(lines[5]["result"]["isError"], false);
     assert_eq!(lines[6]["result"]["isError"], false);
+
+    Ok(())
+}
+
+#[test]
+fn secretary_lifecycle_auto_closes_on_reply_formats_cleanly_and_skips_missing_dirs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let fc_home = tmp.path().join("fc-home");
+    let repo = tmp.path().join("active-app");
+    let doomed_repo = tmp.path().join("renamed-away-app");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/main.rs"), "fn main() {}\n")?;
+    init_git_repo(&repo)?;
+    fs::create_dir_all(doomed_repo.join("src"))?;
+    fs::write(doomed_repo.join("src/lib.rs"), "pub fn old() {}\n")?;
+    init_git_repo(&doomed_repo)?;
+
+    // 1. Turn 1 Stop in active-app captures a bold Needs-you question with trailing lead text
+    // and options without dangling `**` or duplicated title in the rendered human report.
+    let stop1 = json!({
+        "hook_event_name": "Stop",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-sec-life",
+        "last_assistant_message": "### Summary\nPrepared migration.\n\n### Needs you\n1. **Which deployment cadence should we default to for automated nightly canary builds across all staging clusters?** Once you pick, I will wire the workflow.\n   - A. (Recommended) Daily at 02:00 UTC.\n   - B. Weekly on Monday.\n"
+    })
+    .to_string();
+    let out1 = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&stop1),
+    )?;
+    assert_eq!(out1.code, 0, "stderr: {}", out1.stderr);
+
+    // Also record an explicit (non-auto-captured) decision to prove TurnStart/Stop only retire
+    // `auto-captured` session items, never explicit human/agent `fc_batch` decisions.
+    let explicit_dec = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "decide",
+            "open",
+            "--id",
+            "dec-explicit-keep",
+            "--title",
+            "Keep explicit decision open",
+            "--body",
+            "Explicitly opened decision must survive casual turn replies.",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(explicit_dec.code, 0, "stderr: {}", explicit_dec.stderr);
+
+    // Register a decision in `doomed_repo` before deleting that directory from disk.
+    let doomed_stop = json!({
+        "hook_event_name": "Stop",
+        "cwd": doomed_repo.to_string_lossy(),
+        "session_id": "sess-doomed",
+        "last_assistant_message": "### Needs you\n1. **Ghost decision from deleted directory?**\n   - A. Yes\n"
+    })
+    .to_string();
+    let out_doomed = run_cli(
+        &doomed_repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&doomed_stop),
+    )?;
+    assert_eq!(out_doomed.code, 0, "stderr: {}", out_doomed.stderr);
+
+    // Check human secretary formatting before deleting doomed_repo: no dangling `**` and no verbatim duplicate title line.
+    let human1 = run_cli(&repo, &fc_home, &["secretary"], &[], None)?;
+    assert_eq!(human1.code, 0, "stderr: {}", human1.stderr);
+    assert!(
+        !human1.stdout.contains("…**"),
+        "title should close bold cleanly before any ellipsis or word boundary: {}",
+        human1.stdout
+    );
+    assert!(
+        human1.stdout.contains("Once you pick, I will wire the workflow."),
+        "lead text after bold title must be preserved in body: {}",
+        human1.stdout
+    );
+    assert!(
+        human1.stdout.contains("renamed-away-app"),
+        "expected doomed_repo before deletion: {}",
+        human1.stdout
+    );
+
+    // Delete `doomed_repo` from disk (simulating directory rename/removal) and confirm Secretary skips it.
+    fs::remove_dir_all(&doomed_repo)?;
+    let sec_after_rm = run_cli(&repo, &fc_home, &["secretary", "--json"], &[], None)?;
+    assert_eq!(sec_after_rm.code, 0, "stderr: {}", sec_after_rm.stderr);
+    let sec_val_rm: Value = serde_json::from_str(&sec_after_rm.stdout)?;
+    assert!(
+        !sec_after_rm.stdout.contains("renamed-away-app"),
+        "deleted workspace_root must be filtered from secretary report: {}",
+        sec_after_rm.stdout
+    );
+    assert_eq!(sec_val_rm["total_open_decisions"], json!(2));
+
+    // 2. User replies in `sess-sec-life` (TurnStart) -> auto-captured Needs-you from Turn 1 closes automatically,
+    // while `dec-explicit-keep` stays open!
+    let turn2 = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-sec-life",
+        "prompt": "Go with A — daily at 02:00 UTC."
+    })
+    .to_string();
+    let out_t2 = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&turn2),
+    )?;
+    assert_eq!(out_t2.code, 0, "stderr: {}", out_t2.stderr);
+
+    let sec_after_reply = run_cli(&repo, &fc_home, &["secretary", "--json"], &[], None)?;
+    assert_eq!(sec_after_reply.code, 0, "stderr: {}", sec_after_reply.stderr);
+    let sec_val_reply: Value = serde_json::from_str(&sec_after_reply.stdout)?;
+    assert_eq!(
+        sec_val_reply["total_open_decisions"],
+        json!(1),
+        "only explicit decision should remain open after TurnStart reply: {}",
+        sec_after_reply.stdout
+    );
+    assert_eq!(
+        sec_val_reply["cards"][0]["needs_you"][0]["id"],
+        json!("dec-explicit-keep")
+    );
+
+    // 3. Turn 2 Stop emits a new Needs-you, then Turn 3 Stop completes with NO Needs-you -> Turn 2's auto-captured item retires.
+    let stop2 = json!({
+        "hook_event_name": "Stop",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-sec-life",
+        "last_assistant_message": "### Needs you\n1. **Rotate staging token before cutover?**\n   - A. Yes\n   - B. No\n"
+    })
+    .to_string();
+    let out_s2 = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&stop2),
+    )?;
+    assert_eq!(out_s2.code, 0, "stderr: {}", out_s2.stderr);
+    let sec_after_s2 = run_cli(&repo, &fc_home, &["secretary", "--json"], &[], None)?;
+    let sec_val_s2: Value = serde_json::from_str(&sec_after_s2.stdout)?;
+    assert_eq!(sec_val_s2["total_open_decisions"], json!(2));
+
+    let stop3 = json!({
+        "hook_event_name": "Stop",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-sec-life",
+        "last_assistant_message": "### Summary\nCompleted staging rollout and verified health checks."
+    })
+    .to_string();
+    let out_s3 = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&stop3),
+    )?;
+    assert_eq!(out_s3.code, 0, "stderr: {}", out_s3.stderr);
+    let sec_after_s3 = run_cli(&repo, &fc_home, &["secretary", "--json"], &[], None)?;
+    let sec_val_s3: Value = serde_json::from_str(&sec_after_s3.stdout)?;
+    assert_eq!(
+        sec_val_s3["total_open_decisions"],
+        json!(1),
+        "Turn 3 Stop with no Needs-you must retire Turn 2's auto-captured item: {}",
+        sec_after_s3.stdout
+    );
 
     Ok(())
 }

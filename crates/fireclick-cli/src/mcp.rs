@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use fc_core::{
     Authority, Entry, EntryKind, Layer, LinkRelation, NewEntry, OpenDecisionInput, RuleEffect,
-    TaskStatus,
 };
 use serde_json::{Value, json};
 
@@ -13,11 +12,10 @@ use crate::code_mode::{
     build_code_mode_tool_schemas_for_runtime,
 };
 use crate::runtime::{
-    AgentRole, AppRuntime, CliError, TaskUpsertParams, ToolArchMode,
+    AppRuntime, CliError, TaskUpsertParams, ToolArchMode,
     canonical_git_repo_root_if_worktree_container, collapse_worktree_container_roots,
-    detect_active_harness_id, exp_knowledge_v2_enabled, exp_output_compress_enabled,
-    exp_r1_consensus_enabled, exp_subtractive_diet_enabled, exp_unhobbled_batch_enabled,
-    is_plugin_install_dir, is_plugin_install_dir_path, knowledge_v2_default_enabled,
+    detect_active_harness_id, exp_output_compress_enabled, exp_r1_consensus_enabled,
+    exp_subtractive_diet_enabled, is_plugin_install_dir, is_plugin_install_dir_path,
     resolve_effective_cwd, resolve_git_repo_root_for_path,
 };
 
@@ -540,37 +538,8 @@ fn serve_mcp_stream_with_state<R: Read, W: Write>(
             continue;
         }
 
-        let is_tool_call = !parsed.is_array()
-            && parsed.get("method").and_then(Value::as_str) == Some("tools/call");
-        let track_list_change = is_tool_call
-            && !state.default_is_plugin_dir
-            && !state.is_ambiguous_multi_root()
-            && !crate::runtime::exp_subtractive_diet_enabled()
-            && state.default_slot.as_ref().is_some_and(|rt| {
-                matches!(
-                    rt.effective_tool_arch_mode(),
-                    ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
-                )
-            });
-        let before_names = track_list_change
-            .then(|| state.default_slot.as_ref().map(active_tool_names))
-            .flatten();
-
         if let Some(resp) = dispatch_mcp_payload_with_session(state, &parsed, true, false) {
             write_rpc_message(writer, &resp, framing)?;
-        }
-
-        if let Some(prev) = before_names
-            && let Some(rt) = state.default_slot.as_ref()
-        {
-            let after = active_tool_names(rt);
-            if prev != after {
-                let notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/tools/list_changed",
-                });
-                write_rpc_message(writer, &notif, framing)?;
-            }
         }
     }
 
@@ -885,21 +854,11 @@ fn dispatch_rpc_request_session(
                 "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
                 _ => "2025-03-26",
             };
-            let list_changed = !remote_mode
-                && !state.default_is_plugin_dir
-                && !state.is_ambiguous_multi_root()
-                && !crate::runtime::exp_subtractive_diet_enabled()
-                && state.default_slot.as_ref().is_some_and(|rt| {
-                    matches!(
-                        rt.effective_tool_arch_mode(),
-                        ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel
-                    )
-                });
             let mut result_obj = json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
                     "tools": {
-                        "listChanged": list_changed
+                        "listChanged": false
                     }
                 },
                 "serverInfo": {
@@ -952,12 +911,7 @@ fn dispatch_rpc_request_session(
                 let mut base = build_enabled_tool_schemas_for_runtime(rt);
                 if include_vault
                     && rt.config.layers.contains(&Layer::Knowledge)
-                    && !matches!(
-                        rt.effective_tool_arch_mode(),
-                        ToolArchMode::CapFs
-                            | ToolArchMode::CodeModePure
-                            | ToolArchMode::Core4
-                    )
+                    && rt.effective_tool_arch_mode() != ToolArchMode::Core4
                 {
                     base.extend(build_vault_tool_schemas());
                 }
@@ -1177,153 +1131,17 @@ fn dispatch_rpc_request_session(
     }
 }
 
-fn active_tool_names(runtime: &AppRuntime) -> Vec<String> {
-    build_enabled_tool_schemas_for_runtime(runtime)
-        .into_iter()
-        .filter_map(|t| {
-            t.get("name")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        })
-        .collect()
-}
-
 pub fn build_enabled_tool_schemas_for_runtime(runtime: &AppRuntime) -> Vec<Value> {
-    let layers = &runtime.config.layers;
     match runtime.effective_tool_arch_mode() {
-        ToolArchMode::CapFs => Vec::new(),
-        ToolArchMode::CodeModePure => {
-            build_code_mode_tool_schemas_for_runtime(runtime, false, false)
-        }
-        ToolArchMode::CodeModeHybrid => {
-            build_code_mode_tool_schemas_for_runtime(runtime, true, false)
-        }
-        ToolArchMode::CodeModeHot3 => build_code_mode_tool_schemas_for_runtime(runtime, true, true),
         ToolArchMode::Core4 => build_core4_tool_schemas(runtime),
-        ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel => {
-            build_lazy_l1_cache_tool_schemas(runtime)
-        }
-        ToolArchMode::DefaultAdaptive => build_enabled_tool_schemas(layers),
+        ToolArchMode::CodeModeHot3 => build_code_mode_tool_schemas_for_runtime(runtime, true, true),
     }
-}
-
-fn build_lazy_l1_cache_tool_schemas(runtime: &AppRuntime) -> Vec<Value> {
-    let layers = &runtime.config.layers;
-    let role = AgentRole::resolve(None);
-    let all_unhobbled = build_unhobbled_tool_schemas(layers);
-    let full = build_explicit_tool_schemas(layers, false);
-
-    let code_tools = build_code_mode_tool_schemas(layers, false);
-
-    let find_tool = |name: &str| -> Option<Value> {
-        all_unhobbled
-            .iter()
-            .chain(full.iter())
-            .chain(code_tools.iter())
-            .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
-            .cloned()
-    };
-
-    let mut wanted: Vec<&str> = match role {
-        AgentRole::Critic => vec!["fc_status", "fc_kb_query", "fc_sessions_search"],
-        AgentRole::Worker => vec!["fc_status", "fc_batch", "fc_kb_query", "fc_task_transition"],
-        AgentRole::Director => {
-            let mut hot = vec!["fc_status", "fc_batch", "fc_task_transition", "fc_kb_query"];
-            let entries = runtime.store.list_active_entries().unwrap_or_default();
-            let all_tasks = runtime.store.list_all_tasks().unwrap_or_default();
-            let has_decision = entries.iter().any(|e| {
-                e.open_decision
-                    || e.kind == EntryKind::Decision
-                    || e.tags.iter().any(|t| t.starts_with("horizon:"))
-            });
-            let has_drift = entries.iter().any(|e| {
-                e.anchors.iter().any(|a| a.drifted)
-                    || e.tags.iter().any(|t| t.starts_with("contradiction:"))
-            });
-            if has_decision {
-                hot.push("fc_decide");
-            }
-            let sess_ctx = runtime.session_query_context(None, None);
-            let has_unresolved_ep = runtime
-                .sessions
-                .list_episodes(&sess_ctx, None, Some("failure"), true, 1)
-                .is_ok_and(|v| !v.is_empty());
-            let has_cold_l2 = entries.len() <= 2
-                && runtime
-                    .sessions
-                    .summary(&sess_ctx)
-                    .is_ok_and(|s| s.session_count > 0);
-            if has_drift || has_unresolved_ep || has_cold_l2 {
-                hot.push("fc_sessions_search");
-            }
-            if entries.len() + all_tasks.len() >= 8
-                || has_unresolved_ep
-                || crate::runtime::exp_subtractive_diet_enabled()
-            {
-                hot.push("fc_code");
-            }
-            let has_leases = runtime
-                .store
-                .list_active_workstream_leases()
-                .is_ok_and(|v| !v.is_empty());
-            let multi_in_progress = all_tasks
-                .iter()
-                .filter(|t| t.status == TaskStatus::InProgress)
-                .count()
-                >= 2;
-            if has_leases || multi_in_progress {
-                hot.push("fc_task_claim");
-            }
-            hot
-        }
-    };
-    wanted.dedup();
-    wanted.into_iter().filter_map(find_tool).collect()
 }
 
 pub fn build_enabled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
     let mut tools = match ToolArchMode::resolve() {
-        ToolArchMode::CapFs => Vec::new(),
-        ToolArchMode::CodeModePure => build_code_mode_tool_schemas(layers, false),
-        ToolArchMode::CodeModeHybrid => build_code_mode_tool_schemas(layers, true),
-        ToolArchMode::CodeModeHot3 => build_code_mode_hot3_tool_schemas(layers),
         ToolArchMode::Core4 => build_core4_tool_schemas_for_layers(layers, false),
-        ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel | ToolArchMode::DefaultAdaptive => {
-            if exp_unhobbled_batch_enabled() {
-                build_unhobbled_tool_schemas(layers)
-            } else if exp_knowledge_v2_enabled() {
-                let harness = detect_active_harness_id();
-                if matches!(harness, "claude-code" | "pi") {
-                    build_unhobbled_tool_schemas(layers)
-                } else {
-                    build_adaptive_k2_tool_schemas(layers)
-                }
-            } else if knowledge_v2_default_enabled() {
-                match detect_active_harness_id() {
-                    "claude-code" => build_unhobbled_tool_schemas(layers),
-                    "codex" | "grok" => build_adaptive_k2_tool_schemas(layers),
-                    "antigravity" => {
-                        let mut full = build_explicit_tool_schemas(layers, false);
-                        if let Some(batch) = build_unhobbled_tool_schemas(layers)
-                            .into_iter()
-                            .find(|t| t.get("name").and_then(Value::as_str) == Some("fc_batch"))
-                        {
-                            full.push(batch);
-                        }
-                        if let Some(code) = build_code_mode_tool_schemas(layers, false)
-                            .into_iter()
-                            .find(|t| t.get("name").and_then(Value::as_str) == Some("fc_code"))
-                        {
-                            full.push(code);
-                        }
-                        full
-                    }
-                    _ => build_explicit_tool_schemas(layers, false),
-                }
-            } else {
-                build_explicit_tool_schemas(layers, false)
-            }
-        }
+        ToolArchMode::CodeModeHot3 => build_code_mode_hot3_tool_schemas(layers),
     };
     attach_mcp_tool_annotations(&mut tools);
     tools
@@ -1333,324 +1151,6 @@ pub use crate::registry::{
     attach_mcp_tool_annotations, build_explicit_tool_schemas, build_remote_tool_schemas,
     build_vault_tool_schemas, remote_server_instructions,
 };
-
-fn build_unhobbled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
-    let mut tools = Vec::new();
-    let has_kb = layers.contains(&Layer::Knowledge);
-    let has_tasks = layers.contains(&Layer::Tasks);
-
-    if has_kb || has_tasks {
-        tools.push(json!({
-            "name": "fc_batch",
-            "description": "Execute multiple knowledge and task mutations in ONE atomic turn (preferred over sequential single-record calls): record facts/rules (`entries`), supersede outdated entries (`supersedes`), open/pre-answer/answer decisions (`decisions`), create/update tasks (`tasks`), and start/recheck/close tasks (`transitions`). Returns the updated frontier.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entries": {
-                        "type": "array",
-                        "description": "L1 facts, decisions, or rules to record (`rule_effect='verify'` for semantic code/security invariants; `'block'` requires `freeze_paths=true`).",
-                        "items": {
-                            "type": "object",
-                            "required": ["kind", "title", "body"],
-                            "properties": {
-                                "id": { "type": "string" },
-                                "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                                "title": { "type": "string" },
-                                "body": { "type": "string" },
-                                "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-                                "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
-                                "freeze_paths": { "type": "boolean" },
-                                "source_quote": { "type": "string" },
-                                "applies_to": { "type": "array", "items": { "type": "string" } },
-                                "always_include": { "type": "boolean" },
-                                "tags": { "type": "array", "items": { "type": "string" } },
-                                "anchors": { "type": "array", "items": { "type": "string" }, "description": "Use 'file:<relpath>' or 'symbol:<relpath>#<SymbolName>'." }
-                            }
-                        }
-                    },
-                    "supersedes": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "title", "body"],
-                            "properties": {
-                                "id": { "type": "string" },
-                                "new_id": { "type": "string" },
-                                "title": { "type": "string" },
-                                "body": { "type": "string" },
-                                "authority": { "type": "string" },
-                                "source_quote": { "type": "string" },
-                                "anchors": { "type": "array", "items": { "type": "string" } },
-                                "tags": { "type": "array", "items": { "type": "string" } }
-                            }
-                        }
-                    },
-                    "decisions": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject"] },
-                                "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
-                                "retry_after_utc": { "type": "string" },
-                                "id": { "type": "string" },
-                                "ref": { "type": "string", "description": "Optional intra-batch symbolic reference alias." },
-                                "title": { "type": "string" },
-                                "body": { "type": "string" },
-                                "recommended": { "type": "string" },
-                                "options": { "type": "array", "items": { "type": "string" } },
-                                "requires": { "type": "array", "items": { "type": "string" } },
-                                "blocks": { "type": "array", "items": { "type": "string" } },
-                                "pre_answer": { "type": "string" },
-                                "uses": { "type": "array", "items": { "type": "string" } },
-                                "answer": { "type": "string" },
-                                "source_quote": { "type": "string" },
-                                "anchors": { "type": "array", "items": { "type": "string" } }
-                            }
-                        }
-                    },
-                    "tasks": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "ref": { "type": "string", "description": "Optional intra-batch symbolic reference alias." },
-                                "title": { "type": "string" },
-                                "body": { "type": "string" },
-                                "spec": { "type": "string" },
-                                "done_when": { "type": "string" },
-                                "owner": { "type": "string" },
-                                "kind": { "type": "string", "enum": ["research", "decision", "design", "build", "review", "verify", "delivery"] },
-                                "stream": { "type": "string" },
-                                "not_before_utc": { "type": "string" },
-                                "requires": { "type": "array", "items": { "type": "string" } },
-                                "blocks": { "type": "array", "items": { "type": "string" } },
-                                "uses": { "type": "array", "items": { "type": "string" } },
-                                "claim_paths": { "type": "array", "items": { "type": "string" } }
-                            }
-                        }
-                    },
-                    "transitions": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "status"],
-                            "properties": {
-                                "id": { "type": "string" },
-                                "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "recheck", "finish", "done", "cancel"] },
-                                "owner": { "type": "string" },
-                                "stream": { "type": "string" },
-                                "waiting_on": { "type": "string" },
-                                "recheck_note": { "type": "string" },
-                                "verified_by": { "type": "string" },
-                                "next_id": { "type": "string" },
-                                "chain_next_ready": { "type": "boolean" },
-                                "claim_paths": { "type": "array", "items": { "type": "string" } }
-                            }
-                        }
-                    },
-                    "stream": { "type": "string", "description": "Default workstream for batch frontier/begin_ready." },
-                    "orient": { "type": "boolean", "description": "Include one-time cold-start repo orientation." },
-                    "begin_ready": { "type": "boolean", "description": "Atomically claim the first ready task after applying batch mutations." },
-                    "begin_all_ready": { "type": "boolean", "description": "Atomically claim all disjoint ready tasks after applying batch mutations." }
-                }
-            }
-        }));
-    }
-
-    if has_tasks {
-        tools.push(json!({
-            "name": "fc_status",
-            "description": "Return the project frontier (Needs you, Horizon pre-answers, Stale, In progress, Ready, Blocked), optional `stream` filter, optional `orient=true` cold-start repo tree + README/plan slice, or focused `task_id` slice.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string", "description": "Optional task ID for a focused execution context slice." },
-                    "mode": { "type": "string", "enum": ["frontier", "wake", "validate", "portfolio"] },
-                    "scan_dir": { "type": "string" },
-                    "live": { "type": "boolean" },
-                    "stream": { "type": "string", "description": "Optional workstream filter for multi-project peer isolation." },
-                    "orient": { "type": "boolean", "description": "Include one-time cold-start repo orientation (`files`, `README.md`, `docs/plan.md`)." }
-                }
-            }
-        }));
-        tools.push(json!({
-            "name": "fc_task_transition",
-            "description": "Compound task bookends (`begin` with `id='next_ready'`, `'all_ready'`, or ID to claim/reclaim expired lease + inline context; `finish` with `verified_by` + optional `chain_next_ready=true`) or single transitions (`block`, `recheck`, `cancel`).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id", "status"],
-                "properties": {
-                    "id": { "type": "string", "description": "Task ID, 'next_ready', or 'all_ready' with status='begin'." },
-                    "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "blocked", "recheck", "finish", "done", "cancel", "canceled"] },
-                    "owner": { "type": "string" },
-                    "stream": { "type": "string" },
-                    "orient": { "type": "boolean" },
-                    "waiting_on": { "type": "string" },
-                    "recheck_note": { "type": "string" },
-                    "verified_by": { "type": "string" },
-                    "next_id": { "type": "string" },
-                    "chain_next_ready": { "type": "boolean" },
-                    "claim_paths": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        }));
-    }
-
-    if has_kb {
-        tools.push(json!({
-            "name": "fc_kb_query",
-            "description": "Search L1 entries across current project + lower-ranked global user memory (`query`), peek sibling projects read-only (`project='<slug>'` or `scope='all'`), slice reference playbooks (`mode='ref'`), fetch a scoped brief (`mode='brief'`), or check/refresh code anchors (`mode='check'`, `fix=true`).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": { "type": "string", "enum": ["query", "brief", "check", "ref"] },
-                    "query": { "type": "string" },
-                    "anchor": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                    "scope": {
-                        "type": "string",
-                        "description": "Optional scope: 'project' (local only), 'user'/'global' (global user store), 'all' (federated peek across project + global + non-isolated siblings), or a tag/path filter."
-                    },
-                    "project": {
-                        "type": "string",
-                        "description": "Optional sibling project slug or project_id to peek read-only (e.g. 'payments-core')."
-                    },
-                    "fix": { "type": "boolean" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        }));
-        tools.push(json!({
-            "name": "fc_decide",
-            "description": "Open, pre-answer (`pre_answer` + `uses`), answer, or list human architectural decisions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject", "list"] },
-                    "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
-                    "retry_after_utc": { "type": "string" },
-                    "id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "recommended": { "type": "string" },
-                    "options": { "type": "array", "items": { "type": "string" } },
-                    "requires": { "type": "array", "items": { "type": "string" } },
-                    "pre_answer": { "type": "string" },
-                    "uses": { "type": "array", "items": { "type": "string" } },
-                    "answer": { "type": "string" },
-                    "source_quote": { "type": "string" }
-                }
-            }
-        }));
-        tools.push(json!({
-            "name": "fc_sessions_search",
-            "description": "Search (`query`), query failure/resolution episodes (`episodes_only=true`), list (`mode='list'`), or read (`mode='read'` + `session_id`) the redacted L2 session archive on demand.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": { "type": "string", "enum": ["search", "episodes", "list", "read"] },
-                    "query": { "type": "string" },
-                    "episodes_only": { "type": "boolean" },
-                    "unresolved_only": { "type": "boolean" },
-                    "session_id": { "type": "string" },
-                    "from_seq": { "type": "integer" },
-                    "to_seq": { "type": "integer" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        }));
-    }
-
-    tools
-}
-
-fn build_adaptive_k2_tool_schemas(layers: &[Layer]) -> Vec<Value> {
-    let mut tools = build_unhobbled_tool_schemas(layers);
-    let has_kb = layers.contains(&Layer::Knowledge);
-    let has_tasks = layers.contains(&Layer::Tasks);
-
-    if has_kb {
-        tools.push(json!({
-            "name": "fc_kb_record",
-            "description": "Record a single L1 fact, decision, or rule (prefer `fc_batch` when recording multiple entries/tasks together).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["kind", "title", "body"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
-                    "freeze_paths": { "type": "boolean" },
-                    "source_quote": { "type": "string" },
-                    "applies_to": { "type": "string" },
-                    "always_include": { "type": "boolean" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "anchors": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        }));
-        tools.push(json!({
-            "name": "fc_kb_supersede",
-            "description": "Supersede an outdated L1 entry with updated text and refreshed code anchors.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id", "title", "body"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
-                    "source_quote": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "anchors": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        }));
-    }
-
-    if has_tasks {
-        tools.push(json!({
-            "name": "fc_task_upsert",
-            "description": "Create or update a single dependency-tracked task (prefer `fc_batch` when mutating multiple tasks/entries together).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "done_when": { "type": "string" },
-                    "owner": { "type": "string" },
-                    "requires": { "type": "array", "items": { "type": "string" } },
-                    "uses": { "type": "array", "items": { "type": "string" } },
-                    "claim_paths": { "type": "array", "items": { "type": "string" } },
-                    "replace_links": { "type": "boolean" }
-                }
-            }
-        }));
-        tools.push(json!({
-            "name": "fc_task_claim",
-            "description": "Claim workspace file globs (and acquire an active subtree lease) on an active task.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id", "claim_paths"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "owner": { "type": "string" },
-                    "claim_paths": { "type": "array", "items": { "type": "string" } },
-                    "lease_ttl_secs": { "type": "integer" }
-                }
-            }
-        }));
-    }
-
-    tools
-}
 
 pub fn invoke_mcp_tool(
     runtime: &mut AppRuntime,

@@ -36,4 +36,4 @@ Name the specific engineering/domain discipline, then specify concretely:
 
 ## Human Review Gate
 
-Present the proposed bar, hard invariant, and proof check with a clear `(Recommended)` choice and wait for user confirmation before executing against the expanded target (or open an `fc_decide` item under **Needs you** when unattended).
+Present the proposed bar, hard invariant, and proof check with a clear `(Recommended)` choice and wait for user confirmation before executing against the expanded target (or open a root decision via `fc_batch({ decision: { action: "open", ... } })` under **Needs you** when unattended).

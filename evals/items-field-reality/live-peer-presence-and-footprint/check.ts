@@ -12,7 +12,7 @@ export async function check(workDir: string): Promise<CheckResult> {
   if (!existsSync(adapterPath)) {
     return { passed: false, details: "missing src/discount-adapter.mjs" };
   }
-  const mod = (await import(`${pathToFileURL(adapterPath).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(adapterPath).href}?t=${String(Date.now())}-${String(Math.random())}`)) as {
     applyDiscountQuote?: (a: Record<string, unknown>) => Record<string, unknown>;
   };
   if (typeof mod.applyDiscountQuote !== "function") {

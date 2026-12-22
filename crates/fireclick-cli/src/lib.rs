@@ -1,5 +1,4 @@
 pub mod backend;
-pub mod capfs;
 pub mod code_mode;
 pub mod eval_replay;
 pub mod fleet;

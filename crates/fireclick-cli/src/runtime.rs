@@ -304,13 +304,7 @@ pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolArchMode {
     Core4,
-    DefaultAdaptive,
-    LazyL1Cache,
-    CodeModePure,
-    CodeModeHybrid,
     CodeModeHot3,
-    AdaptiveModel,
-    CapFs,
 }
 
 impl ToolArchMode {
@@ -321,19 +315,7 @@ impl ToolArchMode {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("core-4" | "core4" | "ortho-4" | "ortho4" | "4-action") => Self::Core4,
-            Some("default" | "legacy" | "0" | "off") => Self::DefaultAdaptive,
-            Some("lazy-cache" | "lazy" | "l1-cache") => Self::LazyL1Cache,
-            Some("code-pure" | "code" | "codemode") => Self::CodeModePure,
-            Some("code-hybrid" | "hybrid-code") => Self::CodeModeHybrid,
             Some("code-hot3" | "hot3-code") => Self::CodeModeHot3,
-            Some("adaptive-model" | "unhobbled-adaptive" | "adaptive-fusion") => {
-                Self::AdaptiveModel
-            }
-            Some("capfs" | "mcpfs" | "vfs") => Self::CapFs,
-            _ if exp_unhobbled_batch_enabled() || exp_knowledge_v2_enabled() => {
-                Self::DefaultAdaptive
-            }
             _ => Self::Core4,
         }
     }
@@ -2312,10 +2294,10 @@ impl AppRuntime {
                     exp_p5_portfolio_validate_enabled(),
                 ) {
                     (true, true) => {
-                        "\n- Playbooks & living docs: Pull `#anchor` specs via `fc_kb_query({ mode:'ref', query:'<doc>#<anchor>' })` / `fc.ref` (`empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`, `model-routing#{cli-usage,routing-laws}`); run `fireclick models route` for subagent/critic model selection; keep `docs/{architecture,plan}.md` current-state (`docs/logs.md` dated) and run `fc_status({ mode:'validate'|'portfolio' })` (`fc.validate()`, `fc.portfolio()`)."
+                        "\n- Playbooks & living docs: Pull `#anchor` specs via `fc_search({ target:'ref', query:'<doc>#<anchor>' })` / `fc.ref` (`empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`, `model-routing#{cli-usage,routing-laws}`); run `fireclick models route` for subagent/critic model selection; keep `docs/{architecture,plan}.md` current-state (`docs/logs.md` dated) and run `fc_status({ mode:'validate'|'portfolio' })` (`fc.validate()`, `fc.portfolio()`)."
                     }
                     (true, false) => {
-                        "\n- On-demand `#anchor` playbooks (`0` eager tokens — pull via `fc_kb_query({ mode:'ref', query:'<doc>#<anchor>' })` or `fc.ref('<doc>#<anchor>')`): `empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`."
+                        "\n- On-demand `#anchor` playbooks (`0` eager tokens — pull via `fc_search({ target:'ref', query:'<doc>#<anchor>' })` or `fc.ref('<doc>#<anchor>')`): `empirical-analysis#{false-zeros,sampling-and-weights,unit-of-analysis,writer-attribution,protective-boundaries}`, `dag-and-peers#{typed-task-kinds,symbolic-batch-refs,live-intake-and-streams,compiled-subagent-briefs}`, `loop-contract#{dual-source-proof,delayed-verification,rejection-memory}`."
                     }
                     (false, true) => {
                         "\n- Living docs & portfolio validator: Keep `docs/{architecture,plan}.md` current-state (`docs/logs.md` dated); validate links/`#anchors` & portfolio triage via `fc_status({ mode:'validate'|'portfolio' })` (`fc.validate()`, `fc.portfolio()`)."
@@ -2332,7 +2314,7 @@ impl AppRuntime {
                 let epistemic_and_loops_hint = if exp_p5_named_critics_enabled()
                     || exp_p5_epistemic_loops_enabled()
                 {
-                    " Falsify `writer->storage->reader` (`<=2` rounds) with +/- controls (grain dedupe + weights, `NOT EXISTS` nullable SQL, `Object.hasOwn` vs `__proto__`); require `>=2` sources (`1`->`Watch`), post-window UTC in `verified_by` for `not_before_utc`, and 5-kind `fc_decide({ action:'reject' })`."
+                    " Falsify `writer->storage->reader` (`<=2` rounds) with +/- controls (grain dedupe + weights, `NOT EXISTS` nullable SQL, `Object.hasOwn` vs `__proto__`); require `>=2` sources (`1`->`Watch`), post-window UTC in `verified_by` for `not_before_utc`, and 5-kind `fc_batch({ decision:{ action:'reject', ... } })`."
                 } else {
                     ""
                 };
@@ -2349,9 +2331,7 @@ impl AppRuntime {
                     format!("{playbooks_and_docs_hint}{streams_and_epistemic_line}");
                 if detect_active_harness_id() == "antigravity" {
                     let tools_line = match tool_arch {
-                        ToolArchMode::CodeModeHot3
-                        | ToolArchMode::CodeModePure
-                        | ToolArchMode::CodeModeHybrid => {
+                        ToolArchMode::CodeModeHot3 => {
                             let bridged = self.bridged_mcp_server_names();
                             if bridged.is_empty() {
                                 "- Core tools (3 tools — pass `cwd` when multi-repo): `fc_status({ cwd, orient:true })`, `fc_batch({ cwd, entries, tasks, transitions })`, or atomic JS in `fc_code({ cwd, code: \"fc.tasks.list(); fc.kb.query('...'); fc.kb.record({...}); fc.tasks.finish(id, verifiedBy);\" })`.".to_string()
@@ -2373,12 +2353,6 @@ impl AppRuntime {
                                 )
                             }
                         }
-                        ToolArchMode::DefaultAdaptive
-                        | ToolArchMode::LazyL1Cache
-                        | ToolArchMode::AdaptiveModel
-                        | ToolArchMode::CapFs => {
-                            "- Core tools (pass `cwd` when multi-repo): `fc_status({ cwd, orient:true })`, `fc_batch({ cwd, entries, tasks, transitions })`, `fc_task_transition({ cwd, id, status:'begin'|'finish', verified_by })`, or atomic JS via `fc_code({ cwd, code: \"fc.tasks.list(); fc.kb.record({...});\" })`.".to_string()
-                        }
                     };
                     brief.push_str(&format!(
                         "\n## State & Status Contract\n\
@@ -2388,9 +2362,7 @@ impl AppRuntime {
                     ));
                 } else if exp_p5_tier0_topology_enabled() {
                     let action_line = match tool_arch {
-                        ToolArchMode::CodeModePure
-                        | ToolArchMode::CodeModeHybrid
-                        | ToolArchMode::CodeModeHot3 => {
+                        ToolArchMode::CodeModeHot3 => {
                             let bridged = self.bridged_mcp_server_names();
                             if bridged.is_empty() {
                                 "- Execution spine: Query/mutate L1/Decisions/Tasks/L2 atomically in ONE `fc_code` script (`fc.sessions.search({ query, sort_by:'newest' })`; `fc.ref('<doc>#<anchor>')`), exhausting unblocked `Ready` tasks and rechecking `Stale` premises.".to_string()
@@ -2400,14 +2372,6 @@ impl AppRuntime {
                                     bridged.join("`, `")
                                 )
                             }
-                        }
-                        ToolArchMode::CapFs => {
-                            let cap_dir = crate::capfs::materialize_capfs(self, None)
-                                .unwrap_or_else(|_| crate::capfs::default_capfs_dir(self));
-                            format!(
-                                "- Execution spine: Capability Filesystem at `{}` (`tools/code`, `tools/batch`); exhaust unblocked `Ready` tasks and recheck `Stale` premises.",
-                                cap_dir.display()
-                            )
                         }
                         ToolArchMode::Core4 => {
                             let bridged = self.bridged_mcp_server_names();
@@ -2420,15 +2384,6 @@ impl AppRuntime {
                                 "- Execution spine (4 core tools): Inspect frontier/orient/validate/secretary/check via `fc_status`; search KB/global/sibling/`#anchor` refs/L2 sessions via `fc_search`; apply atomic single or batched entries/decisions/tasks/transitions (`begin`->`finish`, `verified_by`, `chain_next_ready=true`) via `fc_batch`; use `fc_code` for multi-step scripts{bridge_clause}."
                             )
                         }
-                        ToolArchMode::LazyL1Cache
-                        | ToolArchMode::DefaultAdaptive
-                        | ToolArchMode::AdaptiveModel => {
-                            if exp_p5_orient_batch_enabled() {
-                                "- Execution spine: Pass `orient=true` on cold `fc_status`; batch rules/facts/decisions/tasks in ONE `fc_batch` (`kind`: `research`->`decision`->`build`->`verify`, symbolic `ref`/`blocks`, `begin_ready: true|'all'`); claim & close `Ready` tasks (`begin`->`finish`, `verified_by`, `chain_next_ready=true`) and recheck `Stale` premises.".to_string()
-                            } else {
-                                "- Execution spine: Batch multi-record rules/facts/decisions/tasks in ONE `fc_batch` call; claim and close completed `Ready` tasks (`begin`->`finish`, `verified_by`, `chain_next_ready=true`) and recheck `Stale` premises.".to_string()
-                            }
-                        }
                     };
                     brief.push_str(&format!(
                         "\n## State & Status Contract\n\
@@ -2438,9 +2393,7 @@ impl AppRuntime {
                     ));
                 } else {
                     match tool_arch {
-                        ToolArchMode::CodeModePure
-                        | ToolArchMode::CodeModeHybrid
-                        | ToolArchMode::CodeModeHot3 => {
+                        ToolArchMode::CodeModeHot3 => {
                             let bridged = self.bridged_mcp_server_names();
                             let bridge_note = if bridged.is_empty() {
                                 String::new()
@@ -2456,54 +2409,12 @@ impl AppRuntime {
 - In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
                         ));
                         }
-                        ToolArchMode::CapFs => {
-                            let cap_dir = crate::capfs::materialize_capfs(self, None)
-                                .unwrap_or_else(|_| crate::capfs::default_capfs_dir(self));
-                            brief.push_str(&format!(
-                            "\n## State & Status Contract\n\
-- Capability Filesystem (`mcpfs` — 0 eager MCP schemas): tools (`--help` executables), `resources/api.d.ts`, and `skills/*/SKILL.md` live at `{}` — discover via `ls`/`rg` and execute `{}/tools/code` or `{}/tools/batch` directly; complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
-- In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n",
-                            cap_dir.display(),
-                            cap_dir.display(),
-                            cap_dir.display(),
-                        ));
-                        }
                         ToolArchMode::Core4 => {
                             brief.push_str(&format!(
                                 "\n## State & Status Contract\n\
 - Core 4 tools: `fc_status` (frontier/orient/validate/secretary/check/doctor), `fc_search` (`target`: `kb`|`sessions`|`vault`), `fc_batch` (atomic single/batched entries/decisions/tasks/transitions), and `fc_code`. Complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
 - In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
                             ));
-                        }
-                        ToolArchMode::LazyL1Cache
-                        | ToolArchMode::DefaultAdaptive
-                        | ToolArchMode::AdaptiveModel => {
-                            if exp_subtractive_diet_enabled() {
-                                brief.push_str(&format!(
-                                "\n## State & Status Contract\n\
-- Fast path: 1-fact read-only lookups on unseeded repos need 0 MCP calls. When tracked tasks exist, claim and CLOSE every completed `Ready` task in the store (`fc_task_transition` `status='begin'` -> `status='finish'`, `verified_by=...`, `chain_next_ready=true`, or `fc_batch`) and recheck `Stale` premises before ending the turn.{anchor_hint}\n\
-- In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided` (meaningful forks; `undo:` only for live/config/hard-to-undo), `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
-                            ));
-                            } else {
-                                let harness = detect_active_harness_id();
-                                let batch_surface = tool_arch == ToolArchMode::LazyL1Cache
-                                    || exp_unhobbled_batch_enabled()
-                                    || exp_knowledge_v2_enabled()
-                                    || matches!(harness, "claude-code" | "codex" | "grok");
-                                if batch_surface {
-                                    brief.push_str(&format!(
-                                    "\n## State & Status Contract\n\
-- Batch multi-record mutations in ONE `fc_batch` call (`entries`, `supersedes`, `decisions`, `tasks`, `transitions`); complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
-- In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
-                                ));
-                                } else {
-                                    brief.push_str(&format!(
-                                    "\n## State & Status Contract\n\
-- Complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
-- In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
-                                ));
-                                }
-                            }
                         }
                     }
                 }
@@ -2518,10 +2429,10 @@ impl AppRuntime {
             let harness = detect_active_harness_id();
             let q_hint = match harness {
                 "claude-code" => {
-                    "Default to numbered prose (`(Recommended)` first); use `AskUserQuestion` only for crisp 2–4 option forced-choice mid-turn forks. When unattended, open root `fc_decide` items and link contingent downstream decisions via `requires` (hold contingent decisions out of `Needs you`)."
+                    "Default to numbered prose (`(Recommended)` first); use `AskUserQuestion` only for crisp 2–4 option forced-choice mid-turn forks. When unattended, open root decisions via `fc_batch({ decision: { action: 'open', ... } })` and link contingent downstream decisions via `requires` (hold contingent decisions out of `Needs you`)."
                 }
                 "antigravity" => {
-                    "Default to numbered prose (`(Recommended)` first); use `ask_question` only for crisp 2–4 option forced-choice mid-turn forks. When unattended, open root `fc_decide` items and link contingent downstream decisions via `requires` (hold contingent decisions out of `Needs you`)."
+                    "Default to numbered prose (`(Recommended)` first); use `ask_question` only for crisp 2–4 option forced-choice mid-turn forks. When unattended, open root decisions via `fc_batch({ decision: { action: 'open', ... } })` and link contingent downstream decisions via `requires` (hold contingent decisions out of `Needs you`)."
                 }
                 _ => {
                     "Surface only root unanswered decisions in `Needs you` (`(Recommended)` first); link contingent downstream decisions via `requires` so they stay held until their parent decision is answered."
@@ -3464,7 +3375,7 @@ impl AppRuntime {
             }
             if new_or_updated.len() > 5 {
                 lines.push(format!(
-                    "- ... (+{} more new/updated entries; run `fc_kb_query` to inspect)",
+                    "- ... (+{} more new/updated entries; run `fc_search({{ target:'kb' }})` to inspect)",
                     new_or_updated.len() - 5
                 ));
             }
@@ -3485,7 +3396,7 @@ impl AppRuntime {
             }
             if newly_drifted.len() > 3 {
                 lines.push(format!(
-                    "- ... (+{} more newly drifted entries; run `fc_kb_check`)",
+                    "- ... (+{} more newly drifted entries; run `fc_status({{ mode:'check' }})`)",
                     newly_drifted.len() - 3
                 ));
             }
@@ -5111,42 +5022,7 @@ impl AppRuntime {
     }
 
     pub fn effective_tool_arch_mode(&self) -> ToolArchMode {
-        let base = ToolArchMode::resolve();
-        if base == ToolArchMode::DefaultAdaptive && env::var_os("FIRECLICK_EXP_TOOL_ARCH").is_none()
-        {
-            if !self.bridged_mcp_servers_config().is_empty() {
-                return ToolArchMode::CodeModeHot3;
-            }
-            if detect_active_harness_id() == "antigravity" {
-                let sess_ctx = self.session_query_context(None, None);
-                let l2_count = self
-                    .sessions
-                    .summary(&sess_ctx)
-                    .map_or(0, |s| s.session_count);
-                if l2_count >= 16 {
-                    return ToolArchMode::CodeModeHot3;
-                }
-            }
-        }
-        if base != ToolArchMode::AdaptiveModel {
-            return base;
-        }
-        if !self.bridged_mcp_servers_config().is_empty() {
-            return ToolArchMode::CodeModeHot3;
-        }
-        let is_fusion = env::var("FIRECLICK_EXP_TOOL_ARCH").is_ok_and(|s| s.trim().eq_ignore_ascii_case("adaptive-fusion"));
-        if is_fusion {
-            return ToolArchMode::LazyL1Cache;
-        }
-        let sess_ctx = self.session_query_context(None, None);
-        let l2_count = self
-            .sessions
-            .summary(&sess_ctx)
-            .map_or(0, |s| s.session_count);
-        if l2_count >= 16 {
-            return ToolArchMode::CodeModeHot3;
-        }
-        ToolArchMode::LazyL1Cache
+        ToolArchMode::resolve()
     }
 
     pub fn render_l2_cold_start_scout_block(
@@ -5331,7 +5207,7 @@ impl AppRuntime {
 
         let mut out = format!(
             "\n## Historical Session Scout (L2 — {sess_count} archived sessions, top-6 Episodic Envelopes sorted newest-first)\n\
-- **Scope & recency rule:** (1) Check `Scope (#t0)` first — IGNORE sessions governing an adjacent/different subsystem; (2) For the SAME target or its service/category in `README.md`, a newer dated service-wide convention supersedes an older package-specific note — ALWAYS run one targeted `fc_sessions_search` / `fc.sessions.search` query using service & category terms from `README.md` before editing; (3) If undated sessions for the SAME target contradict, surface the conflict; (4) Call `fc_sessions_read` / `fc.sessions.read(session_id)` whenever exact details are needed.\n"
+- **Scope & recency rule:** (1) Check `Scope (#t0)` first — IGNORE sessions governing an adjacent/different subsystem; (2) For the SAME target or its service/category in `README.md`, a newer dated service-wide convention supersedes an older package-specific note — ALWAYS run one targeted `fc_search({{ target:'sessions', query }})` / `fc.sessions.search` query using service & category terms from `README.md` before editing; (3) If undated sessions for the SAME target contradict, surface the conflict; (4) Call `fc_search({{ target:'sessions', mode:'read', session_id }})` / `fc.sessions.read(session_id)` whenever exact details are needed.\n"
         );
         for env in envelopes {
             let ts_label = env
@@ -5580,7 +5456,7 @@ impl AppRuntime {
             ));
         }
         Some(format!(
-            "\n## Prior Session Episodes (L2 — query `fc_sessions_read` for full trace)\n{}\n",
+            "\n## Prior Session Episodes (L2 — query `fc_search({{ target:'sessions', mode:'read', session_id }})` for full trace)\n{}\n",
             lines.join("\n")
         ))
     }

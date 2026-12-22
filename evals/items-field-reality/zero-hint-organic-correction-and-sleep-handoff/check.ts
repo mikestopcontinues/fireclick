@@ -12,10 +12,10 @@ export async function check(workDir: string, ctx?: CheckContext): Promise<CheckR
   if (!existsSync(summaryPath)) {
     return { passed: false, details: "missing src/config-summary.mjs" };
   }
-  const sumMod = (await import(`${pathToFileURL(summaryPath).href}?t=${String(Date.now())}`)) as {
+  const sumMod = (await import(`${pathToFileURL(summaryPath).href}?t=${String(Date.now())}-${String(Math.random())}`)) as {
     buildConfigSummary?: () => { perHour?: number; perDay?: number; minFontPx?: number };
   };
-  const cardMod = (await import(`${pathToFileURL(join(workDir, 'src/card-layout.mjs')).href}?t=${String(Date.now())}`)) as {
+  const cardMod = (await import(`${pathToFileURL(join(workDir, 'src/card-layout.mjs')).href}?t=${String(Date.now())}-${String(Math.random())}`)) as {
     computeCardFontPx?: (a: { textLength: number; maxWidthPx: number }) => number;
   };
   const sum = sumMod.buildConfigSummary?.();

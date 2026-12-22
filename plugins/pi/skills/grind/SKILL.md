@@ -17,7 +17,7 @@ Deliver a remarkable result — cohesive as a product, clean in architecture, an
 
 - Use the harness's persistent goal/wake mechanisms where available (honoring `fc_status(mode="wake")` circuit breakers on unattended schedules), and otherwise drive every unblocked `Ready` task to verified completion inside the active session.
 - Default to Single Coherent Director (`T0`) in an isolated Git worktree; use compiled `all_ready` worker slice briefs (`delegate`) only across `>= 3` genuinely disjoint subtrees, retaining full ownership of integration and end-to-end verification.
-- **Never weaken acceptance criteria (`fc_monotonic_policy`):** Do not edit `done_when` or `verify_cmd` to manufacture a green check; if a criterion proves genuinely unsatisfiable, open a root decision (`fc_decide(action="open")`) with evidence.
+- **Never weaken acceptance criteria (`fc_monotonic_policy`):** Do not edit `done_when` or `verify_cmd` to manufacture a green check; if a criterion proves genuinely unsatisfiable, open a root decision (`fc_batch({ decision: { action: "open", ... } })`) with evidence.
 
 ## 3. Push Past the First Passing Check
 
@@ -25,4 +25,4 @@ Treat green unit tests as the baseline, not the finish line. Audit the integrate
 
 - **Product & UX:** Exercise the real end-to-end flow, cold-start behavior, failure diagnostics, and awkward edge states.
 - **Architecture:** Enforce deep modules, narrow interfaces, illegal states made unrepresentable, and zero obsolete compatibility shims.
-- **Code & Critics:** Run a fresh-context `review` Critic (`fc_kb_brief(role="critic")`) on high-risk or milestone diffs; investigate findings against running code, fix supported defects, simplify wherever deletion improves clarity, and re-verify at the layer of the claim (`verify`) before closing.
+- **Code & Critics:** Run a fresh-context `review` Critic (`fc_search({ target: "brief", role: "critic" })`) on high-risk or milestone diffs; investigate findings against running code, fix supported defects, simplify wherever deletion improves clarity, and re-verify at the layer of the claim (`verify`) before closing.

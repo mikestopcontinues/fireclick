@@ -501,20 +501,7 @@ exit 2
       assert.equal(trRes.content?.length, 2);
       assert.match(trRes.content?.[1]?.text ?? "", /kb_anchor_drift/);
 
-      // Phase 2 factorial flags in Pi extension: M2 unhobbled mode registers 6 tools; M3 slices mode registers 15 tools.
-      const m2Tools = new Map<string, PiToolDefinition>();
-      createFireclickPiExtension({
-        launcherPath: mockLauncher,
-        env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_EXP_UNHOBBLED_BATCH: "1" },
-      })({
-        on() {},
-        registerTool(def: PiToolDefinition) {
-          m2Tools.set(def.name, def);
-        },
-      });
-      assert.equal(m2Tools.size, 6);
-      assert.ok(m2Tools.has("fc_batch"));
-
+      // Universal Core4 surface is always 4 orthogonal tools (optional `code-hot3` exposes 3).
       const core4Tools = new Map<string, PiToolDefinition>();
       createFireclickPiExtension({
         launcherPath: mockLauncher,

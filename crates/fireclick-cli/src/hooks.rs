@@ -587,6 +587,13 @@ fn handle_turn_or_session_start(
         None
     };
 
+    if !is_session_start
+        && prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+        && crate::runtime::exp_w12_stop_decision_capture_enabled()
+    {
+        close_session_auto_captured_needs_you(runtime, session_id);
+    }
+
     if crate::runtime::exp_w12_correction_gate_enabled()
         && let Some(ref p_text) = prompt
     {
@@ -1795,6 +1802,7 @@ fn handle_stop(
         if !last_msg.trim().is_empty() {
             capture_needs_you_decisions_from_reply(
                 runtime,
+                session_id,
                 last_msg,
                 state.last_prompt.as_deref(),
             );
@@ -2549,17 +2557,80 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     }
 }
 
+fn close_session_auto_captured_needs_you(runtime: &mut AppRuntime, session_id: &str) {
+    if !runtime.config.layers.contains(&Layer::Knowledge) {
+        return;
+    }
+    let sid_slug = sanitize_slug(session_id);
+    if sid_slug.is_empty() {
+        return;
+    }
+    let session_tag = format!("session:{sid_slug}");
+    let existing = runtime.store.list_active_entries().unwrap_or_default();
+    let mut closed_any = false;
+    for entry in existing {
+        if entry.kind == fc_core::EntryKind::Decision
+            && entry.open_decision
+            && entry.tags.iter().any(|t| t == "auto-captured")
+            && entry.tags.iter().any(|t| t == &session_tag)
+            && runtime.store.withdraw_entry(&entry.id).is_ok()
+        {
+            closed_any = true;
+        }
+    }
+    if closed_any {
+        let _ = runtime.sync_jsonl_after_write();
+    }
+}
+
+fn clean_needs_you_title_and_lead(raw_line: &str) -> (String, Option<String>) {
+    let trimmed = raw_line.trim();
+    if let Some(after_open) = trimmed.strip_prefix("**")
+        && let Some((bold_part, rest)) = after_open.split_once("**")
+    {
+        let title = truncate_clean_title(bold_part.trim(), 110);
+        let tail = rest.trim().trim_start_matches(':').trim();
+        let lead = (!tail.is_empty()).then(|| tail.to_string());
+        return (title, lead);
+    }
+    let cleaned = trimmed.replace("**", "");
+    let title = truncate_clean_title(cleaned.trim(), 110);
+    let lead = (cleaned.trim().chars().count() > 110).then(|| cleaned.trim().to_string());
+    (title, lead)
+}
+
+fn truncate_clean_title(text: &str, max_chars: usize) -> String {
+    let cleaned = text.replace("**", "");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    if let Some(space_idx) = cut.rfind(' ')
+        && space_idx > max_chars / 2
+    {
+        return format!("{}…", cut[..space_idx].trim_end());
+    }
+    format!("{}…", cut.trim_end())
+}
+
 /// Wave 12: Deterministically parses `Needs you` sections (or explicit overnight held decisions)
 /// at `Stop` and records them into SQLite with full trade-off context so decisions survive compaction
-/// and surface in `fireclick secretary`.
+/// and surface in `fireclick secretary`. Prior auto-captured items from the same session are retired
+/// whenever a newer turn completes or the user replies on the next turn.
 fn capture_needs_you_decisions_from_reply(
     runtime: &mut AppRuntime,
+    session_id: &str,
     assistant_reply: &str,
     user_prompt: Option<&str>,
 ) {
     if !runtime.config.layers.contains(&Layer::Knowledge) {
         return;
     }
+    // Retire any prior auto-captured `Needs you` items from this exact session so only the latest
+    // unanswered turn's questions remain open (and turns finishing with no `Needs you` clear them).
+    close_session_auto_captured_needs_you(runtime, session_id);
+
     let existing = runtime.store.list_active_entries().unwrap_or_default();
     let mut recorded_any = false;
 
@@ -2594,7 +2665,7 @@ fn capture_needs_you_decisions_from_reply(
                       body_lines: &mut Vec<String>,
                       dst: &mut Vec<(String, String)>| {
         if let Some(t) = title_opt.take() {
-            let clean_t = t.trim().trim_matches('*').trim().to_string();
+            let (clean_t, lead_tail) = clean_needs_you_title_and_lead(&t);
             let low_t = clean_t.to_ascii_lowercase();
             let is_empty_placeholder = clean_t.len() < 8
                 || low_t.starts_with("none")
@@ -2602,13 +2673,20 @@ fn capture_needs_you_decisions_from_reply(
                 || low_t.starts_with("n/a")
                 || low_t.starts_with("no open decision");
             if !is_empty_placeholder {
-                let body = body_lines.join("\n").trim().to_string();
-                let full_body = if body.is_empty() {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(lead) = lead_tail {
+                    parts.push(lead);
+                }
+                let rest = body_lines.join("\n").trim().to_string();
+                if !rest.is_empty() {
+                    parts.push(rest);
+                }
+                let full_body = if parts.is_empty() {
                     clean_t.clone()
                 } else {
-                    format!("{clean_t}\n{body}")
+                    parts.join("\n")
                 };
-                dst.push((clean_t.chars().take(110).collect(), full_body));
+                dst.push((clean_t, full_body));
             }
         }
         body_lines.clear();
@@ -2658,7 +2736,7 @@ fn capture_needs_you_decisions_from_reply(
                     && st.len() >= 16
                 {
                     items.push((
-                        st.chars().take(100).collect(),
+                        truncate_clean_title(st, 100),
                         format!("Deferred decision held for human confirmation: {st}"),
                     ));
                     break;
@@ -2667,6 +2745,7 @@ fn capture_needs_you_decisions_from_reply(
         }
     }
 
+    let sid_slug = sanitize_slug(session_id);
     for (title, body) in items.into_iter().take(4) {
         let low_t = title.to_ascii_lowercase();
         let dup = existing.iter().any(|e| {
@@ -2680,6 +2759,10 @@ fn capture_needs_you_decisions_from_reply(
         }
         let hash = fc_core::short_sha256_hex(&low_t);
         let id = format!("dec-auto-{}", &hash[..8.min(hash.len())]);
+        let mut tags = vec!["needs-you".to_string(), "auto-captured".to_string()];
+        if !sid_slug.is_empty() {
+            tags.push(format!("session:{sid_slug}"));
+        }
         let entry = fc_core::NewEntry {
             id: Some(id),
             scope: fc_core::ScopeRef::project(&runtime.config.workspace.project_id),
@@ -2690,7 +2773,7 @@ fn capture_needs_you_decisions_from_reply(
             source_quote: None,
             rule_effect: fc_core::RuleEffect::Guide,
             always_include: true,
-            tags: vec!["needs-you".to_string(), "auto-captured".to_string()],
+            tags,
             anchors: Vec::new(),
             links: Vec::new(),
             open_decision: true,

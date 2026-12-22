@@ -1,6 +1,6 @@
 # Task-Graph Parallelism, Symbolic Batch Refs & Multi-Agent Peers
 
-Load only the `#anchor` section relevant to the current workflow (`fc_kb_query({ mode: "ref", query: "dag-and-peers#<anchor>" })` or `fc.ref("dag-and-peers#<anchor>")`).
+Load only the `#anchor` section relevant to the current workflow (`fc_search({ target: "ref", query: "dag-and-peers#<anchor>" })` or `fc.ref("dag-and-peers#<anchor>")`).
 
 ## Typed Task Kinds
 
@@ -21,7 +21,7 @@ Construct or extend multi-node task graphs in a single `fc_batch` call:
 `fireclick` supports two concurrent multi-agent peer topologies on one shared SQLite WAL + `.fireclick/entries.jsonl` store:
 
 - **Topology A (Execution Orchestrator + Concurrent Intake/Sourcing Peers):** Separate peer agents can ingest bug reports, queue items, and newly discovered facts via `fc_batch` while an orchestrator is mid-execution. Always check `next_ready` / `newly_sourced_ready` returned by `finish(..., chain_next_ready=true)` so newly sourced unblocked tasks in your active stream are absorbed and completed without lost writes.
-- **Topology B (Multiple Independent Project Streams in One Repo):** Tag tasks and frontier queries with `stream` (for example, `stream: "billing-v2"` vs. `stream: "search-index"`). A stream-scoped orchestrator (`fc_status({ stream })`, `fc_task_transition({ stream, ... })`) claims, drains, and checks `Stop` completion strictly within its own `stream` while still honoring repository-wide `L1` binding rules.
+- **Topology B (Multiple Independent Project Streams in One Repo):** Tag tasks and frontier queries with `stream` (for example, `stream: "billing-v2"` vs. `stream: "search-index"`). A stream-scoped orchestrator (`fc_status({ stream })`, `fc_batch({ transition: { stream, ... } })`) claims, drains, and checks `Stop` completion strictly within its own `stream` while still honoring repository-wide `L1` binding rules.
 
 ## Compiled Subagent Briefs
 

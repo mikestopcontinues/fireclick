@@ -1,6 +1,6 @@
 # Empirical Analysis & Protective Boundary Playbook
 
-Load only the `#anchor` section relevant to the current query (`fc_kb_query({ mode: "ref", query: "empirical-analysis#<anchor>" })` or `fc.ref("empirical-analysis#<anchor>")`).
+Load only the `#anchor` section relevant to the current query (`fc_search({ target: "ref", query: "empirical-analysis#<anchor>" })` or `fc.ref("empirical-analysis#<anchor>")`).
 
 ## False Zeros
 

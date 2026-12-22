@@ -1,6 +1,6 @@
 # Document Templates (`document-templates`)
 
-On-demand `#anchor` arcs for durable project Markdown (`fc_kb_query(mode="ref", query="document-templates#<anchor>")` or `fc.ref("document-templates#<anchor>")`). Adapt the arc to the subject, omit irrelevant headings, and leave no empty scaffolding.
+On-demand `#anchor` arcs for durable project Markdown (`fc_search({ target: "ref", query: "document-templates#<anchor>" })` or `fc.ref("document-templates#<anchor>")`). Adapt the arc to the subject, omit irrelevant headings, and leave no empty scaffolding.
 
 ## Investigation
 

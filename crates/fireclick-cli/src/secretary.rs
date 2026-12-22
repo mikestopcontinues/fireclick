@@ -118,6 +118,10 @@ pub fn build_secretary_report(
         if proj.isolated {
             continue;
         }
+        let ws_path = PathBuf::from(&proj.workspace_root);
+        if !ws_path.is_dir() {
+            continue;
+        }
         let db_path = home.stores_dir().join(&proj.project_id).join("store.db");
         if !db_path.is_file() {
             continue;
@@ -153,7 +157,6 @@ pub fn build_secretary_report(
             .filter(|t| t.status == TaskStatus::Done)
             .count();
 
-        let ws_path = PathBuf::from(&proj.workspace_root);
         let (branch, dirty_files) = git_branch_and_dirty_count(&ws_path);
 
         let attention_score = needs_you.len() * 100
@@ -295,12 +298,24 @@ pub fn format_secretary_human(rep: &SecretaryReport) -> String {
         if !card.needs_you.is_empty() {
             out.push_str("- **Needs you:**\n");
             for (idx, dec) in card.needs_you.iter().enumerate() {
-                out.push_str(&format!("  {}. **{}**\n", idx + 1, dec.title));
-                let body_compact: String = dec
+                let clean_title = dec.title.replace("**", "");
+                out.push_str(&format!("  {}. **{}**\n", idx + 1, clean_title.trim()));
+                let mut body_lines: Vec<&str> = dec
                     .body
                     .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if body_lines
+                    .first()
+                    .is_some_and(|first| first.replace("**", "").trim() == clean_title.trim())
+                {
+                    body_lines.remove(0);
+                }
+                let body_compact: String = body_lines
+                    .into_iter()
                     .take(6)
-                    .map(|l| format!("     {}", l.trim()))
+                    .map(|l| format!("     {l}"))
                     .collect::<Vec<_>>()
                     .join("\n");
                 if !body_compact.is_empty() {

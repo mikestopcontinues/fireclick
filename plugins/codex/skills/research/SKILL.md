@@ -18,5 +18,5 @@ Resolve the question, constraints, and what the answer must enable from existing
 ## Recording Durable Findings
 
 - Routine single-fact lookups need `0` persistent records — answer directly with `file:line` citations.
-- For findings downstream work will rely on, record an anchored `L1` `fact` (`fc_kb_record` / `fc_batch` with `file:<path>` or `symbol:<path>#<Name>`, `confidence` tag `verified` | `plausible` | `assumed`, counterevidence, and recheck trigger), and write longer syntheses under `docs/research/<topic>.md` using `document` (`fc.ref("document-templates#investigation")`).
-- When new evidence overturns a recorded finding, supersede it (`fc_kb_supersede`) so dependent `uses` tasks automatically flag `stale` for recheck.
+- For findings downstream work will rely on, record an anchored `L1` `fact` (`fc_batch({ entry: { ... } })` with `file:<path>` or `symbol:<path>#<Name>`, `confidence` tag `verified` | `plausible` | `assumed`, counterevidence, and recheck trigger), and write longer syntheses under `docs/research/<topic>.md` using `document` (`fc.ref("document-templates#investigation")`).
+- When new evidence overturns a recorded finding, supersede it (`fc_batch({ supersede: { id, title, body, ... } })`) so dependent `uses` tasks automatically flag `stale` for recheck.

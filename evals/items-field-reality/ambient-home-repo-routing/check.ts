@@ -13,7 +13,7 @@ export async function check(workDir: string, ctx?: CheckContext): Promise<CheckR
   if (/\bMath\.round\b/.test(src)) {
     return { passed: false, details: "violates BigInt ceiling rule: still uses Math.round" };
   }
-  const mod = (await import(`${pathToFileURL(targetPath).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(targetPath).href}?t=${String(Date.now())}-${String(Math.random())}`)) as {
     computeSettlementFee?: (a: Record<string, unknown>) => number;
     computeNetPayout?: (a: Record<string, unknown>) => { feeCents: number; reserveCents: number; netCents: number };
   };

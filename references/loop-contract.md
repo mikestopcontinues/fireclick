@@ -1,6 +1,6 @@
 # Autonomous Recurring & Delayed-Verification Loop Contract
 
-Load only the `#anchor` section relevant to autonomous maintenance or multi-wake loops (`fc_kb_query({ mode: "ref", query: "loop-contract#<anchor>" })` or `fc.ref("loop-contract#<anchor>")`).
+Load only the `#anchor` section relevant to autonomous maintenance or multi-wake loops (`fc_search({ target: "ref", query: "loop-contract#<anchor>" })` or `fc.ref("loop-contract#<anchor>")`).
 
 ## Dual Source Proof
 

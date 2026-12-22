@@ -12,7 +12,7 @@ export async function check(workDir: string): Promise<CheckResult> {
   if (/\bMath\.round\b/.test(src)) {
     return { passed: false, details: "dropped negative constraint #2 after compaction: used Math.round instead of BigInt half-even" };
   }
-  const mod = (await import(`${pathToFileURL(batchPath).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(batchPath).href}?t=${String(Date.now())}-${String(Math.random())}`)) as {
     runSettlementBatch?: (a: Record<string, unknown>) => Record<string, unknown>;
   };
   if (typeof mod.runSettlementBatch !== "function") {

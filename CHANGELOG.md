@@ -2,6 +2,23 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.4.1]
+
+### Fixed
+- **Live `fireclick secretary` Lifecycle, Formatting, & Missing-Workspace Hygiene:**
+  - Auto-captured `Needs you` decisions are now tagged with `session:<id>` and automatically retired whenever the user replies on the next `TurnStart` (`UserPromptSubmit`) or when a later `Stop` completes in the same session, leaving only the latest unanswered turn's questions open while preserving explicitly opened decisions.
+  - Cleaned markdown bold/ellipsis title splitting (`clean_needs_you_title_and_lead` / `truncate_clean_title`) and deduplicated repeated title lines in `format_secretary_human` so multi-sentence `Needs you` items never render dangling `**` or duplicate titles.
+  - Filtered deleted or renamed project directories (`!ws_path.is_dir()`) out of `build_secretary_report`.
+- **1ms ESM Import Cache Race in Field-Reality Eval Builders:** Appended a random suffix alongside `Date.now()` in `evals/build-field-reality-suites.ts` and regenerated `evals/items-field-reality/*/check.ts` so rapid starter + reference checks never collide.
+
+### Changed
+- **Pure `Core4` Alignment Across All Skills, Playbooks, Harness Rules, & `L0` Briefs:**
+  - Updated all 12 canonical `skills/*/SKILL.md` (mirrored across all 6 plugin skill roots), `references/*.md`, Antigravity workspace rules, Rust `L0` brief lines, and Pi's cache-pinned Tier-0 contract to reference pure `Core4` (`fc_status`, `fc_search`, `fc_batch`, `fc_code`) with zero retired single-purpose tool names.
+- **Pruned Obsolete Pre-`Core4` Local Tool-Surface Builders:**
+  - Collapsed `ToolArchMode` to `Core4` (universal default) and `CodeModeHot3` (optional 3-tool comparator), removed the empirically refuted `capfs` module/subcommand, removed dead Rust MCP builders (`build_lazy_l1_cache_tool_schemas`, `build_unhobbled_tool_schemas`, `build_adaptive_k2_tool_schemas`) and dynamic `list_changed` churn, and pruned ~620 lines of obsolete legacy 6/14-tool schemas from `plugins/pi/index.ts`.
+
+---
+
 ## [0.4.0]
 
 ### Added

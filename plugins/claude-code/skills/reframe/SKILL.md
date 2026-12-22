@@ -30,4 +30,4 @@ Both running a reframe and adopting its output are human-gated choices — never
 
 ## Human Review Gate
 
-Stop after presenting the `(Recommended)` choice and wait for the user's decision before mutating code or rewriting an agreed plan (recording an open root decision via `fc_decide(action="open")` under **Needs you** if unattended while continuing unrelated `Ready` tasks).
+Stop after presenting the `(Recommended)` choice and wait for the user's decision before mutating code or rewriting an agreed plan (recording an open root decision via `fc_batch({ decision: { action: "open", ... } })` under **Needs you** if unattended while continuing unrelated `Ready` tasks).
