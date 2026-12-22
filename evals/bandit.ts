@@ -1922,6 +1922,83 @@ export function computeWilsonLcb90(passes: number, evals: number): number {
   return Math.max(0, Math.min(1, (center - half) / denom));
 }
 
+/**
+ * Computes multi-trial consistency `pass^k` (`(passes / evals)^k`, default `k = 3`), exposing
+ * flaky agents whose single-shot `pass@1` hides exponential reliability decay across consecutive runs.
+ */
+export function computePassPowK(passes: number, evals: number, k = 3): number {
+  if (evals <= 0 || k <= 0) return 0;
+  const p = Math.max(0, Math.min(1, passes / evals));
+  return Math.pow(p, k);
+}
+
+export type IrtItemRegime = "saturated" | "deadlocked" | "frontier" | "under_sampled";
+
+export interface CellIrtEstimate {
+  readonly cellId: string;
+  readonly observations: number;
+  readonly passRate: number;
+  /** Rasch/1PL item difficulty `b_i = -logit(passRate)` (higher = harder). */
+  readonly difficulty: number;
+  /** Empirical discrimination = max arm pass rate minus min arm pass rate on this cell. */
+  readonly discrimination: number;
+  readonly regime: IrtItemRegime;
+}
+
+/**
+ * Estimates per-cell Rasch/IRT difficulty (`b_i`) and empirical discrimination across bandit rounds
+ * so campaigns automatically distinguish high-signal frontier items from saturated or deadlocked cells.
+ */
+export function estimateCellIrtParameters(state: BanditState): CellIrtEstimate[] {
+  const byCell = new Map<
+    string,
+    { passes: number; total: number; byArm: Map<string, { p: number; n: number }> }
+  >();
+  for (const r of state.rounds) {
+    const entry = byCell.get(r.cellId) ?? { passes: 0, total: 0, byArm: new Map() };
+    for (const out of [r.armA, r.armB]) {
+      entry.total += 1;
+      if (out.passed) entry.passes += 1;
+      const armStat = entry.byArm.get(out.armId) ?? { p: 0, n: 0 };
+      armStat.n += 1;
+      if (out.passed) armStat.p += 1;
+      entry.byArm.set(out.armId, armStat);
+    }
+    byCell.set(r.cellId, entry);
+  }
+
+  const out: CellIrtEstimate[] = [];
+  for (const [cellId, agg] of byCell) {
+    const passRate = agg.total > 0 ? agg.passes / agg.total : 0;
+    const difficulty = Number((-logit(passRate)).toFixed(2));
+    const armRates = [...agg.byArm.values()].filter((a) => a.n > 0).map((a) => a.p / a.n);
+    const discrimination =
+      armRates.length >= 2 ? Number((Math.max(...armRates) - Math.min(...armRates)).toFixed(3)) : 0;
+    const regime: IrtItemRegime =
+      agg.total < 4
+        ? "under_sampled"
+        : passRate >= 0.95 && discrimination < 0.1
+          ? "saturated"
+          : passRate <= 0.05 && discrimination < 0.1
+            ? "deadlocked"
+            : "frontier";
+    out.push({
+      cellId,
+      observations: agg.total,
+      passRate: Number(passRate.toFixed(4)),
+      difficulty,
+      discrimination,
+      regime,
+    });
+  }
+  return out.toSorted(
+    (a, b) =>
+      b.discrimination - a.discrimination ||
+      b.difficulty - a.difficulty ||
+      a.cellId.localeCompare(b.cellId),
+  );
+}
+
 export interface SentinelRegressionSummary {
   readonly armId: string;
   readonly baselineArmId: string;
@@ -2841,17 +2918,18 @@ export function formatBanditSummaryMarkdown(
   const hasQuality = ranked.some((a) => (a.qualityEvals ?? 0) > 0);
   if (hasQuality) {
     lines.push(
-      "| Arm | Status | Pass | LCB90 | Beta mean | Skill mu (±sd) | W-L-T | Qual (W-L / Avg) | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
-      "|---|---|---:|---:|---:|---:|---|---|---|---:|---:|---:|",
+      "| Arm | Status | Pass | Pass^3 | LCB90 | Beta mean | Skill mu (±sd) | W-L-T | Qual (W-L / Avg) | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
+      "|---|---|---:|---:|---:|---:|---:|---|---|---|---:|---:|---:|",
     );
   } else {
     lines.push(
-      "| Arm | Status | Pass | LCB90 | Beta mean | Skill mu (±sd) | W-L-T | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
-      "|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|",
+      "| Arm | Status | Pass | Pass^3 | LCB90 | Beta mean | Skill mu (±sd) | W-L-T | Eff >=20% (W-L) | P(>=best-eps) | Avg USD | Avg turns |",
+      "|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|",
     );
   }
 
   for (const arm of ranked) {
+    const pass3 = `${(computePassPowK(arm.passes, arm.evals, 3) * 100).toFixed(1)}%`;
     const lcb90 = `${(computeWilsonLcb90(arm.passes, arm.evals) * 100).toFixed(1)}%`;
     const betaMean = (arm.alpha / (arm.alpha + arm.beta)).toFixed(3);
     const sd = Math.sqrt(arm.skillVar).toFixed(2);
@@ -2867,11 +2945,11 @@ export function formatBanditSummaryMarkdown(
           : "-";
       const qualCol = `${String(arm.decisiveQualityWins ?? 0)}-${String(arm.decisiveQualityLosses ?? 0)} (${avgQual})`;
       lines.push(
-        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${lcb90} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${qualCol} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
+        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${pass3} | ${lcb90} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${qualCol} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
       );
     } else {
       lines.push(
-        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${lcb90} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
+        `| \`${arm.armId}\` | ${statusLabel} | ${String(arm.passes)}/${String(arm.evals)} | ${pass3} | ${lcb90} | ${betaMean} | ${arm.skillMu >= 0 ? "+" : ""}${arm.skillMu.toFixed(2)} (±${sd}) | ${String(arm.pairedWins)}-${String(arm.pairedLosses)}-${String(arm.pairedTies)} | ${effWL} | ${(arm.lastProbNearBest * 100).toFixed(1)}% | ${avgUsd} | ${avgTurns} |`,
       );
     }
   }
@@ -2979,6 +3057,25 @@ export function formatBanditSummaryMarkdown(
     );
     for (const act of plateau.suggestedNextActions) {
       lines.push(`  - ${act}`);
+    }
+  }
+
+  const irtCells = estimateCellIrtParameters(state);
+  if (irtCells.length > 0) {
+    const frontierCount = irtCells.filter((c) => c.regime === "frontier").length;
+    const saturatedCount = irtCells.filter((c) => c.regime === "saturated").length;
+    const deadlockedCount = irtCells.filter((c) => c.regime === "deadlocked").length;
+    lines.push(
+      "",
+      `## Psychometric IRT Cell Calibration (frontier=${String(frontierCount)}, saturated=${String(saturatedCount)}, deadlocked=${String(deadlockedCount)})`,
+      "",
+      "| Cell | Obs | Pass Rate | Difficulty (b_i) | Discrimination | Regime |",
+      "|---|---:|---:|---:|---:|---|",
+    );
+    for (const c of irtCells.slice(0, 8)) {
+      lines.push(
+        `| \`${c.cellId}\` | ${String(c.observations)} | ${(c.passRate * 100).toFixed(1)}% | ${c.difficulty >= 0 ? "+" : ""}${c.difficulty.toFixed(2)} | ${c.discrimination.toFixed(2)} | \`${c.regime}\` |`,
+      );
     }
   }
 

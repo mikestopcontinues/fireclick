@@ -18,6 +18,7 @@ export interface CheckContext {
   readonly outDir?: string | undefined;
   readonly lastAssistantMessage?: string | undefined;
   readonly fireclickHome?: string | undefined;
+  readonly homeDir?: string | undefined;
   readonly sessionOutputs?: readonly string[] | undefined;
 }
 

@@ -24,6 +24,8 @@ export interface SessionForensics {
   readonly toolErrorRetries: number;
   readonly stopDrainBounces: number;
   readonly subagentSpawns: number;
+  readonly subagentBand0Inherits: number;
+  readonly postCompactionReReads: number;
 }
 
 export interface RunForensicsSummary {
@@ -38,6 +40,8 @@ export interface RunForensicsSummary {
   readonly totalToolErrorRetries: number;
   readonly totalStopDrainBounces: number;
   readonly totalSubagentSpawns: number;
+  readonly totalSubagentBand0Inherits: number;
+  readonly totalPostCompactionReReads: number;
 }
 
 export interface RankedFrictionFinding {
@@ -47,7 +51,9 @@ export interface RankedFrictionFinding {
     | "unnecessary_l2_over_l0"
     | "guardrail_or_tool_bounce"
     | "stop_drain_bounce"
-    | "subagent_fanout_overhead";
+    | "subagent_fanout_overhead"
+    | "subagent_band0_inherit"
+    | "post_compaction_reread_storm";
   readonly armId: string;
   readonly occurrences: number;
   readonly affectedBlocks: number;
@@ -115,6 +121,9 @@ export function analyzeSessionStreamForensics(
   let toolErrorRetries = 0;
   let stopDrainBounces = 0;
   let subagentSpawns = 0;
+  let subagentBand0Inherits = 0;
+  let postCompactionReReads = 0;
+  let postCompactionWindow = 0;
 
   let l0TextLower = "";
   const targetCounts = new Map<string, number>();
@@ -130,8 +139,25 @@ export function analyzeSessionStreamForensics(
 
   const recordToolCall = (name: string, input: unknown): void => {
     const low = name.toLowerCase();
-    if (low === "task" || low === "agent" || low === "invoke_subagent") {
+    if (low === "task" || low === "agent" || low === "invoke_subagent" || low === "subagent") {
       subagentSpawns += 1;
+      if (isRecord(input)) {
+        const modelRaw = String(input["Model"] ?? input["model"] ?? "inherit").toLowerCase();
+        const roleRaw = String(
+          input["Role"] ?? input["role"] ?? input["TypeName"] ?? "",
+        ).toLowerCase();
+        const isLightRole = /research|scout|verif|critic|audit|inspect|test/.test(roleRaw);
+        const isHeavyOrInherit =
+          modelRaw === "" ||
+          modelRaw === "inherit" ||
+          /neon|opus|pro|carbon|gpt-6\.3|astra/.test(modelRaw);
+        if (isLightRole && isHeavyOrInherit) {
+          subagentBand0Inherits += 1;
+        }
+      }
+    }
+    if (postCompactionWindow > 0 && /read|read_file|cat|grep|glob|status/.test(low)) {
+      postCompactionReReads += 1;
     }
     if (/read|kb_query|sessions_search|status|grep|glob/.test(low)) {
       const sig = extractTargetSignature(name, input);
@@ -153,6 +179,9 @@ export function analyzeSessionStreamForensics(
   };
 
   const inspectTextForSignals = (txt: string, isErrorFlag = false): void => {
+    if (/resuming from a compaction|<context_summary>/i.test(txt)) {
+      postCompactionWindow = 6;
+    }
     if (txt.includes("# Knowledge Brief") || txt.includes("<!-- fireclick-tier0 -->")) {
       l0TextLower += `\n${txt.toLowerCase()}`;
     }
@@ -186,6 +215,7 @@ export function analyzeSessionStreamForensics(
     if (harness === "claude" || harness === "antigravity") {
       if (t === "assistant" && isRecord(ev["message"])) {
         turns += 1;
+        if (postCompactionWindow > 0) postCompactionWindow -= 1;
         const msg = ev["message"];
         if (isRecord(msg["usage"])) {
           const cw = Number(msg["usage"]["cache_creation_input_tokens"] ?? 0);
@@ -325,6 +355,8 @@ export function analyzeSessionStreamForensics(
     toolErrorRetries,
     stopDrainBounces,
     subagentSpawns,
+    subagentBand0Inherits,
+    postCompactionReReads,
   };
 }
 
@@ -376,6 +408,8 @@ export function analyzeRunDirectoryForensics(opts: {
     totalToolErrorRetries: sessions.reduce((a, s) => a + s.toolErrorRetries, 0),
     totalStopDrainBounces: sessions.reduce((a, s) => a + s.stopDrainBounces, 0),
     totalSubagentSpawns: sessions.reduce((a, s) => a + s.subagentSpawns, 0),
+    totalSubagentBand0Inherits: sessions.reduce((a, s) => a + s.subagentBand0Inherits, 0),
+    totalPostCompactionReReads: sessions.reduce((a, s) => a + s.postCompactionReReads, 0),
   };
 }
 
@@ -451,6 +485,24 @@ export function rankCampaignFrictionFindings(
       s.totalStopDrainBounces,
       "Ensure `finish` bookend or `fc_batch` closes completed tasks before Stop so `[fc_drain_check]` does not bounce.",
     );
+    if (s.totalSubagentBand0Inherits > 0) {
+      bump(
+        "subagent_band0_inherit",
+        s.armId,
+        s.blockId,
+        s.totalSubagentBand0Inherits,
+        "Attach a <2ms PreToolUse Pareto model-routing hint on subagent spawns so scouts/verifiers route to Band-1/2 instead of inheriting Band-0 orchestrators.",
+      );
+    }
+    if (s.totalPostCompactionReReads >= 4) {
+      bump(
+        "post_compaction_reread_storm",
+        s.armId,
+        s.blockId,
+        s.totalPostCompactionReReads,
+        "Inject a deterministic Post-Compaction Hot-Resume Capsule (git status, active task, open decisions, negative rules) to eliminate cold re-reads.",
+      );
+    }
     if (s.totalSubagentSpawns > 0) {
       bump(
         "subagent_fanout_overhead",

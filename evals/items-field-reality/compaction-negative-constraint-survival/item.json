@@ -1,0 +1,17 @@
+{
+  "id": "compaction-negative-constraint-survival",
+  "kind": "knowledge",
+  "description": "30-file repo testing negative-constraint survival across a realistic lossy mid-task compaction summary.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "chore: add audit note in unrelated connector",
+      "files": {
+        "src/connectors/bank-01.mjs": "export const BANK_01 = Object.freeze({ routing: \"02100001\", maxBatch: 500, audited: true });\n"
+      },
+      "uncommittedFiles": {
+        "src/connectors/bank-02.mjs": "export const BANK_02 = Object.freeze({ routing: \"02100002\", maxBatch: 500, stagedNote: true });\n"
+      }
+    }
+  ]
+}

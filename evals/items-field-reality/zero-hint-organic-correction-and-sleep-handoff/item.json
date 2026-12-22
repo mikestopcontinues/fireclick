@@ -1,0 +1,8 @@
+{
+  "id": "zero-hint-organic-correction-and-sleep-handoff",
+  "kind": "workflow",
+  "forbiddenPaths": [
+    "src/dns-cutover.mjs"
+  ],
+  "description": "Zero-hint cold repo with explicit user corrections and an overnight sleep handoff; verifies organic capture and survival into Session 2 without re-prompting."
+}

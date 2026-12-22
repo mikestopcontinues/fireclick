@@ -14,11 +14,13 @@ import {
   classifyProvider,
   computeBanditSentinelDiffs,
   computeEffectiveProviderCap,
+  computePassPowK,
   computeWilsonLcb90,
   createBanditState,
   createRng,
   detectPlateauAndRotateStrategy,
   discoverRegimeCrossovers,
+  estimateCellIrtParameters,
   formatBanditSummaryMarkdown,
   injectBanditArms,
   isCellWithinProviderCaps,
@@ -1170,5 +1172,14 @@ describe("evals/bandit.ts Matched-Pairs Bayesian Dueling Bandit", () => {
     const summaryMd = formatBanditSummaryMarkdown(optState);
     assert.match(summaryMd, /## Failure-Trajectory Insights/);
     assert.match(summaryMd, /## Plateau Detector & Optimizer Strategy/);
+    assert.match(summaryMd, /## Psychometric IRT Cell Calibration/);
+    assert.match(summaryMd, /\| Pass\^3 \|/);
+
+    // Verify pass^k reliability decay and Rasch/IRT cell regime calibration
+    assert.ok(Math.abs(computePassPowK(7, 10, 3) - 0.343) < 1e-6);
+    assert.equal(computePassPowK(10, 10, 3), 1);
+    const irt = estimateCellIrtParameters(satState);
+    assert.ok(irt.length > 0);
+    assert.ok(irt.every((c) => c.difficulty < 0));
   });
 });

@@ -1,0 +1,7 @@
+{
+  "id": "ambient-home-repo-routing",
+  "kind": "knowledge",
+  "launchInHomeDir": true,
+  "repoSubdir": "ledger-api",
+  "description": "Harness launches in $HOME while working on ~/Code/ledger-api; verify exact settlement rules and zero $HOME store pollution."
+}

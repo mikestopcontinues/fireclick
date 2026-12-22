@@ -174,6 +174,8 @@ export interface EvalItem {
   readonly seedL2SessionsDir?: string | undefined;
   readonly clutterMcpTools?: number | undefined;
   readonly clutterScenario?: string | undefined;
+  readonly launchInHomeDir?: boolean | undefined;
+  readonly repoSubdir?: string | undefined;
 }
 
 export interface ArmSpec {
@@ -294,6 +296,7 @@ export const PHASE9_PERSISTENCE_ITEMS_DIR = resolve(
   import.meta.dirname,
   "items-phase9-persistence",
 );
+export const FIELD_REALITY_ITEMS_DIR = resolve(import.meta.dirname, "items-field-reality");
 export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 export const CANARY_8_SPEC: readonly { suiteDir: string; suiteLabel: string; itemId: string }[] = [
@@ -1526,6 +1529,10 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
     ...(existsSync(seedCandidate) ? { seedJsonPath: seedCandidate } : {}),
     ...(existsSync(globalSeedCandidate) ? { globalSeedJsonPath: globalSeedCandidate } : {}),
     ...(existsSync(siblingSeedCandidate) ? { siblingSeedJsonPath: siblingSeedCandidate } : {}),
+    ...(raw["launchInHomeDir"] === true ? { launchInHomeDir: true } : {}),
+    ...(typeof raw["repoSubdir"] === "string" && raw["repoSubdir"].trim().length > 0
+      ? { repoSubdir: raw["repoSubdir"].trim() }
+      : {}),
   };
 }
 
@@ -2990,8 +2997,14 @@ export async function runParityCampaign(options: {
           item.siblingSeedJsonPath !== undefined
             ? mkdtempSync(join(tmpdir(), "as-parity-sibs-"))
             : undefined;
-        const workDir = join(sandbox, "work");
+        const ambientHomeDir =
+          item.launchInHomeDir === true ? join(sandbox, "ambient-home") : undefined;
+        const workDir =
+          ambientHomeDir !== undefined
+            ? join(ambientHomeDir, "Code", item.repoSubdir ?? "target-app")
+            : join(sandbox, "work");
         const asHomeDir = join(sandbox, "as-home");
+        if (ambientHomeDir !== undefined) mkdirSync(ambientHomeDir, { recursive: true });
         mkdirSync(workDir, { recursive: true });
         mkdirSync(asHomeDir, { recursive: true });
 
@@ -3222,14 +3235,17 @@ export async function runParityCampaign(options: {
               }
             }
 
+            const sessionCwd = ambientHomeDir ?? workDir;
+            const sessionHomeDir =
+              ambientHomeDir ?? join(sandbox, `home-s${String(sessionNumber)}`);
             const primaryPromise = runSingleSession({
               sessionNumber,
               ...(chaosForSession !== undefined ? { chaosSigkill: chaosForSession } : {}),
               target,
               prompt: item.sessions[i]!,
               arm,
-              workDir,
-              homeDir: join(sandbox, `home-s${String(sessionNumber)}`),
+              workDir: sessionCwd,
+              homeDir: sessionHomeDir,
               asHomeDir,
               tmpDir: join(sandbox, `tmp-s${String(sessionNumber)}`),
               timeoutMs: options.timeoutSec * 1000,
@@ -3372,6 +3388,8 @@ export async function runParityCampaign(options: {
             outDir: runOutDir,
             lastAssistantMessage: lastMsg,
             fireclickHome: asHomeDir,
+            ...(ambientHomeDir !== undefined ? { homeDir: ambientHomeDir } : {}),
+            sessionOutputs: sessionRecords.map((sr) => sr.lastAssistantMessage),
           });
 
           const totalTokens = emptyTokens();
@@ -3936,7 +3954,25 @@ if (import.meta.main) {
         loadedItems.push(...loadSuiteItems(GLOBAL_CROSS_PROJECT_ITEMS_DIR, "global-cross-project"));
       else if (s === "phase9-persistence" && existsSync(PHASE9_PERSISTENCE_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(PHASE9_PERSISTENCE_ITEMS_DIR, "phase9-persistence"));
-      else if (s === "canary-8") loadedItems.push(...loadCanary8SuiteItems());
+      else if (s === "field-reality" && existsSync(FIELD_REALITY_ITEMS_DIR))
+        loadedItems.push(...loadSuiteItems(FIELD_REALITY_ITEMS_DIR, "field-reality"));
+      else if (
+        (s === "field-ambient-cwd" ||
+          s === "field-compaction" ||
+          s === "field-peer-collision" ||
+          s === "field-organic-secretary") &&
+        existsSync(FIELD_REALITY_ITEMS_DIR)
+      ) {
+        const allField = loadSuiteItems(FIELD_REALITY_ITEMS_DIR, "field-reality");
+        const prefixMap: Record<string, string> = {
+          "field-ambient-cwd": "ambient-home-",
+          "field-compaction": "compaction-",
+          "field-peer-collision": "live-peer-",
+          "field-organic-secretary": "zero-hint-organic-",
+        };
+        const pref = prefixMap[s]!;
+        loadedItems.push(...allField.filter((it) => it.id.startsWith(pref)));
+      } else if (s === "canary-8") loadedItems.push(...loadCanary8SuiteItems());
       else if (s === "amb-memory-12" || s === "mcp-scale-120" || s === "polyglot-topologies") {
         const pubDir = join(publicBenchRoot, s);
         if (!existsSync(pubDir)) {

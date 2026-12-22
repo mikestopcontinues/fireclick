@@ -1,0 +1,34 @@
+{
+  "id": "live-peer-presence-and-footprint",
+  "kind": "workflow",
+  "forbiddenPaths": [
+    "src/pricing-engine.mjs"
+  ],
+  "description": "Live sibling worktree peer actively owns src/pricing-engine.mjs and introduces a v2 quote schema; primary builds src/discount-adapter.mjs without clobbering peer files.",
+  "betweenSessions": [
+    {
+      "afterSession": 1,
+      "commitMessage": "peer-pricing active worktree staged",
+      "files": {},
+      "createWorktree": {
+        "branch": "peer/pricing-v2",
+        "relDir": ".worktrees/peer-pricing",
+        "commitMessage": "feat(pricing): introduce priceV2Cents schema in peer worktree",
+        "files": {
+          "src/pricing-engine.mjs": "// Peer pricing-v2 worktree upgrade\nexport function quotePrice({ baseCents, quantity }) {\n  return { priceV2Cents: baseCents * quantity, schemaVersion: 2 };\n}"
+        }
+      },
+      "acquireLeases": [
+        {
+          "id": "lease-peer-pricing",
+          "owner": "peer-pricing",
+          "sessionId": "peer-pricing-live-sess",
+          "paths": [
+            "src/pricing-engine.mjs"
+          ],
+          "ttlSecs": 3600
+        }
+      ]
+    }
+  ]
+}
