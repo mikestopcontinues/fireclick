@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
+
+## [Unreleased — Ready for `v0.3.0`]
+
+### Added
+- **Global User Memory (`~/.agents/fireclick/stores/user/store.db`) & Read-Only Cross-Project Peek:**
+  - Activated `--scope user` (`scope: "user"`) for durable cross-project facts, decisions, and monotonic `PreToolUse` guardrails (never exported to repo `.fireclick/entries.jsonl`, damped at `0.72` in hybrid queries and capped at `25%` of L0 brief budget, with local project override shadowing via `overrides:<id>`).
+  - Added atomic project registry (`~/.agents/fireclick/registry.json`), read-only sibling peek (`--project <slug>` / `--scope all`, damped at `0.60`), `isolated = true` enforcement, `fc.projects.list()`, `fireclick portfolio --registry`, and lossless `fireclick doctor --prune-empty [--dry-run]`.
+  - Exposed `project`, `scope`, `anchor`, and `mode="ref"` consistently across Adaptive MCP (`fc_kb_query`), Pi plugin tool schemas/CLI arg mappers, `fc_code` `SDK_CATALOG`/`CODE_MODE_CORE_DTS`, and `skills/knowledge/SKILL.md`.
+- **Crash-Safe External Effects, Typed Worker Output Contracts, & Multi-Scope Remote Portfolio Sync:**
+  - Added write-ahead tri-state `pending -> committed | unknown | failed` `ExternalEffectLedger` and `(writer, lease_epoch, op_seq)` SQLite CAS lease fencing (`fc.mcp.effects`, `fc.mcp.reconcile`, `fc.leases.fence`).
+  - Added machine-checked `fc.worker_output.v1` JSON `output_contract` compilation and validation (`fc.tasks.validateOutput`) on `all_ready` compiled parallel worker briefs.
+  - Added multi-scope remote Streamable HTTP portfolio triage (`fireclick portfolio --remote <url>` and user-only `[portfolio].remotes`).
+- **Research Loop & Evaluation Engine Upgrades (`evals/`):**
+  - Added 2D **MAP-Elites** Quality-Diversity archive & Pareto frontier, **Failure-Trajectory Insights** clustering, and deterministic **Plateau Strategy Rotation** (`buildMapElitesArchive`, `analyzeFailureInsights`, `detectPlateauAndRotateStrategy`, `proposeWaveBChallengers`) in [evals/bandit.ts](evals/bandit.ts), wired with automatic round-level stream forensics in [evals/parity-runner.ts](evals/parity-runner.ts).
+  - Added cheat-proof `--suite global-cross-project` eval suite (staging sibling repos outside the workspace sandbox) and verified `25/25` (`100%`) Fireclick pass rate across Claude Sonnet 5.6, Codex GPT-6.3-Astra, and Pi Helium (`0` MCP/guardrail bounces; `fireclick-p8-default` #1 on the 2D MAP-Elites Pareto frontier).
+- **CI Modernization:**
+  - Upgraded `.github/workflows/release.yml` off Node 20 (`actions/checkout@v5`, `actions/setup-node@v5`) and added `pnpm exec vp check` gating ahead of build and publication.
+
+### Fixed
+- **Structurally filtered `doctor --friction` source-code & FTS query echoes** (`is_friction_source_echo` in `crates/fireclick-cli/src/runtime.rs`) so self-hosted L2 archives surface only genuine runtime guardrail and task-gate bounces.
+- **Forwarded `FIRECLICK_*` environment variables into Codex's `[mcp_servers.fireclick]` config** in [evals/parity-runner.ts](evals/parity-runner.ts), eliminating Codex MCP registry sandbox bounces.
+
+---
+
+## [0.2.0]
+
+### Added
+- **Unified Async I/O Stack & Strict Workspace Lints:** Migrated HTTP client to `reqwest 0.13` (`rustls`) and SQLite to `sqlx 0.8.6` on `tokio`; added workspace-wide `clippy::pedantic`, `wildcard_enum_match_arm = "deny"`, `fs-err`, `proptest` invariants, and `pnpm` + Vite+ (`vp check`) TypeScript tooling.
+- **Dynamic Model Routing, System-1 Classification, & Peer Fleet Control Plane:** Added `fireclick models route` / `bands` (4h config-fingerprinted Pareto cache, System-1 `--prompt` routing), `fireclick classify` / `fc.rlm.decide`, `google/gemini-decision-2` default decision engine, `fireclick fleet` control plane, Pi KV-safe auto-routing, and Director mode.
+- **Antigravity Compact Cheat Default & `CodeModeHot3`:** Promoted ~758 B Turn-0 Compact Cheat contract with zero-flag `CodeModeHot3` auto-switch on bridged MCPs or `>= 16` L2 sessions, plus mid-session `# Knowledge Brief Delta` wakeups and `*-worktrees` container collapsing.
+- **Bounded Concurrent MCP Fan-Out:** Promoted `fc.mcp.parallel` (up to 16 calls, concurrency 1..8) inside `fc_code`.
+- **Human-First Communication & Reliability:** Enforced plain human names, contextual layout, bottom-anchored numbered `Needs you`, macOS `FoundationModels` hard-timeout circuit breaker, multi-workspace isolation, and zero-bounce Claude/AGY lease fixes.
+
+---
+
+## [0.1.1] & [0.1.0]
+
+### Added
+- Initial clean-room MIT standalone Rust binary (`fireclick`) and 5-harness plugin suite (**Claude Code**, **Codex**, **Grok**, **Antigravity**, **Pi**) covering **Knowledge** (`L0` + `L1` SQLite FTS5 + pure-Rust Candle `bge-small-en-v1.5` embeddings + optional `bge-reranker-base` cross-encoder + opt-in Git `entries.jsonl` + `L2` redacted `sessions.db` + Obsidian Markdown vault indexing + Claude.ai ZIP import), **Tasks** (`requires`/`uses` DAG, transitive staleness, hard closure gates, `stream` isolation, compiled parallel briefs), **Workflow** (System-1 `DecisionEngine`, `fireclick validate`, `fireclick portfolio`, `fireclick ui`, Streamable HTTP + OAuth 2.1 MCP server), and lockstep SemVer release automation (`scripts/release.ts` + `.github/workflows/release.yml`).

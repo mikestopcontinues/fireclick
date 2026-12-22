@@ -16,7 +16,7 @@ Coding sessions are disposable; project state is not. `fireclick` gives every ha
    - Cross-session project backlog (`open` · `in_progress` · `blocked` · `stale` · `done` · `canceled`) with typed `TaskKind` (`research` · `decision` · `design` · `build` · `review` · `verify` · `delivery`), `stream`-isolated multi-project queues, clobber-proof concurrent peer intake (`[fc_live_intake]` / `newly_sourced_ready`), symbolic `fc_batch` (`ref` / reverse `blocks` / `begin_ready`), and `not_before_utc` delayed observation gates.
    - Typed `requires` (blocking) and `uses` (evidence/premise) edges: when a code commit drifts a symbol anchor or supersedes a premise, dependent tasks become `stale` automatically, and CLI/MCP transitions **hard-fail** starting or closing work over open blockers or un-rechecked stale premises.
 3. **Workflow Layer (Away-Human Orchestration, Parallel Slice Compilation & Living-Doc Validators):**
-   - **System-1 `DecisionEngine`:** Evaluates batch `PreToolUse` semantic diff guardrails (`RuleEffect::Verify`), candidate reranking, and anchor-drift verification in a single pass via **on-device macOS `FoundationModels`** (`0 MB` download, offline), **TypeSafe Jev** (`typesafe/jev-1.14`), **Google Gemini Decision 1** (`google/gemini-decision-1`), or offline lexical-cosine scoring.
+   - **System-1 `DecisionEngine` & Dynamic Model Routing:** Evaluates batch `PreToolUse` semantic diff guardrails (`RuleEffect::Verify`), `fireclick classify` / `fc.rlm.decide`, candidate reranking, and anchor-drift verification in a single pass via **Google Gemini Decision 2** (`google/gemini-decision-2`), **on-device macOS `FoundationModels`** (`0 MB` download, offline), **TypeSafe Jev** (`typesafe/jev-1.14`), **Google Gemini Decision 1**, or offline lexical-cosine scoring — alongside `fireclick models route` (4h config-fingerprinted Pareto bands + CLI discovery) and `fireclick fleet` peer orchestration.
    - **Compiled Parallel Worker Briefs, Typed Output Contracts & Named Critics:** 1-call `all_ready` task-graph parallelization (`fireclick task brief`) with parent-held SQLite path leases (`(writer, lease_epoch, op_seq)` CAS fencing), machine-checked JSON `output_contract` schemas (`fc.worker_output.v1` + `fc.tasks.validateOutput`), tri-state `pending`/`committed`/`unknown`/`failed` external-effect ledger for bridged MCP mutations (`fc.mcp.parallel`, `fc.mcp.effects`, `fc.mcp.reconcile`), `<1 ms` fenced-code-safe `#anchor` reference slicing (`fireclick kb ref <doc>#<anchor>`), `SubagentStart` critic briefs (`project-{skeptic,verifier,security}`), 5-kind structured rejection memory (`fc_decide(action='reject')`), **`fireclick validate`** (living-doc relative links, GitHub `#heading-anchors`, symlinks, & stale prose statuses), **`fireclick portfolio`** (`<50 ms` local + multi-scope remote Streamable HTTP MCP triage), **`fireclick ui`** terminal inspector, and a strict **Constant-Re-Entry** status shape (`Summary` · `Decided` · `Stale` · `In progress` · numbered `Needs you` last).
 
 Every layer is configurable per user (`~/.agents/fireclick/config.toml`) and per workspace (`<dir>/.fireclick/config.toml`): all local workspaces (Git repositories, notes vaults, and plain folders) default to `["knowledge", "tasks", "workflow"]` with zero working-tree files (`git_entries_default = false`, auto-enabling `entries.jsonl` sync only in Git repos when `git_entries = true` or `.fireclick/entries.jsonl` already exists), while any workspace or remote chat endpoint can opt out to `layers = ["knowledge"]`.
@@ -69,6 +69,7 @@ Store optional cloud upgrade keys directly in your **OS Keychain** (macOS Keycha
 ```sh
 fireclick auth set openrouter   # enables typesafe/jev-1.14 or google/gemini-decision-1
 fireclick models pull --reranker # optional: caches offline BAAI/bge-reranker-base cross-encoder
+fireclick models route --role worker --prompt "implement webhook HMAC verifier" # Pareto model routing
 fireclick auth status
 fireclick doctor
 fireclick doctor --friction     # mines redacted local L2 episodes & drifted state into clean-room eval stubs
@@ -113,8 +114,8 @@ Vault write-ownership boundaries default to `writable_dirs = ["_agent", "_inbox"
 - [agents/](agents/) & [references/](references/) — Portable named critics (`project-{skeptic,verifier,security}.md`) and `<1 ms` `#anchor`-sliced domain playbooks (`empirical-analysis.md`, `dag-and-peers.md`, `loop-contract.md`, `document-templates.md`)
 - [plugins/](plugins/README.md) — Validated per-harness plugin bundles & marketplace manifests
 - [scripts/release.ts](scripts/release.ts) & [.github/workflows/release.yml](.github/workflows/release.yml) — Lockstep SemVer release CLI (defaulting to `patch`, with `minor`/`major` overrides across `Cargo.toml`, `Cargo.lock`, all plugin manifests, and all 6 launcher scripts) and multi-platform (`darwin`/`linux` × `aarch64`/`x86_64`) static release pipeline publishing SHA-256 sidecars, `SHA256SUMS`, build provenance attestations, and the `refs/tags/published` release-channel ref
-- [evals/](evals/README.md) — Tier-0 component/decision benchmark, 4-fixture metamorphic grader fuzzer ([evals/grader-fuzz.ts](evals/grader-fuzz.ts)), automated stream-log trace forensics ([evals/trace-forensics.ts](evals/trace-forensics.ts)), contextual Matched-Pairs Bayesian Dueling Bandit ([evals/bandit.ts](evals/bandit.ts)), & multi-session `--cache-s1` / `concurrentPeers` / `chaosSigkill` parity runner (`--suite canary-8`, `--suite phase6-chaos`)
-- [docs/architecture.md](docs/architecture.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/plan.md](docs/plan.md), [docs/logs.md](docs/logs.md), & [docs/research/eval-methodology-and-bandit.md](docs/research/eval-methodology-and-bandit.md) — System design, empirical results, incremental `Tasks`/`Workflow` roadmap, architectural log, and Research Loop v2 playbook
+- [evals/](evals/README.md) — Tier-0 component/decision benchmark, 4-fixture metamorphic grader fuzzer ([evals/grader-fuzz.ts](evals/grader-fuzz.ts)), automated stream-log trace forensics ([evals/trace-forensics.ts](evals/trace-forensics.ts)), contextual Matched-Pairs Bayesian Dueling Bandit with 2D MAP-Elites QD archive, Failure-Trajectory Insights clustering, & plateau strategy rotation ([evals/bandit.ts](evals/bandit.ts)), & multi-session `--cache-s1` / `concurrentPeers` / `chaosSigkill` parity runner (`--suite canary-8`, `--suite phase6-chaos`, `--suite global-cross-project`)
+- [CHANGELOG.md](CHANGELOG.md), [docs/architecture.md](docs/architecture.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/plan.md](docs/plan.md), [docs/logs.md](docs/logs.md), & [docs/research/eval-methodology-and-bandit.md](docs/research/eval-methodology-and-bandit.md) — Release history, system design, empirical results, incremental roadmap, architectural log, and Research Loop v2 playbook
 
 Run all repository checks:
 
@@ -122,14 +123,14 @@ Run all repository checks:
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm exec vp check
-node --test evals/self-test.ts evals/bandit.test.ts evals/research-loop-v2.test.ts evals/release-workflow.test.ts
+node --test evals/self-test.ts evals/bandit.test.ts evals/global-cross-project.test.ts evals/research-loop-v2.test.ts evals/release-workflow.test.ts
 ```
 
 Cut and publish a SemVer release (`patch` by default, or `minor` / `major`):
 
 ```sh
-./scripts/release.ts              # defaults to patch (e.g. 0.1.0 -> 0.1.1)
-./scripts/release.ts minor        # or: ./scripts/release.ts major
+./scripts/release.ts              # defaults to patch (e.g. 0.2.0 -> 0.2.1)
+./scripts/release.ts minor        # or: ./scripts/release.ts major (e.g. 0.2.0 -> 0.3.0)
 # Or trigger directly via GitHub Actions (defaults to patch):
 gh workflow run release.yml       # or: gh workflow run release.yml -f bump=minor
 ```
