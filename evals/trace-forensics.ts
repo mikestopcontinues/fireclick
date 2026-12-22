@@ -142,10 +142,10 @@ export function analyzeSessionStreamForensics(
     if (low === "task" || low === "agent" || low === "invoke_subagent" || low === "subagent") {
       subagentSpawns += 1;
       if (isRecord(input)) {
-        const modelRaw = String(input["Model"] ?? input["model"] ?? "inherit").toLowerCase();
-        const roleRaw = String(
-          input["Role"] ?? input["role"] ?? input["TypeName"] ?? "",
-        ).toLowerCase();
+        const rawM = input["Model"] ?? input["model"];
+        const modelRaw = typeof rawM === "string" ? rawM.toLowerCase() : "inherit";
+        const rawR = input["Role"] ?? input["role"] ?? input["TypeName"];
+        const roleRaw = typeof rawR === "string" ? rawR.toLowerCase() : "";
         const isLightRole = /research|scout|verif|critic|audit|inspect|test/.test(roleRaw);
         const isHeavyOrInherit =
           modelRaw === "" ||

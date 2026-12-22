@@ -302,6 +302,8 @@ describe("Automated Stream-Log Forensics & Canary-8 Longitudinal Suite", () => {
       totalToolErrorRetries: f.toolErrorRetries,
       totalStopDrainBounces: f.stopDrainBounces,
       totalSubagentSpawns: f.subagentSpawns,
+      totalSubagentBand0Inherits: f.subagentBand0Inherits,
+      totalPostCompactionReReads: f.postCompactionReReads,
     };
     const ranked = rankCampaignFrictionFindings([summary], 6);
     assert.ok(ranked.length >= 5);
