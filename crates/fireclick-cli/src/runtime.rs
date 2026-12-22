@@ -1562,24 +1562,10 @@ impl AppRuntime {
         let gate_query = "\"fc_guardrail\" OR \"fc_monotonic_policy\" OR \"fc_claim_overlap\" OR \"fc_drain_check\" OR \"fc_persistence_gate\" OR \"fc_stuck_loop\" OR \"cannot transition task\"";
         let guardrail_and_gate_bounces: Vec<Value> = self
             .sessions
-            .search_sessions(&sess_ctx, gate_query, limit.saturating_mul(4))
+            .search_sessions(&sess_ctx, gate_query, limit.saturating_mul(8))
             .unwrap_or_default()
             .into_iter()
-            .filter(|hit| {
-                let s = &hit.snippet;
-                let is_source_echo = s.contains("let reason = format!")
-                    || s.contains("let gate_query =")
-                    || s.contains("preToolBlocks")
-                    || s.contains("s1CacheGroup")
-                    || s.contains("hooks.rs")
-                    || s.contains("code_mode.rs")
-                    || s.contains("runtime.rs")
-                    || s.contains("docs/benchmarks.md")
-                    || s.contains("cacheWrite at")
-                    || s.contains("State & Status Contract")
-                    || s.contains("# Knowledge Brief");
-                !is_source_echo
-            })
+            .filter(|hit| !is_friction_source_echo(&hit.snippet))
             .take(limit)
             .map(|hit| {
                 json!({
@@ -6968,6 +6954,54 @@ pub fn format_decision_answers_human(
     out
 }
 
+/// Returns true when an FTS5 session snippet is an echo of source code, FTS query literals,
+/// macro definitions, or injected prompt docs rather than a live runtime guardrail/gate bounce.
+fn is_friction_source_echo(snippet: &str) -> bool {
+    if snippet.contains("let reason = format!")
+        || snippet.contains("gate_query =")
+        || snippet.contains("query = \"\\\"")
+        || (snippet.contains("query = ") && snippet.contains(" OR "))
+        || snippet.contains("\\\" OR \\\"")
+        || snippet.contains("#[error(")
+        || snippet.contains("UnmetTaskDependency")
+        || snippet.contains("{target:?}")
+        || snippet.contains("preToolBlocks")
+        || snippet.contains("s1CacheGroup")
+        || snippet.contains("hooks.rs")
+        || snippet.contains("code_mode.rs")
+        || snippet.contains("runtime.rs")
+        || snippet.contains("docs/benchmarks.md")
+        || snippet.contains("cacheWrite at")
+        || snippet.contains("State & Status Contract")
+        || snippet.contains("# Knowledge Brief")
+    {
+        return true;
+    }
+    snippet.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let Some((num, rest)) = trimmed.split_once(':') else {
+            return false;
+        };
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let code = rest.trim_start();
+        code.starts_with("#[")
+            || code.starts_with("let ")
+            || code.starts_with("pub ")
+            || code.starts_with("fn ")
+            || code.starts_with("const ")
+            || code.starts_with("struct ")
+            || code.starts_with("enum ")
+            || code.starts_with("//")
+            || code.starts_with("|| ")
+            || code.starts_with("&& ")
+            || code.starts_with("match ")
+            || code.starts_with("if ")
+            || code.starts_with("return ")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_ephemeral_operational_noise, is_ephemeral_turn_deferral};
@@ -7102,6 +7136,28 @@ mod tests {
         assert!(matches!(
             sq,
             fc_core::DecisionQuestion::Score { criteria, .. } if criteria == vec!["Bad", "OK", "Great"]
+        ));
+    }
+
+    #[test]
+    fn friction_source_echo_filter_skips_code_and_keeps_real_bounces() {
+        assert!(super::is_friction_source_echo(
+            " ... query = \"\\\"[fc_guardrail]\\\" OR \\\"[fc_monotonic_policy]\\\" OR ...\";\n1563 ... "
+        ));
+        assert!(super::is_friction_source_echo(
+            " ... query = \\\"\\\\\\\"[[fc_guardrail]]\\\\\\\" OR \\\\\\\"[[fc_monotonic_policy]]\\\\\\\" ... "
+        ));
+        assert!(super::is_friction_source_echo(
+            " ... 54:     #[error(\n55:         \"[cannot] [transition] [task] '{[task]_id}' to {target:?}\"\n56:     )]\n57:     UnmetTaskDependency { ... "
+        ));
+        assert!(super::is_friction_source_echo(
+            "1570: let reason = format!(\"[fc_guardrail] blocked\");"
+        ));
+        assert!(!super::is_friction_source_echo(
+            " ... err: [fc_code rolled back SAVEPOINT] [cannot] [transition] [task] 'task-stream-audit' to Done: task is stale ... "
+        ));
+        assert!(!super::is_friction_source_echo(
+            " ... [fc_guardrail] Blocked edit to src/auth.rs: never hardcode API keys ... "
         ));
     }
 }
