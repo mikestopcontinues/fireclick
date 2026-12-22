@@ -2,7 +2,21 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
-## [Unreleased — Ready for `v0.3.0`]
+## [Unreleased]
+
+### Added
+- **Field-Reality Resilience Defaults (Phases 11–13, verified across `44` live multi-harness runs):**
+  - **Ambient-`$HOME` Dynamic Git-Root Routing:** Automatically resolves symlinked `$HOME` / `~/Code` / scratch launches across Rust hooks, Rust MCP (`anchors` & `session-redirects`), and `plugins/pi/index.ts` directly to the active Git repository store (eliminating `$HOME` store pollution; flipped Pi ambient-`$HOME` pass rate `0% -> 100%`).
+  - **Post-Compaction Hot-Resume Capsule:** Deterministic symbol-rich compaction resume capsule (`git status --porcelain -uall` + diff-stat, active tasks, open decisions, negative rules) with `0` eager Turn-0 token cost on normal turns (cut unseen Pi compaction holdout cost `-36.0%` and turns `-33.3%`; configurable via `FIRECLICK_EXP_W11_COMPACT_CAPSULE=symbol|compact|off`).
+  - **Live Peer-Presence Heartbeat (`active_sessions`) & Overlap Advisories:** Tracks concurrent sibling sessions in SQLite and emits `[fc_active_peers]` / `[fc_peer_presence]` advisories only when another peer is active (`0` bytes solo).
+  - **Zero-LLM Organic Capture & Always-Up-to-Date Cross-Project Secretary (`fireclick secretary`):** Deterministic `TurnStart` capture for explicit standing user corrections (`HumanStated` + verbatim `source_quote`), deterministic `Stop` capture of full-context `Needs you` blocks into SQLite, and `fireclick secretary [--all] [answer <project> <id> --answer "..."]`.
+  - **`<2 ms` `PreToolUse` Subagent Pareto Cost-Routing Advisory & `fireclick eval replay`:** Advises right-sized models from cached `model-bands.json` when Band-0 scouts inherit expensive models, and generates secret- and path-scrubbed clean-room regression fixtures directly from local L2 friction telemetry (`fireclick eval replay --out <dir>`).
+- **Eval & Psychometric Measurement Upgrades (`evals/`):**
+  - Added `Pass^3` reliability (`computePassPowK`), Rasch/IRT cell calibration (`estimateCellIrtParameters`), `subagentBand0Inherits` + `postCompactionReReads` trace forensics, and 4 contamination-proof Field-Reality eval suites (`--suite field-reality`).
+
+---
+
+## [0.3.0]
 
 ### Added
 - **Global User Memory (`~/.agents/fireclick/stores/user/store.db`) & Read-Only Cross-Project Peek:**

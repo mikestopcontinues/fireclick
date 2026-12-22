@@ -2651,6 +2651,19 @@ impl KnowledgeStore {
         }
         Ok(out)
     }
+
+    /// Removes a finished session's live-peer heartbeat so completed sessions do not linger as active peers.
+    pub fn remove_active_session(&self, session_id: &str) -> CoreResult<()> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(());
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM active_sessions WHERE session_id = ?1",
+            params![sid],
+        )?;
+        Ok(())
+    }
 }
 
 impl TaskStatus {

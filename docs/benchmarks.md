@@ -373,3 +373,43 @@ Across `12` explore rounds + `1` quarantined unseen holdout block (`26` total ru
 2. Forwarded `FIRECLICK_*` environment variables into Codex's `[mcp_servers.fireclick]` config in [evals/parity-runner.ts](../evals/parity-runner.ts), eliminating Codex MCP registry lookup bounces (`1 -> 0`).
 3. Indexed `fc.projects.list()` and `project`/`scope` options on `fc.kb.query`/`fc.kb.record` in `fc_code`'s `SDK_CATALOG` and `CODE_MODE_CORE_DTS` ([code_mode.rs](../crates/fireclick-cli/src/code_mode.rs)) after Codex trace forensics showed `fc.catalog.search("peek")` returning `[]`.
 
+---
+
+## Phases 11–13: Field-Reality Eval Suites, `Pass^k` + Rasch/IRT Calibration, & Ambient/Compaction/Secretary/Subagent-Routing Promotions (`44` Live Runs Across `Claude`, `Codex`, & `Pi`)
+
+Auditing 10 recent live Antigravity sessions (`56,000+` steps, `135` compactions -> `1,448` cold post-compaction re-reads, `192` subagents with `65.6%` inheriting Band-0 models, `0` `fc_decide`/`fc_sessions_*` calls, and 4 concurrent sessions colliding in one repo) alongside 3 live Pi sessions (all launched in `$HOME`, causing `$9.15` of repo work to pollute `$HOME`'s store) exposed four real-world failure modes absent from earlier benchmarks ([docs/research/field-reality-evals-and-patterns-2026.md](research/field-reality-evals-and-patterns-2026.md)).
+
+### Eval & Measurement Upgrades
+- **Psychometric Calibration & Reliability (`evals/bandit.ts`):** Added `computePassPowK` (`Pass^3`) and `estimateCellIrtParameters` (Rasch/IRT difficulty `b_i`, discrimination, and `frontier`/`saturated`/`deadlocked` regimes).
+- **Stream Forensics (`evals/trace-forensics.ts`):** Added `subagentBand0Inherits` and `postCompactionReReads` tracking + ranked hypotheses.
+- **4 Contamination-Proof Field-Reality Suites (`evals/build-field-reality-suites.ts`, `evals/field-reality.test.ts`):**
+  1. `ambient-home-repo-routing`: launches harness in `$HOME` (`launchInHomeDir: true`) working on `~/Code/ledger-api`; fails on any active entry written to `$HOME`'s store.
+  2. `compaction-negative-constraint-survival`: injects a realistic lossy compaction boundary and checks 3 negative constraints (`BigInt` half-even rounding, no float `Math.round`, sanitized error codes).
+  3. `live-peer-presence-and-footprint`: concurrent sibling peer modifying a shared contract; fails if peer-owned file is clobbered or v1/v2 compatibility breaks.
+  4. `zero-hint-organic-correction-and-sleep-handoff`: zero-hint user corrections (`50/500`, `>=12px`) and an overnight DNS cutover human gate with no prompt instructions to call `fireclick`.
+
+### Live Multi-Harness Empirical Results (`$0.00` Marginal Cash Across `Claude Sonnet 5.6`, `Codex GPT-6.3-Astra`, & `Pi Gemini Helium`)
+
+1. **Wave 11 Exploratory Screening (`10` Runs) + Trace-Caught Bugfix (`2`-Run Tier-1 Pi A/B Confirmation):**
+   - `ambient-home-repo-routing@pi:google/gemini-helium` initially deadlocked at `0/4` (`b_i = +4.60`), catching a real macOS symlink mismatch (`/private/var/folders/...` vs `/var/folders/...` in `plugins/pi/index.ts` `isAmbientNonGitDir`) and missing ambient-dir anchor/session-redirect fallback in `crates/fireclick-cli/src/mcp.rs`.
+   - After fixing canonicalization in Pi and adding MCP anchor/session-redirect fallback, the Tier-1 live Pi A/B confirmation flipped `ambient-home-repo-routing@pi` from **`0.0%` (`0/1`) on `fireclick-p8-default` to `100.0%` (`1/1`) on `fireclick-w11-ambient-route`** (`+100.0%` paired delta, `gained = 1, lost = 0`, zero `$HOME` store pollution).
+
+2. **Full Waves 11–13 MAP-Elites Bandit (`16` Rounds = `32` Live Runs: `14` Explore + `2` Unseen Holdouts Across All 4 Field-Reality Suites):**
+
+| Arm | Pass | `Pass^3` | `LCB90` | Quality Avg | `Eff >=20%` (W-L) | Mean List USD | Mean Turns | Cache Spikes / Bounces | Verdict |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |
+| **`fireclick-w12-combined-symbol`** | **`100.0%` (`7/7`)** | **`100.0%`** | **`81.0%`** | `0.96` | **`1-0`** | **`$0.3895`** | `14.1` | **`0` spikes / `3` bounces** | **Promoted (zero-flag default)** |
+| **`fireclick-w12-combined-compact`** | **`100.0%` (`2/2`)** | **`100.0%`** | `54.9%` | **`1.00`** | `0-0` | **`$0.3250`** | **`13.0`** | **`0` spikes / `0` bounces** | **Pareto #1 (kept via `=compact` mode)** |
+| **`fireclick-w12-lean-core`** | `100.0%` (`3/3`) | `100.0%` | `64.6%` | `1.00` | `0-0` | `$0.3756` | `14.0` | `2` spikes / `1` bounce | Subtractive baseline (`r3:e2`) |
+| **`fireclick-w12-correction-gate`** | `100.0%` (`4/4`) | `100.0%` | `70.9%` | `0.97` | `0-0` | `$0.4079` | `16.3` | `1` spike / `2` bounces | Promoted inside combined default |
+| **`fireclick-p8-default`** | `85.7%` (`6/7`) | `63.0%` | `62.2%` | `0.84` | `1-0` | `$0.3986` | `12.4` | `1` spike / `4` bounces | Incumbent (failed ambient `$HOME` on Pi) |
+| **`fireclick-skill-prose-only`** | `100.0%` (`4/4`) | `100.0%` | `70.9%` | `0.91` | `0-2` | `$0.4633` | `16.8` | `2` spikes / `0` bounces | `-15.9%` to `-29.9%` pricier than W11–13 |
+| `fireclick-w12-stop-decisions` (solo) | `0.0%` (`0/1`) | `0.0%` | `0.0%` | `0.00` | `0-0` | `$0.4842` | `13.0` | `0` / `0` | Only sampled on Pi ambient without M1 |
+
+**Key Head-to-Head Wins Driving Selective Promotion:**
+- **Ambient-`$HOME` Dynamic Git-Root Routing (`ambient-home-repo-routing@pi`, IRT frontier cell `b_i = 0.00, discrimination = 1.00`):** Improved `Pass^3` from **`63.0%` (`p8-default`) to `100.0%`** (`0` `$HOME` store pollution across all W11-enabled Pi & Claude runs) while cutting Claude turns `24 -> 21` (`-12.5%`) and cost `$0.4371 -> $0.4049` (`-7.4%`, quality `0.875 -> 1.00`).
+- **Symbol-Rich Post-Compaction Hot-Resume Capsule (`r015-confirm` unseen holdout on `compaction-negative-constraint-survival@pi`):** Cut paired holdout cost by **`-36.0%` (`$0.7869 -> $0.5034`)** and turns by **`-33.3%` (`15 -> 10`)** at `100%` pass / `1.00` quality, with `0` eager Turn-0 token tax on normal turns.
+- **Live SQLite `active_sessions` Peer Presence + Overlap Advisory (`live-peer-presence-and-footprint`):** Emits `0` bytes when solo and cut Claude cost by **`-23.1%` (`$0.4466 -> $0.3433`, `24 -> 17` turns)** and Pi turns by **`-46.7%` (`15 -> 8` turns)** vs. `prose-only`.
+- **Zero-LLM `TurnStart` Correction Capture + `Stop` `Needs you` Auto-Capture + `fireclick secretary` + Wave 13 `<2 ms` `PreToolUse` Subagent Pareto Routing & `fireclick eval replay`:** Promoted to zero-flag defaults (`0` eager Turn-0 token overhead, `0` cache spikes in `combined-symbol`/`combined-compact`); `fireclick eval replay` verified clean-room (`0` secret/home-path leaks) against live repo L2 friction archives.
+
+

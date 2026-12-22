@@ -1818,7 +1818,7 @@ export function createFireclickPiExtension(
     const fallbackSessionId = `pi-${String(Date.now())}-${String(process.pid)}`;
     const stagedToolNotices = new Map<string, string>();
     const seenFullReads = new Map<string, { sha8: string; lines: number; chars: number }>();
-    const w11AmbientRouteEnabled = isTruthyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
+    const w11AmbientRouteEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
     let inferredAmbientRepoRoot: string | null = null;
 
     const canonicalizePath = (p: string): string => {

@@ -76,6 +76,8 @@ fireclick doctor --friction     # mines redacted local L2 episodes & drifted sta
 fireclick doctor --prune-empty  # losslessly removes 0-entry/0-task/0-vault/0-session empty stores (--dry-run to preview)
 fireclick validate              # <10ms fenced-code-safe Markdown link, #anchor, symlink & stale-status check
 fireclick portfolio --registry  # <50ms registry-backed (or --scan ~/Code) + remote (--remote <url> / [portfolio].remotes) triage
+fireclick secretary             # always-up-to-date cross-project Needs you cards + direct `secretary answer`
+fireclick eval replay --out dir # generates secret- & path-scrubbed clean-room eval fixtures from local L2 friction
 fireclick ui                    # interactive terminal inspector (--once / --json for snapshots)
 ```
 
@@ -123,7 +125,7 @@ Run all repository checks:
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm exec vp check
-node --test evals/self-test.ts evals/bandit.test.ts evals/global-cross-project.test.ts evals/research-loop-v2.test.ts evals/release-workflow.test.ts
+node --test evals/self-test.ts evals/bandit.test.ts evals/global-cross-project.test.ts evals/field-reality.test.ts evals/research-loop-v2.test.ts evals/release-workflow.test.ts
 ```
 
 Cut and publish a SemVer release (`patch` by default, or `minor` / `major`):

@@ -593,9 +593,15 @@ fn handle_turn_or_session_start(
         capture_explicit_user_corrections(runtime, p_text);
     }
 
-    if crate::runtime::exp_w11_peer_presence_enabled() {
-        record_session_peer_heartbeat(runtime, target, session_id, &[]);
-    }
+    let mut cached_active_peers_block: Option<Option<String>> = None;
+    let mut get_active_peers_block = |rt: &AppRuntime| -> Option<String> {
+        if !crate::runtime::exp_w11_peer_presence_enabled() {
+            return None;
+        }
+        cached_active_peers_block
+            .get_or_insert_with(|| rt.render_active_peers_block(session_id))
+            .clone()
+    };
 
     // Zero-ceremony empty-workspace fast path: emit 0 hook bytes when
     // no entries, tasks, leases, non-default worktrees, or unresolved L2 failure episodes exist
@@ -606,8 +612,7 @@ fn handle_turn_or_session_start(
         && resume_capsule.is_none()
         && state.staged_antigravity_updates.is_empty()
         && !runtime.has_nonempty_brief_signal()
-        && (!crate::runtime::exp_w11_peer_presence_enabled()
-            || runtime.render_active_peers_block(session_id).is_none())
+        && get_active_peers_block(runtime).is_none()
     {
         state.save(&runtime.config.workspace.store_dir, session_id);
         let ek = if is_session_start {
@@ -855,9 +860,7 @@ fn handle_turn_or_session_start(
         brief = format!("{capsule}\n\n{brief}");
     }
 
-    if crate::runtime::exp_w11_peer_presence_enabled()
-        && let Some(peers_block) = runtime.render_active_peers_block(session_id)
-    {
+    if let Some(peers_block) = get_active_peers_block(runtime) {
         brief.push_str("\n\n");
         brief.push_str(&peers_block);
     }
@@ -1727,6 +1730,7 @@ fn handle_stop(
     prune_stale_hook_states(&runtime.config.workspace.store_dir, session_id);
 
     if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
+        let _ = runtime.store.remove_active_session(session_id);
         let should_push_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
             && runtime.config.backend.url_trusted
             && runtime.config.backend.url.is_some();

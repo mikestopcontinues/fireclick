@@ -243,7 +243,7 @@ pub fn env_flag_enabled(key: &str) -> bool {
 }
 
 pub fn exp_w11_ambient_route_enabled() -> bool {
-    env_flag_enabled("FIRECLICK_EXP_W11_AMBIENT_ROUTE")
+    !env_flag_disabled("FIRECLICK_EXP_W11_AMBIENT_ROUTE")
 }
 
 pub fn exp_w11_compact_capsule_mode() -> CompactCapsuleMode {
@@ -252,26 +252,29 @@ pub fn exp_w11_compact_capsule_mode() -> CompactCapsuleMode {
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("1" | "true" | "yes" | "on" | "compact") => CompactCapsuleMode::Compact,
-        Some("symbol" | "rich" | "symbols") => CompactCapsuleMode::Symbol,
-        _ => CompactCapsuleMode::Off,
+        Some("0" | "false" | "no" | "off") => CompactCapsuleMode::Off,
+        Some("compact") => CompactCapsuleMode::Compact,
+        Some("1" | "true" | "yes" | "on" | "symbol" | "rich" | "symbols") | None => {
+            CompactCapsuleMode::Symbol
+        }
+        _ => CompactCapsuleMode::Symbol,
     }
 }
 
 pub fn exp_w11_peer_presence_enabled() -> bool {
-    env_flag_enabled("FIRECLICK_EXP_W11_PEER_PRESENCE")
+    !env_flag_disabled("FIRECLICK_EXP_W11_PEER_PRESENCE")
 }
 
 pub fn exp_w12_stop_decision_capture_enabled() -> bool {
-    env_flag_enabled("FIRECLICK_EXP_W12_STOP_DECISION_CAPTURE")
+    !env_flag_disabled("FIRECLICK_EXP_W12_STOP_DECISION_CAPTURE")
 }
 
 pub fn exp_w12_correction_gate_enabled() -> bool {
-    env_flag_enabled("FIRECLICK_EXP_W12_CORRECTION_GATE")
+    !env_flag_disabled("FIRECLICK_EXP_W12_CORRECTION_GATE")
 }
 
 pub fn exp_w13_subagent_route_hook_enabled() -> bool {
-    env_flag_enabled("FIRECLICK_EXP_W13_SUBAGENT_ROUTE_HOOK")
+    !env_flag_disabled("FIRECLICK_EXP_W13_SUBAGENT_ROUTE_HOOK")
 }
 
 /// Resolves the active session identifier from explicit input or ambient harness environment variables
@@ -3939,11 +3942,20 @@ impl AppRuntime {
     /// Surfaces active sibling sessions, linked Git worktrees, and active foreign leases in this repo.
     pub fn render_active_peers_block(&self, exclude_session_id: &str) -> Option<String> {
         let mut lines: Vec<String> = Vec::new();
+        let current_ws = self.config.workspace.workspace_root.display().to_string();
         if let Ok(peers) = self
             .store
             .list_active_peer_sessions(exclude_session_id, 1_800)
         {
-            for p in peers.into_iter().take(4) {
+            for p in peers
+                .into_iter()
+                .filter(|p| {
+                    !p.recent_paths.is_empty()
+                        || p.active_task_id.is_some()
+                        || (!p.worktree_path.is_empty() && p.worktree_path != current_ws)
+                })
+                .take(4)
+            {
                 let paths = if p.recent_paths.is_empty() {
                     "none".to_string()
                 } else {
