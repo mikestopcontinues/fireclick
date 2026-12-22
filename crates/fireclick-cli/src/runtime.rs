@@ -262,6 +262,18 @@ pub fn exp_w11_peer_presence_enabled() -> bool {
     env_flag_enabled("FIRECLICK_EXP_W11_PEER_PRESENCE")
 }
 
+pub fn exp_w12_stop_decision_capture_enabled() -> bool {
+    env_flag_enabled("FIRECLICK_EXP_W12_STOP_DECISION_CAPTURE")
+}
+
+pub fn exp_w12_correction_gate_enabled() -> bool {
+    env_flag_enabled("FIRECLICK_EXP_W12_CORRECTION_GATE")
+}
+
+pub fn exp_w13_subagent_route_hook_enabled() -> bool {
+    env_flag_enabled("FIRECLICK_EXP_W13_SUBAGENT_ROUTE_HOOK")
+}
+
 /// Resolves the active session identifier from explicit input or ambient harness environment variables
 /// (`FIRECLICK_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `GROK_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`).
 pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {

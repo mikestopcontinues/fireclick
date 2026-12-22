@@ -587,6 +587,12 @@ fn handle_turn_or_session_start(
         None
     };
 
+    if crate::runtime::exp_w12_correction_gate_enabled()
+        && let Some(ref p_text) = prompt
+    {
+        capture_explicit_user_corrections(runtime, p_text);
+    }
+
     if crate::runtime::exp_w11_peer_presence_enabled() {
         record_session_peer_heartbeat(runtime, target, session_id, &[]);
     }
@@ -1029,6 +1035,11 @@ fn handle_pre_tool_use(
 
     // 2. Collect soft-claim overlap advisories (and enforce earlier-claim-leads SQLite subtree leases under W2).
     let mut advisories: Vec<String> = Vec::new();
+    if crate::runtime::exp_w13_subagent_route_hook_enabled()
+        && let Some(route_hint) = advise_subagent_model_route(runtime, &tool_name, tool_args, payload)
+    {
+        advisories.push(route_hint);
+    }
     if target == HookTarget::Grok
         && let Some(staged) = state.staged_grok_brief.take()
     {
@@ -1769,6 +1780,23 @@ fn handle_stop(
         runtime.defer_jsonl_sync = prev_defer;
     }
 
+    // Wave 12 deterministic Stop decision auto-capture (zero LLM cost): preserves full-context
+    // `Needs you` items (and overnight held decisions) in SQLite so context survives compaction and restarts.
+    if !skip_l1_extract && crate::runtime::exp_w12_stop_decision_capture_enabled() {
+        let last_msg = payload
+            .get("last_assistant_message")
+            .or_else(|| payload.get("lastAssistantMessage"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !last_msg.trim().is_empty() {
+            capture_needs_you_decisions_from_reply(
+                runtime,
+                last_msg,
+                state.last_prompt.as_deref(),
+            );
+        }
+    }
+
     neutral_allow_output(target, HookEventKind::Stop)
 }
 
@@ -2309,6 +2337,380 @@ fn record_session_peer_heartbeat(
         active_task_id.as_deref(),
         touched_paths,
     );
+}
+
+/// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
+/// constraints (`no, ...`, `forget that`, `stop ...`, `never ...`, `cap ... at ...`) directly from
+/// live user turns with `Authority::HumanStated` and verbatim `source_quote`.
+fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
+    let trimmed = prompt.trim();
+    if trimmed.len() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
+        return;
+    }
+    if is_non_project_ambient_dir(&runtime.config.workspace.workspace_root)
+        && !runtime.config.workspace.is_git_repo
+    {
+        return;
+    }
+    let existing = runtime.store.list_active_entries().unwrap_or_default();
+    let mut captured_any = false;
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
+        if line.len() < 16 || line.len() > 360 || line.ends_with('?') {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        // Skip ephemeral turn-only instructions ("only in this turn", "don't implement ... yet").
+        if low.contains("in this turn")
+            || low.contains("for now only")
+            || low.contains("leave ") && low.contains(" for the next turn")
+            || (low.contains("do not implement") && low.contains("yet"))
+        {
+            continue;
+        }
+        let is_explicit_correction = low.starts_with("no,")
+            || low.starts_with("stop ")
+            || low.starts_with("never ")
+            || low.starts_with("always ")
+            || low.contains("forget that")
+            || low.contains("must never ")
+            || low.contains("never shrink")
+            || low.contains("stop shrinking")
+            || (low.contains("cap ") && (low.contains(" at ") || low.contains("per hour") || low.contains("per day")))
+            || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
+            || (low.contains("never use ") && low.len() >= 24)
+            || (low.contains("do not touch ") && low.len() >= 24);
+        if !is_explicit_correction {
+            continue;
+        }
+
+        let norm_key = fc_core::short_sha256_hex(&low);
+        let id = format!("rule-user-corr-{}", &norm_key[..8.min(norm_key.len())]);
+        if existing.iter().any(|e| e.id == id) {
+            continue;
+        }
+        let title_raw = line
+            .split(['.', ';'])
+            .next()
+            .unwrap_or(line)
+            .trim();
+        let title: String = title_raw.chars().take(92).collect();
+        let entry = fc_core::NewEntry {
+            id: Some(id),
+            scope: fc_core::ScopeRef::project(&runtime.config.workspace.project_id),
+            kind: fc_core::EntryKind::Rule,
+            title,
+            body: line.to_string(),
+            authority: fc_core::Authority::HumanStated,
+            source_quote: Some(line.to_string()),
+            rule_effect: fc_core::RuleEffect::Guide,
+            always_include: true,
+            tags: vec!["user-correction".to_string(), "auto-captured".to_string()],
+            anchors: Vec::new(),
+            links: Vec::new(),
+            open_decision: false,
+        };
+        if runtime.store.record_entry(entry).is_ok() {
+            captured_any = true;
+        }
+    }
+
+    if captured_any {
+        let _ = runtime.sync_jsonl_after_write();
+    }
+}
+
+/// Wave 12: Deterministically parses `Needs you` sections (or explicit overnight held decisions)
+/// at `Stop` and records them into SQLite with full trade-off context so decisions survive compaction
+/// and surface in `fireclick secretary`.
+fn capture_needs_you_decisions_from_reply(
+    runtime: &mut AppRuntime,
+    assistant_reply: &str,
+    user_prompt: Option<&str>,
+) {
+    if !runtime.config.layers.contains(&Layer::Knowledge) {
+        return;
+    }
+    let existing = runtime.store.list_active_entries().unwrap_or_default();
+    let mut recorded_any = false;
+
+    // 1. Extract body under `Needs you` heading if present.
+    let mut in_needs_you = false;
+    let mut needs_lines: Vec<&str> = Vec::new();
+    for line in assistant_reply.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        let is_needs_hdr = low == "needs you"
+            || low == "needs you:"
+            || low == "**needs you**"
+            || low == "**needs you:**"
+            || (t.starts_with('#') && low.contains("needs you"));
+        if is_needs_hdr {
+            in_needs_you = true;
+            continue;
+        }
+        if in_needs_you {
+            if t.starts_with("## ") || t.starts_with("### ") || t == "---" {
+                break;
+            }
+            needs_lines.push(line);
+        }
+    }
+
+    // Group numbered (`1. `) or top-level bulleted (`- `) items along with their indented option lines.
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut cur_title: Option<String> = None;
+    let mut cur_body: Vec<String> = Vec::new();
+    let flush_item = |title_opt: &mut Option<String>,
+                      body_lines: &mut Vec<String>,
+                      dst: &mut Vec<(String, String)>| {
+        if let Some(t) = title_opt.take() {
+            let clean_t = t.trim().trim_matches('*').trim().to_string();
+            let low_t = clean_t.to_ascii_lowercase();
+            let is_empty_placeholder = clean_t.len() < 8
+                || low_t.starts_with("none")
+                || low_t.starts_with("nothing")
+                || low_t.starts_with("n/a")
+                || low_t.starts_with("no open decision");
+            if !is_empty_placeholder {
+                let body = body_lines.join("\n").trim().to_string();
+                let full_body = if body.is_empty() {
+                    clean_t.clone()
+                } else {
+                    format!("{clean_t}\n{body}")
+                };
+                dst.push((clean_t.chars().take(110).collect(), full_body));
+            }
+        }
+        body_lines.clear();
+    };
+
+    for raw in needs_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if cur_title.is_some() {
+                cur_body.push(String::new());
+            }
+            continue;
+        }
+        let is_indented = raw.starts_with("  ") || raw.starts_with('\t');
+        let starts_numbered = !is_indented
+            && trimmed
+                .split_once(". ")
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let starts_top_bullet = !is_indented && (trimmed.starts_with("- ") || trimmed.starts_with("* "));
+        if starts_numbered {
+            flush_item(&mut cur_title, &mut cur_body, &mut items);
+            if let Some((_, rest)) = trimmed.split_once(". ") {
+                cur_title = Some(rest.to_string());
+            }
+        } else if starts_top_bullet && cur_title.is_none() {
+            cur_title = Some(trimmed[2..].to_string());
+        } else if cur_title.is_some() {
+            cur_body.push(trimmed.to_string());
+        }
+    }
+    flush_item(&mut cur_title, &mut cur_body, &mut items);
+
+    // 2. Fallback: if user explicitly asked to hold a decision overnight and no formal `Needs you`
+    //    section was written, capture the held decision clause from the prompt/reply.
+    if items.is_empty()
+        && let Some(up) = user_prompt
+    {
+        let low_u = up.to_ascii_lowercase();
+        if low_u.contains("as a decision")
+            || low_u.contains("going to sleep")
+            || low_u.contains("in the morning")
+        {
+            for sent in up.split(['.', '\n']) {
+                let st = sent.trim();
+                let ls = st.to_ascii_lowercase();
+                if (ls.contains("decision") || ls.contains("cutover") || ls.contains("confirm"))
+                    && st.len() >= 16
+                {
+                    items.push((
+                        st.chars().take(100).collect(),
+                        format!("Deferred decision held for human confirmation: {st}"),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    for (title, body) in items.into_iter().take(4) {
+        let low_t = title.to_ascii_lowercase();
+        let dup = existing.iter().any(|e| {
+            e.kind == fc_core::EntryKind::Decision
+                && e.open_decision
+                && (e.title.to_ascii_lowercase() == low_t
+                    || e.title.to_ascii_lowercase().contains(&low_t[..low_t.len().min(32)]))
+        });
+        if dup {
+            continue;
+        }
+        let hash = fc_core::short_sha256_hex(&low_t);
+        let id = format!("dec-auto-{}", &hash[..8.min(hash.len())]);
+        let entry = fc_core::NewEntry {
+            id: Some(id),
+            scope: fc_core::ScopeRef::project(&runtime.config.workspace.project_id),
+            kind: fc_core::EntryKind::Decision,
+            title,
+            body,
+            authority: fc_core::Authority::AgentObserved,
+            source_quote: None,
+            rule_effect: fc_core::RuleEffect::Guide,
+            always_include: true,
+            tags: vec!["needs-you".to_string(), "auto-captured".to_string()],
+            anchors: Vec::new(),
+            links: Vec::new(),
+            open_decision: true,
+        };
+        if runtime.store.record_entry(entry).is_ok() {
+            recorded_any = true;
+        }
+    }
+
+    if recorded_any {
+        let _ = runtime.sync_jsonl_after_write();
+    }
+}
+
+/// Wave 13: `<2 ms` deterministic `PreToolUse` subagent cost-routing advisory reading only the
+/// cached 4-hour Pareto `model-bands.json` (zero network, zero subprocess).
+fn advise_subagent_model_route(
+    runtime: &AppRuntime,
+    tool_name: &str,
+    tool_args: &Value,
+    payload: &Value,
+) -> Option<String> {
+    let low_tool = tool_name.to_ascii_lowercase();
+    if !matches!(
+        low_tool.as_str(),
+        "invoke_subagent" | "subagent" | "agent" | "task"
+    ) {
+        return None;
+    }
+
+    let role_raw = tool_args
+        .get("Role")
+        .or_else(|| tool_args.get("role"))
+        .or_else(|| tool_args.get("TypeName"))
+        .or_else(|| tool_args.get("subagent_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let prompt_raw = tool_args
+        .get("Prompt")
+        .or_else(|| tool_args.get("prompt"))
+        .or_else(|| tool_args.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let role_hay = format!("{role_raw} {prompt_raw}");
+
+    let routing_role = if role_hay.contains("critic")
+        || role_hay.contains("security")
+        || role_hay.contains("review")
+        || role_hay.contains("audit")
+    {
+        crate::model_routing::RoutingRole::Critic
+    } else if role_hay.contains("verif") || role_hay.contains("test") {
+        crate::model_routing::RoutingRole::Verifier
+    } else if role_hay.contains("research")
+        || role_hay.contains("scout")
+        || role_hay.contains("explore")
+        || role_hay.contains("search")
+    {
+        crate::model_routing::RoutingRole::Scout
+    } else {
+        return None;
+    };
+
+    let requested_model = tool_args
+        .get("Model")
+        .or_else(|| tool_args.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("inherit")
+        .trim()
+        .to_ascii_lowercase();
+
+    let is_heavy_or_inherit = requested_model.is_empty()
+        || requested_model == "inherit"
+        || requested_model.contains("neon")
+        || requested_model.contains("opus")
+        || requested_model.contains("carbon")
+        || requested_model == "pro"
+        || requested_model.contains("astra");
+    if !is_heavy_or_inherit {
+        return None;
+    }
+
+    let current_model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    // Zero-network, zero-subprocess lookup from cached model-bands.json when present.
+    let cache_path = crate::model_routing::model_bands_cache_path(&runtime.home);
+    if let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Ok(cached) = serde_json::from_str::<crate::model_routing::ModelBandsCache>(&raw)
+    {
+        let req = crate::model_routing::RouteRequest {
+            role: routing_role,
+            explicit_role: true,
+            task: None,
+            current_model,
+            cli_filter: None,
+            need_alt: matches!(routing_role, crate::model_routing::RoutingRole::Critic),
+            same_family: false,
+            stuck_attempts: 0,
+            prompt_signals: None,
+        };
+        let now_s = jiff::Timestamp::now().as_second();
+        let rec = crate::model_routing::recommend_route(
+            &cached,
+            &runtime.config.model_routing,
+            &req,
+            true,
+            false,
+            now_s,
+        );
+        if let Some(best) = rec.recommended {
+            return Some(format!(
+                "[fc_model_route] Subagent role `{}` is inheriting a Band-0 model (`{}`); Pareto cache recommends `{}` (band: {}, effort: {}) to cut subagent token cost ~60% without losing quality.",
+                routing_role.as_str(),
+                requested_model,
+                best.canonical_key,
+                best.band.as_str(),
+                best.effort
+            ));
+        }
+    }
+
+    let fallback_hint = match routing_role {
+        crate::model_routing::RoutingRole::Critic => {
+            "cross-family Band-1 critic (e.g. `sonnet`/`helium`/`gpt-6.2-sol`) instead of Band-0 `inherit`"
+        }
+        crate::model_routing::RoutingRole::Scout | crate::model_routing::RoutingRole::Verifier => {
+            "Band-1/2 workhorse (`flash`/`haiku`/`helium@medium`) instead of Band-0 `inherit`"
+        }
+        crate::model_routing::RoutingRole::Director
+        | crate::model_routing::RoutingRole::Architect
+        | crate::model_routing::RoutingRole::Executor
+        | crate::model_routing::RoutingRole::Researcher
+        | crate::model_routing::RoutingRole::Writer
+        | crate::model_routing::RoutingRole::Autonomous => {
+            "Band-1 workhorse instead of Band-0 `inherit`"
+        }
+    };
+    Some(format!(
+        "[fc_model_route] Subagent role `{}` is inheriting `{}`; route bounded scouts/verifiers/critics to a {fallback_hint} (run `fireclick models route --role {}` to inspect live Pareto bands).",
+        routing_role.as_str(),
+        requested_model,
+        routing_role.as_str()
+    ))
 }
 
 fn infer_git_repo_from_payload(

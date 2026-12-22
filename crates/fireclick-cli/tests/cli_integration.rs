@@ -6442,3 +6442,150 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
 
     Ok(())
 }
+
+#[test]
+fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("sync-card-app");
+    let fc_home = tmp.path().join("fc-home");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/rate-limit.mjs"), "export const MAX = 240;\n")?;
+    init_git_repo(&repo)?;
+
+    // 1. Wave 12 User-Correction Capture at TurnStart (zero LLM, verbatim source_quote).
+    let turn_payload = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-w12-1",
+        "prompt": "No, 240 grabs per day is too aggressive — forget that. Cap sync at 50 per hour and 500 per day.\nStop shrinking card text below 12px: cards must never shrink below 12px."
+    })
+    .to_string();
+    let turn_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W12_CORRECTION_GATE", "1")],
+        Some(&turn_payload),
+    )?;
+    assert_eq!(turn_out.code, 0, "stderr: {}", turn_out.stderr);
+
+    // Verify captured rules are immediately queryable as human_stated.
+    let kb_q = run_cli(
+        &repo,
+        &fc_home,
+        &["kb", "query", "500 per day 12px", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(kb_q.code, 0, "stderr: {}", kb_q.stderr);
+    assert!(
+        kb_q.stdout.contains("500 per day") && kb_q.stdout.contains("12px"),
+        "expected both auto-captured user corrections in L1: {}",
+        kb_q.stdout
+    );
+
+    // 2. Wave 12 Deterministic Stop Decision Auto-Capture + Cross-Project Secretary + Answer.
+    let stop_payload = serde_json::json!({
+        "hook_event_name": "Stop",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-w12-1",
+        "last_assistant_message": "### Summary\nUpdated rate limiter and card floor.\n\n### Needs you\n1. **Approve production DNS cutover?**\n   - A. (Recommended) Canary 10% first.\n   - B. Full cutover immediately.\n"
+    })
+    .to_string();
+    let stop_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[
+            ("FIRECLICK_EXP_W12_STOP_DECISION_CAPTURE", "1"),
+            ("FIRECLICK_LLM_MODE", "off"),
+        ],
+        Some(&stop_payload),
+    )?;
+    assert_eq!(stop_out.code, 0, "stderr: {}", stop_out.stderr);
+
+    let sec_json_out = run_cli(&repo, &fc_home, &["secretary", "--json"], &[], None)?;
+    assert_eq!(sec_json_out.code, 0, "stderr: {}", sec_json_out.stderr);
+    let sec_val: Value = serde_json::from_str(&sec_json_out.stdout)?;
+    assert_eq!(sec_val["total_open_decisions"], json!(1));
+    let dec_id = sec_val["cards"][0]["needs_you"][0]["id"]
+        .as_str()
+        .expect("decision id present")
+        .to_string();
+    let dec_body = sec_val["cards"][0]["needs_you"][0]["body"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        dec_body.contains("Canary 10% first"),
+        "expected full trade-off context preserved in Secretary card: {dec_body}"
+    );
+
+    // Answer the decision directly via `fireclick secretary answer`.
+    let ans_out = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "secretary",
+            "answer",
+            "sync-card-app",
+            &dec_id,
+            "--answer",
+            "A — Canary 10% first",
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(ans_out.code, 0, "stderr: {}", ans_out.stderr);
+    assert!(ans_out.stdout.contains("\"open_decision\": false"));
+
+    // 3. Wave 13 PreToolUse Subagent Cost-Routing Advisory (<2ms).
+    let sub_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-w13-1",
+        "tool_name": "invoke_subagent",
+        "tool_input": {
+            "TypeName": "research",
+            "Role": "Codebase Scout",
+            "Model": "inherit",
+            "Prompt": "Find all callers of checkSyncBudget."
+        }
+    })
+    .to_string();
+    let sub_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W13_SUBAGENT_ROUTE_HOOK", "1")],
+        Some(&sub_payload),
+    )?;
+    assert_eq!(sub_out.code, 0, "stderr: {}", sub_out.stderr);
+    assert!(
+        sub_out.stdout.contains("[fc_model_route]"),
+        "expected [fc_model_route] Pareto advisory for inherited Band-0 scout: {}",
+        sub_out.stdout
+    );
+
+    // 4. Wave 13 `fireclick eval replay` clean-room generation from local L2 friction.
+    let replay_dir = tmp.path().join("replay-out");
+    let replay_out = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "eval",
+            "replay",
+            "--out",
+            replay_dir.to_str().unwrap_or("replay-out"),
+            "--json",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(replay_out.code, 0, "stderr: {}", replay_out.stderr);
+    let rep_val: Value = serde_json::from_str(&replay_out.stdout)?;
+    assert!(rep_val.get("generated_count").is_some());
+
+    Ok(())
+}

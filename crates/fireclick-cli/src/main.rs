@@ -19,6 +19,7 @@ use fireclick_cli::backend::{
 };
 use fireclick_cli::capfs::materialize_capfs;
 use fireclick_cli::code_mode::execute_code_mode;
+use fireclick_cli::eval_replay::generate_field_replay_suite;
 use fireclick_cli::hooks::{HookTarget, handle_hook, run_after_stop_worker_file};
 use fireclick_cli::mcp::{invoke_mcp_tool, run_mcp_stdio_with_overrides};
 use fireclick_cli::model_routing::{
@@ -30,6 +31,9 @@ use fireclick_cli::ops::{CallerOrigin, SkillOp, SkillOut};
 use fireclick_cli::runtime::{
     AppRuntime, CliError, resolve_effective_cwd, resolve_model_cache_dir,
     resolve_reranker_cache_dir,
+};
+use fireclick_cli::secretary::{
+    build_secretary_report, format_secretary_human, secretary_answer_decision,
 };
 use fireclick_cli::serve::{ServeArgs, run_serve_command};
 use fireclick_cli::ui::{UiArgs, run_ui_command_with_overrides};
@@ -198,6 +202,19 @@ enum Commands {
     /// Download, inspect, or re-index local embedding models.
     #[command(subcommand)]
     Models(ModelsCommand),
+
+    /// Always-up-to-date cross-project Secretary: view full-context `Needs you` decisions & live peers across all repos, or answer a decision directly.
+    Secretary {
+        /// Include quiet projects with zero open decisions, stale tasks, or live peers.
+        #[arg(long)]
+        all: bool,
+        #[command(subcommand)]
+        action: Option<SecretaryCommand>,
+    },
+
+    /// Evaluation utilities (including `fireclick eval replay` to synthesize clean-room regression items from redacted local friction telemetry).
+    #[command(subcommand)]
+    Eval(EvalCommand),
 
     /// Manage a Director and subscribed peer top-level agents across Rex tabs/panes and multi-agent harnesses.
     #[command(subcommand)]
@@ -1042,6 +1059,33 @@ enum ImportCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum SecretaryCommand {
+    /// Answer an open decision inside a registered project directly from the cross-project Secretary.
+    Answer {
+        /// Registered project slug or project ID.
+        project: String,
+        /// Open decision ID to resolve.
+        decision_id: String,
+        /// Verbatim human decision answer.
+        #[arg(long)]
+        answer: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalCommand {
+    /// Generate clean-room, runnable regression eval fixtures from redacted local `doctor --friction` telemetry.
+    Replay {
+        /// Output directory for generated eval items (defaults to `./evals/items-field-replay`).
+        #[arg(long, default_value = "evals/items-field-replay")]
+        out: PathBuf,
+        /// Maximum friction items to synthesize (default 5).
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
@@ -1230,6 +1274,58 @@ fn run_command(
             let mut rt = AppRuntime::open(&cwd)?;
             let out = invoke_mcp_tool(&mut rt, &tool, &parsed)?;
             print_json(&out)
+        }
+        Commands::Secretary { all, action } => {
+            ensure_not_forced_remote("secretary", overrides)?;
+            let home = FireclickHome::resolve()?;
+            match action {
+                None => {
+                    let rep = build_secretary_report(&home, all)?;
+                    if as_json {
+                        print_json(&serde_json::to_value(&rep)?)
+                    } else {
+                        print!("{}", format_secretary_human(&rep));
+                        Ok(())
+                    }
+                }
+                Some(SecretaryCommand::Answer {
+                    project,
+                    decision_id,
+                    answer,
+                }) => {
+                    let res = secretary_answer_decision(&home, &project, &decision_id, &answer)?;
+                    if as_json {
+                        print_json(&res)
+                    } else {
+                        println!(
+                            "Resolved decision '{decision_id}' in project '{project}': {answer}"
+                        );
+                        Ok(())
+                    }
+                }
+            }
+        }
+        Commands::Eval(eval_cmd) => {
+            ensure_not_forced_remote("eval", overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut rt = AppRuntime::open(&cwd)?;
+            match eval_cmd {
+                EvalCommand::Replay { out, limit } => {
+                    let rep = generate_field_replay_suite(&mut rt, &out, limit)?;
+                    if as_json {
+                        print_json(&serde_json::to_value(&rep)?)
+                    } else {
+                        println!(
+                            "Generated {} clean-room field replay eval item(s) under {}",
+                            rep.generated_count, rep.out_dir
+                        );
+                        for it in &rep.items {
+                            println!("  - {} [{}]: {}", it.slug, it.category, it.rationale);
+                        }
+                        Ok(())
+                    }
+                }
+            }
         }
         Commands::Worker { after_stop } => run_after_stop_worker_file(&after_stop),
         Commands::Doctor {

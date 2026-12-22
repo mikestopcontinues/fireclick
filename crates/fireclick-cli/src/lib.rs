@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod capfs;
 pub mod code_mode;
+pub mod eval_replay;
 pub mod fleet;
 pub mod hooks;
 pub mod mcp;
@@ -10,5 +11,6 @@ pub mod portfolio;
 pub mod references;
 pub mod registry;
 pub mod runtime;
+pub mod secretary;
 pub mod serve;
 pub mod ui;
