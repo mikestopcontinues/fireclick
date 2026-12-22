@@ -313,7 +313,10 @@ pub fn attach_mcp_tool_annotations(tools: &mut [Value]) {
         };
         let (is_ro, is_idemp) = match lookup_tool_spec(name) {
             Some(spec) => (spec.safety == ToolSafety::ReadOnly, spec.idempotent),
-            None => (false, false),
+            None => match name {
+                "fc_search" => (true, true),
+                _ => (false, false),
+            },
         };
         if let Some(obj) = tool.as_object_mut() {
             if let Some(schema) = obj.get_mut("inputSchema").and_then(Value::as_object_mut) {

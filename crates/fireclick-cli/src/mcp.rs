@@ -445,7 +445,11 @@ fn tool_allowed_without_cwd_in_global_plugin_mode(tool_name: &str, args: &Value)
     if tool_name == "fc_doctor" {
         return true;
     }
-    tool_name == "fc_status" && args.get("mode").and_then(Value::as_str) == Some("portfolio")
+    tool_name == "fc_status"
+        && matches!(
+            args.get("mode").and_then(Value::as_str),
+            Some("portfolio" | "secretary" | "doctor" | "projects")
+        )
 }
 
 fn attach_local_cwd_property(tools: &mut [Value]) {
@@ -950,7 +954,9 @@ fn dispatch_rpc_request_session(
                     && rt.config.layers.contains(&Layer::Knowledge)
                     && !matches!(
                         rt.effective_tool_arch_mode(),
-                        ToolArchMode::CapFs | ToolArchMode::CodeModePure
+                        ToolArchMode::CapFs
+                            | ToolArchMode::CodeModePure
+                            | ToolArchMode::Core4
                     )
                 {
                     base.extend(build_vault_tool_schemas());
@@ -1193,6 +1199,7 @@ pub fn build_enabled_tool_schemas_for_runtime(runtime: &AppRuntime) -> Vec<Value
             build_code_mode_tool_schemas_for_runtime(runtime, true, false)
         }
         ToolArchMode::CodeModeHot3 => build_code_mode_tool_schemas_for_runtime(runtime, true, true),
+        ToolArchMode::Core4 => build_core4_tool_schemas(runtime),
         ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel => {
             build_lazy_l1_cache_tool_schemas(runtime)
         }
@@ -1280,6 +1287,7 @@ pub fn build_enabled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
         ToolArchMode::CodeModePure => build_code_mode_tool_schemas(layers, false),
         ToolArchMode::CodeModeHybrid => build_code_mode_tool_schemas(layers, true),
         ToolArchMode::CodeModeHot3 => build_code_mode_hot3_tool_schemas(layers),
+        ToolArchMode::Core4 => build_core4_tool_schemas_for_layers(layers, false),
         ToolArchMode::LazyL1Cache | ToolArchMode::AdaptiveModel | ToolArchMode::DefaultAdaptive => {
             if exp_unhobbled_batch_enabled() {
                 build_unhobbled_tool_schemas(layers)
@@ -1658,6 +1666,31 @@ pub fn invoke_mcp_tool_with_caller(
     args: &Value,
     caller: crate::ops::CallerOrigin,
 ) -> Result<Value, CliError> {
+    if tool_name == "fc_status"
+        && let Some(mode) = str_arg(args, &["mode"])
+        && matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "check" | "kb_check" | "doctor" | "secretary" | "projects"
+        )
+    {
+        return invoke_status_extended_mode(runtime, &mode, args, caller);
+    }
+    if tool_name == "fc_search" {
+        return invoke_core4_search(runtime, args, caller);
+    }
+    if tool_name == "fc_batch"
+        && (args.get("entry").is_some()
+            || args.get("supersede").is_some()
+            || args.get("decision").is_some()
+            || args.get("task").is_some()
+            || args.get("transition").is_some()
+            || args.get("withdraw_id").is_some()
+            || args.get("withdrawId").is_some()
+            || args.get("secretary_answer").is_some()
+            || args.get("vault_inbox").is_some())
+    {
+        return invoke_batch_extended(runtime, args, caller);
+    }
     if tool_name == "fc_kb_check" {
         if !runtime.config.layers.contains(&Layer::Knowledge) {
             return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
@@ -2566,4 +2599,384 @@ fn str_array_arg(args: &Value, keys: &[&str]) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+fn build_core4_tool_schemas(runtime: &AppRuntime) -> Vec<Value> {
+    build_core4_tool_schemas_for_layers(&runtime.config.layers, runtime.vault_is_active())
+}
+
+fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> Vec<Value> {
+    let entry_schema = json!({
+        "type": "object",
+        "required": ["kind", "title", "body"],
+        "properties": {
+            "id": { "type": "string" },
+            "ref": { "type": "string" },
+            "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "scope": { "type": "string", "description": "'project' (default) or 'user'/'global'." },
+            "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
+            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+            "freeze_paths": { "type": "boolean" },
+            "source_quote": { "type": "string" },
+            "applies_to": { "type": "array", "items": { "type": "string" } },
+            "always_include": { "type": "boolean" },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "anchors": { "type": "array", "items": { "type": "string" }, "description": "Use 'file:<relpath>' or 'symbol:<relpath>#<SymbolName>'." }
+        }
+    });
+    let supersede_schema = json!({
+        "type": "object",
+        "required": ["id", "title", "body"],
+        "properties": {
+            "id": { "type": "string" },
+            "new_id": { "type": "string" },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
+            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+            "source_quote": { "type": "string" },
+            "anchors": { "type": "array", "items": { "type": "string" } },
+            "tags": { "type": "array", "items": { "type": "string" } }
+        }
+    });
+    let decision_schema = json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject", "list"] },
+            "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
+            "retry_after_utc": { "type": "string" },
+            "id": { "type": "string" },
+            "ref": { "type": "string" },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "recommended": { "type": "string" },
+            "options": { "type": "array", "items": { "type": "string" } },
+            "requires": { "type": "array", "items": { "type": "string" } },
+            "blocks": { "type": "array", "items": { "type": "string" } },
+            "pre_answer": { "type": "string" },
+            "uses": { "type": "array", "items": { "type": "string" } },
+            "answer": { "type": "string" },
+            "source_quote": { "type": "string" },
+            "anchors": { "type": "array", "items": { "type": "string" } }
+        }
+    });
+    let task_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "ref": { "type": "string" },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "spec": { "type": "string" },
+            "done_when": { "type": "string" },
+            "owner": { "type": "string" },
+            "kind": { "type": "string", "enum": ["research", "decision", "design", "build", "review", "verify", "delivery"] },
+            "stream": { "type": "string" },
+            "not_before_utc": { "type": "string" },
+            "requires": { "type": "array", "items": { "type": "string" } },
+            "blocks": { "type": "array", "items": { "type": "string" } },
+            "uses": { "type": "array", "items": { "type": "string" } },
+            "claim_paths": { "type": "array", "items": { "type": "string" } }
+        }
+    });
+    let transition_schema = json!({
+        "type": "object",
+        "required": ["id", "status"],
+        "properties": {
+            "id": { "type": "string", "description": "Task ID, 'next_ready', or 'all_ready'." },
+            "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "recheck", "finish", "done", "cancel"] },
+            "owner": { "type": "string" },
+            "stream": { "type": "string" },
+            "waiting_on": { "type": "string" },
+            "recheck_note": { "type": "string" },
+            "verified_by": { "type": "string" },
+            "next_id": { "type": "string" },
+            "chain_next_ready": { "type": "boolean" },
+            "claim_paths": { "type": "array", "items": { "type": "string" } }
+        }
+    });
+
+    let mut tools = vec![
+        json!({
+            "name": "fc_status",
+            "description": "Read-only inspection of project state: frontier/tasks/orient (default), living-doc `validate`, multi-repo `portfolio`, cross-project `secretary` Needs-you cards, anchor `check`, health/`friction` `doctor`, or registered `projects`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["frontier", "wake", "validate", "portfolio", "secretary", "check", "doctor", "projects"],
+                        "description": "Inspection mode (default: 'frontier')."
+                    },
+                    "orient": { "type": "boolean", "description": "Cold-start repo orientation (frontier mode)." },
+                    "task_id": { "type": "string", "description": "Inspect a single task slice + worktrees." },
+                    "stream": { "type": "string", "description": "Filter frontier by workstream slug." },
+                    "fix": { "type": "boolean", "description": "Refresh mechanically unchanged anchors (check mode)." },
+                    "friction": { "type": "boolean", "description": "Mine local L2 friction stubs (doctor mode)." },
+                    "scan_dir": { "type": "string", "description": "Optional directory root (portfolio mode)." },
+                    "live": { "type": "boolean" },
+                    "all": { "type": "boolean", "description": "Include quiet projects (secretary mode)." }
+                }
+            }
+        }),
+        json!({
+            "name": "fc_search",
+            "description": if vault_active {
+                "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `sessions` (redacted L2 `search`/`episodes`/`list`/`read`), or Markdown `vault` (`search`/`read`)."
+            } else {
+                "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`) and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`)."
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": if vault_active { json!(["kb", "sessions", "vault"]) } else { json!(["kb", "sessions"]) },
+                        "description": "Store target (default: 'kb')."
+                    },
+                    "query": { "type": "string", "description": "Search query, natural-language question, or `<doc>#<anchor>` with mode='ref'." },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["query", "brief", "ref", "search", "episodes", "list", "read"],
+                        "description": "Sub-mode (`kb`: query|brief|ref; `sessions`: search|episodes|list|read; `vault`: search|read)."
+                    },
+                    "anchor": { "type": "string", "description": "Optional `#heading-anchor` slug for mode='ref'." },
+                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+                    "scope": { "type": "string", "description": "'project', 'user'/'global', 'all' (federated sibling peek), or tag/path filter." },
+                    "project": { "type": "string", "description": "Sibling project slug to peek read-only." },
+                    "file": { "type": "string", "description": "Relative file path for `brief` or `vault` `read`." },
+                    "session_id": { "type": "string", "description": "Session ID for `sessions` `read`." },
+                    "episodes_only": { "type": "boolean" },
+                    "unresolved_only": { "type": "boolean" },
+                    "from_seq": { "type": "integer" },
+                    "to_seq": { "type": "integer" },
+                    "sort_by": { "type": "string", "enum": ["relevance", "newest"] },
+                    "max_tokens": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "fc_batch",
+            "description": "Atomic single or batched state mutations: record/supersede/withdraw L1 `entries`, open/preanswer/answer/reject `decisions`, upsert/transition/claim `tasks` (`begin`/`finish`/`block`/`recheck`/`done`/`cancel`), or answer a cross-project `secretary_answer`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry": entry_schema.clone(),
+                    "entries": { "type": "array", "items": entry_schema },
+                    "supersede": supersede_schema.clone(),
+                    "supersedes": { "type": "array", "items": supersede_schema },
+                    "withdraw_id": { "type": "string", "description": "Entry ID to withdraw (optional `reason`)." },
+                    "reason": { "type": "string" },
+                    "decision": decision_schema.clone(),
+                    "decisions": { "type": "array", "items": decision_schema },
+                    "task": task_schema.clone(),
+                    "tasks": { "type": "array", "items": task_schema },
+                    "transition": transition_schema.clone(),
+                    "transitions": { "type": "array", "items": transition_schema },
+                    "stream": { "type": "string" },
+                    "orient": { "type": "boolean" },
+                    "begin_ready": { "type": "boolean" },
+                    "begin_all_ready": { "type": "boolean" },
+                    "secretary_answer": {
+                        "type": "object",
+                        "required": ["project", "decision_id", "answer"],
+                        "properties": {
+                            "project": { "type": "string" },
+                            "decision_id": { "type": "string" },
+                            "answer": { "type": "string" }
+                        }
+                    },
+                    "vault_inbox": {
+                        "type": "object",
+                        "required": ["title", "body"],
+                        "properties": {
+                            "title": { "type": "string" },
+                            "body": { "type": "string" },
+                            "tags": { "type": "array", "items": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        }),
+    ];
+
+    if let Some(code_tool) = build_code_mode_tool_schemas(layers, false).into_iter().next() {
+        tools.push(code_tool);
+    }
+    tools
+}
+
+fn invoke_status_extended_mode(
+    runtime: &mut AppRuntime,
+    mode: &str,
+    args: &Value,
+    caller: crate::ops::CallerOrigin,
+) -> Result<Value, CliError> {
+    match mode.to_ascii_lowercase().as_str() {
+        "check" | "kb_check" => invoke_mcp_tool_with_caller(runtime, "fc_kb_check", args, caller),
+        "doctor" => invoke_mcp_tool_with_caller(runtime, "fc_doctor", args, caller),
+        "secretary" => {
+            let include_all = bool_arg(args, &["all"]).unwrap_or(false);
+            let report = crate::secretary::build_secretary_report(&runtime.home, include_all)?;
+            serde_json::to_value(report).map_err(CliError::from)
+        }
+        "projects" => {
+            let reg = fc_core::ProjectRegistry::load(&runtime.home.registry_path())
+                .unwrap_or_default();
+            let projects: Vec<Value> = reg
+                .projects
+                .into_values()
+                .map(|p| {
+                    json!({
+                        "project_id": p.project_id,
+                        "slug": p.slug,
+                        "workspace_root": p.workspace_root,
+                        "isolated": p.isolated,
+                        "last_active_at": p.last_active_at,
+                    })
+                })
+                .collect();
+            Ok(json!({ "count": projects.len(), "projects": projects }))
+        }
+        _ => invoke_mcp_tool_with_caller(runtime, "fc_status", args, caller),
+    }
+}
+
+fn invoke_core4_search(
+    runtime: &mut AppRuntime,
+    args: &Value,
+    caller: crate::ops::CallerOrigin,
+) -> Result<Value, CliError> {
+    let target = str_arg(args, &["target"])
+        .unwrap_or_else(|| "kb".to_string())
+        .to_ascii_lowercase();
+    let mode = str_arg(args, &["mode"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match target.as_str() {
+        "sessions" | "l2" => {
+            let eff_mode = if mode.is_empty() {
+                if str_arg(args, &["session_id", "sessionId"]).is_some() {
+                    "read"
+                } else if bool_arg(args, &["episodes_only", "episodesOnly"]).unwrap_or(false) {
+                    "episodes"
+                } else if str_arg(args, &["query"]).is_some() {
+                    "search"
+                } else {
+                    "list"
+                }
+            } else {
+                mode.as_str()
+            };
+            let mut forwarded = args.as_object().cloned().unwrap_or_default();
+            forwarded.insert("mode".to_string(), Value::String(eff_mode.to_string()));
+            invoke_mcp_tool_with_caller(
+                runtime,
+                "fc_sessions_search",
+                &Value::Object(forwarded),
+                caller,
+            )
+        }
+        "vault" => {
+            if mode == "read" || str_arg(args, &["file", "rel_path", "path"]).is_some() {
+                let mut forwarded = args.as_object().cloned().unwrap_or_default();
+                if !forwarded.contains_key("rel_path")
+                    && let Some(p) = str_arg(args, &["file", "path"])
+                {
+                    forwarded.insert("rel_path".to_string(), Value::String(p));
+                }
+                invoke_mcp_tool_with_caller(
+                    runtime,
+                    "fc_vault_read",
+                    &Value::Object(forwarded),
+                    caller,
+                )
+            } else {
+                invoke_mcp_tool_with_caller(runtime, "fc_vault_search", args, caller)
+            }
+        }
+        _ => {
+            if mode == "brief" {
+                invoke_mcp_tool_with_caller(runtime, "fc_kb_brief", args, caller)
+            } else if mode == "check" {
+                invoke_mcp_tool_with_caller(runtime, "fc_kb_check", args, caller)
+            } else {
+                invoke_mcp_tool_with_caller(runtime, "fc_kb_query", args, caller)
+            }
+        }
+    }
+}
+
+fn invoke_batch_extended(
+    runtime: &mut AppRuntime,
+    args: &Value,
+    caller: crate::ops::CallerOrigin,
+) -> Result<Value, CliError> {
+    if let Some(sec) = args.get("secretary_answer").and_then(Value::as_object) {
+        let project = sec
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::Usage("secretary_answer requires `project`".into()))?;
+        let decision_id = sec
+            .get("decision_id")
+            .or_else(|| sec.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::Usage("secretary_answer requires `decision_id`".into()))?;
+        let answer = sec
+            .get("answer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::Usage("secretary_answer requires `answer`".into()))?;
+        return crate::secretary::secretary_answer_decision(
+            &runtime.home,
+            project,
+            decision_id,
+            answer,
+        );
+    }
+    if let Some(inbox) = args.get("vault_inbox") {
+        return invoke_mcp_tool_with_caller(runtime, "fc_vault_inbox_write", inbox, caller);
+    }
+    if let Some(wid) = str_arg(args, &["withdraw_id", "withdrawId"]) {
+        let mut payload = serde_json::Map::new();
+        payload.insert("id".to_string(), Value::String(wid));
+        if let Some(r) = str_arg(args, &["reason"]) {
+            payload.insert("reason".to_string(), Value::String(r));
+        }
+        return invoke_mcp_tool_with_caller(
+            runtime,
+            "fc_kb_withdraw",
+            &Value::Object(payload),
+            caller,
+        );
+    }
+
+    // Normalize single-item shortcuts (`entry`, `supersede`, `decision`, `task`, `transition`)
+    // into `fc_batch` arrays so both single mutations and atomic batches share one execution path.
+    let mut batch = args.as_object().cloned().unwrap_or_default();
+    for (single_key, plural_key) in [
+        ("entry", "entries"),
+        ("supersede", "supersedes"),
+        ("decision", "decisions"),
+        ("task", "tasks"),
+        ("transition", "transitions"),
+    ] {
+        if let Some(single) = batch.remove(single_key)
+            && !single.is_null()
+        {
+            let arr = batch
+                .entry(plural_key.to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(vec) = arr.as_array_mut() {
+                vec.push(single);
+            }
+        }
+    }
+    let op = crate::ops::SkillOp::from_mcp_call("fc_batch", &Value::Object(batch))?
+        .ok_or_else(|| CliError::Usage("invalid fc_batch payload".into()))?;
+    let ctx = crate::backend::ExecutionContext::mcp(caller);
+    let out = crate::backend::execute_local_op(runtime, &ctx, op)?;
+    Ok(out.into_json())
 }

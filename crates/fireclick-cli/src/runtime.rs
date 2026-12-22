@@ -303,6 +303,7 @@ pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolArchMode {
+    Core4,
     DefaultAdaptive,
     LazyL1Cache,
     CodeModePure,
@@ -320,6 +321,7 @@ impl ToolArchMode {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
+            Some("core-4" | "core4" | "ortho-4" | "ortho4" | "4-action") => Self::Core4,
             Some("default" | "legacy" | "0" | "off") => Self::DefaultAdaptive,
             Some("lazy-cache" | "lazy" | "l1-cache") => Self::LazyL1Cache,
             Some("code-pure" | "code" | "codemode") => Self::CodeModePure,
@@ -332,12 +334,7 @@ impl ToolArchMode {
             _ if exp_unhobbled_batch_enabled() || exp_knowledge_v2_enabled() => {
                 Self::DefaultAdaptive
             }
-            _ if matches!(detect_active_harness_id(), "claude-code" | "codex" | "grok") => {
-                Self::AdaptiveModel
-            }
-            _ if detect_active_harness_id() == "antigravity" => Self::DefaultAdaptive,
-            _ if exp_subtractive_diet_enabled() => Self::LazyL1Cache,
-            _ => Self::DefaultAdaptive,
+            _ => Self::Core4,
         }
     }
 }
@@ -2365,6 +2362,17 @@ impl AppRuntime {
                                 )
                             }
                         }
+                        ToolArchMode::Core4 => {
+                            let bridged = self.bridged_mcp_server_names();
+                            if bridged.is_empty() {
+                                "- Core tools (4 tools — pass `cwd` when multi-repo): `fc_status({ cwd, mode:'frontier'|'validate'|'portfolio'|'secretary'|'check'|'doctor', orient })`, `fc_search({ cwd, target:'kb'|'sessions', query, project, scope })`, `fc_batch({ cwd, entries, supersedes, decisions, tasks, transitions })`, or `fc_code`.".to_string()
+                            } else {
+                                format!(
+                                    "- Core tools (4 tools + bridged `{}` — pass `cwd` when multi-repo): `fc_status`, `fc_search`, `fc_batch`, or `fc_code({{ cwd, code: \"fc.catalog.search('...'); fc.mcp.call(srv, tool, args);\" }})`.",
+                                    bridged.join("`, `")
+                                )
+                            }
+                        }
                         ToolArchMode::DefaultAdaptive
                         | ToolArchMode::LazyL1Cache
                         | ToolArchMode::AdaptiveModel
@@ -2399,6 +2407,17 @@ impl AppRuntime {
                             format!(
                                 "- Execution spine: Capability Filesystem at `{}` (`tools/code`, `tools/batch`); exhaust unblocked `Ready` tasks and recheck `Stale` premises.",
                                 cap_dir.display()
+                            )
+                        }
+                        ToolArchMode::Core4 => {
+                            let bridged = self.bridged_mcp_server_names();
+                            let bridge_clause = if bridged.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (bridged MCPs `{}` via `fc_code`)", bridged.join("`, `"))
+                            };
+                            format!(
+                                "- Execution spine (4 core tools): Inspect frontier/orient/validate/secretary/check via `fc_status`; search KB/global/sibling/`#anchor` refs/L2 sessions via `fc_search`; apply atomic single or batched entries/decisions/tasks/transitions (`begin`->`finish`, `verified_by`, `chain_next_ready=true`) via `fc_batch`; use `fc_code` for multi-step scripts{bridge_clause}."
                             )
                         }
                         ToolArchMode::LazyL1Cache
@@ -2448,6 +2467,13 @@ impl AppRuntime {
                             cap_dir.display(),
                             cap_dir.display(),
                         ));
+                        }
+                        ToolArchMode::Core4 => {
+                            brief.push_str(&format!(
+                                "\n## State & Status Contract\n\
+- Core 4 tools: `fc_status` (frontier/orient/validate/secretary/check/doctor), `fc_search` (`target`: `kb`|`sessions`|`vault`), `fc_batch` (atomic single/batched entries/decisions/tasks/transitions), and `fc_code`. Complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
+- In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
+                            ));
                         }
                         ToolArchMode::LazyL1Cache
                         | ToolArchMode::DefaultAdaptive

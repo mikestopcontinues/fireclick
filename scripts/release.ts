@@ -5,7 +5,19 @@
 //     in strict lockstep (`tag="${FIRECLICK_RELEASE_TAG:-vX.Y.Z}"` + byte-identical launcher invariant).
 //   - Supports `--dry-run`, `--check`, `--check-tag <vX.Y.Z>`, `--apply-only`, `--no-verify`, `--no-push`, and `--json`.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -47,6 +59,7 @@ export interface ReleaseSyncResult {
   readonly filesUpdated: readonly string[];
   readonly committed: boolean;
   readonly pushed: boolean;
+  readonly localSynced?: boolean;
 }
 
 export function parseSemVer(raw: string): SemVer {
@@ -360,6 +373,7 @@ interface CliFlags {
   applyOnly: boolean;
   noVerify: boolean;
   noPush: boolean;
+  skipLocalSync: boolean;
   asJson: boolean;
 }
 
@@ -372,6 +386,7 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
   let applyOnly = false;
   let noVerify = false;
   let noPush = false;
+  let skipLocalSync = false;
   let asJson = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -394,6 +409,8 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
       noVerify = true;
     } else if (arg === "--no-push") {
       noPush = true;
+    } else if (arg === "--skip-local-sync") {
+      skipLocalSync = true;
     } else if (arg === "--json") {
       asJson = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -408,9 +425,10 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
           "  --check          Verify Cargo.toml, Cargo.lock, plugin manifests, and launchers match",
           "  --check-tag TAG  Verify all versioned files match TAG (e.g. v0.1.1)",
           "  --apply-only     Write synchronized version updates without git commit/tag/push",
-          "  --no-verify      Skip local clippy/test suite pre-flight before committing",
-          "  --no-push        Commit and tag locally without pushing to origin",
-          "  --json           Emit structured JSON output",
+          "  --no-verify       Skip local clippy/test suite pre-flight before committing",
+          "  --no-push         Commit and tag locally without pushing to origin",
+          "  --skip-local-sync Skip rebuilding/installing local binary and syncing local harnesses",
+          "  --json            Emit structured JSON output",
         ].join("\n"),
       );
       process.exit(0);
@@ -433,8 +451,55 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
     applyOnly,
     noVerify,
     noPush,
+    skipLocalSync,
     asJson,
   };
+}
+
+function syncLocalChannels(repoRoot: string): void {
+  runChecked("cargo", ["build", "--release", "--bin", "fireclick"], repoRoot);
+  const binSrc = join(repoRoot, "target", "release", "fireclick");
+  const fcHome = process.env["FIRECLICK_HOME"] || join(homedir(), ".agents", "fireclick");
+  const binDir = join(fcHome, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const binTmp = join(binDir, `fireclick.new.${String(process.pid)}`);
+  const binDest = join(binDir, "fireclick");
+  copyFileSync(binSrc, binTmp);
+  chmodSync(binTmp, 0o755);
+  renameSync(binTmp, binDest);
+
+  // Ensure global Antigravity plugin dir stays symlinked to repo plugins/antigravity when installed.
+  const agyPluginsDir = join(homedir(), ".gemini", "config", "plugins");
+  const agyTarget = join(agyPluginsDir, "fireclick");
+  const agySrc = join(repoRoot, "plugins", "antigravity");
+  if (existsSync(agyPluginsDir) && existsSync(agySrc)) {
+    let needsLink = true;
+    if (existsSync(agyTarget)) {
+      try {
+        needsLink = !lstatSync(agyTarget).isSymbolicLink();
+      } catch {
+        needsLink = true;
+      }
+      if (needsLink) rmSync(agyTarget, { recursive: true, force: true });
+    }
+    if (needsLink) {
+      symlinkSync(agySrc, agyTarget);
+    }
+  }
+
+  // Refresh Grok's copied plugin install when `grok` CLI is available.
+  const grokCheck = spawnSync("grok", ["--version"], { encoding: "utf8" });
+  if (grokCheck.status === 0) {
+    spawnSync("grok", ["plugin", "uninstall", "fireclick"], { encoding: "utf8" });
+    spawnSync("grok", ["plugin", "install", join(repoRoot, "plugins", "grok"), "--trust"], {
+      encoding: "utf8",
+    });
+  }
+
+  // Terminate any long-lived local `fireclick mcp` process so hosts respawn on the new binary.
+  spawnSync("pkill", ["-TERM", "-f", "/\\.agents/fireclick/bin/fireclick mcp"], {
+    encoding: "utf8",
+  });
 }
 
 function main(): void {
@@ -522,17 +587,24 @@ function main(): void {
     pushed = true;
   }
 
+  let localSynced = false;
+  if (!flags.skipLocalSync && !flags.noPush) {
+    syncLocalChannels(repoRoot);
+    localSynced = true;
+  }
+
   const finalResult: ReleaseSyncResult = {
     ...synced,
     committed: true,
     pushed,
+    localSynced,
   };
 
   if (flags.asJson) {
     console.log(JSON.stringify(finalResult, null, 2));
   } else {
     console.log(
-      `Released ${finalResult.tag} (${finalResult.previousVersion} -> ${finalResult.version}, ${finalResult.bump})${pushed ? " and pushed to origin (GitHub Actions Release workflow triggered)." : " locally (--no-push)."}`,
+      `Released ${finalResult.tag} (${finalResult.previousVersion} -> ${finalResult.version}, ${finalResult.bump})${pushed ? " and pushed to origin (GitHub Actions Release -> refs/tags/published -> Cosmo auto-updates within 15m)." : " locally (--no-push)."}${localSynced ? " Local binary, harnesses, and MCP processes synced." : ""}`,
     );
   }
 }

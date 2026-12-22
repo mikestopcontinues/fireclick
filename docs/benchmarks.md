@@ -412,4 +412,20 @@ Auditing 10 recent live Antigravity sessions (`56,000+` steps, `135` compactions
 - **Live SQLite `active_sessions` Peer Presence + Overlap Advisory (`live-peer-presence-and-footprint`):** Emits `0` bytes when solo and cut Claude cost by **`-23.1%` (`$0.4466 -> $0.3433`, `24 -> 17` turns)** and Pi turns by **`-46.7%` (`15 -> 8` turns)** vs. `prose-only`.
 - **Zero-LLM `TurnStart` Correction Capture + `Stop` `Needs you` Auto-Capture + `fireclick secretary` + Wave 13 `<2 ms` `PreToolUse` Subagent Pareto Routing & `fireclick eval replay`:** Promoted to zero-flag defaults (`0` eager Turn-0 token overhead, `0` cache spikes in `combined-symbol`/`combined-compact`); `fireclick eval replay` verified clean-room (`0` secret/home-path leaks) against live repo L2 friction archives.
 
+---
+
+## Phase 14: Universal 4-Action Core Consolidation (`fc_status`, `fc_search`, `fc_batch`, `fc_code`) (`32`-Run Multi-Harness Bandit)
+
+Evaluated collapsing the 6–16 tool harness-specific surfaces down to orthogonal consolidated action cores (`Hot3` 3-tool, `Ortho4` 4-tool, `Ortho5` 5-tool) against the prior adaptive default (`p8-default`) across `16` rounds (`32` live runs: `14` explore + `2` unseen holdouts across `global-cross-project`, `field-reality`, and `tasks` on Claude Sonnet 5.6 and Pi Gemini Helium; `$0.00` marginal cash):
+
+| Arm | Tools | Pass | `Pass^3` | `LCB90` | Avg USD | Avg Turns | Cache Churn / Spikes | Key Finding |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`Hot3` (`code-hot3`)** | 3 (`fc_status`, `fc_batch`, `fc_code`) | **100.0% (9/9)** | **100.0%** | **84.6%** | **\$0.5378** | **18.2** | **4.7% / 0 spikes** | `-40.5%` turns & `-16.0%` USD vs prior default; `0` errors on `fc_status`/`fc_batch`, `4` JS retries in `fc_code` |
+| **`Ortho4`** | 4 (read inspect + read search + write mutate + code) | **91.7% (11/12)** | 77.0% | 75.8% | **\$0.5350** | 23.3 | 6.7% / 12 spikes | `0/42` errors on read tools; cut Pi USD **`-47.3%`** (`abandoned-worktree`), **`-25.5%`** (`ambient-home`), & **`-12.0%`** (`live-peers`) vs `Hot3` |
+| **Prior Default (`p8-default`)** | 6–10 (adaptive) | 80.0% (4/5) | 51.2% | 51.4% | \$0.6404 | 30.6 | 8.9% / 5 spikes | Dominated by both 3- and 4-action cores |
+| `Ortho5` | 5 (+ separate `fc_task_transition`) | 50.0% (1/2) | 12.5% | 16.4% | \$1.0647 | 44.0 | 5.7% / 3 spikes | Dominated |
+
+**Promoted Universal `Core4` Default (`fc_status` [RO], `fc_search` [RO], `fc_batch` [RW], `fc_code`):** Combines `Hot3`'s proven names and full typed `fc_batch` sub-schemas (`0/5` errors, plus single-item `entry`/`supersede`/`decision`/`task`/`transition`/`withdraw_id`/`secretary_answer` shortcuts and `fc_status` `secretary`/`check`/`doctor`/`projects` modes) with `Ortho4`'s zero-error read-only `fc_search` (`kb`/`sessions`/`vault`, `0/27` errors, `-25%` to `-47%` Pi savings), unified across all 5 local harnesses (`Claude Code`, `Codex`, `Grok`, `Antigravity`, `Pi`) while preserving `RemotePersonal`'s curated mobile/vault surface.
+
+
 

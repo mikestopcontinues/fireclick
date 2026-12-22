@@ -849,8 +849,8 @@ fn layer_aware_mcp_server_and_hard_task_gates() -> TestResult {
         .ok_or("missing tools array")?;
     assert_eq!(
         tools_k.len(),
-        10,
-        "knowledge-only should expose 10 MCP tools"
+        4,
+        "knowledge-only Core4 should expose the 4 orthogonal MCP tools"
     );
 
     // 2. Knowledge + Tasks -> exposes all 14 tools and enforces task gates + Content-Length framing!
@@ -944,10 +944,10 @@ fn layer_aware_mcp_server_and_hard_task_gates() -> TestResult {
     }
 
     assert_eq!(responses.len(), 7);
-    let tools_14 = responses[0]["result"]["tools"]
+    let tools_core4 = responses[0]["result"]["tools"]
         .as_array()
-        .ok_or("missing 14 tools")?;
-    assert_eq!(tools_14.len(), 14);
+        .ok_or("missing Core4 tools")?;
+    assert_eq!(tools_core4.len(), 4);
     assert_eq!(responses[3]["result"]["isError"], true);
     assert_eq!(responses[5]["result"]["isError"], false);
     assert_eq!(
@@ -1843,10 +1843,8 @@ fn phase3_factorial_w1_w2_k2_cli_and_hooks() -> Result<(), Box<dyn std::error::E
         k2_brief.stdout
     );
 
-    // Verify harness-adaptive MCP `tools/list` by default (zero `FIRECLICK_EXP_*` flags!):
-    // - 7 tools on claude-code & codex/grok in this seeded repo (5 base AdaptiveModel tools + `fc_decide` & `fc_sessions_search` for active decisions & contradiction drift; 5 tools on clean repos; 3-tool CodeModeHot3 when external MCPs are bridged or >=16 L2 sessions exist)
-    // - 16 tools on antigravity (lazy-loaded 0 eager tokens, including fc_batch + fc_code)
-    // - 14 tools on pi (preserving Pi's open programmable extension surface when no external MCPs are bridged)
+    // Verify universal 4-action Core4 MCP `tools/list` by default across all harnesses (zero `FIRECLICK_EXP_*` flags!):
+    // `fc_status` [RO], `fc_search` [RO], `fc_batch` [RW], `fc_code` [RW].
     let tools_claude = run_cli(
         &repo,
         &fc_home,
@@ -1857,8 +1855,8 @@ fn phase3_factorial_w1_w2_k2_cli_and_hooks() -> Result<(), Box<dyn std::error::E
     let tc_val: Value = serde_json::from_str(tools_claude.stdout.trim())?;
     assert_eq!(
         tc_val["result"]["tools"].as_array().map(Vec::len),
-        Some(7),
-        "Default AdaptiveModel on claude-code must expose compact session-frozen 7-tool surface for seeded decisions + contradiction"
+        Some(4),
+        "Default Core4 on claude-code must expose compact session-frozen 4-tool surface"
     );
 
     let tools_codex = run_cli(
@@ -1871,8 +1869,8 @@ fn phase3_factorial_w1_w2_k2_cli_and_hooks() -> Result<(), Box<dyn std::error::E
     let tx_val: Value = serde_json::from_str(tools_codex.stdout.trim())?;
     assert_eq!(
         tx_val["result"]["tools"].as_array().map(Vec::len),
-        Some(7),
-        "Default AdaptiveModel on codex/grok must expose compact session-frozen 7-tool surface for seeded decisions + contradiction"
+        Some(4),
+        "Default Core4 on codex/grok must expose compact session-frozen 4-tool surface"
     );
 
     let tools_pi = run_cli(
@@ -1885,8 +1883,8 @@ fn phase3_factorial_w1_w2_k2_cli_and_hooks() -> Result<(), Box<dyn std::error::E
     let tp_val: Value = serde_json::from_str(tools_pi.stdout.trim())?;
     assert_eq!(
         tp_val["result"]["tools"].as_array().map(Vec::len),
-        Some(14),
-        "Pi default MCP surface must stay open (14 tools) per Pi open-architecture rule"
+        Some(4),
+        "Default Core4 on pi must expose compact 4-tool surface"
     );
 
     Ok(())
@@ -2408,8 +2406,8 @@ fn promoted_stage1_and_stage2_defaults_end_to_end_zero_flags() -> TestResult {
     let hot3_val: Value = serde_json::from_str(hot3_out.stdout.trim())?;
     assert_eq!(
         hot3_val["result"]["tools"].as_array().map(Vec::len),
-        Some(3),
-        "Bridged external MCPs must auto-switch to 3-tool CodeModeHot3 by default"
+        Some(4),
+        "Bridged external MCPs stay on universal 4-action Core4 (includes fc_code for bridged MCPs)"
     );
     fs::remove_file(repo.join(".fireclick/mcps.json"))?;
 
@@ -4703,8 +4701,8 @@ fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list() -> Result<
         .ok_or("tools/list missing tools array")?;
     assert_eq!(
         tools.len(),
-        16,
-        "Global Antigravity plugin mode must expose full 16-tool 3-layer surface, got: {:?}",
+        4,
+        "Global Antigravity plugin mode must expose universal 4-action Core4 surface, got: {:?}",
         tools.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>()
     );
     for tool in tools {
@@ -5680,8 +5678,8 @@ fn agy_optb_compact_cheat_default_and_code_mode_hot3_global_and_l2_autoswitch() 
         .ok_or("missing State & Status Contract section")?;
     let contract = &ctx[contract_start..];
     assert!(
-        contract.contains("Core tools (pass `cwd` when multi-repo):"),
-        "expected Compact Cheat default contract on Antigravity: {contract}"
+        contract.contains("Core tools (4 tools — pass `cwd` when multi-repo):"),
+        "expected Compact Cheat Core4 default contract on Antigravity: {contract}"
     );
     assert!(
         contract.len() <= 800,
@@ -5785,8 +5783,8 @@ fn agy_optb_compact_cheat_default_and_code_mode_hot3_global_and_l2_autoswitch() 
     auto_names.sort();
     assert_eq!(
         auto_names,
-        vec!["fc_batch", "fc_code", "fc_status"],
-        "Antigravity workspace with >= 16 L2 sessions must auto-switch to 3-tool CodeModeHot3 with zero flags"
+        vec!["fc_batch", "fc_code", "fc_search", "fc_status"],
+        "Antigravity workspace with >= 16 L2 sessions stays on universal 4-action Core4 with zero flags"
     );
 
     Ok(())
@@ -6684,6 +6682,64 @@ fn wave11_mcp_ambient_home_routes_fc_batch_to_repo_without_home_pollution()
             }
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn core4_exposes_compact_orthogonal_schemas_and_dispatch_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let fc_home = tmp.path().join("fc-home");
+    let repo = tmp.path().join("core4-app");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() -> bool { true }\n")?;
+    init_git_repo(&repo)?;
+
+    let req = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fc_batch","arguments":{
+            "entry": { "kind": "rule", "title": "Core4 rule", "body": "Never divide by zero.", "rule_effect": "verify", "anchors": ["file:src/lib.rs"] },
+            "task": { "id": "t-core4", "title": "Verify core4", "done_when": "tests pass" }
+        }}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_search","arguments":{"target":"kb","query":"divide by zero"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fc_status","arguments":{"mode":"frontier"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fc_status","arguments":{"mode":"secretary"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fc_status","arguments":{"mode":"projects"}}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    // Zero-flag default must expose the universal 4-action core!
+    let out4 = run_cli(
+        &repo,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&req),
+    )?;
+    assert_eq!(out4.code, 0, "stderr: {}", out4.stderr);
+    let lines: Vec<Value> = out4
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let tools4 = lines[1]["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools4.len(), 4, "zero-flag default must expose exactly 4 tools");
+    assert_eq!(tools4[0]["name"], "fc_status");
+    assert_eq!(tools4[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools4[1]["name"], "fc_search");
+    assert_eq!(tools4[1]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools4[2]["name"], "fc_batch");
+    assert_eq!(tools4[2]["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools4[3]["name"], "fc_code");
+    assert_eq!(lines[2]["result"]["isError"], false, "fc_batch failed: {}", lines[2]);
+    assert!(lines[3]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("Core4 rule"));
+    assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("t-core4"));
+    assert_eq!(lines[5]["result"]["isError"], false);
+    assert_eq!(lines[6]["result"]["isError"], false);
 
     Ok(())
 }

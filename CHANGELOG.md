@@ -2,9 +2,14 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
-## [Unreleased]
+## [0.4.0]
 
 ### Added
+- **Universal 4-Action Core (`Core4`: `fc_status` [RO], `fc_search` [RO], `fc_batch` [RW], `fc_code`) Across All 5 Local Harnesses:**
+  - Replaced the 5-way harness-specific 6–16 tool surfaces with one session-frozen 4-tool orthogonal core across Claude Code, Codex, Grok, Antigravity, and Pi (`-16%` USD and `-24%` to `-41%` turns vs. prior adaptive default across a 32-run multi-harness bandit; `0/27` errors on `fc_search` and `-25%` to `-47%` Pi USD vs. `Hot3`).
+  - Upgraded `fc_status` (`readOnlyHint: true`) with `secretary`, `check`, `doctor`, and `projects` modes; added `fc_search` (`readOnlyHint: true`) across `kb`/`sessions`/`vault`; upgraded `fc_batch` with single-item shortcuts (`entry`, `supersede`, `decision`, `task`, `transition`, `withdraw_id`, `secretary_answer`, `vault_inbox`) backed by full typed sub-schemas.
+- **Automated All-Channel Release Sync (`scripts/release.ts`):**
+  - Pushing a SemVer release via `node scripts/release.ts [patch|minor|major]` now also rebuilds and atomically installs `~/.agents/fireclick/bin/fireclick`, verifies Antigravity's live symlink, refreshes Grok's plugin install, and terminates stale local `fireclick mcp` processes alongside triggering GitHub Releases + `refs/tags/published` for Cosmo auto-updates.
 - **Field-Reality Resilience Defaults (Phases 11–13, verified across `44` live multi-harness runs):**
   - **Ambient-`$HOME` Dynamic Git-Root Routing:** Automatically resolves symlinked `$HOME` / `~/Code` / scratch launches across Rust hooks, Rust MCP (`anchors` & `session-redirects`), and `plugins/pi/index.ts` directly to the active Git repository store (eliminating `$HOME` store pollution; flipped Pi ambient-`$HOME` pass rate `0% -> 100%`).
   - **Post-Compaction Hot-Resume Capsule:** Deterministic symbol-rich compaction resume capsule (`git status --porcelain -uall` + diff-stat, active tasks, open decisions, negative rules) with `0` eager Turn-0 token cost on normal turns (cut unseen Pi compaction holdout cost `-36.0%` and turns `-33.3%`; configurable via `FIRECLICK_EXP_W11_COMPACT_CAPSULE=symbol|compact|off`).

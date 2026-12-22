@@ -394,6 +394,7 @@ if [ "$1" = "status" ]; then
   exit 0
 fi
 if [ "$1" = "mcp" ]; then
+  cat >/dev/null
   printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\\"mcpFallback\\":true}"}]}}'
   exit 0
 fi
@@ -422,26 +423,15 @@ exit 2
       })(mockApi);
       assert.equal(tools.size, 0);
 
-      // Promoted zero-flag default registration: 10-tool Adaptive surface (`fc_batch` + `fc_code` + 8 hot typed tools)
+      // Promoted zero-flag default registration: 4-action Core4 surface (`fc_status`, `fc_search`, `fc_batch`, `fc_code`)
       // plus cache-pinned `systemPrompt` Tier-0 contract on `before_agent_start`.
       createFireclickPiExtension({
         launcherPath: mockLauncher,
         env: { FIRECLICK_SUBPROCESS: "0" },
       })(mockApi);
 
-      assert.equal(tools.size, 10);
-      for (const expected of [
-        "fc_batch",
-        "fc_code",
-        "fc_status",
-        "fc_task_upsert",
-        "fc_task_transition",
-        "fc_kb_query",
-        "fc_kb_record",
-        "fc_kb_supersede",
-        "fc_decide",
-        "fc_sessions_search",
-      ]) {
+      assert.equal(tools.size, 4);
+      for (const expected of ["fc_status", "fc_search", "fc_batch", "fc_code"]) {
         assert.ok(tools.has(expected), `Missing promoted Pi default tool ${expected}`);
       }
 
@@ -451,23 +441,27 @@ exit 2
         .execute("tc-1", {}, undefined, undefined, { cwd: sandbox });
       assert.deepEqual(statusRes.details, { ready: ["task-1"], needsYou: [] });
 
-      // Legacy 14-tool surface remains selectable via FIRECLICK_EXP_P5_PI_ADAPTIVE=0 (testing exit-code-2 MCP fallback on fc_task_claim)
-      const legacyTools = new Map<string, PiToolDefinition>();
+      // Legacy 10-tool surface remains selectable via FIRECLICK_EXP_TOOL_ARCH=legacy (and 3-tool hot3 via code-hot3)
+      const hot3Tools = new Map<string, PiToolDefinition>();
       createFireclickPiExtension({
         launcherPath: mockLauncher,
-        env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_EXP_P5_PI_ADAPTIVE: "0" },
+        env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_EXP_TOOL_ARCH: "code-hot3" },
       })({
         on() {},
         registerTool(def: PiToolDefinition) {
-          legacyTools.set(def.name, def);
+          hot3Tools.set(def.name, def);
         },
       });
-      assert.equal(legacyTools.size, 14);
-      const claimRes = await legacyTools
-        .get("fc_task_claim")!
-        .execute("tc-2", { id: "task-1", claim_paths: ["src/**"] }, undefined, undefined, {
-          cwd: sandbox,
-        });
+      assert.equal(hot3Tools.size, 3);
+      const claimRes = await tools
+        .get("fc_batch")!
+        .execute(
+          "tc-2",
+          { transition: { id: "task-1", status: "start", claim_paths: ["src/**"] } },
+          undefined,
+          undefined,
+          { cwd: sandbox },
+        );
       assert.match(JSON.stringify(claimRes.content), /mcpFallback/);
 
       // Hook: before_agent_start -> cache-pinned Tier-0 systemPrompt + hidden L0 brief message
@@ -521,21 +515,20 @@ exit 2
       assert.equal(m2Tools.size, 6);
       assert.ok(m2Tools.has("fc_batch"));
 
-      const m3Tools = new Map<string, PiToolDefinition>();
+      const core4Tools = new Map<string, PiToolDefinition>();
       createFireclickPiExtension({
         launcherPath: mockLauncher,
-        env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_EXP_TASK_SLICES_VERIFY: "1" },
+        env: { FIRECLICK_SUBPROCESS: "0", FIRECLICK_EXP_TOOL_ARCH: "core-4" },
       })({
         on() {},
         registerTool(def: PiToolDefinition) {
-          m3Tools.set(def.name, def);
+          core4Tools.set(def.name, def);
         },
       });
-      assert.equal(m3Tools.size, 15);
-      assert.ok(m3Tools.has("fc_task_context"));
+      assert.deepEqual([...core4Tools.keys()], ["fc_status", "fc_search", "fc_batch", "fc_code"]);
 
-      // Promoted Stage 1B Pi defaults: auto-switches to 3-tool CodeModeHot3 when `.fireclick/mcps.json` exists,
-      // and compresses >8KB / >80-line tool_result payloads by default while keeping FireclickPiOptions customizable.
+      // Universal Core4 stays at 4 orthogonal tools even when `.fireclick/mcps.json` exists
+      // (since `fc_code` already virtualizes bridged MCPs), and compresses >8KB tool_result payloads.
       mkdirSync(join(sandbox, ".fireclick"), { recursive: true });
       writeFileSync(
         join(sandbox, ".fireclick", "mcps.json"),
@@ -558,7 +551,7 @@ exit 2
           bridgedTools.set(def.name, def);
         },
       });
-      assert.deepEqual([...bridgedTools.keys()], ["fc_status", "fc_batch", "fc_code"]);
+      assert.deepEqual([...bridgedTools.keys()], ["fc_status", "fc_search", "fc_batch", "fc_code"]);
 
       const hugeOutput = Array.from({ length: 140 }, (_, idx) =>
         idx === 70
