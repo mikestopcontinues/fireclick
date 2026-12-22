@@ -2642,11 +2642,16 @@ async function runSingleSession(opts: {
       if (isFireclickPluginArm(opts.arm)) {
         const stagedCodexPlugin = stageHermeticPlugin("plugins/codex");
         const codexLauncher = join(stagedCodexPlugin, "scripts/fireclick.sh");
+        const fcEnvPairs = Object.entries(env)
+          .filter(([ek, ev]) => ek.startsWith("FIRECLICK_") && typeof ev === "string")
+          .map(([ek, ev]) => `${ek} = ${JSON.stringify(ev)}`)
+          .join(", ");
         codexTomlLines.push(
           "",
           "[mcp_servers.fireclick]",
           `command = ${JSON.stringify(codexLauncher)}`,
           'args = ["mcp"]',
+          ...(fcEnvPairs.length > 0 ? [`env = { ${fcEnvPairs} }`] : []),
         );
         const rawHooks = readFileSync(
           join(stagedCodexPlugin, "hooks/hooks.json"),
