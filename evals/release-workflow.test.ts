@@ -193,6 +193,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.match(yaml, /cargo test --workspace/);
     assert.match(yaml, /node --test evals\/self-test\.ts evals\/release-workflow\.test\.ts/);
     assert.doesNotMatch(yaml, /actions\/checkout@v4|actions\/setup-node@v4/);
+    assert.match(yaml, /package-manager-cache:\s*false/);
 
     // All 4 targets + exact asset names + runner images.
     for (const entry of EXPECTED_TARGETS) {

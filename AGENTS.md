@@ -7,7 +7,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 `fireclick` is a clean-room, **MIT-licensed** standalone Rust binary and 5-harness plugin suite (`Claude Code`, `Codex`, `Grok`, `Antigravity`, `Pi`) delivering three configurable layers: **Knowledge** (`L0` brief + `L1` facts/decisions/rules + `L2` redacted session archive), **Tasks** (`requires`/`uses` DAG + transitive staleness + hard closure gates), and **Workflow** (System-1 `DecisionEngine` semantic guardrails, path soft-claims, away-human orchestration, and constant-re-entry status reporting).
 
 - Keep the codebase 100% clean-room MIT: never introduce hardcoded user home paths, secrets, PII, or proprietary third-party material.
-- **Private origin until release:** `mikestopcontinues/fireclick` is a **private** GitHub repository until release. Push verified commits on local `master` to `origin`; never make the repository public without explicit live user confirmation.
+- **Private repository (do not suggest or ask about going public):** `mikestopcontinues/fireclick` is a **private** GitHub repository. Push verified commits on local `master` to private `origin`; never make the repository public and never proactively ask or suggest making it public — wait for Mike to bring it up himself.
 
 ## Self-Hosted State (`.fireclick/entries.jsonl`)
 

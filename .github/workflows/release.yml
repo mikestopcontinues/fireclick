@@ -48,6 +48,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: "24"
+          package-manager-cache: false
 
       - name: Resolve or bump SemVer release
         id: resolve
@@ -116,6 +117,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: "24"
+          package-manager-cache: false
 
       - name: Verify TypeScript lint, formatting & types (Vite+)
         run: |
