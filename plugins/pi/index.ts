@@ -2,9 +2,9 @@
 // Uses only node:child_process, node:crypto, node:path, node:os, and node:fs.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 
 export interface PiTextContent {
   readonly type: "text";
@@ -894,6 +894,7 @@ function buildToolDefinitions(
   timeoutMs: number,
   initCwd: string,
   fallbackSessionId: string,
+  resolveEffectiveCwd: (cwd: string) => string = (c) => c,
 ): readonly PiToolDefinition[] {
   const uplevelPiContext = !isFalsyFlag(baseEnv["FIRECLICK_EXP_UPLEVEL_PI_CONTEXT"]);
   const invokeTool = async (
@@ -907,12 +908,13 @@ function buildToolDefinitions(
     const callEnv: NodeJS.ProcessEnv = uplevelPiContext
       ? { ...baseEnv, FIRECLICK_SESSION_ID: meta.sessionId }
       : baseEnv;
+    const effCwd = resolveEffectiveCwd(ctx.cwd);
     const cliArgs = buildCliArgsForTool(name, params);
     if (cliArgs !== null) {
       const res = await runAsyncLauncher(
         launcher,
         cliArgs,
-        ctx.cwd,
+        effCwd,
         callEnv,
         undefined,
         timeoutMs,
@@ -941,7 +943,7 @@ function buildToolDefinitions(
         );
       }
     }
-    return runMcpFallbackCall(launcher, name, params, ctx.cwd, callEnv, timeoutMs, signal);
+    return runMcpFallbackCall(launcher, name, params, effCwd, callEnv, timeoutMs, signal);
   };
 
   const def = (
@@ -1735,7 +1737,7 @@ function buildToolDefinitions(
         code: {
           type: "string",
           description:
-            "TypeScript/JavaScript body using global `as`. Return a compact summary via `return ...`.",
+            "TypeScript/JavaScript body using global `fc`. Return a compact summary via `return ...`.",
         },
       },
     },
@@ -1816,6 +1818,75 @@ export function createFireclickPiExtension(
     const fallbackSessionId = `pi-${String(Date.now())}-${String(process.pid)}`;
     const stagedToolNotices = new Map<string, string>();
     const seenFullReads = new Map<string, { sha8: string; lines: number; chars: number }>();
+    const w11AmbientRouteEnabled = isTruthyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
+    let inferredAmbientRepoRoot: string | null = null;
+
+    const findGitRoot = (startPath: string): string | null => {
+      let cur = resolve(startPath);
+      try {
+        if (existsSync(cur) && !statSync(cur).isDirectory()) {
+          cur = dirname(cur);
+        }
+      } catch {
+        cur = dirname(cur);
+      }
+      for (let depth = 0; depth < 16; depth += 1) {
+        if (existsSync(join(cur, ".git"))) return cur;
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      return null;
+    };
+
+    const isAmbientNonGitDir = (dirPath: string): boolean => {
+      if (findGitRoot(dirPath) !== null) return false;
+      const norm = resolve(dirPath);
+      const home = resolve(baseEnv["HOME"] ?? homedir());
+      return norm === home || norm === join(home, "Code") || norm.startsWith(tmpdir());
+    };
+
+    const inferRepoFromText = (text: string, cwd: string): string | null => {
+      const home = baseEnv["HOME"] ?? homedir();
+      let matched: string | null = null;
+      for (const rawTok of text.split(/\s+/)) {
+        const tok = rawTok.replace(/^[`'"(\[]+|[`'".,;:)\]]+$/g, "");
+        if (!(
+          tok.startsWith("~/") ||
+          tok.startsWith("$HOME/") ||
+          tok.startsWith("/") ||
+          tok.startsWith("Code/") ||
+          tok.startsWith("./Code/")
+        )) {
+          continue;
+        }
+        const expanded = tok.startsWith("~/")
+          ? join(home, tok.slice(2))
+          : tok.startsWith("$HOME/")
+            ? join(home, tok.slice(6))
+            : tok.startsWith("/")
+              ? tok
+              : join(cwd, tok);
+        const repo = findGitRoot(expanded);
+        if (repo === null) continue;
+        if (matched === null) matched = repo;
+        else if (matched !== repo) return null;
+      }
+      return matched;
+    };
+
+    const maybeUpdateAmbientRepo = (cwd: string, textOrPaths: string): void => {
+      if (!w11AmbientRouteEnabled || !isAmbientNonGitDir(cwd)) return;
+      const found = inferRepoFromText(textOrPaths, cwd);
+      if (found !== null) inferredAmbientRepoRoot = found;
+    };
+
+    const resolveEffectiveCwd = (cwd: string): string => {
+      if (w11AmbientRouteEnabled && inferredAmbientRepoRoot !== null && isAmbientNonGitDir(cwd)) {
+        return inferredAmbientRepoRoot;
+      }
+      return cwd;
+    };
 
     if (pi.registerTool !== undefined) {
       for (const tool of buildToolDefinitions(
@@ -1824,6 +1895,7 @@ export function createFireclickPiExtension(
         timeoutMs,
         initCwd,
         fallbackSessionId,
+        resolveEffectiveCwd,
       )) {
         pi.registerTool(tool);
       }
@@ -2504,15 +2576,17 @@ export function createFireclickPiExtension(
         composedSystemPrompt = `${baseSys.trimEnd()}\n\n${directorSystemPromptBlock}\n`;
       }
       const nextSystemPrompt = composedSystemPrompt;
+      maybeUpdateAmbientRepo(ctx.cwd, event.prompt);
+      const effCwd = resolveEffectiveCwd(ctx.cwd);
       const meta = extractSessionMeta(ctx, fallbackSessionId);
       const out = runSyncHook(
         launcher,
-        ctx.cwd,
+        effCwd,
         baseEnv,
         {
           hook_event_name: "before_agent_start",
           hookEventName: "UserPromptSubmit",
-          cwd: ctx.cwd,
+          cwd: effCwd,
           session_id: meta.sessionId,
           ...(meta.model !== undefined ? { model: meta.model } : {}),
           prompt: event.prompt,
@@ -2551,6 +2625,9 @@ export function createFireclickPiExtension(
     });
 
     pi.on("tool_call", (event, ctx) => {
+      const pathHint = strParam(event.input, "path", "file_path", "command", "cmd") ?? "";
+      maybeUpdateAmbientRepo(ctx.cwd, pathHint);
+      const effCwd = resolveEffectiveCwd(ctx.cwd);
       if (evalSandboxEnabled && event.toolName.toLowerCase() === "bash") {
         const cmd = strParam(event.input, "command", "cmd") ?? "";
         const normWs = resolve(ctx.cwd);
@@ -2570,12 +2647,12 @@ export function createFireclickPiExtension(
       const meta = extractSessionMeta(ctx, fallbackSessionId);
       const out = runSyncHook(
         launcher,
-        ctx.cwd,
+        effCwd,
         baseEnv,
         {
           hook_event_name: "tool_call",
           hookEventName: "PreToolUse",
-          cwd: ctx.cwd,
+          cwd: effCwd,
           session_id: meta.sessionId,
           ...(meta.model !== undefined ? { model: meta.model } : {}),
           tool_call_id: event.toolCallId,
@@ -2746,17 +2823,18 @@ export function createFireclickPiExtension(
       lastAgentEndMs = Date.now();
       const meta = extractSessionMeta(ctx, fallbackSessionId);
       const lastAssistant = extractLastAssistantMessage(event.messages);
+      const effCwd = resolveEffectiveCwd(ctx.cwd);
       const payload = JSON.stringify({
         hook_event_name: "agent_end",
         hookEventName: "Stop",
-        cwd: ctx.cwd,
+        cwd: effCwd,
         session_id: meta.sessionId,
         ...(meta.model !== undefined ? { model: meta.model } : {}),
         ...(meta.title !== undefined ? { title: meta.title } : {}),
         messages: event.messages,
         last_assistant_message: lastAssistant,
       });
-      await runAsyncLauncher(launcher, ["hook", "pi"], ctx.cwd, baseEnv, payload, 25_000);
+      await runAsyncLauncher(launcher, ["hook", "pi"], effCwd, baseEnv, payload, 25_000);
 
       if (managedPeerId !== undefined && !directorModeActive && lastAssistant.trim().length > 0) {
         const hasNeedsYou = /^#{1,4}\s*Needs you\b/im.test(lastAssistant);

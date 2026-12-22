@@ -6232,3 +6232,213 @@ fn global_user_memory_damping_guardrails_cross_project_peek_and_prune_end_to_end
 
     Ok(())
 }
+
+#[test]
+fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let fake_home = tmp.path().join("fake-home");
+    let repo = fake_home.join("Code/ledger-api");
+    let fc_home = tmp.path().join("fc-home");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/fee.mjs"), "export const v = 1;\n")?;
+    init_git_repo(&repo)?;
+    let _ = std::process::Command::new("git")
+        .args(["add", "src/fee.mjs"])
+        .current_dir(&repo)
+        .status();
+    let _ = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init"])
+        .current_dir(&repo)
+        .status();
+
+    // Seed a binding human rule + active task in ledger-api.
+    let rec = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "kb",
+            "record",
+            "--id",
+            "rule-no-float-fee",
+            "--kind",
+            "rule",
+            "--title",
+            "Never use float Math.round for fees",
+            "--body",
+            "NEVER use floating-point Math.round for basis points; always use BigInt half-even rounding.",
+            "--authority",
+            "human_decided",
+            "--source-quote",
+            "Never use float Math.round for fees",
+            "--anchor",
+            "file:src/fee.mjs",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(rec.code, 0, "stderr: {}", rec.stderr);
+
+    let t_add = run_cli(
+        &repo,
+        &fc_home,
+        &[
+            "task",
+            "upsert",
+            "--id",
+            "task-batch-fees",
+            "--title",
+            "Implement batch settlement fees",
+            "--done-when",
+            "node --test passes with BigInt half-even",
+        ],
+        &[],
+        None,
+    )?;
+    assert_eq!(t_add.code, 0, "stderr: {}", t_add.stderr);
+    let t_start = run_cli(
+        &repo,
+        &fc_home,
+        &["task", "start", "task-batch-fees", "--owner", "primary"],
+        &[],
+        None,
+    )?;
+    assert_eq!(t_start.code, 0, "stderr: {}", t_start.stderr);
+
+    // 1. Ambient $HOME routing: hook runs with cwd = fake_home and prompt mentioning `~/Code/ledger-api`.
+    let ambient_payload = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": fake_home.to_string_lossy(),
+        "session_id": "sess-ambient-1",
+        "prompt": "Work inside ~/Code/ledger-api and update src/fee.mjs."
+    })
+    .to_string();
+    let ambient_out = run_cli(
+        &fake_home,
+        &fc_home,
+        &["hook", "claude"],
+        &[
+            ("HOME", fake_home.to_str().unwrap_or("")),
+            ("FIRECLICK_EXP_W11_AMBIENT_ROUTE", "1"),
+        ],
+        Some(&ambient_payload),
+    )?;
+    assert_eq!(ambient_out.code, 0, "stderr: {}", ambient_out.stderr);
+    assert!(
+        ambient_out.stdout.contains("Never use float Math.round for fees"),
+        "expected ambient $HOME TurnStart to route into ledger-api brief: {}",
+        ambient_out.stdout
+    );
+
+    // 2. Post-Compaction Hot-Resume Capsule (compact & symbol modes).
+    fs::write(repo.join("src/fee.mjs"), "export const v = 2;\n")?;
+    let compact_payload = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-compact-1",
+        "prompt": "# Resuming from a compaction\nContinue implementing settlement batch."
+    })
+    .to_string();
+    let compact_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W11_COMPACT_CAPSULE", "compact")],
+        Some(&compact_payload),
+    )?;
+    assert_eq!(compact_out.code, 0, "stderr: {}", compact_out.stderr);
+    assert!(
+        compact_out
+            .stdout
+            .contains("Post-Compaction Hot-Resume Capsule"),
+        "expected compact resume capsule: {}",
+        compact_out.stdout
+    );
+    assert!(
+        compact_out.stdout.contains("Never use float Math.round for fees"),
+        "expected negative human constraint in capsule: {}",
+        compact_out.stdout
+    );
+    assert!(
+        compact_out.stdout.contains("src/fee.mjs"),
+        "expected dirty file in capsule: {}",
+        compact_out.stdout
+    );
+
+    let symbol_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W11_COMPACT_CAPSULE", "symbol")],
+        Some(&compact_payload),
+    )?;
+    assert_eq!(symbol_out.code, 0, "stderr: {}", symbol_out.stderr);
+    assert!(
+        symbol_out.stdout.contains("Diff stat:") || symbol_out.stdout.contains("Touched anchor"),
+        "expected symbol-rich metadata in symbol capsule: {}",
+        symbol_out.stdout
+    );
+
+    // 3. Live Sibling-Session Presence + PreToolUse overlap advisory.
+    let peer_edit_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "peer-session-alpha",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": repo.join("src/fee.mjs").to_string_lossy() }
+    })
+    .to_string();
+    let peer_res = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W11_PEER_PRESENCE", "1")],
+        Some(&peer_edit_payload),
+    )?;
+    assert_eq!(peer_res.code, 0, "stderr: {}", peer_res.stderr);
+
+    let second_turn_payload = serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "peer-session-beta"
+    })
+    .to_string();
+    let beta_brief = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W11_PEER_PRESENCE", "1")],
+        Some(&second_turn_payload),
+    )?;
+    assert_eq!(beta_brief.code, 0, "stderr: {}", beta_brief.stderr);
+    assert!(
+        beta_brief.stdout.contains("Active Peers in This Repo")
+            && beta_brief.stdout.contains("peer-session-alpha"),
+        "expected sibling peer presence in L0 brief: {}",
+        beta_brief.stdout
+    );
+
+    let beta_overlap_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "peer-session-beta",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": repo.join("src/fee.mjs").to_string_lossy() }
+    })
+    .to_string();
+    let beta_overlap = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_EXP_W11_PEER_PRESENCE", "1")],
+        Some(&beta_overlap_payload),
+    )?;
+    assert_eq!(beta_overlap.code, 0, "stderr: {}", beta_overlap.stderr);
+    assert!(
+        beta_overlap.stdout.contains("[fc_peer_presence]"),
+        "expected [fc_peer_presence] advisory on overlapping edit: {}",
+        beta_overlap.stdout
+    );
+
+    Ok(())
+}

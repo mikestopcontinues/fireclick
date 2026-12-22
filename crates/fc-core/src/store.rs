@@ -574,6 +574,19 @@ impl KnowledgeStore {
             CREATE INDEX IF NOT EXISTS idx_workstream_leases_expires
                 ON workstream_leases(expires_at);
 
+            CREATE TABLE IF NOT EXISTS active_sessions (
+                session_id TEXT PRIMARY KEY,
+                harness TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                branch TEXT NOT NULL DEFAULT '',
+                active_task_id TEXT,
+                recent_paths_json TEXT NOT NULL DEFAULT '[]',
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_active_sessions_last_seen
+                ON active_sessions(last_seen_at);
+
             CREATE TABLE IF NOT EXISTS vault_files (
                 rel_path TEXT PRIMARY KEY,
                 file_sha256 TEXT NOT NULL,
@@ -2513,6 +2526,131 @@ pub fn format_brief_entry(entry: &Entry) -> String {
         s.push_str(&format!("  Quote: \"{clean_q}\"\n"));
     }
     s
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivePeerSession {
+    pub session_id: String,
+    pub harness: String,
+    pub worktree_path: String,
+    pub branch: String,
+    pub active_task_id: Option<String>,
+    pub recent_paths: Vec<String>,
+    pub last_seen_at: String,
+}
+
+impl KnowledgeStore {
+    /// Records or refreshes a lightweight live-session heartbeat (`<0.5 ms`) for peer presence
+    /// awareness across concurrent sessions operating on the same repository.
+    pub fn upsert_active_session_heartbeat(
+        &self,
+        session_id: &str,
+        harness: &str,
+        worktree_path: &str,
+        branch: &str,
+        active_task_id: Option<&str>,
+        touched_paths: &[String],
+    ) -> CoreResult<()> {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() || trimmed_sid == "default" {
+            return Ok(());
+        }
+        let now_ts = jiff::Timestamp::now();
+        let now_str = now_ts.to_string();
+        let cutoff_str = (now_ts - jiff::SignedDuration::from_secs(7_200)).to_string();
+
+        // Merge with existing recent_paths (bounded to last 8 unique paths) so peer footprints stay crisp.
+        let mut merged_paths: Vec<String> = Vec::new();
+        let existing_json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT recent_paths_json FROM active_sessions WHERE session_id = ?1",
+                params![trimmed_sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = existing_json
+            && let Ok(prev) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            for p in prev {
+                if !p.trim().is_empty() && !merged_paths.contains(&p) {
+                    merged_paths.push(p);
+                }
+            }
+        }
+        for p in touched_paths {
+            let clean = crate::glob::normalize_rel_path(p);
+            if clean.is_empty() {
+                continue;
+            }
+            merged_paths.retain(|x| x != &clean);
+            merged_paths.insert(0, clean);
+        }
+        merged_paths.truncate(8);
+        let paths_json = serde_json::to_string(&merged_paths)?;
+
+        self.conn.execute(
+            "DELETE FROM active_sessions WHERE last_seen_at < ?1",
+            params![cutoff_str],
+        )?;
+        self.conn.execute(
+            "INSERT INTO active_sessions (
+                session_id, harness, worktree_path, branch, active_task_id, recent_paths_json, last_seen_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(session_id) DO UPDATE SET
+                harness = excluded.harness,
+                worktree_path = excluded.worktree_path,
+                branch = CASE WHEN excluded.branch <> '' THEN excluded.branch ELSE active_sessions.branch END,
+                active_task_id = COALESCE(excluded.active_task_id, active_sessions.active_task_id),
+                recent_paths_json = excluded.recent_paths_json,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                trimmed_sid,
+                harness,
+                worktree_path,
+                branch,
+                active_task_id,
+                paths_json,
+                now_str,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists other live sessions active in this repository within the last `ttl_secs` seconds.
+    pub fn list_active_peer_sessions(
+        &self,
+        exclude_session_id: &str,
+        ttl_secs: i64,
+    ) -> CoreResult<Vec<ActivePeerSession>> {
+        let cutoff = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(ttl_secs.max(60)))
+            .to_string();
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, harness, worktree_path, branch, active_task_id, recent_paths_json, last_seen_at
+             FROM active_sessions
+             WHERE last_seen_at >= ?1 AND session_id <> ?2
+             ORDER BY last_seen_at DESC
+             LIMIT 8",
+        )?;
+        let rows = stmt.query_map(params![cutoff, exclude_session_id], |row| {
+            let paths_raw: String = row.get(5)?;
+            let recent_paths: Vec<String> = serde_json::from_str(&paths_raw).unwrap_or_default();
+            Ok(ActivePeerSession {
+                session_id: row.get(0)?,
+                harness: row.get(1)?,
+                worktree_path: row.get(2)?,
+                branch: row.get(3)?,
+                active_task_id: row.get(4)?,
+                recent_paths,
+                last_seen_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 }
 
 impl TaskStatus {

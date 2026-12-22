@@ -266,14 +266,25 @@ pub fn handle_hook_with_stdin(
     // When a single non-Git parent or ambient scratch directory (e.g. `$HOME`, `~/Code`, or
     // Antigravity `outside-of-project` scratch dir) runs hooks against a single real Git repo,
     // route directly to that repo so briefs, tasks, guardrails, and L2 archive stay on the repo.
-    if explicit_cwd.is_none() && !is_inside_git_repo(&cwd) {
+    let w11_ambient_enabled = crate::runtime::exp_w11_ambient_route_enabled();
+    let allow_ambient_override =
+        explicit_cwd.is_none() || (w11_ambient_enabled && is_non_project_ambient_dir(&cwd));
+    if allow_ambient_override && !is_inside_git_repo(&cwd) {
         let ambient = is_non_project_ambient_dir(&cwd);
         if matches!(event_kind, HookEventKind::PreToolUse | HookEventKind::PostToolUse)
-            && let Some(target_repo) = infer_git_repo_from_payload(&cwd, &payload, ambient)
+            && let Some(target_repo) =
+                infer_git_repo_from_payload(&cwd, &payload, ambient, w11_ambient_enabled)
         {
             if ambient {
                 record_ambient_session_repo_redirect(&cwd, &session_id, &target_repo);
             }
+            cwd = target_repo;
+        } else if w11_ambient_enabled
+            && ambient
+            && matches!(event_kind, HookEventKind::SessionStart | HookEventKind::TurnStart)
+            && let Some(target_repo) = infer_git_repo_from_prompt_text(&cwd, &payload)
+        {
+            record_ambient_session_repo_redirect(&cwd, &session_id, &target_repo);
             cwd = target_repo;
         } else if ambient
             && matches!(
@@ -563,14 +574,34 @@ fn handle_turn_or_session_start(
     let zero_ceremony_diet =
         exp_subtractive_diet_enabled() || crate::runtime::exp_p5_tier0_topology_enabled();
 
+    let is_compaction_or_resume = is_compaction_or_resume_event(payload, raw_event_name);
+    let capsule_mode = crate::runtime::exp_w11_compact_capsule_mode();
+    let resume_capsule = if capsule_mode != crate::runtime::CompactCapsuleMode::Off
+        && (is_compaction_or_resume
+            || (is_session_start && runtime.workspace_has_dirty_git_files()))
+    {
+        runtime.render_post_compaction_resume_capsule(
+            capsule_mode == crate::runtime::CompactCapsuleMode::Symbol,
+        )
+    } else {
+        None
+    };
+
+    if crate::runtime::exp_w11_peer_presence_enabled() {
+        record_session_peer_heartbeat(runtime, target, session_id, &[]);
+    }
+
     // Zero-ceremony empty-workspace fast path: emit 0 hook bytes when
     // no entries, tasks, leases, non-default worktrees, or unresolved L2 failure episodes exist
     // (unless the user explicitly asked about configuring/onboarding `fireclick`).
     if zero_ceremony_diet
         && runtime.config.backend.mode != fc_core::BackendMode::Remote
         && !prompt_asks_for_config
+        && resume_capsule.is_none()
         && state.staged_antigravity_updates.is_empty()
         && !runtime.has_nonempty_brief_signal()
+        && (!crate::runtime::exp_w11_peer_presence_enabled()
+            || runtime.render_active_peers_block(session_id).is_none())
     {
         state.save(&runtime.config.workspace.store_dir, session_id);
         let ek = if is_session_start {
@@ -592,7 +623,6 @@ fn handle_turn_or_session_start(
         prune_stale_hook_states(&runtime.config.workspace.store_dir, session_id);
     }
 
-    let is_compaction_or_resume = is_compaction_or_resume_event(payload, raw_event_name);
     if is_compaction_or_resume
         && (decision_dag_and_roles_default_enabled() || knowledge_v2_default_enabled())
     {
@@ -813,6 +843,17 @@ fn handle_turn_or_session_start(
         state.surfaced_drifted_ids = d_ids;
         state.initial_brief_delivered = true;
         state.last_brief_digest = Some(runtime.compute_state_fingerprint());
+    }
+
+    if let Some(capsule) = resume_capsule {
+        brief = format!("{capsule}\n\n{brief}");
+    }
+
+    if crate::runtime::exp_w11_peer_presence_enabled()
+        && let Some(peers_block) = runtime.render_active_peers_block(session_id)
+    {
+        brief.push_str("\n\n");
+        brief.push_str(&peers_block);
     }
 
     if let Some(roots) = multi_workspace_roots
@@ -1083,6 +1124,25 @@ fn handle_pre_tool_use(
                     "[fc_claim_overlap] `{}` is soft-claimed by in-progress task `{}` ({}) owned by `{}` (pattern `{}`). Coordinate before overwriting.",
                     c.file_path, c.task_id, c.task_title, c.owner, c.matched_pattern
                 ));
+            }
+        }
+    }
+
+    if crate::runtime::exp_w11_peer_presence_enabled() {
+        record_session_peer_heartbeat(runtime, target, session_id, &target_paths);
+        if mutating
+            && !target_paths.is_empty()
+            && let Ok(peers) = runtime.store.list_active_peer_sessions(session_id, 1_800)
+        {
+            for peer in peers {
+                for rp in &target_paths {
+                    if peer.recent_paths.iter().any(|pp| pp == rp) {
+                        advisories.push(format!(
+                            "[fc_peer_presence] Live sibling session `{}` ({} on branch `{}`) recently touched `{}`. Inspect its worktree/branch before overwriting.",
+                            peer.session_id, peer.harness, peer.branch, rp
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1865,6 +1925,19 @@ fn is_compaction_or_resume_event(payload: &Value, raw_event_name: &str) -> bool 
             }
         }
     }
+    if let Some(prompt) = payload
+        .get("prompt")
+        .or_else(|| payload.get("user_prompt"))
+        .and_then(Value::as_str)
+    {
+        let low = prompt.to_ascii_lowercase();
+        if low.contains("# resuming from a compaction")
+            || low.contains("<context_summary>")
+            || low.contains("after context compaction")
+        {
+            return true;
+        }
+    }
     false
 }
 
@@ -2123,10 +2196,126 @@ fn infer_workspace_from_tool_payload(payload: &Value, roots: &[PathBuf]) -> Mult
     MultiRootMatch::None
 }
 
+fn expand_tilde_or_home_path(raw: &str, parent_cwd: &Path) -> Option<PathBuf> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ')' | '(' | ']'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = env::var_os("HOME").map_or_else(|| parent_cwd.to_path_buf(), PathBuf::from);
+        return Some(home.join(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("$HOME/") {
+        let home = env::var_os("HOME").map_or_else(|| parent_cwd.to_path_buf(), PathBuf::from);
+        return Some(home.join(rest));
+    }
+    let pb = PathBuf::from(trimmed);
+    if pb.is_absolute() {
+        Some(pb)
+    } else if trimmed.contains('/') {
+        Some(parent_cwd.join(pb))
+    } else {
+        None
+    }
+}
+
+fn infer_git_repo_from_text_tokens(parent_cwd: &Path, text: &str) -> Option<PathBuf> {
+    let mut matched_repo: Option<PathBuf> = None;
+    for tok in text.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | ',' | ';' | ':' | '.' | ')' | '(' | '[' | ']'
+            )
+        });
+        if !(cleaned.starts_with("~/")
+            || cleaned.starts_with("$HOME/")
+            || cleaned.starts_with('/')
+            || cleaned.starts_with("Code/")
+            || cleaned.starts_with("./Code/"))
+        {
+            continue;
+        }
+        let Some(pb) = expand_tilde_or_home_path(cleaned, parent_cwd) else {
+            continue;
+        };
+        let norm = canonicalize_or_existing_ancestor_hook(&pb);
+        let Some(repo) = resolve_git_repo_root_for_path(&norm) else {
+            continue;
+        };
+        if is_plugin_install_dir_path(&repo) {
+            continue;
+        }
+        match &matched_repo {
+            None => matched_repo = Some(repo),
+            Some(prev) if prev == &repo => {}
+            Some(_) => return None,
+        }
+    }
+    matched_repo
+}
+
+fn infer_git_repo_from_prompt_text(parent_cwd: &Path, payload: &Value) -> Option<PathBuf> {
+    let prompt = payload
+        .get("prompt")
+        .or_else(|| payload.get("user_prompt"))
+        .and_then(Value::as_str)?;
+    infer_git_repo_from_text_tokens(parent_cwd, prompt)
+}
+
+fn record_session_peer_heartbeat(
+    runtime: &AppRuntime,
+    target: HookTarget,
+    session_id: &str,
+    touched_paths: &[String],
+) {
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&runtime.config.workspace.workspace_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let active_task_id = runtime
+        .store
+        .list_all_tasks()
+        .ok()
+        .and_then(|tasks| {
+            tasks
+                .into_iter()
+                .find(|t| t.status == fc_core::TaskStatus::InProgress)
+                .map(|t| t.id)
+        });
+    let harness = match target {
+        HookTarget::ClaudeCode => "claude",
+        HookTarget::Codex => "codex",
+        HookTarget::Grok => "grok",
+        HookTarget::Antigravity => "antigravity",
+        HookTarget::Pi => "pi",
+    };
+    let wt = runtime
+        .config
+        .workspace
+        .workspace_root
+        .display()
+        .to_string();
+    let _ = runtime.store.upsert_active_session_heartbeat(
+        session_id,
+        harness,
+        &wt,
+        &branch,
+        active_task_id.as_deref(),
+        touched_paths,
+    );
+}
+
 fn infer_git_repo_from_payload(
     parent_cwd: &Path,
     payload: &Value,
     allow_external_repo: bool,
+    w11_ambient_enabled: bool,
 ) -> Option<PathBuf> {
     let parent_canon = fs::canonicalize(parent_cwd).unwrap_or_else(|_| parent_cwd.to_path_buf());
     let tool_args = extract_tool_args(payload);
@@ -2135,10 +2324,18 @@ fn infer_git_repo_from_payload(
 
     let mut matched_repo: Option<PathBuf> = None;
     for raw in raw_paths {
-        let pb = PathBuf::from(raw.trim());
-        if !pb.is_absolute() {
-            continue;
-        }
+        let pb = if w11_ambient_enabled {
+            let Some(expanded) = expand_tilde_or_home_path(&raw, parent_cwd) else {
+                continue;
+            };
+            expanded
+        } else {
+            let p = PathBuf::from(raw.trim());
+            if !p.is_absolute() {
+                continue;
+            }
+            p
+        };
         let norm = canonicalize_or_existing_ancestor_hook(&pb);
         if !allow_external_repo && (!norm.starts_with(&parent_canon) || norm == parent_canon) {
             continue;
@@ -2157,6 +2354,16 @@ fn infer_git_repo_from_payload(
             Some(prev) if prev == &repo => {}
             Some(_) => return None,
         }
+    }
+    if matched_repo.is_none()
+        && w11_ambient_enabled
+        && let Some(cmd_str) = tool_args
+            .get("CommandLine")
+            .or_else(|| tool_args.get("command"))
+            .or_else(|| tool_args.get("cmd"))
+            .and_then(Value::as_str)
+    {
+        return infer_git_repo_from_text_tokens(parent_cwd, cmd_str);
     }
     matched_repo
 }

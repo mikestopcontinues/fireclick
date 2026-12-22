@@ -225,6 +225,43 @@ pub fn exp_uplevel_orient_localize_enabled() -> bool {
     !env_flag_disabled("FIRECLICK_EXP_UPLEVEL_ORIENT_LOCALIZE")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactCapsuleMode {
+    Off,
+    Compact,
+    Symbol,
+}
+
+pub fn env_flag_enabled(key: &str) -> bool {
+    matches!(
+        env::var(key)
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+pub fn exp_w11_ambient_route_enabled() -> bool {
+    env_flag_enabled("FIRECLICK_EXP_W11_AMBIENT_ROUTE")
+}
+
+pub fn exp_w11_compact_capsule_mode() -> CompactCapsuleMode {
+    match env::var("FIRECLICK_EXP_W11_COMPACT_CAPSULE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on" | "compact") => CompactCapsuleMode::Compact,
+        Some("symbol" | "rich" | "symbols") => CompactCapsuleMode::Symbol,
+        _ => CompactCapsuleMode::Off,
+    }
+}
+
+pub fn exp_w11_peer_presence_enabled() -> bool {
+    env_flag_enabled("FIRECLICK_EXP_W11_PEER_PRESENCE")
+}
+
 /// Resolves the active session identifier from explicit input or ambient harness environment variables
 /// (`FIRECLICK_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `GROK_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`).
 pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {
@@ -3701,6 +3738,261 @@ impl AppRuntime {
             );
         }
         Ok(out)
+    }
+
+    /// Returns true if the Git workspace currently has uncommitted changes (modified/untracked files).
+    pub fn workspace_has_dirty_git_files(&self) -> bool {
+        if !self.config.workspace.is_git_repo {
+            return false;
+        }
+        std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.config.workspace.workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+    }
+
+    /// Deterministically renders a zero-LLM Post-Compaction Hot-Resume Capsule from Git + SQLite
+    /// to preserve negative/human constraints, active tasks, open decisions, and dirty-file state
+    /// without triggering cold 10-file re-read storms.
+    pub fn render_post_compaction_resume_capsule(&self, symbol_rich: bool) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut dirty_paths: Vec<String> = Vec::new();
+
+        if self.config.workspace.is_git_repo {
+            let branch = std::process::Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(&self.config.workspace.workspace_root)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            if let Ok(out) = std::process::Command::new("git")
+                .args(["status", "--porcelain", "-uall"])
+                .current_dir(&self.config.workspace.workspace_root)
+                .output()
+                && out.status.success()
+            {
+                for raw_line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let path_part = raw_line.get(3..).unwrap_or(trimmed).trim();
+                    if !path_part.is_empty() && dirty_paths.len() < 8 {
+                        dirty_paths.push(path_part.to_string());
+                    }
+                }
+            }
+            if !branch.is_empty() || !dirty_paths.is_empty() {
+                let dirty_desc = if dirty_paths.is_empty() {
+                    "clean".to_string()
+                } else {
+                    format!("dirty: {}", dirty_paths.join(", "))
+                };
+                lines.push(format!("- Git: branch `{branch}` ({dirty_desc})"));
+            }
+            if symbol_rich
+                && !dirty_paths.is_empty()
+                && let Ok(diff_out) = std::process::Command::new("git")
+                    .args(["diff", "--stat", "--compact-summary"])
+                    .current_dir(&self.config.workspace.workspace_root)
+                    .output()
+                && diff_out.status.success()
+            {
+                let stat_lines: Vec<String> = String::from_utf8_lossy(&diff_out.stdout)
+                    .lines()
+                    .take(5)
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !stat_lines.is_empty() {
+                    lines.push(format!("- Diff stat: {}", stat_lines.join(" | ")));
+                }
+            }
+        }
+
+        if let Ok(tasks) = self.store.list_all_tasks() {
+            for t in tasks
+                .into_iter()
+                .filter(|t| t.status == fc_core::TaskStatus::InProgress)
+                .take(3)
+            {
+                let dw = if t.done_when.trim().is_empty() {
+                    "-"
+                } else {
+                    t.done_when.as_str()
+                };
+                lines.push(format!(
+                    "- Active task: {} (done when: {})",
+                    t.title,
+                    dw.chars().take(120).collect::<String>()
+                ));
+            }
+        }
+
+        if let Ok(entries) = self.store.list_active_entries() {
+            // Open decisions (Needs you)
+            for d in entries
+                .iter()
+                .filter(|e| e.kind == fc_core::EntryKind::Decision && e.open_decision)
+                .take(3)
+            {
+                lines.push(format!("- Open decision: {}", d.title));
+            }
+
+            // Negative & human-authorized constraints (CompAct-Bench selective retention)
+            let mut constraint_count = 0usize;
+            for e in &entries {
+                if constraint_count >= 6 {
+                    break;
+                }
+                let is_human = matches!(
+                    e.authority,
+                    fc_core::Authority::HumanDecided | fc_core::Authority::HumanStated
+                );
+                let hay = format!("{} {}", e.title, e.body).to_ascii_lowercase();
+                let is_negative_or_guardrail = e.kind == fc_core::EntryKind::Rule
+                    || e.rule_effect != fc_core::RuleEffect::Guide
+                    || hay.contains("never ")
+                    || hay.contains("do not ")
+                    || hay.contains("must not ")
+                    || hay.contains("forbid");
+                if (is_human && is_negative_or_guardrail)
+                    || e.rule_effect != fc_core::RuleEffect::Guide
+                {
+                    let body_snip: String = e
+                        .body
+                        .replace('\n', " ")
+                        .chars()
+                        .take(if symbol_rich { 200 } else { 150 })
+                        .collect();
+                    lines.push(format!("- Binding invariant ({}): {} — {}", e.authority.as_str(), e.title, body_snip));
+                    constraint_count += 1;
+                }
+            }
+
+            if symbol_rich && !dirty_paths.is_empty() {
+                let mut anchored_hits = 0usize;
+                for e in &entries {
+                    if anchored_hits >= 3 {
+                        break;
+                    }
+                    let hits_dirty = e.anchors.iter().any(|a| {
+                        dirty_paths.iter().any(|dp| a.path.ends_with(dp) || dp.ends_with(&a.path))
+                    });
+                    if hits_dirty {
+                        let syms: Vec<String> = e
+                            .anchors
+                            .iter()
+                            .map(fc_core::Anchor::display_spec)
+                            .collect();
+                        lines.push(format!(
+                            "- Touched anchor [{}]: {}",
+                            syms.join(", "),
+                            e.title
+                        ));
+                        anchored_hits += 1;
+                    }
+                }
+            }
+        }
+
+        if symbol_rich {
+            let sess_ctx = self.session_query_context(None, None);
+            if let Ok(eps) = self
+                .sessions
+                .list_episodes(&sess_ctx, Some("failure"), None, true, 2)
+            {
+                for ep in eps {
+                    lines.push(format!(
+                        "- Unresolved L2 failure: {}",
+                        ep.summary.replace('\n', " ").chars().take(120).collect::<String>()
+                    ));
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "## Post-Compaction Hot-Resume Capsule (Trust Git + Invariants; Avoid Cold Re-Reads)\n{}",
+            lines.join("\n")
+        ))
+    }
+
+    /// Surfaces active sibling sessions, linked Git worktrees, and active foreign leases in this repo.
+    pub fn render_active_peers_block(&self, exclude_session_id: &str) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+        if let Ok(peers) = self
+            .store
+            .list_active_peer_sessions(exclude_session_id, 1_800)
+        {
+            for p in peers.into_iter().take(4) {
+                let paths = if p.recent_paths.is_empty() {
+                    "none".to_string()
+                } else {
+                    p.recent_paths.join(", ")
+                };
+                lines.push(format!(
+                    "- Live peer `{}` ({}) on branch `{}` ({}) — recent files: {}",
+                    p.session_id, p.harness, p.branch, p.worktree_path, paths
+                ));
+            }
+        }
+        if let Ok(leases) = self.store.list_active_workstream_leases() {
+            for l in leases
+                .into_iter()
+                .filter(|l| l.session_id.as_deref() != Some(exclude_session_id))
+                .take(4)
+            {
+                lines.push(format!(
+                    "- Active sibling lease `{}` owned by `{}` on [{}] — coordinate and do NOT clobber peer-owned files.",
+                    l.lease_id,
+                    l.owner,
+                    l.path_globs.join(", ")
+                ));
+            }
+        }
+        if self.config.workspace.is_git_repo
+            && let Ok(out) = std::process::Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&self.config.workspace.workspace_root)
+                .output()
+            && out.status.success()
+        {
+            let self_canon = std::fs::canonicalize(&self.config.workspace.workspace_root)
+                .unwrap_or_else(|_| self.config.workspace.workspace_root.clone());
+            let mut cur_wt: Option<String> = None;
+            let mut cur_branch: Option<String> = None;
+            let flush = |wt: Option<String>, br: Option<String>, dst: &mut Vec<String>| {
+                if let Some(w) = wt {
+                    let w_canon = std::fs::canonicalize(&w).unwrap_or_else(|_| PathBuf::from(&w));
+                    if w_canon != self_canon && dst.len() < 6 {
+                        let b = br.unwrap_or_else(|| "detached".to_string());
+                        dst.push(format!(
+                            "- Sibling worktree `{w}` on branch `{b}` — inspect sibling branch/worktree before changing shared interfaces."
+                        ));
+                    }
+                }
+            };
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(rest) = line.strip_prefix("worktree ") {
+                    flush(cur_wt.take(), cur_branch.take(), &mut lines);
+                    cur_wt = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
+                    cur_branch = Some(rest.trim().to_string());
+                }
+            }
+            flush(cur_wt, cur_branch, &mut lines);
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!("## Active Peers in This Repo\n{}", lines.join("\n")))
     }
 
     pub fn has_nonempty_brief_signal(&mut self) -> bool {

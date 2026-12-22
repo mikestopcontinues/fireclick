@@ -59,11 +59,11 @@ pub use sessions::{
     parse_transcript_jsonl,
 };
 pub use store::{
-    ActiveLens, BriefRenderOptions, BriefRequest, DriftedAnchorReport, EmbedModelChangedWarning,
-    HybridQuery, KnowledgeStore, LocalShadowKey, NewEntry, OpenDecisionInput, ScoredEntry,
-    SessionArchiveSummary, SqlCounter, SqlSnapshot, StoreSavepoint, SupersedeEntry,
-    estimate_tokens, format_brief_entry, infer_and_apply_lens, is_global_entry_shadowed_by_keys,
-    is_global_entry_shadowed_by_local, merge_scoped_hits,
+    ActiveLens, ActivePeerSession, BriefRenderOptions, BriefRequest, DriftedAnchorReport,
+    EmbedModelChangedWarning, HybridQuery, KnowledgeStore, LocalShadowKey, NewEntry,
+    OpenDecisionInput, ScoredEntry, SessionArchiveSummary, SqlCounter, SqlSnapshot, StoreSavepoint,
+    SupersedeEntry, estimate_tokens, format_brief_entry, infer_and_apply_lens,
+    is_global_entry_shadowed_by_keys, is_global_entry_shadowed_by_local, merge_scoped_hits,
 };
 pub use tasks::{
     ClaimConflict, FrontierSummary, LeaseConflict, LeaseFenceToken, NewTask, TransitionOptions,
