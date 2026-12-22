@@ -1015,6 +1015,24 @@ fn dispatch_rpc_request_session(
                     "fireclick mcp is running globally from its plugin directory ({}); pass `cwd` set to the active workspace path (e.g. {{\"cwd\": \"/path/to/repo\", ...}}) so knowledge, tasks, and sessions target the right project.",
                     state.default_slot.display_root().display()
                 )))
+            } else if !remote_mode
+                && allow_workspace_rebind
+                && crate::runtime::exp_w11_ambient_route_enabled()
+                && let Some(ambient_root) = state
+                    .default_slot
+                    .as_ref()
+                    .filter(|rt| {
+                        !rt.config.workspace.is_git_repo
+                            && crate::runtime::is_non_project_ambient_dir(
+                                &rt.config.workspace.workspace_root,
+                            )
+                    })
+                    .map(|rt| rt.config.workspace.workspace_root.clone())
+                && let Some(redirected) =
+                    crate::hooks::infer_git_repo_from_mcp_args(&ambient_root, args)
+                        .or_else(crate::hooks::lookup_ambient_session_repo_redirect_for_mcp)
+            {
+                state.runtime_for_cwd(&redirected.to_string_lossy())
             } else if let Some(rt) = state.default_slot.as_mut() {
                 Ok(rt)
             } else {

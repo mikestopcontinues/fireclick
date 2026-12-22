@@ -6589,3 +6589,101 @@ fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_repl
 
     Ok(())
 }
+
+#[test]
+fn wave11_mcp_ambient_home_routes_fc_batch_to_repo_without_home_pollution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let fc_home = tmp.path().join("fc-home");
+    let fake_home = tmp.path().join("ambient-home");
+    let repo = fake_home.join("Code").join("ledger-api");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("src/fee-calc.mjs"),
+        "export function fee() { return 35; }\n",
+    )?;
+    init_git_repo(&repo)?;
+
+    let mcp_req = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fc_batch",
+                "arguments": {
+                    "entries": [{
+                        "kind": "rule",
+                        "title": "Use BigInt ceiling for settlement fees",
+                        "body": "Never use Math.round for settlement fees; minimum floor is 35 cents.",
+                        "rule_effect": "verify",
+                        "anchors": ["file:Code/ledger-api/src/fee-calc.mjs"]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mcp_out = run_cli(
+        &fake_home,
+        &fc_home,
+        &["mcp"],
+        &[
+            ("HOME", fake_home.to_str().unwrap_or("")),
+            ("FIRECLICK_EXP_W11_AMBIENT_ROUTE", "1"),
+            ("FIRECLICK_LLM_MODE", "off"),
+        ],
+        Some(&mcp_req),
+    )?;
+    assert_eq!(mcp_out.code, 0, "stderr: {}", mcp_out.stderr);
+
+    // Entry must land in ledger-api's store, NOT ambient-home's store.
+    let repo_q = run_cli(
+        &repo,
+        &fc_home,
+        &["kb", "query", "BigInt ceiling", "--json"],
+        &[("HOME", fake_home.to_str().unwrap_or(""))],
+        None,
+    )?;
+    assert_eq!(repo_q.code, 0, "stderr: {}", repo_q.stderr);
+    assert!(
+        repo_q.stdout.contains("BigInt ceiling"),
+        "expected fc_batch from ambient $HOME to route into ledger-api store: {}",
+        repo_q.stdout
+    );
+
+    let stores_dir = fc_home.join("stores");
+    if stores_dir.is_dir() {
+        for entry in fs::read_dir(&stores_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("ambient-home") {
+                let db_path = entry.path().join("store.db");
+                if db_path.exists() {
+                    let conn = fc_core::db::DbConn::open(&db_path)?;
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM entries WHERE status = 'active'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(
+                        count, 0,
+                        "ambient-home store {name} must have 0 active entries after redirected fc_batch"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

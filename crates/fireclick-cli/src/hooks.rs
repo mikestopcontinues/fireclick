@@ -2251,13 +2251,21 @@ fn expand_tilde_or_home_path(raw: &str, parent_cwd: &Path) -> Option<PathBuf> {
 
 fn infer_git_repo_from_text_tokens(parent_cwd: &Path, text: &str) -> Option<PathBuf> {
     let mut matched_repo: Option<PathBuf> = None;
-    for tok in text.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| {
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '{' | '}' | '[' | ']')) {
+        let mut cleaned = tok.trim_matches(|c: char| {
             matches!(
                 c,
                 '`' | '\'' | '"' | ',' | ';' | ':' | '.' | ')' | '(' | '[' | ']'
             )
         });
+        if let Some(rest) = cleaned.strip_prefix("file:") {
+            cleaned = rest;
+        } else if let Some(rest) = cleaned.strip_prefix("symbol:") {
+            cleaned = rest;
+        }
+        if let Some((before_hash, _)) = cleaned.split_once('#') {
+            cleaned = before_hash;
+        }
         if !(cleaned.starts_with("~/")
             || cleaned.starts_with("$HOME/")
             || cleaned.starts_with('/')
@@ -2283,6 +2291,122 @@ fn infer_git_repo_from_text_tokens(parent_cwd: &Path, text: &str) -> Option<Path
         }
     }
     matched_repo
+}
+
+/// Infers a unique canonical Git repository root from MCP tool arguments (such as `anchors`,
+/// `entries[].anchors`, `path`, `claim_paths`, or relative `Code/<repo>/...` references) when
+/// `fireclick mcp` was launched in an ambient non-Git directory like `$HOME`.
+pub(crate) fn infer_git_repo_from_mcp_args(ambient_cwd: &Path, args: &Value) -> Option<PathBuf> {
+    fn collect_strings(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::String(s) => {
+                if s.contains('/') || s.starts_with("file:") || s.starts_with("symbol:") {
+                    out.push(s.clone());
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "path"
+                            | "file"
+                            | "file_path"
+                            | "anchors"
+                            | "anchor"
+                            | "claim_paths"
+                            | "entries"
+                            | "supersedes"
+                            | "tasks"
+                            | "decisions"
+                    ) {
+                        collect_strings(v, out);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    let mut raw_strings = Vec::new();
+    collect_strings(args, &mut raw_strings);
+    let mut matched: Option<PathBuf> = None;
+    for raw in raw_strings {
+        let mut cleaned = raw.trim();
+        if let Some(rest) = cleaned.strip_prefix("file:") {
+            cleaned = rest;
+        } else if let Some(rest) = cleaned.strip_prefix("symbol:") {
+            cleaned = rest;
+        }
+        if let Some((before_hash, _)) = cleaned.split_once('#') {
+            cleaned = before_hash;
+        }
+        let Some(pb) = expand_tilde_or_home_path(cleaned, ambient_cwd) else {
+            continue;
+        };
+        let norm = canonicalize_or_existing_ancestor_hook(&pb);
+        let Some(repo) = resolve_git_repo_root_for_path(&norm) else {
+            continue;
+        };
+        if is_plugin_install_dir_path(&repo) {
+            continue;
+        }
+        match &matched {
+            None => matched = Some(repo),
+            Some(prev) if prev == &repo => {}
+            Some(_) => return None,
+        }
+    }
+    matched
+}
+
+/// Resolves an active ambient-`$HOME` session redirect for `fireclick mcp` when no explicit `cwd`
+/// or path argument identifies the target repository.
+pub(crate) fn lookup_ambient_session_repo_redirect_for_mcp() -> Option<PathBuf> {
+    if let Some(sid) = crate::runtime::resolve_ambient_session_id(None)
+        && let Some(repo) = lookup_ambient_session_repo_redirect(Path::new("."), &sid)
+    {
+        return Some(repo);
+    }
+    let home = fc_core::FireclickHome::resolve().ok()?;
+    let dir = home.as_path().join("session-redirects");
+    let entries = fs::read_dir(dir).ok()?;
+    let now = std::time::SystemTime::now();
+    let mut matched: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age.as_secs() > 900) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "AMBIGUOUS" {
+            continue;
+        }
+        let pb = PathBuf::from(trimmed);
+        if !(pb.is_dir() && is_inside_git_repo(&pb) && !is_plugin_install_dir_path(&pb)) {
+            continue;
+        }
+        let canon = fs::canonicalize(&pb).unwrap_or(pb);
+        match &matched {
+            None => matched = Some(canon),
+            Some(prev) if prev == &canon => {}
+            Some(_) => return None,
+        }
+    }
+    matched
 }
 
 fn infer_git_repo_from_prompt_text(parent_cwd: &Path, payload: &Value) -> Option<PathBuf> {

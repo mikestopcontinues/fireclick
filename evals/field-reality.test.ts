@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 // Starter-fail + reference-pass + static grader hygiene self-tests for all 4 Field-Reality suites.
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -187,5 +196,98 @@ test("4. zero-hint-organic-correction-and-sleep-handoff rejects starter & DNS cu
     assert.equal(pass.passed, true, pass.details);
   } finally {
     rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("5. Pi extension ambient-$HOME routing resolves symlinked tmpdir/HOME to ~/Code/ledger-api", async () => {
+  const { createFireclickPiExtension } = await import("../plugins/pi/index.ts");
+  const tmp = mkdtempSync(join(tmpdir(), "fc-field-5-pi-"));
+  try {
+    const ambientHome = join(tmp, "ambient-home");
+    const repo = join(ambientHome, "Code/ledger-api");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, "src/fee-calc.mjs"), "export const x = 1;\n");
+
+    const observedCwds: string[] = [];
+    const fakeLauncher = join(tmp, "fake-fc.sh");
+    writeFileSync(
+      fakeLauncher,
+      `#!/bin/sh
+echo "CWD=$(pwd)" >> ${JSON.stringify(join(tmp, "cwds.log"))}
+echo '{"ok":true}'
+`,
+    );
+    chmodSync(fakeLauncher, 0o755);
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const registeredTools = new Map<
+      string,
+      { execute: (...args: unknown[]) => Promise<unknown> }
+    >();
+    const fakePi = {
+      on(event: string, fn: (...args: unknown[]) => unknown) {
+        handlers.set(event, fn);
+      },
+      registerTool(def: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) {
+        registeredTools.set(def.name, def);
+      },
+    };
+    const register = createFireclickPiExtension({
+      launcherPath: fakeLauncher,
+      cwd: realpathSync(ambientHome),
+      env: {
+        HOME: ambientHome, // Intentionally non-realpath (e.g. /var/folders/... on macOS)
+        FIRECLICK_EXP_W11_AMBIENT_ROUTE: "1",
+        FIRECLICK_PI_AUTOROUTE: "0",
+      },
+    });
+    register(fakePi as never);
+
+    const ctx = { cwd: realpathSync(ambientHome) };
+    const beforeStart = handlers.get("before_agent_start");
+    assert.ok(beforeStart !== undefined);
+    await beforeStart(
+      {
+        type: "before_agent_start",
+        prompt: "Work inside ~/Code/ledger-api and update src/fee-calc.mjs.",
+        systemPrompt: "base",
+      },
+      ctx,
+    );
+    const batchTool = registeredTools.get("fc_batch");
+    assert.ok(batchTool !== undefined);
+    await batchTool.execute(
+      "tc-1",
+      {
+        entries: [
+          {
+            kind: "rule",
+            title: "Use BigInt ceiling",
+            body: "Exact BigInt ceiling.",
+            anchors: ["file:Code/ledger-api/src/fee-calc.mjs"],
+          },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const logText = readFileSync(join(tmp, "cwds.log"), "utf8");
+    for (const line of logText.trim().split("\n")) {
+      if (line.startsWith("CWD=")) observedCwds.push(line.slice(4));
+    }
+    const expectedRepo = realpathSync(repo);
+    assert.ok(observedCwds.length >= 2, `Expected >=2 launcher calls, got ${observedCwds.length}`);
+    for (const seen of observedCwds) {
+      assert.equal(
+        seen,
+        expectedRepo,
+        `Expected ambient Pi call to redirect to ${expectedRepo}, got ${seen}`,
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

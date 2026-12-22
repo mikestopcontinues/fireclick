@@ -2,7 +2,7 @@
 // Uses only node:child_process, node:crypto, node:path, node:os, and node:fs.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -894,7 +894,7 @@ function buildToolDefinitions(
   timeoutMs: number,
   initCwd: string,
   fallbackSessionId: string,
-  resolveEffectiveCwd: (cwd: string) => string = (c) => c,
+  resolveEffectiveCwd: (cwd: string, hintText?: string) => string = (c) => c,
 ): readonly PiToolDefinition[] {
   const uplevelPiContext = !isFalsyFlag(baseEnv["FIRECLICK_EXP_UPLEVEL_PI_CONTEXT"]);
   const invokeTool = async (
@@ -908,7 +908,7 @@ function buildToolDefinitions(
     const callEnv: NodeJS.ProcessEnv = uplevelPiContext
       ? { ...baseEnv, FIRECLICK_SESSION_ID: meta.sessionId }
       : baseEnv;
-    const effCwd = resolveEffectiveCwd(ctx.cwd);
+    const effCwd = resolveEffectiveCwd(ctx.cwd, JSON.stringify(params));
     const cliArgs = buildCliArgsForTool(name, params);
     if (cliArgs !== null) {
       const res = await runAsyncLauncher(
@@ -1821,8 +1821,16 @@ export function createFireclickPiExtension(
     const w11AmbientRouteEnabled = isTruthyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
     let inferredAmbientRepoRoot: string | null = null;
 
+    const canonicalizePath = (p: string): string => {
+      try {
+        return realpathSync(p);
+      } catch {
+        return resolve(p);
+      }
+    };
+
     const findGitRoot = (startPath: string): string | null => {
-      let cur = resolve(startPath);
+      let cur = canonicalizePath(startPath);
       try {
         if (existsSync(cur) && !statSync(cur).isDirectory()) {
           cur = dirname(cur);
@@ -1841,33 +1849,52 @@ export function createFireclickPiExtension(
 
     const isAmbientNonGitDir = (dirPath: string): boolean => {
       if (findGitRoot(dirPath) !== null) return false;
-      const norm = resolve(dirPath);
-      const home = resolve(baseEnv["HOME"] ?? homedir());
-      return norm === home || norm === join(home, "Code") || norm.startsWith(tmpdir());
+      const norm = canonicalizePath(dirPath);
+      const home = canonicalizePath(baseEnv["HOME"] ?? homedir());
+      const tmp = canonicalizePath(tmpdir());
+      return (
+        norm === home ||
+        norm === join(home, "Code") ||
+        norm.startsWith(tmp) ||
+        norm.startsWith("/tmp") ||
+        norm.startsWith("/private/tmp") ||
+        norm.startsWith("/var/folders") ||
+        norm.startsWith("/private/var/folders")
+      );
     };
 
     const inferRepoFromText = (text: string, cwd: string): string | null => {
-      const home = baseEnv["HOME"] ?? homedir();
+      const home = canonicalizePath(baseEnv["HOME"] ?? homedir());
+      const cwdCanon = canonicalizePath(cwd);
       let matched: string | null = null;
-      for (const rawTok of text.split(/\s+/)) {
-        const tok = rawTok.replace(/^[`'"(\[]+|[`'".,;:)\]]+$/g, "");
-        if (!(
-          tok.startsWith("~/") ||
-          tok.startsWith("$HOME/") ||
-          tok.startsWith("/") ||
-          tok.startsWith("Code/") ||
-          tok.startsWith("./Code/")
-        )) {
+      for (const rawTok of text.split(/[\s,"'{}[\]]+/)) {
+        let tok = rawTok.replace(/^[`'"([]+|[`'".,;:)\]]+$/g, "");
+        if (tok.startsWith("file:")) tok = tok.slice(5);
+        else if (tok.startsWith("symbol:")) tok = tok.slice(7);
+        const hashIdx = tok.indexOf("#");
+        if (hashIdx > 0) tok = tok.slice(0, hashIdx);
+        if (tok.length === 0) continue;
+        const candidates: string[] = [];
+        if (tok.startsWith("~/")) {
+          candidates.push(join(home, tok.slice(2)), join(cwdCanon, tok.slice(2)));
+        } else if (tok.startsWith("$HOME/")) {
+          candidates.push(join(home, tok.slice(6)), join(cwdCanon, tok.slice(6)));
+        } else if (tok.startsWith("/")) {
+          candidates.push(tok);
+        } else if (tok.includes("/")) {
+          candidates.push(join(cwdCanon, tok), join(home, tok));
+        } else {
           continue;
         }
-        const expanded = tok.startsWith("~/")
-          ? join(home, tok.slice(2))
-          : tok.startsWith("$HOME/")
-            ? join(home, tok.slice(6))
-            : tok.startsWith("/")
-              ? tok
-              : join(cwd, tok);
-        const repo = findGitRoot(expanded);
+        let repo: string | null = null;
+        for (const cand of candidates) {
+          if (!existsSync(cand) && !existsSync(dirname(cand))) continue;
+          const found = findGitRoot(cand);
+          if (found !== null) {
+            repo = found;
+            break;
+          }
+        }
         if (repo === null) continue;
         if (matched === null) matched = repo;
         else if (matched !== repo) return null;
@@ -1881,7 +1908,10 @@ export function createFireclickPiExtension(
       if (found !== null) inferredAmbientRepoRoot = found;
     };
 
-    const resolveEffectiveCwd = (cwd: string): string => {
+    const resolveEffectiveCwd = (cwd: string, hintText?: string): string => {
+      if (hintText !== undefined && hintText.length > 0) {
+        maybeUpdateAmbientRepo(cwd, hintText);
+      }
       if (w11AmbientRouteEnabled && inferredAmbientRepoRoot !== null && isAmbientNonGitDir(cwd)) {
         return inferredAmbientRepoRoot;
       }
