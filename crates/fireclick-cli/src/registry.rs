@@ -34,7 +34,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: true,
         layer: Some(Layer::Knowledge),
         requires_vault: true,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_vault_read",
@@ -50,7 +50,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: false,
         layer: Some(Layer::Knowledge),
         requires_vault: true,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_kb_brief",
@@ -58,7 +58,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: true,
         layer: Some(Layer::Knowledge),
         requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_kb_query",
@@ -69,7 +69,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         exposures: &[
             ToolExposure::LocalExplicit,
             ToolExposure::Adaptive,
-            ToolExposure::RemotePersonal,
+            ToolExposure::InternalRpc,
         ],
     },
     ToolSpec {
@@ -78,7 +78,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: false,
         layer: Some(Layer::Knowledge),
         requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_kb_supersede",
@@ -86,7 +86,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: false,
         layer: Some(Layer::Knowledge),
         requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_kb_check",
@@ -105,7 +105,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         exposures: &[
             ToolExposure::LocalExplicit,
             ToolExposure::Adaptive,
-            ToolExposure::RemotePersonal,
+            ToolExposure::InternalRpc,
         ],
     },
     ToolSpec {
@@ -122,7 +122,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: true,
         layer: Some(Layer::Knowledge),
         requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_sessions_search",
@@ -133,7 +133,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         exposures: &[
             ToolExposure::LocalExplicit,
             ToolExposure::Adaptive,
-            ToolExposure::RemotePersonal,
+            ToolExposure::InternalRpc,
         ],
     },
     ToolSpec {
@@ -142,7 +142,15 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: true,
         layer: Some(Layer::Knowledge),
         requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
+    },
+    ToolSpec {
+        name: "fc_search",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_vault: false,
+        exposures: &[ToolExposure::Adaptive, ToolExposure::RemotePersonal],
     },
     ToolSpec {
         name: "fc_status",
@@ -163,7 +171,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: false,
         layer: Some(Layer::Tasks),
         requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
     },
     ToolSpec {
         name: "fc_task_transition",
@@ -174,7 +182,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         exposures: &[
             ToolExposure::LocalExplicit,
             ToolExposure::Adaptive,
-            ToolExposure::RemotePersonal,
+            ToolExposure::InternalRpc,
         ],
     },
     ToolSpec {
@@ -199,7 +207,11 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         idempotent: false,
         layer: None,
         requires_vault: false,
-        exposures: &[ToolExposure::Adaptive, ToolExposure::InternalRpc],
+        exposures: &[
+            ToolExposure::Adaptive,
+            ToolExposure::RemotePersonal,
+            ToolExposure::InternalRpc,
+        ],
     },
     ToolSpec {
         name: "fc_code",
@@ -352,10 +364,10 @@ pub fn remote_server_instructions(layers: &[Layer], include_vault: bool) -> Stri
     let has_kb = layers.contains(&Layer::Knowledge);
     let has_tasks = layers.contains(&Layer::Tasks);
     match (has_kb, include_vault, has_tasks) {
-        (true, true, _) => "Personal memory, Markdown notes vault, and conversation archive for the authenticated user. Retrieval & capture playbook: (1) Query `fc_vault_search` or `fc_kb_query` before answering questions about the user's background, preferences, projects, health, recipes, or prior decisions; (2) Read full context with `fc_vault_read` (`rel_path`) or `fc_sessions_read` (`session_id`); (3) Save durable user facts, preferences, and decisions via `fc_kb_record` (or update existing entries via `fc_kb_supersede`); (4) Draft long-form notes into `_inbox/` via `fc_vault_inbox_write` (human-authored vault directories are read-only).".to_string(),
-        (true, false, true) => "Persistent knowledge, decision, task, and redacted session memory store for the authenticated workspace. Query `fc_kb_query` / `fc_status` before acting, record durable facts, decisions, and rules via `fc_kb_record` / `fc_kb_supersede`, and keep cross-session task transitions current.".to_string(),
-        (true, false, false) => "Persistent memory and redacted session archive for the authenticated user. Query `fc_kb_query` / `fc_sessions_search` for user preferences, facts, standing rules, and past transcripts; capture new durable facts or updates via `fc_kb_record` / `fc_kb_supersede`.".to_string(),
-        (false, _, true) => "Dependency-tracked task store for the authenticated workspace. Provides status inspection, creation, and state transitions across cross-session tasks.".to_string(),
+        (true, true, _) => "Personal memory, Markdown notes vault, and conversation archive for the authenticated user (4 core tools). Retrieval & capture playbook: (1) Query `fc_search` (`target: 'vault'` default searches Markdown notes + structured memories together; `target: 'kb'` with `mode: 'brief'` fetches an overview brief; `target: 'sessions'` searches or reads archived conversations) before answering questions about the user's background, preferences, projects, health, recipes, or prior decisions; (2) Read full note context via `fc_vault_read` (`path` from `rel_path`); (3) Save or update durable memories, answer/open decisions, or draft notes into `_inbox/` via `fc_batch` (`entry`, `supersede`, `decision`, `vault_inbox` — human-authored vault folders outside `_inbox/` are read-only); (4) Check open decisions or cross-project status via `fc_status`.".to_string(),
+        (true, false, true) => "Persistent knowledge, decision, task, and redacted session memory store for the authenticated workspace (3 core tools). Inspect status/frontier via `fc_status`, search memories/briefs/sessions via `fc_search`, and record/supersede entries, decisions, or task updates via `fc_batch`.".to_string(),
+        (true, false, false) => "Persistent memory and redacted session archive for the authenticated user (3 core tools). Query `fc_search` for user preferences, facts, standing rules, overview briefs (`mode: 'brief'`), and past transcripts (`target: 'sessions'`), inspect open decisions via `fc_status`, and capture durable facts or updates via `fc_batch`.".to_string(),
+        (false, _, true) => "Dependency-tracked task store for the authenticated workspace. Inspect tasks via `fc_status` and create or transition tasks via `fc_batch`.".to_string(),
         (false, _, false) => "Authenticated remote memory endpoint.".to_string(),
     }
 }
@@ -678,197 +690,242 @@ pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec
 }
 
 pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<Value> {
+    let has_kb = layers.contains(&Layer::Knowledge);
+    let has_tasks = layers.contains(&Layer::Tasks);
     let mut tools = Vec::new();
-    for spec in TOOL_REGISTRY {
-        if !spec.exposures.contains(&ToolExposure::RemotePersonal) {
-            continue;
+
+    if has_kb {
+        let search_targets = if include_vault {
+            json!(["vault", "kb", "sessions"])
+        } else {
+            json!(["kb", "sessions"])
+        };
+        let search_desc = if include_vault {
+            "Search the user's Markdown notes vault and structured personal memories (default `target: 'vault'` searches both together), fetch a token-budgeted overview brief (`target: 'kb', mode: 'brief'`), or search/list/read archived past conversations (`target: 'sessions'`). Returns matching vault chunks (`rel_path`), structured memory entries (`id`), or session excerpts (`session_id`)."
+        } else {
+            "Search structured personal/workspace memories (`target: 'kb'`, default), fetch a token-budgeted overview brief (`mode: 'brief'`), or search/list/read archived conversation transcripts (`target: 'sessions'`)."
+        };
+        let mut search_props = props_from_json(json!({
+            "target": {
+                "type": "string",
+                "enum": search_targets,
+                "description": if include_vault {
+                    "Search target: 'vault' (default: Markdown vault notes + structured memories), 'kb' (structured memories or overview brief), or 'sessions' (redacted archived conversations)."
+                } else {
+                    "Search target: 'kb' (default: structured memories or overview brief) or 'sessions' (redacted archived conversations)."
+                }
+            },
+            "query": { "type": "string", "description": "Natural-language or keyword search query." },
+            "mode": {
+                "type": "string",
+                "enum": ["search", "query", "brief", "list", "read"],
+                "description": "Optional mode: 'brief' for an overview summary of core profile/rules, or 'search'/'list'/'read' for sessions."
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["fact", "decision", "rule"],
+                "description": "Optional memory entry kind filter when target is 'kb'."
+            },
+            "tags": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional tag filters."
+            },
+            "session_id": { "type": "string", "description": "Archived 'session_id' to read verbatim turns when target is 'sessions'." },
+            "from_seq": { "type": "integer", "description": "Optional starting turn sequence number when reading a session (default 0)." },
+            "to_seq": { "type": "integer", "description": "Optional ending turn sequence number when reading a session (inclusive)." },
+            "harness": { "type": "string", "description": "Optional source client filter for sessions (for example, 'claude' or 'codex')." },
+            "since": { "type": "string", "description": "Optional start date filter for sessions in ISO 8601 format (YYYY-MM-DD)." },
+            "until": { "type": "string", "description": "Optional end date filter for sessions in ISO 8601 format (YYYY-MM-DD)." },
+            "max_tokens": { "type": "integer", "description": "Maximum brief token budget when mode is 'brief' (default 1200)." },
+            "limit": { "type": "integer", "description": "Maximum results to return (default 10)." }
+        }));
+        if include_vault {
+            search_props.insert(
+                "folder".to_string(),
+                json!({ "type": "string", "description": "Optional vault folder prefix filter (for example, 'recipes' or 'health')." }),
+            );
+            search_props.insert(
+                "include_memories".to_string(),
+                json!({ "type": "boolean", "description": "Include matching structured facts, decisions, and rules alongside vault chunks (default true)." }),
+            );
         }
-        if let Some(req_layer) = spec.layer
-            && !layers.contains(&req_layer)
-        {
-            continue;
-        }
-        if spec.requires_vault && !include_vault {
-            continue;
-        }
-        match spec.name {
-            "fc_vault_search" => tools.push(build_tool_schema_entry(
-                "fc_vault_search",
-                "Search the user's Markdown notes vault and structured personal memories using hybrid keyword and semantic search. Query this whenever answering questions about the user's background, preferences, projects, notes, recipes, health, or past decisions. Returns matching vault chunks (with their vault-relative 'rel_path') and structured memory entries (with their 'id').",
-                &["query"],
-                props_from_json(json!({
-                    "query": { "type": "string", "description": "Natural-language or keyword search query." },
-                    "folder": { "type": "string", "description": "Optional vault folder prefix filter (for example, 'recipes' or 'health')." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag filters." },
-                    "limit": { "type": "integer", "description": "Maximum chunks to return (default 10, capped at 50)." },
-                    "include_memories": { "type": "boolean", "description": "Include matching structured facts, decisions, and rules alongside vault chunks (default true)." }
-                })),
-            )),
-            "fc_vault_read" => tools.push(build_tool_schema_entry(
+        tools.push(build_tool_schema_entry(
+            "fc_search",
+            search_desc,
+            &[],
+            search_props,
+        ));
+
+        if include_vault {
+            tools.push(build_tool_schema_entry(
                 "fc_vault_read",
-                "Read the full Markdown text (or a specific section heading) of a note in the vault, along with its tags and backlinks. Pass the exact vault-relative 'path' returned in 'rel_path' by 'fc_vault_search'.",
+                "Read the full Markdown text (or a specific section heading) of a note in the vault, along with its tags and backlinks. Pass the exact vault-relative 'path' returned in 'rel_path' by 'fc_search'.",
                 &["path"],
                 props_from_json(json!({
                     "path": { "type": "string", "description": "Vault-relative Markdown file path (for example, 'recipes/sourdough.md')." },
                     "heading": { "type": "string", "description": "Optional H2 or H3 section heading text to read only that section." },
                     "max_chars": { "type": "integer", "description": "Maximum characters to return (default 24000)." }
                 })),
-            )),
-            "fc_vault_inbox_write" => tools.push(build_tool_schema_entry(
-                "fc_vault_inbox_write",
-                "Create or append a drafted Markdown note inside the user's '_inbox/' directory in the notes vault. Human-authored vault folders outside '_inbox/' and '_agent/' are read-only. Returns the written vault-relative path.",
-                &["title", "content"],
-                props_from_json(json!({
-                    "title": { "type": "string", "description": "Note title or relative filename inside '_inbox/' (for example, 'weekly-meal-plan')." },
-                    "content": { "type": "string", "description": "Complete Markdown body to write or append." },
-                    "append": { "type": "boolean", "description": "Set true to append to an existing inbox note instead of creating a new file (default false)." }
-                })),
-            )),
-            "fc_kb_brief" => tools.push(build_tool_schema_entry(
-                "fc_kb_brief",
-                "Retrieve a token-budgeted overview brief of the user's core profile, standing rules, active decisions, and top memories, optionally focused on a topic 'query'.",
-                &[],
-                props_from_json(json!({
-                    "query": { "type": "string", "description": "Optional topic or question to focus the memory brief." },
-                    "max_tokens": { "type": "integer", "description": "Maximum brief token budget (default 1200)." }
-                })),
-            )),
-            "fc_kb_query" => tools.push(build_tool_schema_entry(
-                "fc_kb_query",
-                "Search structured memory entries (facts, decisions, and standing rules) by keyword, semantic similarity, kind, or tags. Returns matching entries with their 'id', 'kind', 'title', 'body', and 'authority'.",
-                &["query"],
-                props_from_json(json!({
-                    "query": { "type": "string", "description": "Natural-language or keyword search string." },
-                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"], "description": "Optional entry kind filter." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag filters." },
-                    "limit": { "type": "integer", "description": "Maximum entries to return (default 10)." }
-                })),
-            )),
-            "fc_kb_record" => tools.push(build_tool_schema_entry(
-                "fc_kb_record",
-                "Record a new durable fact, user preference, decision, or standing rule into structured memory. Use 'fc_kb_supersede' instead when updating an existing memory entry.",
-                &["kind", "title", "body"],
-                props_from_json(json!({
+            ));
+        }
+    }
+
+    if has_kb || has_tasks {
+        let mut batch_props = Map::new();
+        if has_kb {
+            let entry_schema = json!({
+                "type": "object",
+                "required": ["kind", "title", "body"],
+                "properties": {
                     "kind": { "type": "string", "enum": ["fact", "decision", "rule"], "description": "Memory entry kind." },
-                    "title": { "type": "string", "description": "Concise summary title for the memory." },
-                    "body": { "type": "string", "description": "Self-contained detail text for the memory." },
+                    "title": { "type": "string", "description": "Concise summary title." },
+                    "body": { "type": "string", "description": "Self-contained detail text." },
                     "id": { "type": "string", "description": "Optional stable slug identifier." },
                     "authority": {
                         "type": "string",
                         "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"],
                         "description": "Provenance level ('human_stated' or 'human_decided' when directly stated by the user)."
                     },
-                    "confidence": { "type": "string", "enum": ["verified", "plausible", "assumed"], "description": "Confidence level (default 'verified')." },
+                    "confidence": { "type": "string", "enum": ["verified", "plausible", "assumed"] },
                     "source_quote": { "type": "string", "description": "Optional verbatim user quote supporting this memory." },
                     "always_include": { "type": "boolean", "description": "Set true only for core standing rules that belong in every overview brief." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional topic tags." }
-                })),
-            )),
-            "fc_kb_supersede" => tools.push(build_tool_schema_entry(
-                "fc_kb_supersede",
-                "Update and replace an outdated structured memory entry while preserving revision history. Pass the exact entry 'id' returned by 'fc_kb_query' or 'fc_vault_search'.",
-                &["id", "title", "body"],
-                props_from_json(json!({
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            });
+            let supersede_schema = json!({
+                "type": "object",
+                "required": ["id", "title", "body"],
+                "properties": {
                     "id": { "type": "string", "description": "Existing memory entry 'id' to supersede." },
                     "title": { "type": "string", "description": "Updated summary title." },
                     "body": { "type": "string", "description": "Updated detail text." },
                     "authority": {
                         "type": "string",
-                        "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"],
-                        "description": "Provenance level for the updated entry."
+                        "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"]
                     },
-                    "source_quote": { "type": "string", "description": "Optional verbatim user quote supporting the update." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional replacement topic tags." }
-                })),
-            )),
-            "fc_decide" => tools.push(build_tool_schema_entry(
-                "fc_decide",
-                "List open decisions ('action': 'list'), record a new open decision ('action': 'open' with 'title' and 'body'), or record an answer to an open decision ('action': 'answer' with 'id' and 'answer').",
-                &["action"],
-                props_from_json(json!({
+                    "source_quote": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            });
+            let decision_schema = json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
                     "action": { "type": "string", "enum": ["open", "answer", "list"], "description": "Decision operation to perform." },
                     "id": { "type": "string", "description": "Decision entry 'id' (required when 'action' is 'answer')." },
                     "title": { "type": "string", "description": "Decision question title (required when 'action' is 'open')." },
                     "body": { "type": "string", "description": "Context and trade-offs for an open decision." },
                     "recommended": { "type": "string", "description": "Recommended option label when opening a decision." },
-                    "options": { "type": "array", "items": { "type": "string" }, "description": "Candidate options when opening a decision." },
-                    "answer": { "type": "string", "description": "Chosen decision resolution text when 'action' is 'answer'." },
-                    "source_quote": { "type": "string", "description": "Optional verbatim user quote confirming the answer." }
-                })),
-            )),
-            "fc_sessions_search" => tools.push(build_tool_schema_entry(
-                "fc_sessions_search",
-                "Full-text search across archived past chat and coding conversation transcripts. Returns matching 'session_id' values, turn numbers, and redacted text excerpts.",
-                &["query"],
-                props_from_json(json!({
-                    "query": { "type": "string", "description": "Keywords or phrase to find in past conversations." },
-                    "harness": { "type": "string", "description": "Optional source client filter (for example, 'claude' or 'codex')." },
-                    "limit": { "type": "integer", "description": "Maximum matching turn excerpts to return (default 10)." }
-                })),
-            )),
-            "fc_sessions_list" => tools.push(build_tool_schema_entry(
-                "fc_sessions_list",
-                "List archived chat and coding sessions with their 'session_id', timestamps, client source, and turn counts.",
-                &[],
-                props_from_json(json!({
-                    "harness": { "type": "string", "description": "Optional source client filter (for example, 'claude' or 'codex')." },
-                    "since": { "type": "string", "description": "Optional start date filter in ISO 8601 format (YYYY-MM-DD)." },
-                    "until": { "type": "string", "description": "Optional end date filter in ISO 8601 format (YYYY-MM-DD)." },
-                    "limit": { "type": "integer", "description": "Maximum sessions to return (default 20)." }
-                })),
-            )),
-            "fc_sessions_read" => tools.push(build_tool_schema_entry(
-                "fc_sessions_read",
-                "Read verbatim redacted turns from an archived conversation session. Pass the exact 'session_id' returned by 'fc_sessions_search' or 'fc_sessions_list'.",
-                &["session_id"],
-                props_from_json(json!({
-                    "session_id": { "type": "string", "description": "Archived 'session_id' to inspect." },
-                    "from_seq": { "type": "integer", "description": "Optional starting turn sequence number (0-indexed, default 0)." },
-                    "to_seq": { "type": "integer", "description": "Optional ending turn sequence number (inclusive, default from_seq + 50)." }
-                })),
-            )),
-            "fc_status" if layers.contains(&Layer::Tasks) => tools.push(build_tool_schema_entry(
-                "fc_status",
-                "Return open decisions, stale premises, in-progress tasks, and ready tasks, or pass 'task_id' to inspect a single task.",
-                &[],
-                props_from_json(json!({
-                    "task_id": { "type": "string", "description": "Optional task 'id' to inspect in detail." }
-                })),
-            )),
-            "fc_task_upsert" => tools.push(build_tool_schema_entry(
-                "fc_task_upsert",
-                "Create or update a dependency-tracked task with optional 'requires' blockers and 'uses' evidence links.",
-                &["title"],
-                props_from_json(json!({
-                    "id": { "type": "string", "description": "Optional stable task 'id' when updating an existing task." },
-                    "title": { "type": "string", "description": "Short imperative task outcome." },
-                    "body": { "type": "string", "description": "Task context and specification." },
-                    "done_when": { "type": "string", "description": "Explicit completion and verification criteria." },
-                    "owner": { "type": "string", "description": "Optional assignee identifier." },
-                    "requires": { "type": "array", "items": { "type": "string" }, "description": "Task or open-decision IDs that must finish first." },
-                    "uses": { "type": "array", "items": { "type": "string" }, "description": "Memory entry IDs this task relies on." }
-                })),
-            )),
-            "fc_task_transition" => tools.push(build_tool_schema_entry(
-                "fc_task_transition",
-                "Transition a task's lifecycle state ('begin', 'block', 'recheck', 'finish', or 'cancel').",
-                &["id", "status"],
-                props_from_json(json!({
-                    "id": { "type": "string", "description": "Task 'id' from 'fc_status', or 'next_ready' when 'status' is 'begin'." },
-                    "status": {
-                        "type": "string",
-                        "enum": ["begin", "block", "recheck", "finish", "cancel"],
-                        "description": "Target lifecycle transition."
-                    },
-                    "owner": { "type": "string", "description": "Optional owner identifier." },
-                    "waiting_on": { "type": "string", "description": "Blocker summary when 'status' is 'block'." },
-                    "recheck_note": { "type": "string", "description": "Verification note when 'status' is 'recheck'." },
-                    "verified_by": { "type": "string", "description": "Verification evidence summary when 'status' is 'finish'." }
-                })),
-            )),
-            _ => {}
+                    "options": { "type": "array", "items": { "type": "string" } },
+                    "answer": { "type": "string", "description": "Chosen resolution text when 'action' is 'answer'." },
+                    "source_quote": { "type": "string" }
+                }
+            });
+            batch_props.insert("entry".to_string(), entry_schema.clone());
+            batch_props.insert(
+                "entries".to_string(),
+                json!({ "type": "array", "items": entry_schema }),
+            );
+            batch_props.insert("supersede".to_string(), supersede_schema.clone());
+            batch_props.insert(
+                "supersedes".to_string(),
+                json!({ "type": "array", "items": supersede_schema }),
+            );
+            batch_props.insert("decision".to_string(), decision_schema.clone());
+            batch_props.insert(
+                "decisions".to_string(),
+                json!({ "type": "array", "items": decision_schema }),
+            );
+            if include_vault {
+                batch_props.insert(
+                    "vault_inbox".to_string(),
+                    json!({
+                        "type": "object",
+                        "required": ["title", "content"],
+                        "description": "Create or append a drafted Markdown note inside the user's '_inbox/' directory in the notes vault (folders outside '_inbox/' are read-only).",
+                        "properties": {
+                            "title": { "type": "string", "description": "Note title or relative filename inside '_inbox/' (for example, 'weekly-meal-plan')." },
+                            "content": { "type": "string", "description": "Complete Markdown body to write or append." },
+                            "append": { "type": "boolean", "description": "Set true to append to an existing inbox note (default false)." }
+                        }
+                    }),
+                );
+            }
         }
+        if has_tasks {
+            let task_schema = json!({
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "title": { "type": "string", "description": "Short imperative task outcome." },
+                    "body": { "type": "string" },
+                    "done_when": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "requires": { "type": "array", "items": { "type": "string" } },
+                    "uses": { "type": "array", "items": { "type": "string" } }
+                }
+            });
+            let transition_schema = json!({
+                "type": "object",
+                "required": ["id", "status"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["begin", "block", "recheck", "finish", "cancel"] },
+                    "owner": { "type": "string" },
+                    "waiting_on": { "type": "string" },
+                    "recheck_note": { "type": "string" },
+                    "verified_by": { "type": "string" }
+                }
+            });
+            batch_props.insert("task".to_string(), task_schema.clone());
+            batch_props.insert(
+                "tasks".to_string(),
+                json!({ "type": "array", "items": task_schema }),
+            );
+            batch_props.insert("transition".to_string(), transition_schema.clone());
+            batch_props.insert(
+                "transitions".to_string(),
+                json!({ "type": "array", "items": transition_schema }),
+            );
+        }
+        let batch_desc = match (has_kb, include_vault, has_tasks) {
+            (true, true, true) => "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), draft Markdown notes into `_inbox/` (`vault_inbox`), or create/transition tasks (`task` / `transition`) in one atomic call.",
+            (true, true, false) => "Record or update durable personal memories (`entry` / `supersede`), open or answer decisions (`decision`), or draft Markdown notes into `_inbox/` (`vault_inbox`) in one atomic call.",
+            (true, false, true) => "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), or create/transition tasks (`task` / `transition`) in one atomic call.",
+            (true, false, false) => "Record or update durable memories (`entry` / `supersede`) or open/answer decisions (`decision`) in one atomic call.",
+            (false, _, true) => "Create, update, or transition dependency-tracked tasks (`task` / `transition`) in one atomic call.",
+            (false, _, false) => "Apply structured state updates.",
+        };
+        tools.push(build_tool_schema_entry(
+            "fc_batch",
+            batch_desc,
+            &[],
+            batch_props,
+        ));
+
+        let mut status_props = props_from_json(json!({
+            "mode": {
+                "type": "string",
+                "enum": ["frontier", "secretary"],
+                "description": "Inspection mode: 'frontier' (default: open decisions, stale premises, and tasks for this store) or 'secretary' (cross-project open decisions)."
+            }
+        }));
+        if has_tasks {
+            status_props.insert(
+                "task_id".to_string(),
+                json!({ "type": "string", "description": "Optional task 'id' to inspect in detail." }),
+            );
+        }
+        tools.push(build_tool_schema_entry(
+            "fc_status",
+            "Inspect open decisions, stale premises, cross-project secretary triage (`mode: 'secretary'`), and tracked tasks (when enabled).",
+            &[],
+            status_props,
+        ));
     }
+
     attach_mcp_tool_annotations(&mut tools);
     tools
 }
@@ -878,14 +935,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_and_explicit_schemas_have_zero_empty_properties_and_curated_11_remote_tools() {
+    fn remote_and_explicit_schemas_have_zero_empty_properties_and_curated_4_remote_tools() {
         let remote_personal = build_remote_tool_schemas(&[Layer::Knowledge], true);
+        let names: Vec<&str> = remote_personal
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
         assert_eq!(
-            remote_personal.len(),
-            11,
-            "Expected curated 11 personal-memory/vault/session tools on remote personal consumer surface"
+            names,
+            vec!["fc_search", "fc_vault_read", "fc_batch", "fc_status"],
+            "Expected curated 4-tool personal-memory/vault remote surface"
         );
+
+        let remote_no_vault = build_remote_tool_schemas(&[Layer::Knowledge, Layer::Tasks], false);
+        let no_vault_names: Vec<&str> = remote_no_vault
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            no_vault_names,
+            vec!["fc_search", "fc_batch", "fc_status"],
+            "Expected curated 3-tool non-vault remote surface (no fc_vault_read or fc_code)"
+        );
+
         for name in [
+            "fc_code",
             "fc_sessions_ingest",
             "fc_kb_withdraw",
             "fc_task_list",
@@ -897,17 +971,21 @@ mod tests {
                 !remote_personal
                     .iter()
                     .any(|t| t["name"].as_str() == Some(name)),
-                "InternalRpc tool {name} must not leak into consumer remote tools/list"
+                "Internal/local tool {name} must not leak into consumer remote tools/list"
             );
             assert!(
                 lookup_tool_spec(name).is_some(),
-                "InternalRpc tool {name} must be registered in TOOL_REGISTRY"
+                "Tool {name} must remain registered in TOOL_REGISTRY"
             );
         }
 
         let explicit =
             build_explicit_tool_schemas(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow], true);
-        for tool in remote_personal.iter().chain(explicit.iter()) {
+        for tool in remote_personal
+            .iter()
+            .chain(remote_no_vault.iter())
+            .chain(explicit.iter())
+        {
             let schema = &tool["inputSchema"];
             if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                 assert!(

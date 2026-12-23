@@ -2354,11 +2354,21 @@ fn invoke_core4_search(
     args: &Value,
     caller: crate::ops::CallerOrigin,
 ) -> Result<Value, CliError> {
-    let target = str_arg(args, &["target"])
-        .unwrap_or_else(|| "kb".to_string())
-        .to_ascii_lowercase();
     let mode = str_arg(args, &["mode"])
         .unwrap_or_default()
+        .to_ascii_lowercase();
+    let target = str_arg(args, &["target"])
+        .unwrap_or_else(|| {
+            if str_arg(args, &["session_id", "sessionId"]).is_some() {
+                "sessions".to_string()
+            } else if runtime.vault_is_active()
+                && !matches!(mode.as_str(), "brief" | "check" | "ref")
+            {
+                "vault".to_string()
+            } else {
+                "kb".to_string()
+            }
+        })
         .to_ascii_lowercase();
     match target.as_str() {
         "sessions" | "l2" => {

@@ -2,6 +2,20 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.4.3]
+
+### Changed
+- **Aligned Remote Streamable HTTP MCP (`fireclick serve`) to a Curated 4-Tool Surface (`RemotePersonal`):**
+  - Consolidated `build_remote_tool_schemas` in `crates/fireclick-cli/src/registry.rs` from 11 granular tools down to 4 consumer-friendly tools (`fc_search` [RO], `fc_vault_read` [RO], `fc_batch` [RW], `fc_status` [RO] — or 3 without `fc_vault_read` when vault is disabled; omits `fc_code` JS sandbox on non-coding remote connectors).
+  - Updated `fc_search` to default `target` to `"vault"` (searching both Markdown notes and structured memories in one call) whenever a vault is active, added `fc_search` to `TOOL_REGISTRY` (`ReadOnly`), updated `remote_server_instructions` to match the 4-tool surface, and updated `serve.rs` first-call `[standing_brief]` injection so `fc_search(mode="brief")` never double-prepends.
+
+### Fixed
+- **Spec-Compliant HTTP `404 Not Found` on Unknown/Expired `Mcp-Session-Id` (`serve.rs`):**
+  - Per the MCP Streamable HTTP specification, `fireclick serve` now returns HTTP `404 Not Found` whenever a non-CLI client sends an unrecognized or terminated `Mcp-Session-Id` (for example after a Cosmo container upgrade/restart or `DELETE /mcp`), triggering spec-compliant remote clients to re-`initialize` and refresh `tools/list`.
+- **Hardened `scripts/release.ts` Local Channel Sync:** Automatically refreshes Claude Code's cached plugin (`claude plugin marketplace update fireclick-plugins` + `claude plugin update fireclick@fireclick-plugins`) and terminates any local `fireclick ... mcp` process regardless of binary path.
+
+---
+
 ## [0.4.2]
 
 ### Fixed

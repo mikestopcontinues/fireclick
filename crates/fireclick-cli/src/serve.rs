@@ -1199,11 +1199,44 @@ async fn handle_mcp_post(
             session_header_to_set = Some(sid);
         }
     } else if let Some(existing_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        if !is_cli_client {
+            let known = state
+                .mcp_sessions
+                .lock()
+                .is_ok_and(|map| map.contains_key(existing_sid));
+            if !known {
+                let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                eprintln!(
+                    "fireclick serve: mcp method={rpc_method} status=404 is_error=true reason=unknown_session duration_ms={}",
+                    started.elapsed().as_millis()
+                );
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32001,
+                            "message": "Unknown or expired MCP session; re-initialize to refresh server capabilities and tool list."
+                        }
+                    }),
+                );
+            }
+        }
         session_header_to_set = Some(existing_sid.to_string());
     }
 
+    let is_brief_search = rpc_tool.as_deref() == Some("fc_search")
+        && parsed
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(|a| a.get("mode"))
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("brief"));
+
     let should_inject_first_call_brief = !is_cli_client
         && rpc_method == "tools/call"
+        && !is_brief_search
         && rpc_tool
             .as_deref()
             .is_some_and(|t| t != "fc_kb_brief" && crate::registry::is_read_only_tool(t))
@@ -2430,17 +2463,41 @@ mod tests {
             .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","rootUri":"file:///tmp"}}"#)
             .send()
             .await?;
-        assert!(init_resp.headers().get("mcp-session-id").is_some());
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing mcp-session-id header")?
+            .to_string();
         let init_json: Value = init_resp.json().await?;
         assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
         let instructions = init_json["result"]["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains("Markdown notes vault"),
-            "expected remote server instructions, got: {instructions}"
+            instructions.contains("Markdown notes vault")
+                && instructions.contains("fc_search")
+                && instructions.contains("fc_vault_read")
+                && instructions.contains("fc_batch"),
+            "expected 4-tool remote server instructions, got: {instructions}"
         );
         assert_eq!(
             init_json["result"]["capabilities"]["tools"]["listChanged"],
             false
+        );
+
+        // Stale / unrecognized Mcp-Session-Id MUST return HTTP 404 per MCP Streamable HTTP spec
+        // so clients re-initialize and refresh tools/list after a server restart or upgrade.
+        let stale_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", "stale-pre-upgrade-session-id")
+            .body(r#"{"jsonrpc":"2.0","id":99,"method":"tools/list"}"#)
+            .send()
+            .await?;
+        assert_eq!(
+            stale_resp.status().as_u16(),
+            404,
+            "unknown Mcp-Session-Id must return HTTP 404 Not Found"
         );
 
         // Notification returns 202 Accepted
@@ -2448,16 +2505,18 @@ mod tests {
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
             .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
             .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .send()
             .await?;
         assert_eq!(notif_resp.status().as_u16(), 202);
 
-        // tools/list conforms strictly to Google Connected Apps MCP schema rules
+        // tools/list conforms strictly to Google Connected Apps MCP schema rules and exposes 4 core remote tools
         let list_resp = http
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
             .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
             .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .send()
             .await?;
@@ -2465,11 +2524,11 @@ mod tests {
         let tools = list_json["result"]["tools"]
             .as_array()
             .ok_or("missing tools array")?;
-        assert!(
-            !tools
-                .iter()
-                .any(|t| t["name"] == "fc_doctor" || t["name"] == "fc_kb_check"),
-            "remote tools/list must omit internal/meta tools"
+        let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            tool_names,
+            vec!["fc_search", "fc_vault_read", "fc_batch", "fc_status"],
+            "remote personal vault tools/list must expose the curated 4-tool surface"
         );
         for tool in tools {
             let tname = tool["name"].as_str().unwrap_or("<unnamed>");
@@ -2485,31 +2544,38 @@ mod tests {
                 "tool {tname} must not have empty properties object"
             );
         }
-        let vault_search_tool = tools
+        let search_tool = tools
             .iter()
-            .find(|t| t["name"] == "fc_vault_search")
-            .ok_or("missing fc_vault_search")?;
-        assert_eq!(vault_search_tool["annotations"]["readOnlyHint"], true);
-        assert_eq!(vault_search_tool["annotations"]["destructiveHint"], false);
-        let vault_write_tool = tools
+            .find(|t| t["name"] == "fc_search")
+            .ok_or("missing fc_search")?;
+        assert_eq!(search_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(search_tool["annotations"]["destructiveHint"], false);
+        let read_tool = tools
             .iter()
-            .find(|t| t["name"] == "fc_vault_inbox_write")
-            .ok_or("missing fc_vault_inbox_write")?;
-        assert_eq!(vault_write_tool["annotations"]["readOnlyHint"], false);
-        assert_eq!(vault_write_tool["annotations"]["destructiveHint"], true);
-        let kb_record_tool = tools
+            .find(|t| t["name"] == "fc_vault_read")
+            .ok_or("missing fc_vault_read")?;
+        assert_eq!(read_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(read_tool["annotations"]["destructiveHint"], false);
+        let batch_tool = tools
             .iter()
-            .find(|t| t["name"] == "fc_kb_record")
-            .ok_or("missing fc_kb_record")?;
-        assert_eq!(kb_record_tool["annotations"]["readOnlyHint"], false);
-        assert_eq!(kb_record_tool["annotations"]["destructiveHint"], true);
+            .find(|t| t["name"] == "fc_batch")
+            .ok_or("missing fc_batch")?;
+        assert_eq!(batch_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(batch_tool["annotations"]["destructiveHint"], true);
+        let status_tool = tools
+            .iter()
+            .find(|t| t["name"] == "fc_status")
+            .ok_or("missing fc_status")?;
+        assert_eq!(status_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(status_tool["annotations"]["destructiveHint"], false);
 
-        // tools/call searches the pinned vault (proving /tmp rootUri rebind was ignored!)
+        // tools/call `fc_search` defaults to searching the pinned vault + memories (proving /tmp rootUri rebind was ignored!)
         let call_resp = http
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
             .header("Content-Type", "application/json")
-            .body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fc_vault_search","arguments":{"query":"sourdough ferment"}}}"#)
+            .header("Mcp-Session-Id", &session_id)
+            .body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fc_search","arguments":{"query":"sourdough ferment"}}}"#)
             .send()
             .await?;
         let call_json: Value = call_resp.json().await?;
@@ -2519,6 +2585,7 @@ mod tests {
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
             .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
             .body(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_vault_read","arguments":{"path":"recipes/sourdough.md"}}}"#)
             .send()
             .await?;
@@ -2543,6 +2610,62 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert_eq!(search_excerpt, "recipes/sourdough.md");
+
+        // fc_batch writes both a structured memory entry and an _inbox note; fc_status succeeds on knowledge-only vault
+        let batch_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
+            .body(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fc_batch","arguments":{"entry":{"kind":"fact","title":"Prefer 78% hydration","body":"Sourdough loaf target is 78% hydration."}}}}"#)
+            .send()
+            .await?;
+        let batch_json: Value = batch_resp.json().await?;
+        assert_eq!(batch_json["result"]["isError"], false);
+
+        let inbox_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
+            .body(r##"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fc_batch","arguments":{"vault_inbox":{"title":"bake-log","content":"# Bake Log\n78% hydration.\n"}}}}"##)
+            .send()
+            .await?;
+        let inbox_json: Value = inbox_resp.json().await?;
+        assert_eq!(inbox_json["result"]["isError"], false);
+
+        let status_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
+            .body(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fc_status","arguments":{}}}"#)
+            .send()
+            .await?;
+        let status_json: Value = status_resp.json().await?;
+        assert_eq!(status_json["result"]["isError"], false);
+
+        // DELETE /mcp terminates the session -> subsequent call with that Mcp-Session-Id returns 404
+        let del_resp = http
+            .delete(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Mcp-Session-Id", &session_id)
+            .send()
+            .await?;
+        assert_eq!(del_resp.status().as_u16(), 200);
+        let after_del_resp = http
+            .post(format!("{public_base}/mcp"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", &session_id)
+            .body(r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#)
+            .send()
+            .await?;
+        assert_eq!(
+            after_del_resp.status().as_u16(),
+            404,
+            "terminated session must return HTTP 404 Not Found"
+        );
 
         Ok(())
     }

@@ -3733,8 +3733,8 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
         init_json["result"]["instructions"]
             .as_str()
             .unwrap_or("")
-            .contains("fc_kb_query"),
-        "Expected remote server instructions: {init_json}"
+            .contains("fc_search"),
+        "Expected 4-tool remote server instructions: {init_json}"
     );
 
     let (list_json, _) = post_mcp(
@@ -3751,14 +3751,14 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
         .ok_or("missing tools array")?;
     assert_eq!(
         remote_tools.len(),
-        14,
-        "Curated RemotePersonal surface on git repo ([Knowledge, Tasks] + vault) must expose 14 tools (11 Knowledge+Vault + 3 Tasks) while hiding InternalRpc tools: {list_json}"
+        4,
+        "Curated RemotePersonal surface on git repo ([Knowledge, Tasks] + vault) must expose 4 consumer tools (fc_search, fc_vault_read, fc_batch, fc_status) while hiding InternalRpc/fc_code tools: {list_json}"
     );
     assert!(
         !remote_tools
             .iter()
-            .any(|t| t["name"] == "fc_sessions_ingest" || t["name"] == "fc_kb_withdraw"),
-        "InternalRpc tools must remain hidden from tools/list: {remote_tools:?}"
+            .any(|t| t["name"] == "fc_sessions_ingest" || t["name"] == "fc_kb_withdraw" || t["name"] == "fc_code"),
+        "InternalRpc/fc_code tools must remain hidden from tools/list: {remote_tools:?}"
     );
     let raw_list_str = serde_json::to_string(&list_json)?;
     assert!(
@@ -3773,8 +3773,8 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "fc_kb_query",
-                "arguments": { "query": "Canonical shared", "kind": "fact" }
+                "name": "fc_search",
+                "arguments": { "target": "kb", "query": "Canonical shared", "kind": "fact" }
             }
         }),
     )?;
@@ -3809,8 +3809,8 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "fc_kb_query",
-                "arguments": { "query": "Canonical shared", "kind": "fact" }
+                "name": "fc_search",
+                "arguments": { "target": "kb", "query": "Canonical shared", "kind": "fact" }
             }
         }),
     )?;
