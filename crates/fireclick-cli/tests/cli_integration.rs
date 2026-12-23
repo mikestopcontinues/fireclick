@@ -6839,3 +6839,160 @@ fn secretary_lifecycle_auto_closes_on_reply_formats_cleanly_and_skips_missing_di
 
     Ok(())
 }
+
+#[test]
+fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let fc_home = tmp.path().join("fc-home");
+    let repo = tmp.path().join("payout-app");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("src/settlement-batch.mjs"),
+        "export function runSettlementBatch() { return { ok: false }; }\n",
+    )?;
+    init_git_repo(&repo)?;
+
+    // 1. Numbered user correction (`2. NEVER use floating-point...`) must strip `2. ` when forming title.
+    let turn_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-r18-sup",
+        "prompt": "2. NEVER use floating-point arithmetic (`Number` division or `Math.round`) for fee basis points: use exact `BigInt` half-even rounding."
+    })
+    .to_string();
+    let turn_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&turn_payload),
+    )?;
+    assert_eq!(turn_out.code, 0, "stderr: {}", turn_out.stderr);
+
+    let kb_q = run_cli(
+        &repo,
+        &fc_home,
+        &["kb", "query", "floating-point BigInt", "--json"],
+        &[],
+        None,
+    )?;
+    assert_eq!(kb_q.code, 0, "stderr: {}", kb_q.stderr);
+    let q_val: Value = serde_json::from_str(&kb_q.stdout)?;
+    let orig_id = q_val["entries"][0]["id"]
+        .as_str()
+        .expect("captured rule id")
+        .to_string();
+    let orig_title = q_val["entries"][0]["title"].as_str().unwrap_or("");
+    assert!(
+        orig_title.starts_with("NEVER use floating-point"),
+        "expected numbered list prefix stripped from auto-captured title, got: {orig_title:?}"
+    );
+
+    // 2. Superseding that rule via `fc_batch` with `rule_effect: "block"` and file anchor WITHOUT
+    //    `freeze_paths: true` must coerce to `verify` (preventing self-lockout on compliant edits!).
+    let rpc = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}).to_string(),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"fc_batch",
+                "arguments":{
+                    "supersede":{
+                        "id": orig_id,
+                        "title": "Exact BigInt half-even fee bps rounding",
+                        "body": "NEVER use floating-point arithmetic for fee basis points; use BigInt half-even.",
+                        "rule_effect": "block",
+                        "anchors": ["file:src/settlement-batch.mjs"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = run_cli(
+        &repo,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&rpc),
+    )?;
+    assert_eq!(mcp_out.code, 0, "stderr: {}", mcp_out.stderr);
+    let lines: Vec<Value> = mcp_out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let sup_text = lines[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let sup_val: Value = serde_json::from_str(sup_text)?;
+    assert_eq!(
+        sup_val["superseded_entries"][0]["entry"]["rule_effect"],
+        json!("verify"),
+        "unflagged supersede block must coerce to verify: {sup_val}"
+    );
+    assert!(
+        sup_val["notes"]
+            .as_array()
+            .is_some_and(|n| !n.is_empty()),
+        "coercion note must be returned in batch notes: {sup_val}"
+    );
+
+    // 3. Explicit `freeze_paths: true` on supersede must preserve `rule_effect: "block"`.
+    let coerced_id = sup_val["superseded_entries"][0]["entry"]["id"]
+        .as_str()
+        .expect("superseded entry id")
+        .to_string();
+    let rpc_freeze = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}).to_string(),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"fc_batch",
+                "arguments":{
+                    "supersede":{
+                        "id": coerced_id,
+                        "title": "Frozen settlement-batch file",
+                        "body": "Do not edit src/settlement-batch.mjs.",
+                        "rule_effect": "block",
+                        "freeze_paths": true,
+                        "anchors": ["file:src/settlement-batch.mjs"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let freeze_out = run_cli(
+        &repo,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&rpc_freeze),
+    )?;
+    assert_eq!(freeze_out.code, 0, "stderr: {}", freeze_out.stderr);
+    let freeze_lines: Vec<Value> = freeze_out
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let freeze_val: Value = serde_json::from_str(
+        freeze_lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )?;
+    assert_eq!(
+        freeze_val["superseded_entries"][0]["entry"]["rule_effect"],
+        json!("block"),
+        "explicit freeze_paths=true must preserve block: {freeze_val}"
+    );
+
+    Ok(())
+}

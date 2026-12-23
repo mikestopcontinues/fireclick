@@ -1846,6 +1846,9 @@ pub fn invoke_batch_json_with_caller(
 
     for item in &supersedes_vec {
         let res = invoke_mcp_tool_with_caller(runtime, "fc_kb_supersede", item, caller)?;
+        if let Some(n) = res.get("note").and_then(Value::as_str) {
+            notes.push(n.to_string());
+        }
         superseded_entries.push(res);
     }
 
@@ -2117,7 +2120,7 @@ fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> 
             "body": { "type": "string" },
             "scope": { "type": "string", "description": "'project' (default) or 'user'/'global'." },
             "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"], "description": "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only when freeze_paths=true." },
             "freeze_paths": { "type": "boolean" },
             "source_quote": { "type": "string" },
             "applies_to": { "type": "array", "items": { "type": "string" } },
@@ -2135,7 +2138,8 @@ fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> 
             "title": { "type": "string" },
             "body": { "type": "string" },
             "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"], "description": "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only when freeze_paths=true." },
+            "freeze_paths": { "type": "boolean" },
             "source_quote": { "type": "string" },
             "anchors": { "type": "array", "items": { "type": "string" } },
             "tags": { "type": "array", "items": { "type": "string" } }

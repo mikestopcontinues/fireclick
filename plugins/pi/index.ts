@@ -993,7 +993,13 @@ function buildToolDefinitions(
                 type: "string",
                 enum: ["human_decided", "human_stated", "agent_observed", "agent_inferred"],
               },
-              rule_effect: { type: "string", enum: ["guide", "verify", "block"] },
+              rule_effect: {
+                type: "string",
+                enum: ["guide", "verify", "block"],
+                description:
+                  "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only with freeze_paths=true.",
+              },
+              freeze_paths: { type: "boolean" },
               source_quote: { type: "string" },
               anchors: { type: "array", items: { type: "string" } },
               tags: { type: "array", items: { type: "string" } },
@@ -1015,7 +1021,13 @@ function buildToolDefinitions(
                 type: "string",
                 enum: ["human_decided", "human_stated", "agent_observed", "agent_inferred"],
               },
-              rule_effect: { type: "string", enum: ["guide", "verify", "block"] },
+              rule_effect: {
+                type: "string",
+                enum: ["guide", "verify", "block"],
+                description:
+                  "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only with freeze_paths=true.",
+              },
+              freeze_paths: { type: "boolean" },
               source_quote: { type: "string" },
               anchors: { type: "array", items: { type: "string" } },
             },

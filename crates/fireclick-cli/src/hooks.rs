@@ -2492,7 +2492,19 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     let mut captured_any = false;
 
     for raw_line in trimmed.lines() {
-        let line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
+        let mut line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
+        let bytes = line.as_bytes();
+        let mut digit_end = 0;
+        while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+            digit_end += 1;
+        }
+        if digit_end > 0
+            && digit_end + 1 < bytes.len()
+            && matches!(bytes[digit_end], b'.' | b')')
+            && bytes[digit_end + 1].is_ascii_whitespace()
+        {
+            line = line[digit_end + 1..].trim();
+        }
         if line.len() < 16 || line.len() > 360 || line.ends_with('?') {
             continue;
         }

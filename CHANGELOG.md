@@ -2,6 +2,16 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.4.2]
+
+### Fixed
+- **Prevented `rule_effect: "block"` Self-Lockout Through `KbSupersede` (`fc_batch.supersedes` / `fc_kb_supersede`):**
+  - `SkillOp::KbSupersede` in `crates/fireclick-cli/src/backend.rs` previously ignored `freeze_paths`, allowing agents superseding an anchored rule with `rule_effect: "block"` (without `freeze_paths: true`) to unconditionally freeze files they needed to edit in subsequent sessions (caught live on Pi Helium `field-reality/compaction-negative-constraint-survival`).
+  - Now applies the same R18 coercion as `KbRecord` (coercing unflagged `block` to semantic `verify` with an explanatory note, preserving `block` when `freeze_paths: true` or when superseding an already-frozen `block` rule), propagates coercion notes into `fc_batch` responses, and documents `freeze_paths` + `rule_effect` semantics on both Rust MCP and Pi `Core4` schemas.
+- **Clean Titles for Numbered User Corrections:** Stripped leading numbered-list prefixes (`1. `, `2) `) in `capture_explicit_user_corrections` (`crates/fireclick-cli/src/hooks.rs`) so `"2. NEVER use floating-point..."` records a descriptive title instead of `"2"`.
+
+---
+
 ## [0.4.1]
 
 ### Fixed

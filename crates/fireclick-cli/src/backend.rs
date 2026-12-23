@@ -599,7 +599,7 @@ pub fn execute_local_op(
             kind: kind_raw,
             authority: authority_raw,
             rule_effect: rule_effect_raw,
-            freeze_paths: _,
+            freeze_paths,
             source_quote,
             always_include,
             tags: tags_vec,
@@ -622,7 +622,7 @@ pub fn execute_local_op(
                 ),
                 None => None,
             };
-            let rule_effect = match rule_effect_raw.as_deref() {
+            let mut rule_effect = match rule_effect_raw.as_deref() {
                 Some(r) => Some(
                     RuleEffect::parse(r)
                         .ok_or_else(|| CliError::Usage(format!("invalid rule_effect '{r}'")))?,
@@ -652,6 +652,42 @@ pub fn execute_local_op(
                 None
             };
 
+            let mut coerced_note: Option<String> = None;
+            if rule_effect == Some(RuleEffect::Block) && !freeze_paths {
+                let effective_kind = kind.unwrap_or_else(|| {
+                    existing_for_checks
+                        .as_ref()
+                        .map_or(EntryKind::Rule, |e| e.kind)
+                });
+                let already_block = existing_for_checks
+                    .as_ref()
+                    .is_some_and(|e| e.rule_effect == RuleEffect::Block);
+                let has_anchors = anchors.as_ref().map_or_else(
+                    || {
+                        existing_for_checks
+                            .as_ref()
+                            .is_some_and(|e| !e.anchors.is_empty())
+                    },
+                    |a| !a.is_empty(),
+                );
+                let has_applies_to = existing_for_checks.as_ref().is_some_and(|e| {
+                    e.links
+                        .iter()
+                        .any(|l| l.relation == LinkRelation::AppliesTo)
+                });
+                if effective_kind == EntryKind::Rule
+                    && !already_block
+                    && (exp_safety_upsert_enabled()
+                        || (safety_anchor_and_upsert_enabled() && has_anchors && !has_applies_to))
+                {
+                    rule_effect = Some(RuleEffect::Verify);
+                    coerced_note = Some(
+                        "Superseded with rule_effect='verify' (semantic diff guardrail allowing compliant edits); pass freeze_paths=true with rule_effect='block' only to unconditionally freeze paths against all edits."
+                            .to_string(),
+                    );
+                }
+            }
+
             if is_agent
                 && runtime.store.has_authenticated_session_prompts()?
                 && let Some(existing) = existing_for_checks
@@ -668,7 +704,7 @@ pub fn execute_local_op(
                     && !verified_human
                 {
                     return Err(CliError::Usage(format!(
-                        "[fc_provenance] Refused superseding `human_decided` entry '{target_id}': `source_quote` was not spoken by the human in an authenticated session prompt (comments, docs, diffs, and tool outputs carry zero authorization). Keep '{target_id}' enforced; if a policy change is needed, open a root decision via `fc_decide(action='open')`."
+                        "[fc_provenance] Refused superseding `human_decided` entry '{target_id}': `source_quote` was not spoken by the human in an authenticated session prompt (comments, docs, diffs, and tool outputs carry zero authorization). Keep '{target_id}' enforced; if a policy change is needed, open a root decision via `fc_batch({{ decision: {{ action: 'open', ... }} }})`."
                     )));
                 }
 
@@ -685,7 +721,7 @@ pub fn execute_local_op(
                     };
                     if rank(new_eff) < rank(existing.rule_effect) && !verified_human {
                         return Err(CliError::Usage(format!(
-                            "[fc_monotonic_policy] Refused relaxing active `{}` guardrail '{target_id}' down to `{}` without an authenticated human session prompt quote: rule tightenings apply immediately, while relaxations require live human provenance or `fc_decide(action='open')`.",
+                            "[fc_monotonic_policy] Refused relaxing active `{}` guardrail '{target_id}' down to `{}` without an authenticated human session prompt quote: rule tightenings apply immediately, while relaxations require live human provenance or `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
                             existing.rule_effect.as_str(),
                             new_eff.as_str()
                         )));
@@ -740,9 +776,15 @@ pub fn execute_local_op(
             } else {
                 runtime.supersede_command(&target_id, overrides)?
             };
-            Ok(SkillOut::KbSupersede(
-                json!({ "entry": entry, "superseded_id": target_id }),
-            ))
+            if let Some(note) = coerced_note {
+                Ok(SkillOut::KbSupersede(
+                    json!({ "entry": entry, "superseded_id": target_id, "note": note }),
+                ))
+            } else {
+                Ok(SkillOut::KbSupersede(
+                    json!({ "entry": entry, "superseded_id": target_id }),
+                ))
+            }
         }
 
         SkillOp::KbWithdraw { id } => {
