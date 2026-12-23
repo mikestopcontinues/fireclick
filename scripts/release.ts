@@ -487,6 +487,17 @@ function syncLocalChannels(repoRoot: string): void {
     }
   }
 
+  // Refresh Claude Code's cached plugin install when `claude` CLI is available.
+  const claudeCheck = spawnSync("claude", ["--version"], { encoding: "utf8" });
+  if (claudeCheck.status === 0) {
+    spawnSync("claude", ["plugin", "marketplace", "update", "fireclick-plugins"], {
+      encoding: "utf8",
+    });
+    spawnSync("claude", ["plugin", "update", "fireclick@fireclick-plugins"], {
+      encoding: "utf8",
+    });
+  }
+
   // Refresh Grok's copied plugin install when `grok` CLI is available.
   const grokCheck = spawnSync("grok", ["--version"], { encoding: "utf8" });
   if (grokCheck.status === 0) {
@@ -496,8 +507,9 @@ function syncLocalChannels(repoRoot: string): void {
     });
   }
 
-  // Terminate any long-lived local `fireclick mcp` process so hosts respawn on the new binary.
-  spawnSync("pkill", ["-TERM", "-f", "/\\.agents/fireclick/bin/fireclick mcp"], {
+  // Terminate any long-lived local `fireclick ... mcp` process (regardless of binary path)
+  // so hosts respawn cleanly on the newly installed binary.
+  spawnSync("pkill", ["-TERM", "-f", "(^|/)fireclick( .*)? mcp($| )"], {
     encoding: "utf8",
   });
 }
