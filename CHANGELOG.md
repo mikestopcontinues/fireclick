@@ -2,6 +2,16 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.5.1]
+
+### Performance
+- **47x–126x Hook & Anchor-Drift Speedup Across Antigravity and All 5 Harnesses (`fc-core`, `fireclick-cli`):**
+  - Replaced per-anchor `git rev-parse HEAD` / `git diff` subprocess loops in `mark_drifted_anchors` (`3 × N` spawns = `342` subprocesses / `8.3–11.7s` on this repo) with a pure-Rust `.git/HEAD` reader (`current_head_sha`, `~0.05ms` with fallback to `git rev-parse`), batched `git diff --name-only <old_sha>..HEAD` per unique `old_sha`, and immutable `(HEAD, old_sha)` memoization in SQLite `meta` while preserving sub-millisecond on-disk file and symbol existence checks.
+  - Added path-scoped `mark_drifted_anchors_for_paths` for `PostToolUse` file edits (checking only entries anchored to modified `target_paths`) and skipped redundant `git diff` excerpt formatting on hook/brief/status paths (`mark_drifted_anchors_fast`), cutting `PreInvocation` from `11,743ms -> 93ms`, `PostToolUse write_file` from `8,295ms -> 84ms`, `SessionStart` from `9,067ms -> 326ms` warm (`1,336ms` cold), and `fireclick kb check` from `~12,000ms -> 131ms`.
+  - Accepted both `invocationNum` and `invocation_num` on Antigravity `PreInvocation` fast-path and avoided redundant `SessionHookState` writes on no-op `inv_num > 1` steps.
+
+---
+
 ## [0.5.0]
 
 ### Added

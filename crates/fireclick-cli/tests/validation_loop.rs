@@ -361,3 +361,91 @@ fn cli_validation_gate_blocks_unvalidated_tier1_finish_and_stop_hook_then_allows
         "expected clean Stop after PASS, got: {stop2}"
     );
 }
+
+#[test]
+fn batched_memoized_anchor_drift_handles_head_moves_uncommitted_deletes_and_path_scoping() {
+    let dir = tempdir().expect("repo");
+    let home = tempdir().expect("home");
+    init_git_repo(dir.path());
+
+    let git_head = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git head")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    // Pure-Rust current_head_sha must match git rev-parse HEAD exactly.
+    assert_eq!(fc_core::current_head_sha(dir.path()).as_deref(), Some(git_head.as_str()));
+
+    let rt = fireclick_cli::runtime::AppRuntime::open_for_home(
+        dir.path(),
+        FireclickHome::from_path(home.path().to_path_buf()),
+    )
+    .expect("open runtime");
+
+    let mut entry = fc_core::NewEntry::new(
+        fc_core::ScopeRef::project(rt.config.workspace.project_id.clone()),
+        fc_core::EntryKind::Fact,
+        fc_core::Authority::AgentObserved,
+        "Module A fact",
+        "Export a=1 in src/a.ts",
+    );
+    entry.anchors = vec![fc_core::Anchor {
+        kind: fc_core::AnchorKind::Symbol,
+        path: "src/a.ts".to_string(),
+        symbol: Some("a".to_string()),
+        commit_sha: Some(git_head.clone()),
+        drifted: false,
+    }];
+    rt.store.record_entry(entry).expect("record entry");
+
+    // Clean repo: 0 drifted anchors.
+    assert!(rt.store.mark_drifted_anchors_fast(dir.path()).expect("fast check").is_empty());
+
+    // Path-scoped check on unrelated file returns 0 drifted without touching src/a.ts.
+    assert!(
+        rt.store
+            .mark_drifted_anchors_for_paths(dir.path(), &["src/b.ts".to_string()])
+            .expect("path scoped b")
+            .is_empty()
+    );
+
+    // Uncommitted symbol deletion while HEAD is unchanged MUST still be caught immediately!
+    fs::write(dir.path().join("src/a.ts"), "export const renamed_a = 1;\n").expect("rename sym");
+    let sym_drifted = rt
+        .store
+        .mark_drifted_anchors_for_paths(dir.path(), &["src/a.ts".to_string()])
+        .expect("path scoped a");
+    assert_eq!(sym_drifted.len(), 1);
+
+    // Restore symbol and commit a modification to src/a.ts -> HEAD moves -> fast check detects commit drift!
+    fs::write(dir.path().join("src/a.ts"), "export const a = 42;\n").expect("modify a");
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["add", "src/a.ts"])
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["commit", "-q", "-m", "update a"])
+            .status()
+            .expect("git commit")
+            .success()
+    );
+    let head_drifted = rt.store.mark_drifted_anchors_fast(dir.path()).expect("post-commit drift");
+    assert_eq!(head_drifted.len(), 1);
+    // Repeated check at same HEAD uses SQLite meta cache and still reports the exact drifted entry!
+    let cached_drifted = rt.store.mark_drifted_anchors_fast(dir.path()).expect("cached drift");
+    assert_eq!(cached_drifted.len(), 1);
+}

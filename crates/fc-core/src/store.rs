@@ -8,7 +8,11 @@ use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::anchors::{DriftCheckResult, check_anchor_drift, current_head_sha, extract_symbols};
+use crate::anchors::{
+    DriftCheckResult, anchor_symbol_matches, check_anchor_drift, current_head_sha, extract_symbols,
+    git_changed_files_since, git_commit_exists, git_diff_excerpt_for_path,
+    jailed_workspace_file_exists, read_jailed_workspace_file,
+};
 use crate::config::LensConfig;
 use crate::error::{CoreError, CoreResult};
 use crate::glob::{glob_matches, normalize_rel_path};
@@ -1233,19 +1237,231 @@ impl KnowledgeStore {
     }
 
     pub fn mark_drifted_anchors(&self, repo_root: &Path) -> CoreResult<Vec<DriftedAnchorReport>> {
-        let entries = self.list_active_entries()?;
-        let mut reports = Vec::new();
-        let tx = self.savepoint()?;
+        self.mark_drifted_anchors_impl(repo_root, None, true)
+    }
 
-        for mut entry in entries {
+    /// Fast hook/status anchor drift check: skips heavy per-file `git diff` excerpt formatting
+    /// while preserving exact drift detection and `(HEAD, old_sha)` memoization.
+    pub fn mark_drifted_anchors_fast(
+        &self,
+        repo_root: &Path,
+    ) -> CoreResult<Vec<DriftedAnchorReport>> {
+        self.mark_drifted_anchors_impl(repo_root, None, false)
+    }
+
+    /// File-scoped anchor drift check for `PostToolUse` file edits: inspects ONLY anchors matching
+    /// `only_paths` (skipping unrelated anchors and avoiding SQLite/Git work when no entry anchors
+    /// the edited file).
+    pub fn mark_drifted_anchors_for_paths(
+        &self,
+        repo_root: &Path,
+        only_paths: &[String],
+    ) -> CoreResult<Vec<DriftedAnchorReport>> {
+        if only_paths.is_empty() {
+            return self.mark_drifted_anchors_fast(repo_root);
+        }
+        self.mark_drifted_anchors_impl(repo_root, Some(only_paths), false)
+    }
+
+    fn mark_drifted_anchors_impl(
+        &self,
+        repo_root: &Path,
+        only_paths: Option<&[String]>,
+        include_diff_excerpts: bool,
+    ) -> CoreResult<Vec<DriftedAnchorReport>> {
+        const META_ANCHOR_CACHE: &str = "anchor_drift_head_cache_v1";
+
+        #[derive(Debug, Default, Serialize, Deserialize)]
+        struct AnchorDriftHeadCache {
+            head_sha: String,
+            changed_by_old_sha: BTreeMap<String, Option<Vec<String>>>,
+            commit_exists_map: BTreeMap<String, bool>,
+        }
+
+        let entries = self.list_active_entries()?;
+        let normalized_filter: Option<BTreeSet<String>> = only_paths.map(|paths| {
+            paths
+                .iter()
+                .map(|p| normalize_rel_path(p))
+                .filter(|p| !p.is_empty())
+                .collect()
+        });
+
+        let mut relevant_indices = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
             if entry.anchors.is_empty() {
                 continue;
             }
+            if let Some(ref filter) = normalized_filter {
+                let any_match = entry.anchors.iter().any(|a| {
+                    a.kind != AnchorKind::Commit && filter.contains(&normalize_rel_path(&a.path))
+                });
+                if !any_match {
+                    continue;
+                }
+            }
+            relevant_indices.push(idx);
+        }
+
+        if relevant_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let head_sha = current_head_sha(repo_root);
+        let mut head_cache: AnchorDriftHeadCache = if let Some(ref cur_head) = head_sha {
+            self.get_meta(META_ANCHOR_CACHE)?
+                .and_then(|raw| serde_json::from_str::<AnchorDriftHeadCache>(&raw).ok())
+                .filter(|c| c.head_sha == *cur_head)
+                .unwrap_or_else(|| AnchorDriftHeadCache {
+                    head_sha: cur_head.clone(),
+                    changed_by_old_sha: BTreeMap::new(),
+                    commit_exists_map: BTreeMap::new(),
+                })
+        } else {
+            AnchorDriftHeadCache::default()
+        };
+        let mut cache_dirty = false;
+
+        let mut file_exists_cache: HashMap<String, bool> = HashMap::new();
+        let mut symbols_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+
+        let mut reports = Vec::new();
+        let mut modified_entries: Vec<Entry> = Vec::new();
+
+        for idx in relevant_indices {
+            let mut entry = entries[idx].clone();
             let mut changed = false;
             let mut newly_drifted = false;
 
             for anchor in &mut entry.anchors {
-                let res = check_anchor_drift(repo_root, anchor);
+                if let Some(ref filter) = normalized_filter
+                    && (anchor.kind == AnchorKind::Commit
+                        || !filter.contains(&normalize_rel_path(&anchor.path)))
+                {
+                    continue;
+                }
+
+                let res = if anchor.kind == AnchorKind::Commit {
+                    let target_sha = anchor
+                        .commit_sha
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(anchor.path.as_str());
+                    if target_sha.is_empty() {
+                        DriftCheckResult::Valid
+                    } else {
+                        let exists =
+                            if let Some(&cached) = head_cache.commit_exists_map.get(target_sha) {
+                                cached
+                            } else {
+                                let ok = git_commit_exists(repo_root, target_sha);
+                                if head_sha.is_some() {
+                                    head_cache
+                                        .commit_exists_map
+                                        .insert(target_sha.to_string(), ok);
+                                    cache_dirty = true;
+                                }
+                                ok
+                            };
+                        if exists {
+                            DriftCheckResult::Valid
+                        } else {
+                            DriftCheckResult::FileModifiedSinceCommit {
+                                old_sha: target_sha.to_string(),
+                                current_sha: head_sha.clone().unwrap_or_default(),
+                                diff_excerpt: "<anchored commit missing>".to_string(),
+                            }
+                        }
+                    }
+                } else {
+                    let rel_path = normalize_rel_path(&anchor.path);
+                    let needs_symbols =
+                        anchor.kind == AnchorKind::Symbol || anchor.symbol.is_some();
+
+                    let mut check_res = DriftCheckResult::Valid;
+                    if needs_symbols {
+                        let syms_opt = symbols_cache.entry(rel_path.clone()).or_insert_with(|| {
+                            read_jailed_workspace_file(repo_root, &rel_path)
+                                .map(|content| extract_symbols(&rel_path, &content))
+                        });
+                        match syms_opt {
+                            None => check_res = DriftCheckResult::FileMissing,
+                            Some(extracted) => {
+                                let expected = anchor
+                                    .symbol
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                match expected {
+                                    None => check_res = DriftCheckResult::SymbolMissing,
+                                    Some(sym) if !anchor_symbol_matches(extracted, sym) => {
+                                        check_res = DriftCheckResult::SymbolMissing;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    } else {
+                        let exists = *file_exists_cache
+                            .entry(rel_path.clone())
+                            .or_insert_with(|| jailed_workspace_file_exists(repo_root, &rel_path));
+                        if !exists {
+                            check_res = DriftCheckResult::FileMissing;
+                        }
+                    }
+
+                    if !check_res.is_drifted()
+                        && let Some(old_sha) = anchor
+                            .commit_sha
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && let Some(ref cur_head) = head_sha
+                        && old_sha != cur_head
+                    {
+                        let changed_list_opt = if let Some(cached) =
+                            head_cache.changed_by_old_sha.get(old_sha)
+                        {
+                            cached.clone()
+                        } else {
+                            let computed = git_changed_files_since(repo_root, old_sha, cur_head)
+                                .map(|set| set.into_iter().collect::<Vec<_>>());
+                            head_cache
+                                .changed_by_old_sha
+                                .insert(old_sha.to_string(), computed.clone());
+                            cache_dirty = true;
+                            computed
+                        };
+
+                        match changed_list_opt {
+                            None => {
+                                check_res = DriftCheckResult::FileModifiedSinceCommit {
+                                    old_sha: old_sha.to_string(),
+                                    current_sha: cur_head.clone(),
+                                    diff_excerpt:
+                                        "<unable to compute git diff from anchored commit>"
+                                            .to_string(),
+                                };
+                            }
+                            Some(changed_files) => {
+                                if changed_files.binary_search(&rel_path).is_ok() {
+                                    let excerpt = if include_diff_excerpts {
+                                        git_diff_excerpt_for_path(repo_root, old_sha, &rel_path)
+                                    } else {
+                                        String::new()
+                                    };
+                                    check_res = DriftCheckResult::FileModifiedSinceCommit {
+                                        old_sha: old_sha.to_string(),
+                                        current_sha: cur_head.clone(),
+                                        diff_excerpt: excerpt,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    check_res
+                };
+
                 let is_drifted = res.is_drifted();
                 if anchor.drifted != is_drifted {
                     changed = true;
@@ -1267,11 +1483,28 @@ impl KnowledgeStore {
                 if newly_drifted {
                     entry.updated_at = next_timestamp_rfc3339();
                 }
-                upsert_entry_in_tx(&tx, &entry, false)?;
+                modified_entries.push(entry);
             }
         }
 
-        tx.commit()?;
+        if !modified_entries.is_empty() || (cache_dirty && head_sha.is_some()) {
+            let tx = self.savepoint()?;
+            for entry in &modified_entries {
+                upsert_entry_in_tx(&tx, entry, false)?;
+            }
+            if cache_dirty
+                && head_sha.is_some()
+                && let Ok(serialized) = serde_json::to_string(&head_cache)
+            {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![META_ANCHOR_CACHE, serialized],
+                )?;
+            }
+            tx.commit()?;
+        }
+
         Ok(reports)
     }
 

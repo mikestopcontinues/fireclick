@@ -555,11 +555,11 @@ fn handle_turn_or_session_start(
     if target == HookTarget::Antigravity && !is_session_start {
         let inv_num = payload
             .get("invocationNum")
+            .or_else(|| payload.get("invocation_num"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
         if inv_num > 1 {
             if state.staged_antigravity_updates.is_empty() {
-                state.save(&runtime.config.workspace.store_dir, session_id);
                 return Ok(Some("{}".to_string()));
             }
             let drained = std::mem::take(&mut state.staged_antigravity_updates).join("\n\n");
@@ -683,7 +683,7 @@ fn handle_turn_or_session_start(
         if runtime.config.workspace.is_git_repo {
             let drifted = runtime
                 .store
-                .mark_drifted_anchors(&runtime.config.workspace.workspace_root)
+                .mark_drifted_anchors_fast(&runtime.config.workspace.workspace_root)
                 .unwrap_or_default();
             let newly_stale = runtime.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
@@ -1347,7 +1347,10 @@ fn handle_post_tool_use(
         if runtime.config.workspace.is_git_repo {
             let drifted = runtime
                 .store
-                .mark_drifted_anchors(&runtime.config.workspace.workspace_root)?;
+                .mark_drifted_anchors_for_paths(
+                    &runtime.config.workspace.workspace_root,
+                    &target_paths,
+                )?;
             let _ = runtime.store.materialize_stale_tasks();
             if !drifted.is_empty() {
                 let _ = runtime.sync_jsonl_after_write();

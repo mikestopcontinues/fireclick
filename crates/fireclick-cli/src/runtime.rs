@@ -2133,7 +2133,7 @@ impl AppRuntime {
         if self.config.workspace.is_git_repo {
             let drifted = self
                 .store
-                .mark_drifted_anchors(&self.config.workspace.workspace_root)
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
                 .unwrap_or_default();
             let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
@@ -2994,7 +2994,7 @@ impl AppRuntime {
         if self.config.workspace.is_git_repo {
             let drifted = self
                 .store
-                .mark_drifted_anchors(&self.config.workspace.workspace_root)
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
                 .unwrap_or_default();
             let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
@@ -3386,7 +3386,7 @@ impl AppRuntime {
         if self.config.workspace.is_git_repo {
             let drifted = self
                 .store
-                .mark_drifted_anchors(&self.config.workspace.workspace_root)
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
                 .unwrap_or_default();
             if !drifted.is_empty() {
                 let _ = self.sync_jsonl_after_write();
@@ -4412,7 +4412,7 @@ impl AppRuntime {
         if self.config.workspace.is_git_repo {
             let drifted = self
                 .store
-                .mark_drifted_anchors(&self.config.workspace.workspace_root)
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
                 .unwrap_or_default();
             let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
