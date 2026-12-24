@@ -1209,6 +1209,9 @@ function buildToolDefinitions(
         scope: { type: "string" },
         project: { type: "string" },
         file: { type: "string" },
+        role: { type: "string", enum: ["director", "worker", "critic"] },
+        lens: { type: "string", enum: ["code", "research", "security", "skeptic", "verifier"] },
+        task_id: { type: "string" },
         session_id: { type: "string" },
         episodes_only: { type: "boolean" },
         unresolved_only: { type: "boolean" },
@@ -1245,6 +1248,27 @@ function buildToolDefinitions(
         transition: isRecord(batchProps["transitions"])
           ? batchProps["transitions"]["items"]
           : { type: "object" },
+        validation: {
+          type: "object",
+          required: ["verdict"],
+          properties: {
+            task_id: { type: "string" },
+            kind: { type: "string", enum: ["code", "research"] },
+            round: { type: "integer" },
+            verdict: { type: "string", enum: ["pass", "fail"] },
+            critical: { type: "integer" },
+            high: { type: "integer" },
+            medium: { type: "integer" },
+            low: { type: "integer" },
+            diff_sha: { type: "string" },
+            validator_model: { type: "string" },
+            systemic_root_cause: { type: "string" },
+            data_check_evidence: { type: "string" },
+            triaged_medium_low: { type: "array", items: { type: "object" } },
+            findings: { type: "array", items: { type: "string" } },
+          },
+        },
+        validations: { type: "array", items: { type: "object" } },
         withdraw_id: { type: "string" },
         reason: { type: "string" },
         secretary_answer: {

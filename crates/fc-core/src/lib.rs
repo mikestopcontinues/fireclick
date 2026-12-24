@@ -18,8 +18,8 @@ pub mod types;
 pub mod vault;
 
 pub use anchors::{
-    DriftCheckResult, check_anchor_drift, current_head_sha, extract_symbols,
-    read_jailed_workspace_file,
+    DriftCheckResult, check_anchor_drift, compute_workspace_diff_fingerprint, current_head_sha,
+    extract_symbols, read_jailed_workspace_file,
 };
 pub use config::{
     BackendConfig, BackendMode, EmbeddingsConfig, FireclickHome, GuardrailsConfig,

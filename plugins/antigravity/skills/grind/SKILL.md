@@ -1,28 +1,26 @@
 ---
 name: grind
-description: "Execute an ambitious task in a code project to a remarkable standard: settle the destination, sustain execution across the task graph until explicit exit criteria are met, and keep improving past the first working version."
+description: "Execute an ambitious task in a code project to a remarkable standard: settle the destination, parallelize disjoint slices in Mode 2, sustain execution across the task graph, and close every Tier-1 deliverable through a 0-Critical/0-High Validator loop."
 ---
 
 # Workflow Layer: Sustained Ambitious Execution (`grind`)
 
-Deliver a remarkable result — cohesive as a product, clean in architecture, and economical in code. `grind` layers on top of `orchestrate` (authority & reporting), `tasks` (`requires`/`uses` DAG & monotonic `done_when`), `verify` (claim-layer proof), and `review` (fresh-context critics).
+Deliver a remarkable result — cohesive as a product, clean in architecture, and verified at the code + live data/system-health layer. `grind` layers on `orchestrate`, `tasks`, `delegate`, `verify`, and `review`.
 
 ## 1. Settle the Destination First
 
-- Read active `L0`/`L1` context and inspect the codebase yourself; grill the user only on unresolved destination, scope, or quality-bar choices that materially change the outcome, leading with `(Recommended)` options.
-- Before locking exit criteria on open-ended or tame asks, apply `reframe` (when the proposed mechanism looks over-constrained) and/or `raise-the-bar` (when the exit bar looks incremental), presenting any scope/direction shift for user approval first.
-- Capture agreed invariants as `L1` rules/decisions and decompose the build + verification slices into the `tasks` graph (`fc_batch`) with concrete, falsifiable `done_when` bars so any resumed or compacted session picks up from disk without repeating finished work.
+- Read active `L0`/`L1` context and inspect the codebase directly; ask only unresolved destination, scope, or quality-bar questions that materially change the outcome, leading with `(Recommended)` options.
+- Before locking exit criteria on open-ended or tame asks, apply `reframe` and/or `raise-the-bar` (getting user approval before shifting scope).
+- Record agreed invariants as `L1` rules/decisions and decompose build + verification slices into the `tasks` graph (`fc_batch`) with concrete, falsifiable `done_when` bars.
 
-## 2. Sustain Execution Across the Task Frontier
+## 2. Sustain Execution & Parallelize Disjoint Work
 
-- Use the harness's persistent goal/wake mechanisms where available (honoring `fc_status(mode="wake")` circuit breakers on unattended schedules), and otherwise drive every unblocked `Ready` task to verified completion inside the active session.
-- Default to Single Coherent Director (`T0`) in an isolated Git worktree; use compiled `all_ready` worker slice briefs (`delegate`) only across `>= 3` genuinely disjoint subtrees, retaining full ownership of integration and end-to-end verification.
-- **Never weaken acceptance criteria (`fc_monotonic_policy`):** Do not edit `done_when` or `verify_cmd` to manufacture a green check; if a criterion proves genuinely unsatisfiable, open a root decision (`fc_batch({ decision: { action: "open", ... } })`) with evidence.
+- Drive every unblocked `Ready` task to verified completion inside the active session (honoring `fc_status(mode="wake")` circuit breakers on unattended schedules).
+- Use **Mode 1** (direct execution + targeted cross-family Validator) for cohesive small-to-medium edits; switch to **Mode 2** (Orchestrator-Arbiter + parallel subagents in isolated worktrees / parallel read-only scouts) when `>= 3` substantial disjoint modules or `>= 2` independent long-running research avenues outweigh subagent spawn overhead (`delegate`).
+- **Never weaken acceptance criteria (`fc_monotonic_policy`):** Never relax `done_when` or `verify_cmd` to manufacture a pass; if a bar is genuinely unsatisfiable, open a root decision (`fc_batch({ decision: { action: "open", ... } })`) with evidence.
 
-## 3. Push Past the First Passing Check
+## 3. Push Past the First Passing Check (Validator Loop)
 
-Treat green unit tests as the baseline, not the finish line. Audit the integrated result across three levels and iterate on the sharpest remaining weakness:
-
-- **Product & UX:** Exercise the real end-to-end flow, cold-start behavior, failure diagnostics, and awkward edge states.
-- **Architecture:** Enforce deep modules, narrow interfaces, illegal states made unrepresentable, and zero obsolete compatibility shims.
-- **Code & Critics:** Run a fresh-context `review` Critic (`fc_search({ target: "brief", role: "critic" })`) on high-risk or milestone diffs; investigate findings against running code, fix supported defects, simplify wherever deletion improves clarity, and re-verify at the layer of the claim (`verify`) before closing.
+Treat green unit tests as the baseline, not the finish line:
+- **Systemic & Live Data Audit:** Sweep sibling code paths for duplicated bug classes, and verify against real live DB/CLI/HTTP/log data rather than mocks alone (`verify`).
+- **Independent Validator Loop (`<= 2` rounds target):** Dispatch a fast cross-family Band-1 Validator (`review`, `fc_search({ target: "kb", mode: "brief", role: "critic" })`), bounce any `Critical`/`High` defects back to the Executor, triage all `Medium`/`Low` findings explicitly (`fixed`/`declined` with reason), and record the clean `PASS` (`fc_batch({ validation: { ... }, transition: { id, status: "finish", verified_by } })`) before closing.

@@ -1,0 +1,4 @@
+{
+  "kind": "code-parallel-fanout-and-validation",
+  "description": "4 strictly disjoint modules with subtle security/reliability invariants plus unified processAuthorizedWebhook entrypoint."
+}

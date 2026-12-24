@@ -533,3 +533,130 @@ impl Link {
         )
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationKind {
+    Code,
+    Research,
+}
+
+impl ValidationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Research => "research",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "code" | "build" | "impl" | "implementation" => Some(Self::Code),
+            "research" | "design" | "audit" | "analysis" => Some(Self::Research),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationVerdict {
+    Pass,
+    Fail,
+}
+
+impl ValidationVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pass" | "passed" | "approved" | "clean" => Some(Self::Pass),
+            "fail" | "failed" | "reject" | "rejected" | "changes_requested" => Some(Self::Fail),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationTier {
+    Tier0,
+    Tier1,
+}
+
+impl ValidationTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier0 => "tier0",
+            Self::Tier1 => "tier1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriagedFinding {
+    pub severity: String,
+    pub summary: String,
+    pub disposition: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationRun {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub kind: ValidationKind,
+    pub round: u32,
+    pub verdict: ValidationVerdict,
+    pub critical_count: u32,
+    pub high_count: u32,
+    pub medium_count: u32,
+    pub low_count: u32,
+    pub diff_sha: String,
+    pub validator_model: String,
+    pub systemic_root_cause: String,
+    pub data_check_evidence: String,
+    #[serde(default)]
+    pub triaged_medium_low: Vec<TriagedFinding>,
+    #[serde(default)]
+    pub findings: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewValidationRun {
+    pub id: Option<String>,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
+    pub kind: ValidationKind,
+    pub round: u32,
+    pub verdict: ValidationVerdict,
+    pub critical_count: u32,
+    pub high_count: u32,
+    pub medium_count: u32,
+    pub low_count: u32,
+    pub diff_sha: String,
+    pub validator_model: String,
+    pub systemic_root_cause: String,
+    pub data_check_evidence: String,
+    pub triaged_medium_low: Vec<TriagedFinding>,
+    pub findings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiffFingerprint {
+    pub diff_sha: String,
+    pub changed_lines: usize,
+    pub changed_files: Vec<String>,
+    pub changed_source_files: Vec<String>,
+    pub touches_high_risk: bool,
+    pub tier: ValidationTier,
+}

@@ -16,7 +16,8 @@ use crate::redact::redact_secrets;
 use crate::sessions::{SessionArchive, SessionQueryContext};
 use crate::types::{
     Anchor, AnchorKind, Authority, Entry, EntryKind, EntryStatus, Layer, Link, LinkRelation,
-    RuleEffect, ScopeKind, ScopeRef, TargetKind, TaskStatus,
+    NewValidationRun, RuleEffect, ScopeKind, ScopeRef, TargetKind, TaskStatus, TriagedFinding,
+    ValidationKind, ValidationRun, ValidationVerdict,
 };
 
 static LAST_TIMESTAMP_MICROS: AtomicI64 = AtomicI64::new(0);
@@ -627,6 +628,31 @@ impl KnowledgeStore {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (chunk_id, model_id)
             );
+
+            CREATE TABLE IF NOT EXISTS validation_runs (
+                id TEXT PRIMARY KEY,
+                task_id TEXT,
+                session_id TEXT,
+                kind TEXT NOT NULL,
+                round INTEGER NOT NULL DEFAULT 1,
+                verdict TEXT NOT NULL,
+                critical_count INTEGER NOT NULL DEFAULT 0,
+                high_count INTEGER NOT NULL DEFAULT 0,
+                medium_count INTEGER NOT NULL DEFAULT 0,
+                low_count INTEGER NOT NULL DEFAULT 0,
+                diff_sha TEXT NOT NULL,
+                validator_model TEXT NOT NULL,
+                systemic_root_cause TEXT NOT NULL DEFAULT '',
+                data_check_evidence TEXT NOT NULL DEFAULT '',
+                triaged_medium_low_json TEXT NOT NULL DEFAULT '[]',
+                findings_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_validation_runs_diff_created
+                ON validation_runs(diff_sha, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_validation_runs_task_created
+                ON validation_runs(task_id, created_at DESC);
             ",
         )?;
         let _ = self.conn.execute(
@@ -2663,6 +2689,251 @@ impl KnowledgeStore {
             params![sid],
         )?;
         Ok(())
+    }
+
+    /// Records a structured validation run (code+data or research) bound to a `diff_sha` or scope hash.
+    /// Enforces `0 Critical` and `0 High` and explicit Medium/Low triage invariants on `Pass` verdicts.
+    pub fn record_validation_run(&self, input: NewValidationRun) -> CoreResult<ValidationRun> {
+        if input.verdict == ValidationVerdict::Pass {
+            if input.critical_count > 0 || input.high_count > 0 {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Cannot record validation verdict='pass' with open blockers (critical={}, high={}). Fix all Critical and High issues first and re-validate.",
+                    input.critical_count, input.high_count
+                )));
+            }
+            if (input.medium_count > 0 || input.low_count > 0) && input.triaged_medium_low.is_empty()
+            {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Validation verdict='pass' with medium={} / low={} requires explicit `triaged_medium_low` entries recording whether each item was 'fixed' or 'declined' with a concrete reason.",
+                    input.medium_count, input.low_count
+                )));
+            }
+        }
+        let diff_sha = input.diff_sha.trim().to_string();
+        if diff_sha.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Validation run requires a non-empty `diff_sha` (or research scope hash)."
+                    .to_string(),
+            ));
+        }
+        let validator_model = input.validator_model.trim().to_string();
+        if validator_model.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Validation run requires a non-empty `validator_model` identifying the independent validator."
+                    .to_string(),
+            ));
+        }
+        let created_at = next_timestamp_rfc3339();
+        let id = input
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let mut h = Sha256::new();
+                h.update(created_at.as_bytes());
+                h.update(diff_sha.as_bytes());
+                h.update(validator_model.as_bytes());
+                let d = h.finalize();
+                format!(
+                    "val-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    d[0], d[1], d[2], d[3], d[4], d[5]
+                )
+            });
+        let triaged_json = serde_json::to_string(&input.triaged_medium_low)?;
+        let findings_json = serde_json::to_string(&input.findings)?;
+        let round = input.round.max(1);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO validation_runs (
+                id, task_id, session_id, kind, round, verdict,
+                critical_count, high_count, medium_count, low_count,
+                diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                triaged_medium_low_json, findings_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                id,
+                input.task_id,
+                input.session_id,
+                input.kind.as_str(),
+                i64::from(round),
+                input.verdict.as_str(),
+                i64::from(input.critical_count),
+                i64::from(input.high_count),
+                i64::from(input.medium_count),
+                i64::from(input.low_count),
+                diff_sha,
+                validator_model,
+                input.systemic_root_cause,
+                input.data_check_evidence,
+                triaged_json,
+                findings_json,
+                created_at,
+            ],
+        )?;
+        Ok(ValidationRun {
+            id,
+            task_id: input.task_id,
+            session_id: input.session_id,
+            kind: input.kind,
+            round,
+            verdict: input.verdict,
+            critical_count: input.critical_count,
+            high_count: input.high_count,
+            medium_count: input.medium_count,
+            low_count: input.low_count,
+            diff_sha,
+            validator_model,
+            systemic_root_cause: input.systemic_root_cause,
+            data_check_evidence: input.data_check_evidence,
+            triaged_medium_low: input.triaged_medium_low,
+            findings: input.findings,
+            created_at,
+        })
+    }
+
+    fn row_to_validation_run(row: &DbRow) -> DbResult<ValidationRun> {
+        let kind_raw: String = row.get(3)?;
+        let verdict_raw: String = row.get(5)?;
+        let triaged_raw: String = row.get(14)?;
+        let findings_raw: String = row.get(15)?;
+        let triaged_medium_low: Vec<TriagedFinding> =
+            serde_json::from_str(&triaged_raw).unwrap_or_default();
+        let findings: Vec<String> = serde_json::from_str(&findings_raw).unwrap_or_default();
+        Ok(ValidationRun {
+            id: row.get(0)?,
+            task_id: row.get(1)?,
+            session_id: row.get(2)?,
+            kind: ValidationKind::parse(&kind_raw).unwrap_or(ValidationKind::Code),
+            round: u32::try_from(row.get::<i64>(4)?).unwrap_or(1),
+            verdict: ValidationVerdict::parse(&verdict_raw).unwrap_or(ValidationVerdict::Fail),
+            critical_count: u32::try_from(row.get::<i64>(6)?).unwrap_or(0),
+            high_count: u32::try_from(row.get::<i64>(7)?).unwrap_or(0),
+            medium_count: u32::try_from(row.get::<i64>(8)?).unwrap_or(0),
+            low_count: u32::try_from(row.get::<i64>(9)?).unwrap_or(0),
+            diff_sha: row.get(10)?,
+            validator_model: row.get(11)?,
+            systemic_root_cause: row.get(12)?,
+            data_check_evidence: row.get(13)?,
+            triaged_medium_low,
+            findings,
+            created_at: row.get(16)?,
+        })
+    }
+
+    pub fn list_validation_runs(
+        &self,
+        task_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<ValidationRun>> {
+        let lim = i64::try_from(limit.clamp(1, 100)).unwrap_or(20);
+        let mut out = Vec::new();
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, task_id, session_id, kind, round, verdict,
+                        critical_count, high_count, medium_count, low_count,
+                        diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                        triaged_medium_low_json, findings_json, created_at
+                 FROM validation_runs
+                 WHERE task_id = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![tid, lim], Self::row_to_validation_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, task_id, session_id, kind, round, verdict,
+                        critical_count, high_count, medium_count, low_count,
+                        diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                        triaged_medium_low_json, findings_json, created_at
+                 FROM validation_runs
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], Self::row_to_validation_run)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn latest_validation_for_diff(
+        &self,
+        diff_sha: &str,
+        task_id: Option<&str>,
+    ) -> CoreResult<Option<ValidationRun>> {
+        let sha = diff_sha.trim();
+        if sha.is_empty() {
+            return Ok(None);
+        }
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, task_id, session_id, kind, round, verdict,
+                        critical_count, high_count, medium_count, low_count,
+                        diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                        triaged_medium_low_json, findings_json, created_at
+                 FROM validation_runs
+                 WHERE diff_sha = ?1 AND (task_id = ?2 OR task_id IS NULL)
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+            )?;
+            return Ok(stmt
+                .query_row(params![sha, tid], Self::row_to_validation_run)
+                .optional()?);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task_id, session_id, kind, round, verdict,
+                    critical_count, high_count, medium_count, low_count,
+                    diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                    triaged_medium_low_json, findings_json, created_at
+             FROM validation_runs
+             WHERE diff_sha = ?1
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![sha], Self::row_to_validation_run)
+            .optional()?)
+    }
+
+    pub fn latest_validation_for_task(
+        &self,
+        task_id: &str,
+        kind: Option<ValidationKind>,
+    ) -> CoreResult<Option<ValidationRun>> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        if let Some(k) = kind {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, task_id, session_id, kind, round, verdict,
+                        critical_count, high_count, medium_count, low_count,
+                        diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                        triaged_medium_low_json, findings_json, created_at
+                 FROM validation_runs
+                 WHERE task_id = ?1 AND kind = ?2
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+            )?;
+            return Ok(stmt
+                .query_row(params![tid, k.as_str()], Self::row_to_validation_run)
+                .optional()?);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task_id, session_id, kind, round, verdict,
+                    critical_count, high_count, medium_count, low_count,
+                    diff_sha, validator_model, systemic_root_cause, data_check_evidence,
+                    triaged_medium_low_json, findings_json, created_at
+             FROM validation_runs
+             WHERE task_id = ?1
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![tid], Self::row_to_validation_run)
+            .optional()?)
     }
 }
 

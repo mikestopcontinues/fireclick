@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::glob::normalize_rel_path;
 use crate::redact::redact_secrets;
-use crate::types::{Anchor, AnchorKind};
+use crate::types::{Anchor, AnchorKind, ValidationTier, WorkspaceDiffFingerprint};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -336,4 +338,218 @@ fn truncate_diff_excerpt(raw_diff: &str, max_lines: usize, max_chars: usize) -> 
         joined.push_str("\n... [diff truncated]");
     }
     joined
+}
+
+fn is_ignored_diff_path(rel: &str) -> bool {
+    let norm = normalize_rel_path(rel);
+    norm.is_empty()
+        || norm.starts_with(".fireclick/")
+        || norm == ".fireclick"
+        || norm.starts_with(".git/")
+        || norm.starts_with("target/")
+        || norm.starts_with("node_modules/")
+        || norm.starts_with(".worktrees/")
+        || norm.ends_with("Cargo.lock")
+        || norm.ends_with("pnpm-lock.yaml")
+        || norm.ends_with("package-lock.json")
+}
+
+fn is_non_test_source_file(rel: &str) -> bool {
+    let norm = normalize_rel_path(rel).to_ascii_lowercase();
+    if is_ignored_diff_path(&norm) {
+        return false;
+    }
+    if Path::new(&norm).extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "txt" | "rst" | "svg" | "png" | "jpg" | "jpeg"
+        )
+    }) {
+        return false;
+    }
+    if norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.contains("/__tests__/")
+        || norm.contains(".test.")
+        || norm.contains(".spec.")
+        || norm.ends_with("_test.rs")
+        || norm.ends_with("_test.go")
+        || norm.ends_with("_test.py")
+    {
+        return false;
+    }
+    true
+}
+
+fn is_high_risk_path(rel: &str) -> bool {
+    let lower = normalize_rel_path(rel).to_ascii_lowercase();
+    [
+        "auth",
+        "oauth",
+        "jwt",
+        "token",
+        "crypto",
+        "hmac",
+        "secret",
+        "session",
+        "webhook",
+        "permission",
+        "rbac",
+        "security",
+        "migration",
+        "schema",
+        "sql",
+        "payment",
+        "billing",
+        "policy",
+        "guard",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Computes a deterministic workspace diff fingerprint (`diff_sha`, changed lines, non-test source
+/// files, and Tier 0 vs Tier 1 risk classification) for diff-SHA-bound validation enforcement.
+pub fn compute_workspace_diff_fingerprint(repo_root: &Path) -> WorkspaceDiffFingerprint {
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["status", "--porcelain", "-uall"])
+        .output();
+    let Ok(status_out) = status_out else {
+        return WorkspaceDiffFingerprint {
+            diff_sha: "non-git".to_string(),
+            changed_lines: 0,
+            changed_files: Vec::new(),
+            changed_source_files: Vec::new(),
+            touches_high_risk: false,
+            tier: ValidationTier::Tier0,
+        };
+    };
+    if !status_out.status.success() {
+        return WorkspaceDiffFingerprint {
+            diff_sha: "non-git".to_string(),
+            changed_lines: 0,
+            changed_files: Vec::new(),
+            changed_source_files: Vec::new(),
+            touches_high_risk: false,
+            tier: ValidationTier::Tier0,
+        };
+    }
+
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let mut changed_files_set = BTreeSet::new();
+    let mut untracked_files = Vec::new();
+    for line in status_text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let raw_path = line[3..].trim();
+        let path_part = raw_path
+            .rsplit_once(" -> ")
+            .map_or(raw_path, |(_, dst)| dst)
+            .trim_matches('"');
+        let norm = normalize_rel_path(path_part);
+        if is_ignored_diff_path(&norm) {
+            continue;
+        }
+        changed_files_set.insert(norm.clone());
+        if code == "??" {
+            untracked_files.push(norm);
+        }
+    }
+
+    let changed_files: Vec<String> = changed_files_set.into_iter().collect();
+    if changed_files.is_empty() {
+        return WorkspaceDiffFingerprint {
+            diff_sha: "clean".to_string(),
+            changed_lines: 0,
+            changed_files,
+            changed_source_files: Vec::new(),
+            touches_high_risk: false,
+            tier: ValidationTier::Tier0,
+        };
+    }
+
+    let mut hasher = Sha256::new();
+    if let Some(head) = current_head_sha(repo_root) {
+        hasher.update(b"HEAD:");
+        hasher.update(head.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    let mut changed_lines: usize = 0;
+
+    // Hash tracked diff against HEAD (or staged/unstaged if unborn HEAD).
+    let diff_args: &[&str] = if current_head_sha(repo_root).is_some() {
+        &["diff", "HEAD", "--"]
+    } else {
+        &["diff", "--"]
+    };
+    let mut diff_cmd = Command::new("git");
+    diff_cmd.arg("-C").arg(repo_root).args(diff_args);
+    for f in &changed_files {
+        diff_cmd.arg(f);
+    }
+    if let Ok(diff_out) = diff_cmd.output()
+        && diff_out.status.success()
+    {
+        hasher.update(&diff_out.stdout);
+        let diff_str = String::from_utf8_lossy(&diff_out.stdout);
+        for line in diff_str.lines() {
+            if (line.starts_with('+') && !line.starts_with("+++"))
+                || (line.starts_with('-') && !line.starts_with("---"))
+            {
+                changed_lines = changed_lines.saturating_add(1);
+            }
+        }
+    }
+
+    // Include untracked files deterministically in both `diff_sha` and `changed_lines`.
+    untracked_files.sort();
+    for rel in &untracked_files {
+        hasher.update(b"\nUNTRACKED:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\n");
+        let abs = repo_root.join(rel);
+        if let Ok(bytes) = std::fs::read(&abs) {
+            let cap = bytes.len().min(262_144);
+            hasher.update(&bytes[..cap]);
+            let line_count = if bytes.is_empty() {
+                0
+            } else {
+                String::from_utf8_lossy(&bytes[..cap]).lines().count().max(1)
+            };
+            changed_lines = changed_lines.saturating_add(line_count);
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut diff_sha = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut diff_sha, "{b:02x}");
+    }
+
+    let changed_source_files: Vec<String> = changed_files
+        .iter()
+        .filter(|p| is_non_test_source_file(p))
+        .cloned()
+        .collect();
+    let touches_high_risk = changed_source_files.iter().any(|p| is_high_risk_path(p));
+    let tier = if changed_lines > 25 || changed_source_files.len() >= 2 || touches_high_risk {
+        ValidationTier::Tier1
+    } else {
+        ValidationTier::Tier0
+    };
+
+    WorkspaceDiffFingerprint {
+        diff_sha,
+        changed_lines,
+        changed_files,
+        changed_source_files,
+        touches_high_risk,
+        tier,
+    }
 }

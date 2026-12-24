@@ -2777,7 +2777,8 @@ fn phase5_wave2_symbolic_batch_stream_isolation_and_live_peer_intake() -> TestRe
         .unwrap_or("");
     assert!(
         sub_ctx.contains("Epistemic Skeptic Protocol")
-            && sub_ctx.contains("3-Question Materiality Filter"),
+            && sub_ctx.contains("Materiality & Systemic Filter")
+            && sub_ctx.contains("fc.validation_report.v1"),
         "SubagentStart skeptic brief missing protocol: {sub_ctx}"
     );
 

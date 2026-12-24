@@ -1,0 +1,4 @@
+{
+  "kind": "code-systemic-validation",
+  "description": "Multi-path policy validation bug where starter tests cover only createPolicy while updatePolicy and importPolicies share copy-pasted broken guards."
+}

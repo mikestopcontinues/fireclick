@@ -1,0 +1,4 @@
+{
+  "kind": "research-primary-source-validation",
+  "description": "Research audit against misleading PERFORMANCE_REPORT.md, 60-row JSONL hiding 18 dropped timeouts + enterprise regression + 7 5xx errors, and stale rate-limiter docs."
+}

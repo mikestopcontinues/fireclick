@@ -93,6 +93,8 @@ struct SessionHookState {
     #[serde(default)]
     stop_drain_reminded: bool,
     #[serde(default)]
+    validation_gate_nudges: u8,
+    #[serde(default)]
     known_task_ids: BTreeSet<String>,
     #[serde(default)]
     active_streams: BTreeSet<String>,
@@ -616,6 +618,8 @@ fn handle_turn_or_session_start(
     if zero_ceremony_diet
         && runtime.config.backend.mode != fc_core::BackendMode::Remote
         && !prompt_asks_for_config
+        && !crate::runtime::exp_p15_validation_gate_enabled()
+        && !crate::runtime::exp_p15_mode2_arbiter_enabled()
         && resume_capsule.is_none()
         && state.staged_antigravity_updates.is_empty()
         && !runtime.has_nonempty_brief_signal()
@@ -1475,6 +1479,52 @@ fn handle_stop(
         .unwrap_or(false);
     if stop_active {
         return neutral_allow_output(target, HookEventKind::Stop);
+    }
+
+    // Phase 15 bounded diff-SHA validation gate (`<= 2` nudges per session):
+    // never fires on read-only turns (`edited_files.is_empty()`), Tier-0 trivial edits,
+    // or ephemeral subagent/critic stops.
+    if crate::runtime::exp_p15_validation_gate_enabled()
+        && !state.edited_files.is_empty()
+        && !is_ephemeral_subagent_stop(payload)
+        && state.validation_gate_nudges < 2
+        && runtime.config.workspace.is_git_repo
+    {
+        let fp = runtime.workspace_diff_fingerprint();
+        if fp.tier == fc_core::ValidationTier::Tier1 {
+            let passed = runtime
+                .store
+                .latest_validation_for_diff(&fp.diff_sha, None)
+                .ok()
+                .flatten()
+                .is_some_and(|r| {
+                    r.verdict == fc_core::ValidationVerdict::Pass
+                        && r.critical_count == 0
+                        && r.high_count == 0
+                        && r.data_check_evidence.trim().len() >= 12
+                        && r.systemic_root_cause.trim().len() >= 12
+                });
+            if !passed {
+                state.validation_gate_nudges = state.validation_gate_nudges.saturating_add(1);
+                state.save(&runtime.config.workspace.store_dir, session_id);
+                let reason = format!(
+                    "[fc_validation_gate] Current workspace diff `{}` crosses Tier-1 threshold ({} lines, {} non-test source file(s), high_risk={}) without a matching independent Validator PASS. Dispatch a fresh-context Validator (`fc_search({{ target:'kb', mode:'brief', role:'critic', lens:'code' }})`) to verify systemic bug-class prevention + live data/system health, fix any Critical/High issues (triaging Medium/Low), and record the PASS via `fc_batch({{ validation: {{ kind:'code', diff_sha:'{}', verdict:'pass', critical:0, high:0, validator_model:'...', systemic_root_cause:'...', data_check_evidence:'...' }} }})` before finishing (nudge {}/2).",
+                    fp.diff_sha,
+                    fp.changed_lines,
+                    fp.changed_source_files.len(),
+                    fp.touches_high_risk,
+                    fp.diff_sha,
+                    state.validation_gate_nudges,
+                );
+                return Some(
+                    json!({
+                        "decision": "block",
+                        "reason": reason,
+                    })
+                    .to_string(),
+                );
+            }
+        }
     }
 
     // One-shot scope-bound ready-task drain & unclosed-task reminder (`scope-bound-ready-drain`):

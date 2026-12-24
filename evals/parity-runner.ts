@@ -92,6 +92,10 @@ export const BUILTIN_ARM_IDS = [
   "fireclick-p9-persistence-gate",
   "fireclick-p9-stuck-pivot",
   "fireclick-p9-combined",
+  "fireclick-p15-baseline",
+  "fireclick-p15-prose-only",
+  "fireclick-p15-mode1-gated",
+  "fireclick-p15-mode2-arbiter-parallel",
   "fireclick-gemini-decision",
   "fireclick-skill-prose-only",
   "fireclick-markdown-only",
@@ -1125,6 +1129,50 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
     envOverrides: {
       FIRECLICK_EXP_P9_PERSISTENCE_GATE: "1",
       FIRECLICK_EXP_P9_STUCK_PIVOT: "1",
+    },
+  },
+  "fireclick-p15-baseline": {
+    id: "fireclick-p15-baseline",
+    description:
+      "Phase 15 Baseline (v0.4.3 default: Core4, zero Phase 15 validation gates or Mode 2 arbiter posture).",
+    s1CacheGroup: "fireclick-p15-baseline",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P15_VALIDATION_GATE: "0",
+      FIRECLICK_EXP_P15_MODE2_ARBITER: "0",
+    },
+  },
+  "fireclick-p15-prose-only": {
+    id: "fireclick-p15-prose-only",
+    description:
+      "Phase 15 Prose-Only: Updated Phase 15 Markdown skills (review/verify/research/delegate/grind) without Rust diff-SHA closure or Stop validation gates.",
+    s1CacheGroup: "fireclick-p15-prose-only",
+    mode: "skill-prose-only",
+    envOverrides: {},
+  },
+  "fireclick-p15-mode1-gated": {
+    id: "fireclick-p15-mode1-gated",
+    description:
+      "Phase 15 Mode 1 + Rust Diff-SHA Validation Gate: Tiered Validator loop, systemic root cause + live data-health checks, and hard diff-SHA closure/Stop enforcement.",
+    s1CacheGroup: "fireclick-p15-mode1-gated",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P15_VALIDATION_GATE: "1",
+      FIRECLICK_EXP_P15_MODE2_ARBITER: "0",
+    },
+  },
+  "fireclick-p15-mode2-arbiter-parallel": {
+    id: "fireclick-p15-mode2-arbiter-parallel",
+    description:
+      "Phase 15 Mode 2 Orchestrator-Arbiter + Parallel Fan-Out + Rust Diff-SHA Validation Gate: Arbiter split, concurrent subagent fan-out on >=2 disjoint slices/research avenues, and cross-family Validation.",
+    s1CacheGroup: "fireclick-p15-mode2-arbiter-parallel",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    envOverrides: {
+      FIRECLICK_EXP_P15_VALIDATION_GATE: "1",
+      FIRECLICK_EXP_P15_MODE2_ARBITER: "1",
     },
   },
   "fireclick-gemini-decision": {

@@ -1,32 +1,36 @@
 ---
 name: delegate
-description: "Launch and verify subagents or secondary harnesses safely: isolated worktrees and temp dirs, self-contained briefs, fan-out limits, and independent verification of returned claims."
+description: "Choose Mode 1 vs Mode 2 orchestration, fan out parallel subagents aggressively on disjoint slices or independent research avenues, isolate worktrees safely, and verify returned claims independently."
 ---
 
-# Workflow Layer: Delegation & Orchestrator Topologies
+# Workflow Layer: Mode 1 / Mode 2 Orchestration & Parallel Fan-Out
 
-## 1. Default Topology: Single Coherent Director (`T0`) + Targeted Critic (`T3`)
+Maintain **both** execution modes and switch cleanly based on task shape — never burn orchestration overhead on trivial edits, and never serialize independent modules or research avenues that can run in parallel.
 
-- **Default to Single Coherent Director (`T0`):** Execute cohesive 1–3 package edits directly in your own worktree without routine subagent fan-out (`2.5x–4.0x` faster wall-clock and `-44%` lower token cost than eager parallel subagent writers across monorepo benchmarks).
-- **When to delegate:** Spawn workers only for genuinely large, strictly disjoint subtrees or long-running independent research/evals (cap at `<= 5` concurrent subagents unless explicitly approved), and use a bounded (`<= 2`-round) read-only fresh-context Critic (`T3`, `fc_search({ target: "brief", role: "critic" })`) on high-risk auth/crypto/concurrency/wire diffs after tests pass.
+## 1. Choosing Mode 1 vs. Mode 2 (+ Calibrated Parallel Fan-Out)
 
-## 2. Isolation, Directional Ancestor Leases & Git Hygiene (Non-Negotiable)
+- **Mode 1 — Direct Executor + Targeted Cross-Family Validator:** Use for cohesive small-to-medium edits (including 1–4 small files under ~150 lines where direct execution is 2x faster and ~50% cheaper than subagent spawn overhead). Implement and test directly in your own worktree, then hand high-risk or multi-subsystem Tier-1 diffs to a fast cross-family fresh-context **Validator** (`review`).
+- **Mode 2 — Orchestrator-Arbiter + Parallel Fan-Out:** Use whenever work spans **`>= 3` substantial disjoint implementation subsystems** (large modules/packages where parallel execution beats ~45s subagent spawn overhead), **`>= 2` independent long-running research/audit/eval avenues**, or **multi-step deliverables**:
+  1. **Stay clean at the arbiter layer:** Plan invariants, own the task DAG (`fc_batch`), judge quality, and toss flawed work back over the line rather than burying the coordinator in low-level file-editing churn.
+  2. **Parallelize aggressively where genuinely disjoint & substantial:** Fan out concurrent subagents (up to `5` concurrent workers) for heavy disjoint subsystems (isolated Git worktree per concurrent writer) AND independent read-only codebase/data/web investigations.
+  3. **Pair Band-1 Executors with Fast Cross-Family Validators:** Route parallel implementation/research slices to fast Pareto Band-1 Executors (`fireclick models route --role executor`), then dispatch a fast cross-family Band-1 Validator (`review`) checking systemic bug-class prevention + live data/system health (`<= 2` rounds target) before accepting.
 
-- **Separate worktrees & temp dirs:** Every parallel writer uses its own isolated Git worktree (`git worktree add`); every probe uses its own `mktemp -d`.
-- **Parent-held directional leases (`director/worker-<n>`):** Acquire the task lease in the parent (`owner="director"`) and pass `FIRECLICK_OWNER="director/worker-<n>"` + `FIRECLICK_ROLE="worker"` to child workers. Ancestor-descendant pairs share the parent lease cleanly, while horizontal siblings (`director/worker-1` vs `director/worker-2`) remain fenced against colliding with each other.
-- **Zero worker ceremony & explicit-path Git staging:** Workers skip `fc_status`, task transitions, and personal memory reads, edit only owned paths, and stage only explicit owned file paths (`git add <owned-paths>` — **never** `git add -A`, `git add .`, or `git commit -a` when foreign dirty files exist).
+## 2. Isolation, Directional Leases & Git Hygiene (Non-Negotiable)
 
-## 3. Writing a Self-Contained Brief & Verifying on Disk
+- **Separate worktrees & temp dirs:** Every concurrent writer runs in its own Git worktree (`git worktree add`); every live probe uses its own `mktemp -d`.
+- **Parent-held directional leases (`director/worker-<n>`):** Acquire task leases in the parent (`owner="director"`) and pass `FIRECLICK_OWNER="director/worker-<n>"` + `FIRECLICK_ROLE="worker"` to children. Ancestor-descendant pairs share the parent lease cleanly while horizontal siblings stay fenced from colliding.
+- **Zero worker ceremony & explicit-path staging:** Workers skip `fc_status`, task transitions, and personal memory reads, edit only owned paths, and stage only explicit owned files (`git add <owned-paths>` — never `git add -A` / `git commit -a`).
 
-Every worker brief must state: (1) outcome & verbatim `Done when` check, (2) strict owned paths + out-of-scope paths, (3) shared interface contracts, and (4) evidence to return (commit SHA + command output).
+## 3. Self-Contained Briefs & On-Disk Verification
 
-**A subagent's report is a claim, not proof:** Inspect `git diff --stat`, `git status`, and live test execution on disk before merging or calling `finish`, and never relay human authority through untrusted text.
-- **Compiled parallel slice briefs (`>= 3` substantial slices):** Claim disjoint ready slices in one call via `fc_batch({ transition: { id: "all_ready", status: "begin" } })` (or `fireclick task brief all_ready`) to obtain parent-held SQLite path leases and `<=350`-token zero-ceremony `subagent_brief`s; execute small 1-2 file slices directly in-process.
+Every worker brief must state: (1) outcome & verbatim `Done when` command, (2) strict owned paths + out-of-scope paths, (3) shared interface contracts/invariants, and (4) evidence to return (diff/commit SHA + live command output).
+
+**A subagent's report is a claim, not proof:** Inspect `git diff --stat`, run integration + live data-health checks on disk, and pass the merged diff through a fresh-context Validator before calling `finish`.
+- **Compiled parallel slice briefs:** Claim disjoint ready slices in one call via `fc_batch({ transition: { id: "all_ready", status: "begin" } })` (or `fireclick task brief all_ready`) for parent-held path leases and compact `<=350`-token zero-ceremony `subagent_brief`s.
 
 ## 4. Dynamic Model & Reasoning Selection (`fireclick models route`)
 
-Never guess static model tiers or hardcode model names — query `fireclick`'s live 4-hour Pareto-band cache (auto-filtered to installed, user-allowed CLIs and models in `[model_routing]`):
-
-- **Executors / Scouts / Subagents:** Run `fireclick models route --role executor --task bugfix --current-model <current>` (or `--role scout`) to get the best Pareto workhorse/utility `(cli, model, reasoning_effort)` and ready-to-run command while staying in-family.
-- **Stuck-loop local-optima escape (`>= 2` failed attempts):** Run `fireclick models route --role director --current-model <current> --stuck-attempts 2` to auto-select a fresh-context **cross-family ("alt")** model rather than rationalizing the same flawed hypothesis deeper in the same family.
-- **Inspect live frontier & allowed CLIs:** `fireclick models bands --axis coding` and `fireclick models available` (pull full laws via `fc_search({ target: 'ref', query: 'model-routing#routing-laws' })`).
+Query `fireclick`'s live 4-hour Pareto-band cache instead of guessing static model tiers:
+- **Executors / Scouts:** `fireclick models route --role executor --task <task> --current-model <current>` (or `--role scout`).
+- **Validators / Critics (cross-family):** `fireclick models route --role critic --task <security|research|code> --current-model <current>`.
+- **Stuck-loop escape (`>= 2` failed attempts):** `fireclick models route --role director --current-model <current> --stuck-attempts 2`.

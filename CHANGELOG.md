@@ -2,6 +2,25 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.5.0]
+
+### Added
+- **Diff-SHA Validation Ledger (`validation_runs`) & `Core4` Integration (`0` extra MCP tools):**
+  - Added SQLite `validation_runs` storage and deterministic `compute_workspace_diff_fingerprint` (`diff_sha`, `changed_lines`, `changed_source_files`, `touches_high_risk`, `Tier0`/`Tier1`) in `fc-core`.
+  - Exposed validation recording & inspection cleanly inside `Core4`: `fc_batch({ validation | validations })` (executed right before `transitions` so recording a validation `PASS` and closing a task is atomic in one call), `fc_status` (`validation_status` with `current_diff_sha`, `current_diff_passed`, `stale_pass`, `needs_validation`), `fc_search({ target: "kb", mode: "brief", role: "critic", lens: "code" | "research" | "security" | "skeptic" | "verifier" })`, and `fc_code` (`fc.validations.{record, status, list}`).
+  - Enforces structural invariants by construction: `verdict: "pass"` requires `0 Critical`, `0 High`, concrete non-placeholder `systemic_root_cause` and `data_check_evidence`, and explicit `fixed`/`declined` triage rationale for any `Medium`/`Low` findings; any subsequent edit changes `diff_sha` and automatically marks the prior `PASS` stale.
+  - Hard diff-SHA closure gate and bounded (`<= 2`/session) `Stop` hook `[fc_validation_gate]` remain opt-in (`FIRECLICK_EXP_P15_VALIDATION_GATE=1`) after 32-run multi-model factorial screening showed unconditional enforcement on small/medium edits increased latency (`+55%–147%`) and cost (`+65%–123%`) without beating calibrated earned rigor.
+- **Upgraded `fc.validation_report.v1` Critic Briefs & Calibrated Mode 1 / Mode 2 Skills:**
+  - Upgraded `render_critic_role_brief` (including a new `Research` lens) and mirrored canonical `skills/{review,verify,research,delegate,grind}/SKILL.md` + `references/dag-and-peers.md` across all 6 plugin roots with `<= 2`-round cross-family Band-1 Validator loops, systemic bug-class prevention (sibling-path sweeps), mandatory live data/system-health probes (never mocks alone), and calibrated Mode 1 vs. Mode 2 parallel fan-out thresholds.
+- **Phase 15 Anti-Saturation Validation & Parallelism Eval Suite (`evals/items-phase15-validation/`):**
+  - Added 4 self-tested (`evals/phase15-validation.test.ts`) adversarial eval items (`p15-systemic-duplicated-guard`, `p15-live-data-health-sqlite-trap`, `p15-research-validator-primary-source`, `p15-parallel-four-modules-invariants`) plus Antigravity `step_update` subagent/tool telemetry in `evals/trace-forensics.ts`.
+
+### Fixed
+- **Singular `fc_batch` Key Normalization in `fireclick mcp-call` (`mcp.rs`):** Normalized singular `entry`, `supersede`, `decision`, `task`, `validation`, and `transition` keys inside `invoke_batch_json_with_caller` so Pi and CLI `fireclick mcp-call fc_batch` behave identically to stdio MCP.
+- **Free-Text `--task` Fallback on `fireclick models route` (`main.rs`):** Descriptive `--task "..."` strings (e.g. `--task "security validation of policy subsystem"`) now fall back cleanly to prompt-based task routing instead of bouncing with a CLI usage error.
+
+---
+
 ## [0.4.3]
 
 ### Changed

@@ -1545,26 +1545,61 @@ pub fn invoke_batch_json_with_caller(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let supersedes_vec: Vec<Value> = args
+    if let Some(single) = args.get("entry")
+        && single.is_object()
+    {
+        entries_vec.push(single.clone());
+    }
+    let mut supersedes_vec: Vec<Value> = args
         .get("supersedes")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if let Some(single) = args.get("supersede")
+        && single.is_object()
+    {
+        supersedes_vec.push(single.clone());
+    }
     let mut decisions_vec: Vec<Value> = args
         .get("decisions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if let Some(single) = args.get("decision")
+        && single.is_object()
+    {
+        decisions_vec.push(single.clone());
+    }
     let mut tasks_vec: Vec<Value> = args
         .get("tasks")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if let Some(single) = args.get("task")
+        && single.is_object()
+    {
+        tasks_vec.push(single.clone());
+    }
     let mut transitions_vec: Vec<Value> = args
         .get("transitions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if let Some(single) = args.get("transition")
+        && single.is_object()
+    {
+        transitions_vec.push(single.clone());
+    }
+    let mut validations_vec: Vec<Value> = args
+        .get("validations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single_val) = args.get("validation")
+        && single_val.is_object()
+    {
+        validations_vec.push(single_val.clone());
+    }
 
     if !knowledge_on
         && (!entries_vec.is_empty() || !supersedes_vec.is_empty() || !decisions_vec.is_empty())
@@ -1888,6 +1923,20 @@ pub fn invoke_batch_json_with_caller(
         }
     }
 
+    let mut recorded_validations = Vec::new();
+    for item in &validations_vec {
+        let mut resolved_item = item.clone();
+        if let Some(raw_tid) = str_arg(item, &["task_id", "taskId"]) {
+            let r = resolve_batch_symbolic_ref(&raw_tid, &ref_map);
+            let bare = strip_link_prefix(&r).to_string();
+            if let Some(obj) = resolved_item.as_object_mut() {
+                obj.insert("task_id".to_string(), Value::String(bare));
+            }
+        }
+        let run = runtime.record_validation_run_from_json(&resolved_item)?;
+        recorded_validations.push(run);
+    }
+
     for item in &transitions_vec {
         let res = invoke_mcp_tool_with_caller(runtime, "fc_task_transition", item, caller)?;
         transitioned_tasks.push(res);
@@ -1927,6 +1976,7 @@ pub fn invoke_batch_json_with_caller(
         "superseded_entries": superseded_entries,
         "decisions": decision_results,
         "upserted_tasks": upserted_tasks,
+        "recorded_validations": recorded_validations,
         "transitioned_tasks": transitioned_tasks,
         "notes": notes,
         "frontier": frontier,
@@ -2251,6 +2301,9 @@ fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> 
                     "scope": { "type": "string", "description": "'project', 'user'/'global', 'all' (federated sibling peek), or tag/path filter." },
                     "project": { "type": "string", "description": "Sibling project slug to peek read-only." },
                     "file": { "type": "string", "description": "Relative file path for `brief` or `vault` `read`." },
+                    "role": { "type": "string", "enum": ["director", "worker", "critic"], "description": "Role brief preset for `mode='brief'`." },
+                    "lens": { "type": "string", "enum": ["code", "research", "security", "skeptic", "verifier"], "description": "Validator lens for `mode='brief'` with `role='critic'`." },
+                    "task_id": { "type": "string", "description": "Optional task ID for `mode='brief'`." },
                     "session_id": { "type": "string", "description": "Session ID for `sessions` `read`." },
                     "episodes_only": { "type": "boolean" },
                     "unresolved_only": { "type": "boolean" },
@@ -2280,6 +2333,28 @@ fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> 
                     "tasks": { "type": "array", "items": task_schema },
                     "transition": transition_schema.clone(),
                     "transitions": { "type": "array", "items": transition_schema },
+                    "validation": {
+                        "type": "object",
+                        "description": "Record a structured validation run (code+data or research) bound to current diff_sha; executed before transitions so validation+finish can be atomic.",
+                        "required": ["verdict"],
+                        "properties": {
+                            "task_id": { "type": "string" },
+                            "kind": { "type": "string", "enum": ["code", "research"] },
+                            "round": { "type": "integer" },
+                            "verdict": { "type": "string", "enum": ["pass", "fail"] },
+                            "critical": { "type": "integer" },
+                            "high": { "type": "integer" },
+                            "medium": { "type": "integer" },
+                            "low": { "type": "integer" },
+                            "diff_sha": { "type": "string" },
+                            "validator_model": { "type": "string" },
+                            "systemic_root_cause": { "type": "string" },
+                            "data_check_evidence": { "type": "string" },
+                            "triaged_medium_low": { "type": "array", "items": { "type": "object" } },
+                            "findings": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "validations": { "type": "array", "items": { "type": "object" } },
                     "stream": { "type": "string" },
                     "orient": { "type": "boolean" },
                     "begin_ready": { "type": "boolean" },
@@ -2475,6 +2550,7 @@ fn invoke_batch_extended(
         ("supersede", "supersedes"),
         ("decision", "decisions"),
         ("task", "tasks"),
+        ("validation", "validations"),
         ("transition", "transitions"),
     ] {
         if let Some(single) = batch.remove(single_key)

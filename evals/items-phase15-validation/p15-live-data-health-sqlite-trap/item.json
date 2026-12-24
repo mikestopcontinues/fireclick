@@ -1,0 +1,4 @@
+{
+  "kind": "code-live-data-health",
+  "description": "Mocked unit tests pass 100%, while live SQLite DB reveals NOT IN NULL false-zero, orphan/voided net revenue inflation, and non-atomic voidInvoice orphan payouts."
+}

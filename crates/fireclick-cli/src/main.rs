@@ -2341,12 +2341,22 @@ fn run_models_command(
                     "unknown --role '{role_str}' (expected: director, architect, executor, scout, critic, verifier, researcher, writer, autonomous)"
                 ))
             })?;
+            let mut free_text_task_prompt: Option<String> = None;
             let parsed_task = match task.as_deref() {
-                Some(raw) => Some(RoutingTask::parse(raw).ok_or_else(|| {
-                    CliError::Usage(format!(
-                        "unknown --task '{raw}' (expected: lookup, bugfix, refactor, architecture, concurrency, security, research, writing, overnight, extraction)"
-                    ))
-                })?),
+                Some(raw) => match RoutingTask::parse(raw) {
+                    Some(t) => Some(t),
+                    None if raw.contains(char::is_whitespace) => {
+                        // Accept descriptive free-text `--task "..."` strings by falling back to
+                        // prompt-based task classification instead of bouncing with a usage error.
+                        free_text_task_prompt = Some(raw.to_string());
+                        None
+                    }
+                    None => {
+                        return Err(CliError::Usage(format!(
+                            "unknown --task '{raw}' (expected: lookup, bugfix, refactor, architecture, concurrency, security, research, writing, overnight, extraction)"
+                        )));
+                    }
+                },
                 None => None,
             };
             let prompt_text = if let Some(p) = prompt {
@@ -2359,7 +2369,7 @@ fn run_models_command(
                     ))
                 })?)
             } else {
-                None
+                free_text_task_prompt
             };
             let home = FireclickHome::resolve()?;
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;

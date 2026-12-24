@@ -213,7 +213,33 @@ export function analyzeSessionStreamForensics(
     }
 
     if (harness === "claude" || harness === "antigravity") {
-      if (t === "assistant" && isRecord(ev["message"])) {
+      if (ev["event"] === "step_update" && isRecord(ev["step_update"])) {
+        const su = ev["step_update"];
+        if (su["step_type"] === "agent_response" && su["state"] === "DONE") {
+          turns += 1;
+          if (postCompactionWindow > 0) postCompactionWindow -= 1;
+          if (isRecord(su["usage"])) {
+            const cr = Number(su["usage"]["cache_read_tokens"] ?? 0);
+            recordTurnUsage(turns, 0, cr);
+          }
+        } else if (
+          (su["step_type"] === "tool" || su["step_type"] === "subagent") &&
+          su["state"] === "DONE"
+        ) {
+          const toolName = typeof su["tool_name"] === "string" ? su["tool_name"] : "";
+          const info = isRecord(su["tool_info"])
+            ? su["tool_info"]
+            : isRecord(su["subagent_info"])
+              ? su["subagent_info"]
+              : {};
+          if (toolName.length > 0) {
+            recordToolCall(toolName, info["parameters"] ?? info);
+          }
+          if (typeof info["output"] === "string") {
+            inspectTextForSignals(info["output"], info["error"] !== undefined);
+          }
+        }
+      } else if (t === "assistant" && isRecord(ev["message"])) {
         turns += 1;
         if (postCompactionWindow > 0) postCompactionWindow -= 1;
         const msg = ev["message"];

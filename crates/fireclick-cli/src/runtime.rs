@@ -22,8 +22,10 @@ use fc_core::{
     KnowledgeStore, Layer, Link, LinkRelation, LlmMode, NewEntry, NewTask, OpenDecisionInput,
     ProjectRegistry, ProjectRegistryEntry, ResolvedConfig, RuleEffect, ScopeKind, ScopeRef,
     ScoredEntry, SecretSource, SessionArchive, SessionQueryContext, SupersedeEntry, TargetKind,
-    TaskGateError, TaskKind, TaskRecord, TaskStatus, TransitionOptions, VaultHybridQuery,
-    VaultNoteView, VaultWriteMode, VaultWriteOutcome, current_head_sha,
+    TaskGateError, TaskKind, TaskRecord, TaskStatus, TransitionOptions, TriagedFinding,
+    ValidationKind, ValidationRun, ValidationTier, ValidationVerdict, VaultHybridQuery,
+    VaultNoteView, VaultWriteMode, VaultWriteOutcome, WorkspaceDiffFingerprint,
+    compute_workspace_diff_fingerprint, current_head_sha,
     derive_slug_from_project_id, estimate_tokens, export_jsonl, extract_symbols,
     format_brief_entry, glob_matches, import_claude_export, import_local_jsonl_sessions,
     is_global_entry_shadowed_by_keys, merge_and_export_jsonl, merge_scoped_hits,
@@ -275,6 +277,16 @@ pub fn exp_w12_correction_gate_enabled() -> bool {
 
 pub fn exp_w13_subagent_route_hook_enabled() -> bool {
     !env_flag_disabled("FIRECLICK_EXP_W13_SUBAGENT_ROUTE_HOOK")
+}
+
+/// Phase 15 validation loop + Rust diff-SHA closure/Stop gate (opt-in during factorial screening).
+pub fn exp_p15_validation_gate_enabled() -> bool {
+    env_flag_truthy("FIRECLICK_EXP_P15_VALIDATION_GATE")
+}
+
+/// Phase 15 Mode 2 Orchestrator-Arbiter + aggressive parallel fan-out brief posture (opt-in during factorial screening).
+pub fn exp_p15_mode2_arbiter_enabled() -> bool {
+    env_flag_truthy("FIRECLICK_EXP_P15_MODE2_ARBITER")
 }
 
 /// Resolves the active session identifier from explicit input or ambient harness environment variables
@@ -607,6 +619,7 @@ pub enum RiskReviewLens {
     Security,
     Skeptic,
     Verifier,
+    Research,
 }
 
 impl RiskReviewLens {
@@ -614,7 +627,8 @@ impl RiskReviewLens {
         match raw.trim().to_ascii_lowercase().as_str() {
             "security" | "sec" => Some(Self::Security),
             "skeptic" | "concurrency" | "retry" => Some(Self::Skeptic),
-            "verifier" | "verify" | "wire" => Some(Self::Verifier),
+            "verifier" | "verify" | "wire" | "code" => Some(Self::Verifier),
+            "research" | "audit" | "analysis" | "design" => Some(Self::Research),
             _ => None,
         }
     }
@@ -624,6 +638,7 @@ impl RiskReviewLens {
             Self::Security => "Security",
             Self::Skeptic => "Skeptic",
             Self::Verifier => "Verifier",
+            Self::Research => "Research",
         }
     }
 
@@ -637,6 +652,9 @@ impl RiskReviewLens {
             }
             Self::Verifier => {
                 "[fc_review_lens:Verifier] Wire/framing/schema conservation surface detected (apply ONLY this single lens): test boundary conditions (multi-byte UTF-8 vs char length, split chunks, schema round-trip, and task closure gates) before closing."
+            }
+            Self::Research => {
+                "[fc_review_lens:Research] Independent research & evidence validation lens: verify every headline claim against primary source code/raw data (`file:line` or command output), check denominator/sampling traps and positive controls, and loop gaps back to the Researcher."
             }
         }
     }
@@ -2421,6 +2439,25 @@ impl AppRuntime {
             }
         }
 
+        if exp_p15_validation_gate_enabled() || exp_p15_mode2_arbiter_enabled() {
+            let mut p15_lines = Vec::new();
+            if exp_p15_validation_gate_enabled() {
+                p15_lines.push(
+                    "- Tiered Validation Loop (earned rigor): Skip ceremony on Tier-0 trivial edits (`<= 25` lines, `1` non-high-risk file). For every Tier-1 code change (`> 25` lines, `>= 2` source files, or security/DB/policy surface) OR substantive research/design deliverable, run an independent fresh-context **Validator** (`fc_search({ target:'kb', mode:'brief', role:'critic', lens:'code'|'research' })`) that checks (1) **systemic bug-class prevention** (not whack-a-mole patches across duplicated paths) and (2) **live data/system-health probes** (real DB/CLI/HTTP/raw-data output, never mocks alone). Loop Executor <-> Validator (`<= 3` rounds) until `0 Critical, 0 High` with explicit `fixed`/`declined` triage on `Medium`/`Low`, then record via `fc_batch({ validation: { kind, round, verdict:'pass', critical:0, high:0, medium, low, validator_model, systemic_root_cause, data_check_evidence, triaged_medium_low } })` before closing."
+                );
+            }
+            if exp_p15_mode2_arbiter_enabled() {
+                p15_lines.push(
+                    "- Orchestrator-Arbiter & Parallel Fan-Out (Mode 1 + Mode 2): Keep Mode 1 for tight 1–2 file edits (implement directly -> fresh-context Validator). Switch to Mode 2 whenever work spans `>= 2` disjoint modules, `>= 2` independent research questions, or multi-step implementation: stay at the arbiter layer (plan invariants, own task DAG, judge quality, bounce flawed outputs back), **fan out disjoint slices concurrently** via parallel subagents (isolated worktrees for concurrent writers; parallel read-only scouts for independent evidence), and dispatch a fresh-context Validator before accepting."
+                );
+            }
+            brief.push_str("\n## Validation & Parallel Execution\n");
+            for line in p15_lines {
+                brief.push_str(line);
+                brief.push('\n');
+            }
+        }
+
         if decision_dag_and_roles_default_enabled()
             && self.config.layers.contains(&Layer::Workflow)
             && !exp_subtractive_diet_enabled()
@@ -2819,6 +2856,72 @@ impl AppRuntime {
                 )));
             }
 
+            if exp_p15_validation_gate_enabled()
+                && let Ok(Some(existing_task)) = self.store.get_task(id)
+            {
+                let is_research_task = matches!(
+                    existing_task.kind,
+                    Some(TaskKind::Research | TaskKind::Design)
+                );
+                if is_research_task {
+                    let latest = self
+                        .store
+                        .latest_validation_for_task(id, Some(ValidationKind::Research))?
+                        .or_else(|| {
+                            self.store
+                                .list_validation_runs(None, 5)
+                                .ok()
+                                .and_then(|runs| {
+                                    runs.into_iter().find(|r| {
+                                        r.kind == ValidationKind::Research
+                                            && r.verdict == ValidationVerdict::Pass
+                                    })
+                                })
+                        });
+                    let passed = latest.as_ref().is_some_and(|r| {
+                        r.verdict == ValidationVerdict::Pass
+                            && r.critical_count == 0
+                            && r.high_count == 0
+                            && r.data_check_evidence.trim().len() >= 12
+                            && r.systemic_root_cause.trim().len() >= 12
+                    });
+                    if !passed {
+                        return Err(CliError::Usage(format!(
+                            "[fc_validation_gate] Research/Design task '{id}' cannot finish without an independent Research Validator PASS recorded via `fc_batch({{ validation: {{ task_id: '{id}', kind: 'research', verdict: 'pass', critical: 0, high: 0, validator_model: '...', systemic_root_cause: '...', data_check_evidence: '<primary-source file:line + raw data/positive control check>' }} }})`."
+                        )));
+                    }
+                } else if self.config.workspace.is_git_repo {
+                    let fp = compute_workspace_diff_fingerprint(
+                        &self.config.workspace.workspace_root,
+                    );
+                    let requires_code_gate = fp.tier == ValidationTier::Tier1
+                        || (existing_task.kind == Some(TaskKind::Build)
+                            && fp.diff_sha != "clean"
+                            && fp.changed_lines > 25);
+                    if requires_code_gate {
+                        let latest = self
+                            .store
+                            .latest_validation_for_diff(&fp.diff_sha, Some(id))?;
+                        let passed = latest.as_ref().is_some_and(|r| {
+                            r.verdict == ValidationVerdict::Pass
+                                && r.critical_count == 0
+                                && r.high_count == 0
+                                && r.data_check_evidence.trim().len() >= 12
+                                && r.systemic_root_cause.trim().len() >= 12
+                        });
+                        if !passed {
+                            return Err(CliError::Usage(format!(
+                                "[fc_validation_gate] Task '{id}' touches Tier-1 diff `{}` ({} lines across {} non-test source file(s)) with no matching independent Validator PASS. Run a fresh-context Validator checking systemic bug-class prevention + live data/system health, fix any Critical/High issues, and record the PASS via `fc_batch({{ validation: {{ task_id: '{id}', kind: 'code', diff_sha: '{}', verdict: 'pass', critical: 0, high: 0, validator_model: '...', systemic_root_cause: '...', data_check_evidence: '<real CLI/DB/HTTP health check output>' }} }})`.",
+                                fp.diff_sha,
+                                fp.changed_lines,
+                                fp.changed_source_files.len(),
+                                fp.diff_sha,
+                            )));
+                        }
+                    }
+                }
+            }
+
             if let Some(ref vcmd) = self.config.verify_cmd
                 && (self.config.verify_cmd_trusted
                     || env_flag_truthy("FIRECLICK_TRUST_REPO_VERIFY_CMD"))
@@ -3008,7 +3111,271 @@ impl AppRuntime {
                 obj.insert("rejections".to_string(), Value::Array(rejections));
             }
         }
+        if (exp_p15_validation_gate_enabled()
+            || !self
+                .store
+                .list_validation_runs(None, 1)
+                .unwrap_or_default()
+                .is_empty())
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                "validation_status".to_string(),
+                self.validation_status_json(None),
+            );
+        }
         Ok((frontier, val))
+    }
+
+    pub fn workspace_diff_fingerprint(&self) -> WorkspaceDiffFingerprint {
+        if self.config.workspace.is_git_repo {
+            compute_workspace_diff_fingerprint(&self.config.workspace.workspace_root)
+        } else {
+            WorkspaceDiffFingerprint {
+                diff_sha: "non-git".to_string(),
+                changed_lines: 0,
+                changed_files: Vec::new(),
+                changed_source_files: Vec::new(),
+                touches_high_risk: false,
+                tier: ValidationTier::Tier0,
+            }
+        }
+    }
+
+    pub fn validation_status_json(&self, task_id: Option<&str>) -> Value {
+        let fp = self.workspace_diff_fingerprint();
+        let latest_for_diff = self
+            .store
+            .latest_validation_for_diff(&fp.diff_sha, task_id)
+            .ok()
+            .flatten();
+        let latest_any = self
+            .store
+            .list_validation_runs(task_id, 1)
+            .ok()
+            .and_then(|v| v.into_iter().next());
+        let current_diff_passed = latest_for_diff
+            .as_ref()
+            .is_some_and(|r| r.verdict == ValidationVerdict::Pass);
+        let stale_pass = !current_diff_passed
+            && latest_any
+                .as_ref()
+                .is_some_and(|r| r.verdict == ValidationVerdict::Pass && r.kind == ValidationKind::Code);
+        let needs_validation = fp.tier == ValidationTier::Tier1 && !current_diff_passed;
+        json!({
+            "current_diff_sha": fp.diff_sha,
+            "diff_tier": fp.tier.as_str(),
+            "changed_lines": fp.changed_lines,
+            "changed_source_files": fp.changed_source_files,
+            "touches_high_risk": fp.touches_high_risk,
+            "current_diff_passed": current_diff_passed,
+            "stale_pass": stale_pass,
+            "needs_validation": needs_validation,
+            "latest_for_diff": latest_for_diff,
+            "latest_run": latest_any,
+        })
+    }
+
+    pub fn record_validation_run_from_json(&self, item: &Value) -> Result<ValidationRun, CliError> {
+        let kind_str = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("code");
+        let kind = ValidationKind::parse(kind_str).ok_or_else(|| {
+            CliError::Usage(format!(
+                "Invalid validation kind '{kind_str}' (expected 'code' or 'research')"
+            ))
+        })?;
+        let verdict_str = item
+            .get("verdict")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CliError::Usage("validation requires `verdict`: 'pass' | 'fail'".into())
+            })?;
+        let verdict = ValidationVerdict::parse(verdict_str).ok_or_else(|| {
+            CliError::Usage(format!(
+                "Invalid validation verdict '{verdict_str}' (expected 'pass' or 'fail')"
+            ))
+        })?;
+        let round = item
+            .get("round")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1)
+            .max(1);
+        let critical_count = item
+            .get("critical")
+            .or_else(|| item.get("critical_count"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let high_count = item
+            .get("high")
+            .or_else(|| item.get("high_count"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let medium_count = item
+            .get("medium")
+            .or_else(|| item.get("medium_count"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let low_count = item
+            .get("low")
+            .or_else(|| item.get("low_count"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let task_id = item
+            .get("task_id")
+            .or_else(|| item.get("taskId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let session_id = item
+            .get("session_id")
+            .or_else(|| item.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| resolve_ambient_session_id(None));
+        let validator_model = item
+            .get("validator_model")
+            .or_else(|| item.get("validatorModel"))
+            .or_else(|| item.get("validator"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fresh-context-validator")
+            .to_string();
+        let systemic_root_cause = item
+            .get("systemic_root_cause")
+            .or_else(|| item.get("systemicRootCause"))
+            .and_then(Value::as_str)
+            .map_or("", str::trim)
+            .to_string();
+        let data_check_evidence = item
+            .get("data_check_evidence")
+            .or_else(|| item.get("dataCheckEvidence"))
+            .and_then(Value::as_str)
+            .map_or("", str::trim)
+            .to_string();
+        let explicit_diff_sha = item
+            .get("diff_sha")
+            .or_else(|| item.get("diffSha"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let diff_sha = match (kind, explicit_diff_sha) {
+            (ValidationKind::Code | ValidationKind::Research, Some(sha)) => sha,
+            (ValidationKind::Code, None) => self.workspace_diff_fingerprint().diff_sha,
+            (ValidationKind::Research, None) => {
+                format!(
+                    "research:{}:{}",
+                    task_id.as_deref().unwrap_or("adhoc"),
+                    short_sha256_hex(&data_check_evidence)
+                )
+            }
+        };
+
+        let is_placeholder = |s: &str| {
+            let trimmed = s.trim();
+            trimmed.len() < 12
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "ok" | "none" | "n/a" | "pass" | "passed" | "checked" | "verified" | "good"
+                )
+        };
+        if verdict == ValidationVerdict::Pass {
+            if is_placeholder(&systemic_root_cause) {
+                return Err(CliError::Usage(
+                    "Validation verdict='pass' requires a concrete `systemic_root_cause` (>= 12 chars) explaining how the bug class or failure mode was prevented structurally (not just a single-spot patch).".into(),
+                ));
+            }
+            if is_placeholder(&data_check_evidence) {
+                return Err(CliError::Usage(
+                    "Validation verdict='pass' requires concrete `data_check_evidence` (>= 12 chars) citing live DB/CLI/HTTP/system-health output (code) or primary-source `file:line` + raw-data/positive-control verification (research).".into(),
+                ));
+            }
+        }
+
+        let mut triaged_medium_low = Vec::new();
+        if let Some(arr) = item
+            .get("triaged_medium_low")
+            .or_else(|| item.get("triagedMediumLow"))
+            .and_then(Value::as_array)
+        {
+            for entry in arr {
+                let severity = entry
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("medium")
+                    .to_string();
+                let summary = entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let disposition = entry
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .unwrap_or("fixed")
+                    .to_string();
+                let reason = entry
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !summary.is_empty() || !reason.is_empty() {
+                    triaged_medium_low.push(TriagedFinding {
+                        severity,
+                        summary,
+                        disposition,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        let findings: Vec<String> = item
+            .get("findings")
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(ToString::to_string)
+                            .or_else(|| serde_json::to_string(v).ok())
+                    })
+                    .collect()
+            });
+
+        let run = self.store.record_validation_run(fc_core::NewValidationRun {
+            id: item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            task_id,
+            session_id,
+            kind,
+            round,
+            verdict,
+            critical_count,
+            high_count,
+            medium_count,
+            low_count,
+            diff_sha,
+            validator_model,
+            systemic_root_cause,
+            data_check_evidence,
+            triaged_medium_low,
+            findings,
+        })?;
+        Ok(run)
     }
 
     pub fn knowledge_only_status_json(
@@ -5278,24 +5645,48 @@ impl AppRuntime {
         }
 
         if exp_p5_named_critics_enabled() {
+            let fp = self.workspace_diff_fingerprint();
+            out.push_str(&format!(
+                "\n## Structured Validation Report Contract (`fc.validation_report.v1`)\n\
+- **Current Diff Fingerprint:** `{}` (tier=`{}`, {} changed lines, {} non-test source file(s)).\n\
+- **Exit Bar (`<= 2` Rounds Target; Round 3 ONLY if Critical remains):** `verdict: \"pass\"` requires `0 Critical` and `0 High` findings. Every `Medium`/`Low` finding MUST be explicitly triaged as `fixed` or `declined` with a concrete reason — do NOT spin extra rounds on cosmetic polish.\n\
+- **Fast Cross-Family Validator:** Run Validators on a fast cross-family Band-1 model (`fireclick models route --role critic --current-model <current>`) rather than inheriting heavy reasoning.\n\
+- **Systemic Bug-Class Prevention (Anti-Whack-a-Mole):** Whenever you find a bug, ask *\"What duplicated path, shared type/helper, or missing invariant lets this whole class happen elsewhere?\"* Reject local band-aids that leave sibling paths vulnerable.\n\
+- **Mandatory Live Data / System-Health Evidence:** Unit tests with mocks are claims, not proof. Populate `data_check_evidence` with real boundary evidence (live SQLite/DB state query, real CLI/HTTP response, real log/metric health check, or primary-source raw data recalculation).\n\
+- **Record via Core4:** `fc_batch({{ validation: {{ kind: '{}', round: 1, verdict: 'pass'|'fail', critical: 0, high: 0, medium: 0, low: 0, diff_sha: '{}', validator_model: '<model>', systemic_root_cause: '<structural invariant>', data_check_evidence: '<live check output>', triaged_medium_low: [{{ severity, summary, disposition: 'fixed'|'declined', reason }}], findings: [...] }} }})`.\n",
+                fp.diff_sha,
+                fp.tier.as_str(),
+                fp.changed_lines,
+                fp.changed_source_files.len(),
+                if lens == RiskReviewLens::Research { "research" } else { "code" },
+                fp.diff_sha,
+            ));
             match lens {
                 RiskReviewLens::Skeptic => {
                     out.push_str(
-                        "\n## Epistemic Skeptic Protocol (`<= 2` Rounds Max)\n\
+                        "\n## Epistemic Skeptic Protocol (`<= 3` Rounds Max)\n\
 - **Meta-framing falsification first:** Ask *\"What single check would prove the problem statement blames the wrong component?\"* Trace `writer -> storage/cache -> reader` end to end before modifying downstream readers, and preserve public cache-key/wire contracts.\n\
-- **3-Question Materiality Filter (drop all nitpicks):** Report ONLY findings with (1) a concrete falsifying input/state, (2) material correctness/data-integrity/wire impact (never style or naming), and (3) exact `file:line` citation.\n",
+- **Materiality & Systemic Filter (drop style nitpicks):** Report findings with (1) a concrete falsifying input/state, (2) material correctness/data-integrity/wire impact, (3) exact `file:line` citation, and (4) any sibling code path sharing the same bug class.\n",
                     );
                 }
                 RiskReviewLens::Verifier => {
                     out.push_str(
-                        "\n## Delivery Verifier Protocol (Read-Only)\n\
-- **Configured vs. Observed Wire Check:** In-memory unit tests (`Map`, `Set`, unmounted routes, mocks) are claims, not proof (`JSON.stringify(new Map()) === '{}'`). Start or invoke the real boundary (loopback `127.0.0.1` HTTP request, serialized JSON wire round-trip, CLI subprocess, or SQLite query) and verify with BOTH a positive and negative/degraded control.\n",
+                        "\n## Code + Live Data-Health Verifier Protocol (Read-Only)\n\
+- **Configured vs. Observed Wire & Data Check:** In-memory unit tests (`Map`, `Set`, unmounted routes, mocks) are claims, not proof. Invoke the real boundary (loopback HTTP, serialized wire round-trip, CLI subprocess, or live SQLite/DB integrity query) with BOTH a positive and negative/degraded control.\n\
+- **Sibling-Path Sweep:** Search the codebase for duplicated guards, parallel write paths, or copy-pasted parsers that carry the same defect class.\n",
                     );
                 }
                 RiskReviewLens::Security => {
                     out.push_str(
                         "\n## Security Boundary Protocol\n\
-- **Concrete Misuse-Path Only:** Trace untrusted input -> sink (`__proto__`/`constructor`/`prototype` pollution -> use `Object.create(null)` / `Object.hasOwn`; `..` path traversal; fail-open null/coarse auth/age/origin checks; `timingSafeEqual` byte-length check). Suppress theoretical non-reachable checklist noise.\n",
+- **Concrete Misuse-Path Only:** Trace untrusted input -> sink (`__proto__`/`constructor`/`prototype` pollution -> use `Object.create(null)` / `Object.hasOwn`; `..` path traversal; fail-open null/coarse auth/age/origin checks; `timingSafeEqual` byte-length check). Check every sibling endpoint/entry point for the same bug class.\n",
+                    );
+                }
+                RiskReviewLens::Research => {
+                    out.push_str(
+                        "\n## Research & Evidence Validator Protocol (`<= 3` Rounds Max)\n\
+- **Primary-Source Audit:** Re-verify every headline number, benchmark, and architectural claim directly against primary source code (`file:line`), raw data files, or live command output — NEVER trust README/summary prose or secondary paraphrases.\n\
+- **Denominator, Sampling & Control Checks:** Check for Simpson's paradox, filtered denominators, survivorship bias, stale docs contradicting live code, and missing positive/negative controls. If any material claim lacks primary-source grounding or contains an unverified leap, return `verdict: \"fail\"` with concrete evidence gaps so the Researcher fixes them and re-submits.\n",
                     );
                 }
             }

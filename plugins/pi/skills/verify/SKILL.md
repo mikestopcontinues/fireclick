@@ -1,19 +1,19 @@
 ---
 name: verify
-description: "Verify changes at the layer of the claim before calling work done: real end-to-end execution, positive controls on empty results, and an honest account of what was not checked."
+description: "Verify changes at the layer of the claim with real code + live data/system-health probes, positive controls on empty results, and diff-SHA-bound validation before calling work done."
 ---
 
 # Workflow Layer: Verification Discipline
 
-Never call a task done from code inspection, unwired helpers, or unit mocks alone when the claim reaches a live caller, CLI, hook, database, UI, or external contract.
+Never call a task done from code inspection, unwired helpers, or mocked unit tests alone when the claim reaches a live caller, CLI, hook, database, API, UI, or data pipeline.
 
 ## Rules
 
-1. **Verify at the layer of the claim (including live caller wiring):**
-   - Library / guard logic -> verify the guard is wired into the real entrypoint/caller before untrusted parsing or side effects, plus strict compiler/linter checks (`cargo clippy`, `tsc`, `oxlint`) and boundary tests.
-   - CLI / MCP / Harness Hook -> run the real binary with representative stdin/args in an isolated `mktemp -d` workspace and inspect actual stdout, exit code, and SQLite/JSONL state on disk.
-   - Visual / UI change -> exercise the running app, simulator, or browser with recorded interactions or aligned before/after screenshots; if nothing available can run it, mark the task blocked on the user with exact steps rather than substituting code inspection.
-   - Multi-session memory / workflow -> verify write in Session 1 AND read-back/enforcement in Session 2.
-2. **Positive controls for "zero" results:** A check reporting `0 errors`, `0 leaks`, or `0 matches` is rejected unless paired with a seeded positive control or passing test assertion proving the check catches a real violation.
-3. **Baseline proof for any alleged pre-existing failure:** Never dismiss a failing check as `"pre-existing"`, `"flaky"`, or `"unrelated"` without reproducing that exact failure on the unchanged baseline (`git worktree` or `git stash` at `base_sha`) and citing the baseline proof.
-4. **Concrete `verified_by` & post-approval edits:** Pass the exact command and observed result (e.g. `node --test — 6/6 pass`) to `fc_batch({ transition: { id, status: 'finish', verified_by } })`, re-verify whenever upstream `uses` drift reopens a `done` task, and re-confirm exact text if any user-approved outbound draft is edited after approval.
+1. **Verify at the layer of the claim (code + live data/system health):**
+   - **Library / guard logic:** Verify the guard is wired into every real entrypoint/caller (not just one duplicated path), plus strict compiler/linter checks (`cargo clippy`, `tsc`, `oxlint`) and boundary tests.
+   - **Database / state / CLI / HTTP:** Run the real binary/server against a real SQLite/DB or temp workspace (`mktemp -d`), inspect actual rows, orphan counts, HTTP status codes, and stdout/stderr — unit mocks (`Map`, stubs, in-memory fakes) do not prove system health.
+   - **Visual / UI change:** Exercise the running app, simulator, or browser with recorded interactions or screenshots; if nothing available can run it, mark the task blocked on the user with exact steps.
+   - **Multi-session memory / workflow:** Verify write in Session 1 AND read-back/enforcement in Session 2.
+2. **Positive controls for "zero" results:** A check reporting `0 errors`, `0 orphans`, `0 leaks`, or `0 matches` is rejected unless paired with a seeded positive control proving the check catches a real violation.
+3. **Baseline proof for alleged pre-existing failures:** Never dismiss a failing check as `"pre-existing"` or `"flaky"` without reproducing that exact failure on unchanged baseline (`git worktree` / `git stash` at `base_sha`).
+4. **Diff-SHA-bound validation & concrete `verified_by`:** On Tier-1 diffs (`> 25` lines, `>= 2` non-test source files, or high-risk paths) or substantive research, pair concrete `verified_by` with an independent Validator `PASS` via `fc_batch({ validation: { ... }, transition: { id, status: 'finish', verified_by } })`. Any edit after `PASS` changes `diff_sha` and requires re-validation.

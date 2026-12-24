@@ -26,9 +26,14 @@ declare const fc: {
   ref(spec: string): { spec: string; doc: string; anchor?: string; content: string };
   help(topic?: "kb" | "tasks" | "decisions" | "sessions" | "leases" | "batch" | "all"): string;
   search(keyword: string): Array<{ method: string; signature: string; summary: string }>;
-  batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; transitions?: TaskTransition[] }): BatchResult;
+  batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; validations?: ValidationRunInput[]; transitions?: TaskTransition[] }): BatchResult;
+  validations: {
+    record(v: { task_id?: string; kind?: "code"|"research"; round?: number; verdict: "pass"|"fail"; critical?: number; high?: number; medium?: number; low?: number; diff_sha?: string; validator_model?: string; systemic_root_cause?: string; data_check_evidence?: string; triaged_medium_low?: Array<{ severity: string; summary: string; disposition: "fixed"|"declined"; reason: string }>; findings?: string[] }): ValidationRun;
+    status(taskId?: string): ValidationStatus;
+    list(opts?: { task_id?: string; limit?: number }): ValidationRun[];
+  };
   kb: {
-    brief(opts?: string | { query?: string; files?: string[]; role?: "director"|"worker"|"critic"; task_id?: string; lens?: "security"|"skeptic"|"verifier"; max_tokens?: number }): { brief: string };
+    brief(opts?: string | { query?: string; files?: string[]; role?: "director"|"worker"|"critic"; task_id?: string; lens?: "code"|"research"|"security"|"skeptic"|"verifier"; max_tokens?: number }): { brief: string };
     query(q: string | { query: string; mode?: "query"|"brief"|"check"|"ref"; kind?: "fact"|"decision"|"rule"; scope?: "project"|"user"|"all"; project?: string; files?: string[]; tags?: string[]; limit?: number; rerank?: boolean }): { count: number; entries: Entry[] };
     record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; scope?: "project"|"user"; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"verify"|"block"; freeze_paths?: boolean; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string }): { entry: Entry };
     supersede(upd: { id: string; new_id?: string; title: string; body: string; authority?: string; source_quote?: string; anchors?: string[]; tags?: string[] }): { entry: Entry; superseded_id: string };
@@ -699,6 +704,11 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     let projects_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&projects_obj, "list", host_projects_list, context)?;
 
+    let validations_obj = JsObject::with_object_proto(context.intrinsics());
+    bind_fn(&validations_obj, "record", host_validations_record, context)?;
+    bind_fn(&validations_obj, "status", host_validations_status, context)?;
+    bind_fn(&validations_obj, "list", host_validations_list, context)?;
+
     let as_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&as_obj, "status", host_status, context)?;
     bind_fn(&as_obj, "help", host_help, context)?;
@@ -722,6 +732,7 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
         ("cas", cas_obj),
         ("rlm", rlm_obj),
         ("projects", projects_obj),
+        ("validations", validations_obj),
     ] {
         as_obj.define_property_or_throw(
             js_string!(name),
@@ -883,6 +894,51 @@ fn host_projects_list(
             "count": projects.len(),
             "projects": projects,
         }))
+    })
+}
+
+fn host_validations_record(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let payload = arg_to_json(args, 0, context)?;
+    with_runtime_call(true, context, |rt| {
+        let run = rt.record_validation_run_from_json(&payload)?;
+        Ok(serde_json::to_value(run).unwrap_or(Value::Null))
+    })
+}
+
+fn host_validations_status(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let arg = arg_to_json(args, 0, context)?;
+    let task_id = arg.as_str().map(ToString::to_string);
+    with_runtime_call(false, context, |rt| {
+        Ok(rt.validation_status_json(task_id.as_deref()))
+    })
+}
+
+fn host_validations_list(
+    _: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let arg = arg_to_json(args, 0, context)?;
+    let task_id = arg
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let limit = arg
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(20);
+    with_runtime_call(false, context, |rt| {
+        let runs = rt.store.list_validation_runs(task_id.as_deref(), limit)?;
+        Ok(serde_json::to_value(runs).unwrap_or(Value::Null))
     })
 }
 
