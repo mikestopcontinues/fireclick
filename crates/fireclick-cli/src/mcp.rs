@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use fc_core::{
@@ -40,7 +40,7 @@ pub fn run_mcp_stdio_with_overrides(
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
 
     // Never open or create a SQLite store inside a global plugin install directory
@@ -67,9 +67,9 @@ pub fn run_mcp_stdio_with_overrides(
     }
 }
 
-fn serve_remote_proxy_mcp_stream<R: Read, W: Write>(
+fn serve_remote_proxy_mcp_stream<R: BufRead, W: Write>(
     remote: &mut crate::backend::RemoteMcpBackend,
-    reader: &mut BufReader<R>,
+    reader: &mut R,
     writer: &mut W,
 ) -> Result<(), CliError> {
     use crate::backend::{ExecutionContext, SkillBackend};
@@ -474,27 +474,27 @@ fn attach_local_cwd_property(tools: &mut [Value]) {
     }
 }
 
-pub fn serve_mcp_stream<R: Read, W: Write>(
+pub fn serve_mcp_stream<R: BufRead, W: Write>(
     runtime: &mut AppRuntime,
-    reader: &mut BufReader<R>,
+    reader: &mut R,
     writer: &mut W,
 ) -> Result<(), CliError> {
     let mut state = McpSessionState::new(runtime);
     serve_mcp_stream_with_state(&mut state, reader, writer)
 }
 
-fn serve_mcp_stream_unbound_plugin<R: Read, W: Write>(
+fn serve_mcp_stream_unbound_plugin<R: BufRead, W: Write>(
     plugin_dir: &Path,
-    reader: &mut BufReader<R>,
+    reader: &mut R,
     writer: &mut W,
 ) -> Result<(), CliError> {
     let mut state = McpSessionState::new_unbound_plugin(plugin_dir.to_path_buf());
     serve_mcp_stream_with_state(&mut state, reader, writer)
 }
 
-fn serve_mcp_stream_with_state<R: Read, W: Write>(
+fn serve_mcp_stream_with_state<R: BufRead, W: Write>(
     state: &mut McpSessionState<'_>,
-    reader: &mut BufReader<R>,
+    reader: &mut R,
     writer: &mut W,
 ) -> Result<(), CliError> {
     while let Some((msg_str, framing)) = read_rpc_message(reader)? {
@@ -581,9 +581,7 @@ fn dispatch_mcp_payload_with_session(
     }
 }
 
-fn read_rpc_message<R: Read>(
-    reader: &mut BufReader<R>,
-) -> Result<Option<(String, RpcFraming)>, CliError> {
+fn read_rpc_message<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFraming)>, CliError> {
     let mut line = String::new();
     loop {
         line.clear();

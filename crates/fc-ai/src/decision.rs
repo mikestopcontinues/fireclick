@@ -481,12 +481,10 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
         .or_else(|| obj.get("selected_index").and_then(Value::as_u64))
     {
         let idx = usize::try_from(u).unwrap_or(max_idx).min(max_idx);
-        let norm = explicit_norm.unwrap_or_else(|| {
-            if max_idx > 0 {
-                idx as f64 / max_idx as f64
-            } else {
-                0.0
-            }
+        let norm = explicit_norm.unwrap_or(if max_idx > 0 {
+            idx as f64 / max_idx as f64
+        } else {
+            0.0
         });
         return Some((idx, norm));
     }
