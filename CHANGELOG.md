@@ -2,6 +2,15 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.5.2]
+
+### Security
+- **Hybrid Post-Quantum Outbound TLS 1.3 (`X25519MLKEM768`):**
+  - Switched workspace `reqwest` from `"rustls"` to `"rustls-no-provider"` and configured `rustls` with `aws-lc-rs` + `prefer-post-quantum` (`std`, `tls12`, zero `ring`).
+  - Installed `rustls::crypto::aws_lc_rs::default_provider()` idempotently via `fc_ai::ensure_rustls_pq_provider()` (`std::sync::Once`) at CLI startup and in `build_http_client`, verified by unit test (`kx_groups[0] == NamedGroup::X25519MLKEM768`).
+
+---
+
 ## [0.5.1]
 
 ### Performance
