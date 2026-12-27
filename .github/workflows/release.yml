@@ -378,6 +378,15 @@ jobs:
           PUBLISHED_SHA: ${{ needs.prepare.outputs.ref }}
         run: |
           set -eu
+          if git fetch origin refs/tags/published:refs/tags/published 2>/dev/null; then
+            current_msg="$(git tag -l --format='%(contents:subject)' published 2>/dev/null || true)"
+            current_tag="${current_msg#Published }"
+            if [ -n "${current_tag}" ] && [ "${current_tag}" != "${PUBLISHED_TAG}" ] && \
+               [ "$(printf '%s\n%s\n' "${current_tag#v}" "${PUBLISHED_TAG#v}" | sort -V | tail -n 1)" = "${current_tag#v}" ]; then
+              echo "Skipping refs/tags/published update: existing ${current_tag} is newer than ${PUBLISHED_TAG}"
+              exit 0
+            fi
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f -a published -m "Published ${PUBLISHED_TAG}" "${PUBLISHED_SHA}"

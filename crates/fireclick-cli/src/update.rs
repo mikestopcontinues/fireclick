@@ -1378,12 +1378,27 @@ fn reconcile_codex(paths: &HostPaths, plugin_root: &Path) -> Result<UpdateAction
                 .map(ToString::to_string)
         });
 
-    if current_source.as_deref() != Some(root_str.as_str()) {
-        let _ = run_harness_cmd(
-            &codex_bin,
-            &["plugin", "marketplace", "add", &root_str],
-            paths,
-        );
+    match current_source.as_deref() {
+        None => {
+            let _ = run_harness_cmd(
+                &codex_bin,
+                &["plugin", "marketplace", "add", &root_str],
+                paths,
+            );
+        }
+        Some(loc) if loc != root_str => {
+            let _ = run_harness_cmd(
+                &codex_bin,
+                &["plugin", "marketplace", "remove", "fireclick-plugins"],
+                paths,
+            );
+            let _ = run_harness_cmd(
+                &codex_bin,
+                &["plugin", "marketplace", "add", &root_str],
+                paths,
+            );
+        }
+        Some(_) => {}
     }
 
     // Remove stale local cache entry first so `codex plugin add` copies the fresh plugin version.

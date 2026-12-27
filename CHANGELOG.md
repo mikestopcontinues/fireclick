@@ -1,6 +1,45 @@
 # Changelog
 
-All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 12-file lockstep across `Cargo.toml`, `Cargo.lock`, all 4 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
+All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
+
+## [0.6.2]
+
+### Fixed
+- **Standalone Codex Marketplace Path Switching (`update.rs`):** When `fireclick update` reconciles Codex against a moved or newly staged plugin root (`~/.agents/fireclick/plugins`), it now removes the stale `fireclick-plugins` marketplace registration before re-adding the new path so standalone machines without `tack` switch cleanly.
+- **Monotonic `refs/tags/published` Guard (`release.yml`):** Release workflows now compare SemVer before advancing `refs/tags/published` so out-of-order queued release runs can never move the published channel pointer backwards.
+
+### Docs
+- Updated [README.md](README.md) for the public MIT release with zero-toolchain binary bootstrap + `fireclick update` onboarding, corrected harness install instructions, and `v0.6.x` release pipeline details.
+
+---
+
+## [0.6.1]
+
+### Fixed
+- **No-Downgrade SemVer Guard (`update.rs`):** `fireclick update` and `fireclick update --check` never treat a newer local build as outdated against an older GitHub Release unless `--version` or `--force` is passed.
+
+---
+
+## [0.6.0]
+
+### Added
+- **Single-Channel `fireclick update` CLI (`crates/fireclick-cli/src/update.rs`):**
+  - Downloads and SHA-256-verifies the platform binary and versioned `fireclick-plugins.tar.gz` bundle, checks tar archives for unsafe paths before extraction, atomically installs `~/.agents/fireclick/bin/fireclick` and `~/.agents/fireclick/plugins/`, reconciles all detected harnesses (`antigravity`, `claude`, `codex`, `grok`, `pi`) or a `--harness` subset, and recycles stale local `fireclick ... mcp` processes.
+  - Supports `--check` (exits `2` when an update or harness repair is needed), `--binary-only`, `--plugins-only`, `--version`, `--from-repo`, `--force`, `--dry-run`, and `--json`.
+- **Per-Harness Install Health in `fireclick doctor`:** Offline `fireclick doctor` reports installed binary version, per-harness installation/version status (`ok`/`stale`/`missing`/`broken_symlink`/`not_installed`), and active MCP processes; `fireclick doctor --check-updates` adds an opt-in GitHub Release check.
+- **Versioned `fireclick-plugins.tar.gz` Release Asset & 14-File Lockstep:** Added `"version"` to `plugins/antigravity/plugin.json` and `.agents/plugins/fireclick/plugin.json`, published `fireclick-plugins.tar.gz` (+ `.sha256` / `SHA256SUMS` / provenance attestation) in `release.yml`, and simplified `scripts/release.ts` local sync to invoke `fireclick update --from-repo . --force`.
+
+---
+
+## [0.5.4]
+
+### Changed
+- **Public MIT Repository & Consolidated `macos-26` `arm64` Release CI:** Retired Intel `x86_64-apple-darwin` CI builds in favor of a single `macos-26` Apple Silicon job with an explicit `otool -L` smoke check verifying both `Accelerate.framework` and `FoundationModels.framework` linkage.
+
+### Fixed
+- **Rust 1.101.0 Clippy Compliance:** Resolved `clippy::ifs_as_logical_ops` (`tasks.rs`, `model_routing.rs`), `clippy::unnecessary_lazy_evaluations` (`decision.rs`), and `clippy::bufreader_stdin` (`mcp.rs`, generalizing MCP stream readers to `R: BufRead`).
+
+---
 
 ## [0.5.2]
 

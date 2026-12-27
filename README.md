@@ -23,42 +23,44 @@ Every layer is configurable per user (`~/.agents/fireclick/config.toml`) and per
 
 ## Quick Install
 
-### Build & Install the Binary Locally
+No Rust toolchain or source checkout required. Download the latest SHA-256-verified release binary (`darwin-aarch64`, `linux-x86_64`, or `linux-aarch64`), then let `fireclick update` stage the matching plugin bundle and install into all detected harnesses:
 
 ```sh
-cargo build --release
+# 1. Bootstrap the release binary (macOS Apple Silicon or Linux x86_64/aarch64)
+os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+arch="$(uname -m | sed 's/arm64/aarch64/; s/amd64/x86_64/')"
+asset="fireclick-${os}-${arch}.tar.gz"
+base="https://github.com/mikestopcontinues/fireclick/releases/latest/download"
+
+stage="$(mktemp -d)"
+curl -fsSL "${base}/${asset}" -o "${stage}/${asset}"
+curl -fsSL "${base}/${asset}.sha256" -o "${stage}/${asset}.sha256"
+(cd "${stage}" && (sha256sum -c "${asset}.sha256" 2>/dev/null || shasum -a 256 -c "${asset}.sha256"))
+tar -xzf "${stage}/${asset}" -C "${stage}"
 mkdir -p ~/.agents/fireclick/bin
-cp target/release/fireclick ~/.agents/fireclick/bin/fireclick
+install -m 0755 "${stage}/fireclick" ~/.agents/fireclick/bin/fireclick
+rm -rf "${stage}"
+
+# 2. Stage versioned plugins and install into all detected harnesses
+#    (Antigravity, Claude Code, Codex, Grok, Pi)
+~/.agents/fireclick/bin/fireclick update
 ```
 
-*(Plugin launchers also auto-discover `<repo>/target/release/fireclick` in local checkouts or download a SHA-256-verified release binary on first run.)*
+### Keeping Everything Up to Date & Verified
 
-### Install Per Harness
+```sh
+fireclick update                          # update binary + staged plugins + all detected harnesses
+fireclick update --harness claude,codex   # update specific harness(es) only
+fireclick update --check                  # read-only freshness + per-harness health check (exits 2 if behind/drifted)
+fireclick doctor --check-updates          # full workspace, model, and harness health + latest release check
+```
 
-- **Claude Code:**
-  ```sh
-  claude plugin marketplace add /path/to/fireclick/plugins
-  claude plugin install fireclick@fireclick-plugins
-  ```
-- **Codex (`0.172+`):**
-  ```sh
-  codex plugin marketplace add /path/to/fireclick/plugins
-  codex plugin add fireclick@fireclick-plugins
-  ```
-- **Grok:**
-  ```sh
-  grok plugin install /path/to/fireclick/plugins/grok --trust
-  ```
-- **Antigravity:**
-  Auto-discovered inside this repo via `.agents/plugins/fireclick/`. For global discovery across all workspaces:
-  ```sh
-  mkdir -p ~/.gemini/config/plugins
-  ln -s /path/to/fireclick/plugins/antigravity ~/.gemini/config/plugins/fireclick
-  ```
-- **Pi:**
-  ```sh
-  pi install /path/to/fireclick/plugins/pi
-  ```
+### Building from Source (Contributors)
+
+```sh
+cargo build --release --bin fireclick
+./target/release/fireclick update --from-repo . --force
+```
 
 ## Onboarding & Safe Credential Configuration
 
@@ -115,7 +117,7 @@ Vault write-ownership boundaries default to `writable_dirs = ["_agent", "_inbox"
 - [skills/](skills/) — 14 portable Markdown skills (`configure`, `knowledge`, `tasks`, `orchestrate`, `delegate`, `alternatives`, `research`, `document`, `reframe`, `raise-the-bar`, `grind`, `review`, `verify`, `loop`)
 - [agents/](agents/) & [references/](references/) — Portable named critics (`project-{skeptic,verifier,security}.md`) and `<1 ms` `#anchor`-sliced domain playbooks (`empirical-analysis.md`, `dag-and-peers.md`, `loop-contract.md`, `document-templates.md`)
 - [plugins/](plugins/README.md) — Validated per-harness plugin bundles & marketplace manifests
-- [scripts/release.ts](scripts/release.ts) & [.github/workflows/release.yml](.github/workflows/release.yml) — Lockstep SemVer release CLI (defaulting to `patch`, with `minor`/`major` overrides across `Cargo.toml`, `Cargo.lock`, all plugin manifests, and all 6 launcher scripts) and multi-platform (`darwin`/`linux` × `aarch64`/`x86_64`) static release pipeline publishing SHA-256 sidecars, `SHA256SUMS`, build provenance attestations, and the `refs/tags/published` release-channel ref
+- [scripts/release.ts](scripts/release.ts) & [.github/workflows/release.yml](.github/workflows/release.yml) — Lockstep SemVer release CLI (defaulting to `patch`, with `minor`/`major` overrides across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 launcher scripts) and multi-platform (`darwin-aarch64` on `macos-26` + static `musl` `linux-x86_64`/`linux-aarch64` + `fireclick-plugins.tar.gz`) release pipeline publishing SHA-256 sidecars, `SHA256SUMS`, public GitHub build provenance attestations, and the monotonic `refs/tags/published` release-channel ref
 - [evals/](evals/README.md) — Tier-0 component/decision benchmark, 4-fixture metamorphic grader fuzzer ([evals/grader-fuzz.ts](evals/grader-fuzz.ts)), automated stream-log trace forensics ([evals/trace-forensics.ts](evals/trace-forensics.ts)), contextual Matched-Pairs Bayesian Dueling Bandit with 2D MAP-Elites QD archive, Failure-Trajectory Insights clustering, & plateau strategy rotation ([evals/bandit.ts](evals/bandit.ts)), & multi-session `--cache-s1` / `concurrentPeers` / `chaosSigkill` parity runner (`--suite canary-8`, `--suite phase6-chaos`, `--suite global-cross-project`)
 - [CHANGELOG.md](CHANGELOG.md), [docs/architecture.md](docs/architecture.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/plan.md](docs/plan.md), [docs/logs.md](docs/logs.md), & [docs/research/eval-methodology-and-bandit.md](docs/research/eval-methodology-and-bandit.md) — Release history, system design, empirical results, incremental roadmap, architectural log, and Research Loop v2 playbook
 
