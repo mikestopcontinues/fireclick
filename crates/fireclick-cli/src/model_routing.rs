@@ -2292,15 +2292,12 @@ pub fn recommend_route(
         .filter(|f| f != "other")
         .or_else(|| cfg.preferred_family.clone());
 
-    let trigger_alt = if req.same_family {
-        false
-    } else {
-        req.need_alt
+    let trigger_alt = !req.same_family
+        && (req.need_alt
             || signal_alt
             || matches!(effective_role, RoutingRole::Critic)
             || matches!(req.task, Some(RoutingTask::Security))
-            || req.stuck_attempts >= 2
-    };
+            || req.stuck_attempts >= 2);
 
     let mut reasons = Vec::new();
     if let Some(ref sig) = req.prompt_signals {

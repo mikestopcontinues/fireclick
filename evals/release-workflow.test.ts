@@ -38,13 +38,8 @@ const WORKFLOW_PATH = join(REPO_ROOT, ".github/workflows/release.yml");
 const EXPECTED_TARGETS = [
   {
     rustTarget: "aarch64-apple-darwin",
-    runnerOs: "macos-15",
+    runnerOs: "macos-26",
     asset: "fireclick-darwin-aarch64.tar.gz",
-  },
-  {
-    rustTarget: "x86_64-apple-darwin",
-    runnerOs: "macos-15",
-    asset: "fireclick-darwin-x86_64.tar.gz",
   },
   {
     rustTarget: "x86_64-unknown-linux-musl",
@@ -167,7 +162,7 @@ function spawnAsync(
 }
 
 describe(".github/workflows/release.yml static contract & clean-room audit", () => {
-  it("covers all 4 release targets, assets, sidecars, SHA256SUMS, provenance attestation, and clean-room rules", () => {
+  it("covers all 3 release targets, assets, sidecars, SHA256SUMS, provenance attestation, and clean-room rules", () => {
     assert.ok(existsSync(WORKFLOW_PATH), `Missing workflow file at ${WORKFLOW_PATH}`);
     const yaml = readFileSync(WORKFLOW_PATH, "utf8");
 
@@ -195,7 +190,10 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.doesNotMatch(yaml, /actions\/checkout@v4|actions\/setup-node@v4/);
     assert.match(yaml, /package-manager-cache:\s*false/);
 
-    // All 4 targets + exact asset names + runner images.
+    // All 3 targets + exact asset names + runner images (Intel macOS retired in favor of single arm64 macos-26).
+    assert.doesNotMatch(yaml, /x86_64-apple-darwin|fireclick-darwin-x86_64|macos-15/);
+    assert.match(yaml, /Accelerate\.framework/);
+    assert.match(yaml, /FoundationModels\.framework/);
     for (const entry of EXPECTED_TARGETS) {
       assert.ok(
         yaml.includes(`target: ${entry.rustTarget}`),
@@ -321,7 +319,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
       assert.equal(expectedVersionPayload.name, "fireclick");
       assert.match(expectedVersionPayload.version, /^\d+\.\d+\.\d+/);
 
-      // Package all 4 assets + `.sha256` sidecars + consolidated `SHA256SUMS` using the exact release.yml pipeline.
+      // Package all 3 assets + `.sha256` sidecars + consolidated `SHA256SUMS` using the exact release.yml pipeline.
       const distDir = join(sandbox, "dist");
       mkdirSync(distDir, { recursive: true });
 
@@ -381,7 +379,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         assert.equal(sidecarText, `${expectedHex}  ${entry.asset}`);
       }
 
-      // Assemble and verify consolidated SHA256SUMS across all 4 targets.
+      // Assemble and verify consolidated SHA256SUMS across all 3 targets.
       const sumsStep = spawnSync(
         "sh",
         [
@@ -391,7 +389,6 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
             cd "$1"
             LC_ALL=C sort -k2 \
               fireclick-darwin-aarch64.tar.gz.sha256 \
-              fireclick-darwin-x86_64.tar.gz.sha256 \
               fireclick-linux-aarch64.tar.gz.sha256 \
               fireclick-linux-x86_64.tar.gz.sha256 \
               > SHA256SUMS
@@ -408,12 +405,11 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
       );
       assert.equal(sumsStep.status, 0, `Consolidated SHA256SUMS check failed:\n${sumsStep.stderr}`);
       const sumsLines = readFileSync(join(distDir, "SHA256SUMS"), "utf8").trim().split("\n");
-      assert.equal(sumsLines.length, 4);
+      assert.equal(sumsLines.length, 3);
       assert.deepEqual(
         sumsLines.map((line) => line.split(/\s+/)[1]),
         [
           "fireclick-darwin-aarch64.tar.gz",
-          "fireclick-darwin-x86_64.tar.gz",
           "fireclick-linux-aarch64.tar.gz",
           "fireclick-linux-x86_64.tar.gz",
         ],

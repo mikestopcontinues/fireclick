@@ -714,15 +714,11 @@ impl KnowledgeStore {
                         let is_unresolved = match dec {
                             None => true,
                             Some(ref e) => {
-                                if e.status == EntryStatus::Withdrawn {
-                                    true
-                                } else if e.open_decision {
-                                    !self
-                                        .is_valid_horizon_preanswer(e)
-                                        .map_err(|err| TaskGateError::Storage(err.to_string()))?
-                                } else {
-                                    false
-                                }
+                                e.status == EntryStatus::Withdrawn
+                                    || (e.open_decision
+                                        && !self.is_valid_horizon_preanswer(e).map_err(|err| {
+                                            TaskGateError::Storage(err.to_string())
+                                        })?)
                             }
                         };
                         if is_unresolved {

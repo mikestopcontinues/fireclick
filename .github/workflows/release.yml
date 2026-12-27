@@ -162,13 +162,9 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26
             asset: fireclick-darwin-aarch64.tar.gz
             smoke_run: true
-          - target: x86_64-apple-darwin
-            os: macos-15
-            asset: fireclick-darwin-x86_64.tar.gz
-            smoke_run: false
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             asset: fireclick-linux-x86_64.tar.gz
@@ -221,6 +217,12 @@ jobs:
           bin="target/${{ matrix.target }}/release/fireclick"
           test -x "${bin}"
           "${bin}" --version-json
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            otool -L "${bin}"
+            otool -L "${bin}" | grep -q "Accelerate.framework"
+            otool -L "${bin}" | grep -q "FoundationModels.framework"
+            echo "Verified macOS Accelerate + FoundationModels linkage: ${bin}"
+          fi
           if [ "${RUNNER_OS}" = "Linux" ]; then
             if ldd "${bin}" 2>&1 | grep -Eqi "not a dynamic executable|statically linked"; then
               echo "Verified static musl binary: ${bin}"
@@ -291,7 +293,6 @@ jobs:
           cd dist
           for asset in \
             fireclick-darwin-aarch64.tar.gz \
-            fireclick-darwin-x86_64.tar.gz \
             fireclick-linux-aarch64.tar.gz \
             fireclick-linux-x86_64.tar.gz
           do
@@ -300,11 +301,10 @@ jobs:
           done
           LC_ALL=C sort -k2 \
             fireclick-darwin-aarch64.tar.gz.sha256 \
-            fireclick-darwin-x86_64.tar.gz.sha256 \
             fireclick-linux-aarch64.tar.gz.sha256 \
             fireclick-linux-x86_64.tar.gz.sha256 \
             > SHA256SUMS
-          test "$(wc -l < SHA256SUMS | tr -d ' ')" = "4"
+          test "$(wc -l < SHA256SUMS | tr -d ' ')" = "3"
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -337,8 +337,6 @@ jobs:
           files: |
             dist/fireclick-darwin-aarch64.tar.gz
             dist/fireclick-darwin-aarch64.tar.gz.sha256
-            dist/fireclick-darwin-x86_64.tar.gz
-            dist/fireclick-darwin-x86_64.tar.gz.sha256
             dist/fireclick-linux-aarch64.tar.gz
             dist/fireclick-linux-aarch64.tar.gz.sha256
             dist/fireclick-linux-x86_64.tar.gz
