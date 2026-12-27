@@ -153,7 +153,7 @@ bootstrap_release_download() {
     *) return 1 ;;
   esac
 
-  tag="${FIRECLICK_RELEASE_TAG:-v0.5.3}"
+  tag="${FIRECLICK_RELEASE_TAG:-v0.5.4}"
   asset="fireclick-${os}-${arch}.tar.gz"
   base_url="${FIRECLICK_RELEASE_BASE_URL:-https://github.com/mikestopcontinues/fireclick/releases/download/${tag}}"
 
