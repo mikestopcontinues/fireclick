@@ -6,8 +6,7 @@ Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), [docs
 
 `fireclick` is a clean-room, **MIT-licensed** standalone Rust binary and 5-harness plugin suite (`Claude Code`, `Codex`, `Grok`, `Antigravity`, `Pi`) delivering three configurable layers: **Knowledge** (`L0` brief + `L1` facts/decisions/rules + `L2` redacted session archive), **Tasks** (`requires`/`uses` DAG + transitive staleness + hard closure gates), and **Workflow** (System-1 `DecisionEngine` semantic guardrails, path soft-claims, away-human orchestration, and constant-re-entry status reporting).
 
-- Keep the codebase 100% clean-room MIT: never introduce hardcoded user home paths, secrets, PII, or proprietary third-party material.
-- **Private repository (do not suggest or ask about going public):** `mikestopcontinues/fireclick` is a **private** GitHub repository. Push verified commits on local `master` to private `origin`; never make the repository public and never proactively ask or suggest making it public — wait for Mike to bring it up himself.
+- Keep the codebase 100% clean-room MIT: never introduce hardcoded user home paths, secrets, PII, or proprietary third-party material. `mikestopcontinues/fireclick` is a **public, MIT-licensed** GitHub repository — verify zero secrets, PII, or hardcoded local paths before every push and release.
 
 ## Self-Hosted State (`.fireclick/entries.jsonl`)
 
@@ -46,4 +45,4 @@ In user-facing chat, refer to tasks, rules, and decisions by plain human names (
 - **Decided (optional):** Only meaningful forks worth surfacing, in readable trade-off prose; include an explicit `undo:` command only for live, external, config, or hard-to-undo actions.
 - **Stale (optional):** Clear mechanical drift quietly in the background and fold decision-causing drift into the affected `Needs you` item; list standalone `Stale` only for non-blocking drift that needs human eyes.
 - **In progress (optional):** Active work only (running background jobs, open worktrees, unfinished multi-step work); mention queued next-up suggestions only at milestone wrap-ups or when asked.
-- **Needs you (ALWAYS LAST when non-empty):** Numbered (`1.`, `2.`, …) open decisions ordered by blast radius — crisp 2–3 line paragraph for simple binary/confirmations, expanding to lettered `A`/`B`/`C` options with `(Recommended)` first and trade-offs when weighing multiple choices, plus what it blocks and exact commands marked *not run* for ask-first external actions (such as making the repository public or publishing a release).
+- **Needs you (ALWAYS LAST when non-empty):** Numbered (`1.`, `2.`, …) open decisions ordered by blast radius — crisp 2–3 line paragraph for simple binary/confirmations, expanding to lettered `A`/`B`/`C` options with `(Recommended)` first and trade-offs when weighing multiple choices, plus what it blocks and exact commands marked *not run* for ask-first external actions (such as destructive remote changes or irreversible external actions).
