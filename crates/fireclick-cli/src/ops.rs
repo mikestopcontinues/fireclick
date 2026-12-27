@@ -1188,7 +1188,8 @@ impl SkillOut {
             Self::Status(val) => render_status_human_str(val),
             Self::KbBrief(val) => val["brief"]
                 .as_str()
-                .or_else(|| val["subagent_brief"].as_str()).map_or_else(|| pretty_json(val), ToString::to_string),
+                .or_else(|| val["subagent_brief"].as_str())
+                .map_or_else(|| pretty_json(val), ToString::to_string),
             Self::KbQuery(val) => {
                 if let Some(content) = val.get("content").and_then(Value::as_str) {
                     return format!("{content}\n");

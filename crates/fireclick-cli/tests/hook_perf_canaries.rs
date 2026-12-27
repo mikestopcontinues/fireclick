@@ -386,7 +386,10 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
         "Stop heap bytes exceeded CI ceiling (<= 48KB): {stop101_m:?}"
     );
     assert!(
-        noop_m.sql.reads <= 6 && noop_m.sql.writes == 0 && noop_m.allocs <= 180 && noop_m.alloc_bytes <= 12_288,
+        noop_m.sql.reads <= 6
+            && noop_m.sql.writes == 0
+            && noop_m.allocs <= 180
+            && noop_m.alloc_bytes <= 12_288,
         "Unchanged transcript Stop fast-path exceeded tight CI ceiling: {noop_m:?}"
     );
 

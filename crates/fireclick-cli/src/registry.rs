@@ -891,11 +891,21 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
             );
         }
         let batch_desc = match (has_kb, include_vault, has_tasks) {
-            (true, true, true) => "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), draft Markdown notes into `_inbox/` (`vault_inbox`), or create/transition tasks (`task` / `transition`) in one atomic call.",
-            (true, true, false) => "Record or update durable personal memories (`entry` / `supersede`), open or answer decisions (`decision`), or draft Markdown notes into `_inbox/` (`vault_inbox`) in one atomic call.",
-            (true, false, true) => "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), or create/transition tasks (`task` / `transition`) in one atomic call.",
-            (true, false, false) => "Record or update durable memories (`entry` / `supersede`) or open/answer decisions (`decision`) in one atomic call.",
-            (false, _, true) => "Create, update, or transition dependency-tracked tasks (`task` / `transition`) in one atomic call.",
+            (true, true, true) => {
+                "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), draft Markdown notes into `_inbox/` (`vault_inbox`), or create/transition tasks (`task` / `transition`) in one atomic call."
+            }
+            (true, true, false) => {
+                "Record or update durable personal memories (`entry` / `supersede`), open or answer decisions (`decision`), or draft Markdown notes into `_inbox/` (`vault_inbox`) in one atomic call."
+            }
+            (true, false, true) => {
+                "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), or create/transition tasks (`task` / `transition`) in one atomic call."
+            }
+            (true, false, false) => {
+                "Record or update durable memories (`entry` / `supersede`) or open/answer decisions (`decision`) in one atomic call."
+            }
+            (false, _, true) => {
+                "Create, update, or transition dependency-tracked tasks (`task` / `transition`) in one atomic call."
+            }
             (false, _, false) => "Apply structured state updates.",
         };
         tools.push(build_tool_schema_entry(

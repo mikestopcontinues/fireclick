@@ -162,7 +162,8 @@ fn is_ephemeral_subagent_stop(payload: &Value) -> bool {
             return true;
         }
     }
-    env::var("FIRECLICK_ROLE").is_ok_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "worker" | "critic"))
+    env::var("FIRECLICK_ROLE")
+        .is_ok_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "worker" | "critic"))
 }
 
 impl SessionHookState {
@@ -273,9 +274,11 @@ pub fn handle_hook_with_stdin(
         explicit_cwd.is_none() || (w11_ambient_enabled && is_non_project_ambient_dir(&cwd));
     if allow_ambient_override && !is_inside_git_repo(&cwd) {
         let ambient = is_non_project_ambient_dir(&cwd);
-        if matches!(event_kind, HookEventKind::PreToolUse | HookEventKind::PostToolUse)
-            && let Some(target_repo) =
-                infer_git_repo_from_payload(&cwd, &payload, ambient, w11_ambient_enabled)
+        if matches!(
+            event_kind,
+            HookEventKind::PreToolUse | HookEventKind::PostToolUse
+        ) && let Some(target_repo) =
+            infer_git_repo_from_payload(&cwd, &payload, ambient, w11_ambient_enabled)
         {
             if ambient {
                 record_ambient_session_repo_redirect(&cwd, &session_id, &target_repo);
@@ -283,7 +286,10 @@ pub fn handle_hook_with_stdin(
             cwd = target_repo;
         } else if w11_ambient_enabled
             && ambient
-            && matches!(event_kind, HookEventKind::SessionStart | HookEventKind::TurnStart)
+            && matches!(
+                event_kind,
+                HookEventKind::SessionStart | HookEventKind::TurnStart
+            )
             && let Some(target_repo) = infer_git_repo_from_prompt_text(&cwd, &payload)
         {
             record_ambient_session_repo_redirect(&cwd, &session_id, &target_repo);
@@ -699,7 +705,9 @@ fn handle_turn_or_session_start(
         if state.last_brief_digest.as_deref() == Some(current_fp.as_str()) {
             if !staged_updates.is_empty() {
                 state.save(&runtime.config.workspace.store_dir, session_id);
-                return Ok(Some(format_antigravity_inject(&staged_updates.join("\n\n"))));
+                return Ok(Some(format_antigravity_inject(
+                    &staged_updates.join("\n\n"),
+                )));
             }
             if needs_first_prompt_l2_scout {
                 state.prompt_l2_scouted = true;
@@ -1050,7 +1058,8 @@ fn handle_pre_tool_use(
     // 2. Collect soft-claim overlap advisories (and enforce earlier-claim-leads SQLite subtree leases under W2).
     let mut advisories: Vec<String> = Vec::new();
     if crate::runtime::exp_w13_subagent_route_hook_enabled()
-        && let Some(route_hint) = advise_subagent_model_route(runtime, &tool_name, tool_args, payload)
+        && let Some(route_hint) =
+            advise_subagent_model_route(runtime, &tool_name, tool_args, payload)
     {
         advisories.push(route_hint);
     }
@@ -1195,7 +1204,8 @@ fn handle_pre_tool_use(
             .into_iter()
             .filter(|l| {
                 l.session_id.as_deref() == Some(session_id)
-                    || env::var("FIRECLICK_OWNER").is_ok_and(|me| fc_core::same_owner_tree(&me, &l.owner))
+                    || env::var("FIRECLICK_OWNER")
+                        .is_ok_and(|me| fc_core::same_owner_tree(&me, &l.owner))
             })
             .flat_map(|l| l.path_globs)
             .collect();
@@ -1345,12 +1355,10 @@ fn handle_post_tool_use(
             }
         }
         if runtime.config.workspace.is_git_repo {
-            let drifted = runtime
-                .store
-                .mark_drifted_anchors_for_paths(
-                    &runtime.config.workspace.workspace_root,
-                    &target_paths,
-                )?;
+            let drifted = runtime.store.mark_drifted_anchors_for_paths(
+                &runtime.config.workspace.workspace_root,
+                &target_paths,
+            )?;
             let _ = runtime.store.materialize_stale_tasks();
             if !drifted.is_empty() {
                 let _ = runtime.sync_jsonl_after_write();
@@ -1767,10 +1775,7 @@ fn handle_stop(
     if !handled_by_transcript {
         let inline_turns = collect_inline_stop_turns(payload, state.last_prompt.as_deref());
         if !inline_turns.is_empty() {
-            let existing_count = runtime
-                .sessions
-                .session_turn_count(session_id)
-                .unwrap_or(0);
+            let existing_count = runtime.sessions.session_turn_count(session_id).unwrap_or(0);
             let new_turns: &[TurnInput] = if inline_turns.len() > existing_count {
                 &inline_turns[existing_count..]
             } else if existing_count == 0 {
@@ -2316,7 +2321,9 @@ fn expand_tilde_or_home_path(raw: &str, parent_cwd: &Path) -> Option<PathBuf> {
 
 fn infer_git_repo_from_text_tokens(parent_cwd: &Path, text: &str) -> Option<PathBuf> {
     let mut matched_repo: Option<PathBuf> = None;
-    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '{' | '}' | '[' | ']')) {
+    for tok in text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '{' | '}' | '[' | ']'))
+    {
         let mut cleaned = tok.trim_matches(|c: char| {
             matches!(
                 c,
@@ -2450,7 +2457,10 @@ pub(crate) fn lookup_ambient_session_repo_redirect_for_mcp() -> Option<PathBuf> 
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if now.duration_since(modified).is_ok_and(|age| age.as_secs() > 900) {
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age.as_secs() > 900)
+        {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -2495,16 +2505,12 @@ fn record_session_peer_heartbeat(
         .ok()
         .filter(|o| o.status.success())
         .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let active_task_id = runtime
-        .store
-        .list_all_tasks()
-        .ok()
-        .and_then(|tasks| {
-            tasks
-                .into_iter()
-                .find(|t| t.status == fc_core::TaskStatus::InProgress)
-                .map(|t| t.id)
-        });
+    let active_task_id = runtime.store.list_all_tasks().ok().and_then(|tasks| {
+        tasks
+            .into_iter()
+            .find(|t| t.status == fc_core::TaskStatus::InProgress)
+            .map(|t| t.id)
+    });
     let harness = match target {
         HookTarget::ClaudeCode => "claude",
         HookTarget::Codex => "codex",
@@ -2578,7 +2584,8 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
             || low.contains("must never ")
             || low.contains("never shrink")
             || low.contains("stop shrinking")
-            || (low.contains("cap ") && (low.contains(" at ") || low.contains("per hour") || low.contains("per day")))
+            || (low.contains("cap ")
+                && (low.contains(" at ") || low.contains("per hour") || low.contains("per day")))
             || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
             || (low.contains("never use ") && low.len() >= 24)
             || (low.contains("do not touch ") && low.len() >= 24);
@@ -2591,11 +2598,7 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
         if existing.iter().any(|e| e.id == id) {
             continue;
         }
-        let title_raw = line
-            .split(['.', ';'])
-            .next()
-            .unwrap_or(line)
-            .trim();
+        let title_raw = line.split(['.', ';']).next().unwrap_or(line).trim();
         let title: String = title_raw.chars().take(92).collect();
         let entry = fc_core::NewEntry {
             id: Some(id),
@@ -2770,7 +2773,8 @@ fn capture_needs_you_decisions_from_reply(
             && trimmed
                 .split_once(". ")
                 .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        let starts_top_bullet = !is_indented && (trimmed.starts_with("- ") || trimmed.starts_with("* "));
+        let starts_top_bullet =
+            !is_indented && (trimmed.starts_with("- ") || trimmed.starts_with("* "));
         if starts_numbered {
             flush_item(&mut cur_title, &mut cur_body, &mut items);
             if let Some((_, rest)) = trimmed.split_once(". ") {
@@ -2817,7 +2821,9 @@ fn capture_needs_you_decisions_from_reply(
             e.kind == fc_core::EntryKind::Decision
                 && e.open_decision
                 && (e.title.to_ascii_lowercase() == low_t
-                    || e.title.to_ascii_lowercase().contains(&low_t[..low_t.len().min(32)]))
+                    || e.title
+                        .to_ascii_lowercase()
+                        .contains(&low_t[..low_t.len().min(32)]))
         });
         if dup {
             continue;
@@ -3592,7 +3598,8 @@ fn strip_harness_operational_lines(input: &str) -> String {
             || trimmed.starts_with("Task logs are available at:")
             || trimmed.starts_with("The tool's output was truncated due to being too long.")
             || trimmed.starts_with("Here is a preview with the middle of the output truncated:")
-            || trimmed.starts_with("[Notice] All your subagents and background tasks have been stopped")
+            || trimmed
+                .starts_with("[Notice] All your subagents and background tasks have been stopped")
             || trimmed == "<USER_REQUEST>"
             || trimmed == "</USER_REQUEST>"
         {

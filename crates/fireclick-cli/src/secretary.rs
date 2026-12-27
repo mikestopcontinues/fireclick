@@ -131,7 +131,9 @@ pub fn build_secretary_report(
         };
         let entries = store.list_active_entries().unwrap_or_default();
         let tasks = store.list_all_tasks().unwrap_or_default();
-        let active_peers = store.list_active_peer_sessions("", 1_800).unwrap_or_default();
+        let active_peers = store
+            .list_active_peer_sessions("", 1_800)
+            .unwrap_or_default();
 
         let needs_you: Vec<SecretaryDecisionCard> = entries
             .iter()
@@ -214,14 +216,15 @@ pub fn secretary_answer_decision(
     answer: &str,
 ) -> Result<Value, CliError> {
     let registry = ProjectRegistry::load(&home.registry_path())?;
-    let entry = registry.resolve_project(project_slug).map_err(|e| {
-        CliError::Usage(format!("cannot resolve project '{project_slug}': {e}"))
-    })?;
+    let entry = registry
+        .resolve_project(project_slug)
+        .map_err(|e| CliError::Usage(format!("cannot resolve project '{project_slug}': {e}")))?;
     let ws_path = PathBuf::from(&entry.workspace_root);
     if !ws_path.is_dir() {
         return Err(CliError::Usage(format!(
             "project '{}' workspace path does not exist: {}",
-            entry.slug, entry.workspace_root.display()
+            entry.slug,
+            entry.workspace_root.display()
         )));
     }
     let runtime = AppRuntime::open(&ws_path)?;

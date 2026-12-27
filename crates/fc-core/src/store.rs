@@ -1904,12 +1904,13 @@ impl KnowledgeStore {
         let mut rendered_ids: BTreeSet<String> = BTreeSet::new();
         let mut binding_lines = Vec::new();
         let mut fact_lines = Vec::new();
-        let strict_signal_gate = !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        });
+        let strict_signal_gate =
+            !std::env::var("FIRECLICK_EXP_UPLEVEL_SIGNAL_GATE").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            });
         let mut inline_unanchored_inferred = 0usize;
 
         for entry in &ordered_clean {
@@ -2600,11 +2601,7 @@ impl LocalShadowKey {
             kind: entry.kind,
             normalized_title: normalize_shadow_title(&entry.title),
             supersedes_id: entry.supersedes_id.clone(),
-            tags_lower: entry
-                .tags
-                .iter()
-                .map(|t| t.to_ascii_lowercase())
-                .collect(),
+            tags_lower: entry.tags.iter().map(|t| t.to_ascii_lowercase()).collect(),
         }
     }
 }
@@ -2934,7 +2931,8 @@ impl KnowledgeStore {
                     input.critical_count, input.high_count
                 )));
             }
-            if (input.medium_count > 0 || input.low_count > 0) && input.triaged_medium_low.is_empty()
+            if (input.medium_count > 0 || input.low_count > 0)
+                && input.triaged_medium_low.is_empty()
             {
                 return Err(CoreError::InvalidArgument(format!(
                     "Validation verdict='pass' with medium={} / low={} requires explicit `triaged_medium_low` entries recording whether each item was 'fixed' or 'declined' with a concrete reason.",

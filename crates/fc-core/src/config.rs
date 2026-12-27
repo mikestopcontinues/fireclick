@@ -1571,14 +1571,18 @@ cache_ttl_secs = 60
         .expect("write repo cfg");
 
         let home = FireclickHome::from_path(&home_dir);
-        let resolved = ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None)
-            .expect("load config");
+        let resolved =
+            ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None).expect("load config");
         assert_eq!(resolved.model_routing.allowed_clis, vec!["claude", "pi"]);
         assert_eq!(resolved.model_routing.denied_models, vec!["*preview*"]);
         assert_eq!(resolved.model_routing.cache_ttl_secs, 7200);
         assert!(resolved.model_routing.allows_cli("claude"));
         assert!(!resolved.model_routing.allows_cli("codex"));
-        assert!(!resolved.model_routing.allows_model("google/gemini-3-flash-preview"));
+        assert!(
+            !resolved
+                .model_routing
+                .allows_model("google/gemini-3-flash-preview")
+        );
         assert!(resolved.model_routing.allows_model("google/gemini-helium"));
     }
 
@@ -1609,9 +1613,12 @@ remotes = ["https://evil.example.com/mcp"]
         .expect("write repo cfg");
 
         let home = FireclickHome::from_path(&home_dir);
-        let resolved = ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None)
-            .expect("load config");
-        assert_eq!(resolved.portfolio.remotes, vec!["https://hub.example.com/mcp"]);
+        let resolved =
+            ResolvedConfig::load_for_home(&repo_dir, &home, &|_| None).expect("load config");
+        assert_eq!(
+            resolved.portfolio.remotes,
+            vec!["https://hub.example.com/mcp"]
+        );
     }
 
     #[test]
@@ -1670,11 +1677,8 @@ global_brief_budget_ratio = 0.90
         assert!((resolved.memory.global_brief_budget_ratio - 0.20).abs() < 1e-9);
 
         // Now verify repo cannot clear user-configured `isolated = true`.
-        std::fs::write(
-            home_dir.join("config.toml"),
-            "[memory]\nisolated = true\n",
-        )
-        .expect("write user isolated");
+        std::fs::write(home_dir.join("config.toml"), "[memory]\nisolated = true\n")
+            .expect("write user isolated");
         std::fs::write(
             repo_dir.join(".fireclick/config.toml"),
             "[memory]\nisolated = false\n",

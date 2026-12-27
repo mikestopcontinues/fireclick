@@ -178,7 +178,10 @@ impl ExternalEffectLedger {
         Ok(out)
     }
 
-    fn save_records_atomic(&self, records: &BTreeMap<String, ExternalEffectRecord>) -> CoreResult<()> {
+    fn save_records_atomic(
+        &self,
+        records: &BTreeMap<String, ExternalEffectRecord>,
+    ) -> CoreResult<()> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {

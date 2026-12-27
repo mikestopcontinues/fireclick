@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
+use crate::fc_params as params;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use crate::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
-use crate::fc_params as params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -416,15 +416,16 @@ impl SessionArchive {
             prev_cursor.as_ref(),
         )?;
 
-        let new_turns: Vec<TurnInput> = if delta.was_reset || (prev_cursor.is_none() && existing_turns > 0) {
-            if delta.parsed_turns.len() > existing_turns {
-                delta.parsed_turns[existing_turns..].to_vec()
+        let new_turns: Vec<TurnInput> =
+            if delta.was_reset || (prev_cursor.is_none() && existing_turns > 0) {
+                if delta.parsed_turns.len() > existing_turns {
+                    delta.parsed_turns[existing_turns..].to_vec()
+                } else {
+                    Vec::new()
+                }
             } else {
-                Vec::new()
-            }
-        } else {
-            delta.parsed_turns
-        };
+                delta.parsed_turns
+            };
 
         let from_turn = existing_turns;
         let new_turn_seq = existing_turns + new_turns.len();
@@ -1557,8 +1558,7 @@ impl SessionArchive {
                          FROM sessions
                          WHERE project_id = ?1 AND signal_class = 'work'",
                     )?;
-                    let rows =
-                        stmt.query_map(params![ctx.project_id], |r| r.get::<String>(0))?;
+                    let rows = stmt.query_map(params![ctx.project_id], |r| r.get::<String>(0))?;
                     for r in rows {
                         visible.insert(r?);
                     }
@@ -1693,23 +1693,27 @@ fn read_transcript_delta(
                 // Mid-UTF-8 trailing write: hold offset here until the next flush completes the line.
                 break;
             }
-            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            consumed_bytes =
+                consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
             continue;
         };
         let trimmed = line_str.trim();
         if trimmed.is_empty() {
-            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            consumed_bytes =
+                consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             parse_single_json_event_with_ts(&val, &mut parsed_turns);
-            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            consumed_bytes =
+                consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
         } else {
             if !ends_with_nl {
                 // Partial JSON line without trailing newline: do not advance cursor past it.
                 break;
             }
-            consumed_bytes = consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
+            consumed_bytes =
+                consumed_bytes.saturating_add(u64::try_from(raw_line.len()).unwrap_or(0));
         }
     }
 
@@ -2391,7 +2395,11 @@ mod tests {
         // 1. Seed 100 initial turns (~20 KB+) and ingest once.
         let mut initial = String::new();
         for i in 0..100usize {
-            let role = if i.is_multiple_of(2) { "user" } else { "assistant" };
+            let role = if i.is_multiple_of(2) {
+                "user"
+            } else {
+                "assistant"
+            };
             initial.push_str(&format!(
                 "{{\"role\":\"{role}\",\"content\":\"Turn {i} payload padding to verify byte-offset seeking stays O(1) across long sessions\",\"ts\":\"2026-12-19T10:{:02}:{:02}Z\"}}\n",
                 i / 60,
@@ -2460,7 +2468,10 @@ mod tests {
             &transcript,
         )?;
         assert_eq!(r_completed.ingested_turns.len(), 1);
-        assert_eq!(r_completed.ingested_turns[0].content, "Turn 101 completed cleanly");
+        assert_eq!(
+            r_completed.ingested_turns[0].content,
+            "Turn 101 completed cleanly"
+        );
         assert_eq!(archive.session_turn_count("sess-o1")?, 102);
 
         // 5. Inode replacement (atomic write-temp + rename) resets cleanly and deduplicates prior turns.
@@ -2477,7 +2488,10 @@ mod tests {
         )?;
         assert!(r_swap.was_reset);
         assert_eq!(r_swap.ingested_turns.len(), 1);
-        assert_eq!(r_swap.ingested_turns[0].content, "Turn 102 after inode swap");
+        assert_eq!(
+            r_swap.ingested_turns[0].content,
+            "Turn 102 after inode swap"
+        );
         assert_eq!(archive.session_turn_count("sess-o1")?, 103);
 
         // 6. Truncation shorter than cursor resets cleanly with zero duplicate turns.

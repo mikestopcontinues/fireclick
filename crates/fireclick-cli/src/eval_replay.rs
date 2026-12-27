@@ -29,7 +29,9 @@ fn scrub_clean_room(raw: &str) -> String {
         while let Some(pos) = s.find(prefix) {
             let after = &s[pos + prefix.len()..];
             let end_offset = after
-                .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']'))
+                .find(|c: char| {
+                    c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']')
+                })
                 .unwrap_or(after.len());
             s.replace_range(pos..pos + prefix.len() + end_offset, "<HOME>");
         }

@@ -298,9 +298,7 @@ mod tests {
                     fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked if has_open_dec => {
                         FrontierBucket::NeedsYou
                     }
-                    fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked
-                        if has_other_block =>
-                    {
+                    fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked if has_other_block => {
                         FrontierBucket::Blocked
                     }
                     fc_core::TaskStatus::Open | fc_core::TaskStatus::Blocked => {

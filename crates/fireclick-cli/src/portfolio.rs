@@ -141,8 +141,9 @@ pub fn validate_directory_with_completed_ids(
                 {
                     let canon = fs::canonicalize(&target_file).unwrap_or(target_file);
                     let slugs = slug_cache.entry(canon.clone()).or_insert_with(|| {
-                        fs::read_to_string(&canon)
-                            .map_or_default(|content| extract_github_slugs_with_duplicates(&content))
+                        fs::read_to_string(&canon).map_or_default(|content| {
+                            extract_github_slugs_with_duplicates(&content)
+                        })
                     });
                     let wanted = normalize_anchor_lookup(anchor);
                     if !wanted.is_empty() && !slugs.contains(&wanted) {
@@ -914,7 +915,8 @@ fn probe_optional_gh_liveness(cwd: &Path, waiting_on: &str) -> String {
         return "unverified".to_string();
     };
     val.get("state")
-        .and_then(Value::as_str).map_or_else(|| "unverified".to_string(), str::to_ascii_lowercase)
+        .and_then(Value::as_str)
+        .map_or_else(|| "unverified".to_string(), str::to_ascii_lowercase)
 }
 
 fn parse_github_ref(raw: &str) -> Option<(Option<&str>, &str)> {
@@ -1142,7 +1144,10 @@ mod tests {
         assert_eq!(rep.projects[0].source, format!("remote:{live_url}"));
         assert_eq!(rep.waiting_on_you_projects, vec!["remote-billing"]);
         assert_eq!(rep.projects[1].source, "local");
-        assert_eq!(rep.ready_projects, vec![rt_local.config.workspace.project_id]);
+        assert_eq!(
+            rep.ready_projects,
+            vec![rt_local.config.workspace.project_id]
+        );
         assert_eq!(rep.remote_errors.len(), 1);
         assert_eq!(rep.remote_errors[0].url, unreachable_url);
         let human = format_portfolio_human(&rep);

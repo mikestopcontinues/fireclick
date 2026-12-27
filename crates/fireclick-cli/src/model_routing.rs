@@ -20,7 +20,8 @@ use crate::runtime::CliError;
 pub const MODEL_BANDS_CACHE_SCHEMA_VERSION: u32 = 2;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const EPOCH_BENCHMARKS_ZIP_URL: &str = "https://epoch.ai/data/benchmark_data.zip";
-const ARTIFICIAL_ANALYSIS_FREE_URL: &str = "https://artificialanalysis.ai/api/v2/language/models/free";
+const ARTIFICIAL_ANALYSIS_FREE_URL: &str =
+    "https://artificialanalysis.ai/api/v2/language/models/free";
 const FETCH_TIMEOUT_SECS: u64 = 12;
 const CLI_DISCOVERY_TIMEOUT_MS: u64 = 3_000;
 
@@ -551,12 +552,8 @@ pub fn aa_key_source_signature(config: &ResolvedConfig, home: &FireclickHome) ->
         "google",
         &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     );
-    let openrouter = provider_secret_source_sig(
-        config,
-        home,
-        "openrouter",
-        &["OPENROUTER_API_KEY"],
-    );
+    let openrouter =
+        provider_secret_source_sig(config, home, "openrouter", &["OPENROUTER_API_KEY"]);
     let fm = u8::from(fc_ai::macos_fm_available());
     format!("{aa};{google};{openrouter};fm={fm}")
 }
@@ -697,15 +694,17 @@ fn discover_codex_models() -> (String, Vec<CliModelAccess>) {
             };
             let efforts: Vec<String> = m
                 .get("supported_reasoning_levels")
-                .and_then(Value::as_array).map_or_else(|| {
-                    vec!["low".to_string(), "medium".to_string(), "high".to_string()]
-                }, |levels| {
-                    levels
-                        .iter()
-                        .filter_map(|l| l.get("effort").and_then(Value::as_str))
-                        .map(ToString::to_string)
-                        .collect()
-                });
+                .and_then(Value::as_array)
+                .map_or_else(
+                    || vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    |levels| {
+                        levels
+                            .iter()
+                            .filter_map(|l| l.get("effort").and_then(Value::as_str))
+                            .map(ToString::to_string)
+                            .collect()
+                    },
+                );
             out.push(CliModelAccess {
                 cli: "codex".to_string(),
                 cli_model_id: slug.to_string(),
@@ -737,11 +736,7 @@ fn discover_opencode_models(bin: &Path) -> Vec<CliModelAccess> {
             cli: "opencode".to_string(),
             cli_model_id: trimmed.to_string(),
             canonical_key: normalize_model_key(model),
-            supported_efforts: vec![
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-            ],
+            supported_efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
             provider_prefix: Some(prov.to_string()),
         });
     }
@@ -766,11 +761,14 @@ pub fn discover_local_clis(cfg: &ModelRoutingConfig, probe_subprocesses: bool) -
         };
         let allowed = cfg.allows_cli(name);
         let (source, models) = match name {
-            "pi" if probe_subprocesses => ("pi --list-models".to_string(), discover_pi_models(&path)),
-            "codex" => discover_codex_models(),
-            "opencode" if probe_subprocesses => {
-                ("opencode models".to_string(), discover_opencode_models(&path))
+            "pi" if probe_subprocesses => {
+                ("pi --list-models".to_string(), discover_pi_models(&path))
             }
+            "codex" => discover_codex_models(),
+            "opencode" if probe_subprocesses => (
+                "opencode models".to_string(),
+                discover_opencode_models(&path),
+            ),
             "claude" => ("catalog-family:anthropic".to_string(), Vec::new()),
             "grok" => ("catalog-family:xai".to_string(), Vec::new()),
             "agy" => ("catalog-family:google".to_string(), Vec::new()),
@@ -788,10 +786,7 @@ pub fn discover_local_clis(cfg: &ModelRoutingConfig, probe_subprocesses: bool) -
     clis
 }
 
-fn enrich_family_native_clis(
-    clis: &mut [DetectedCli],
-    variants: &[CatalogModelVariant],
-) {
+fn enrich_family_native_clis(clis: &mut [DetectedCli], variants: &[CatalogModelVariant]) {
     let mut by_family: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for v in variants {
         let entry = by_family
@@ -998,9 +993,10 @@ fn fetch_openrouter_models(
         }
         let entry = merged.entry(key.clone()).or_default();
         if entry.display_name.is_empty() {
-            entry.display_name = item
-                .get("name")
-                .and_then(Value::as_str).map_or_else(|| key.clone(), |n| n.split_once(": ").map_or(n, |(_, rest)| rest).to_string());
+            entry.display_name = item.get("name").and_then(Value::as_str).map_or_else(
+                || key.clone(),
+                |n| n.split_once(": ").map_or(n, |(_, rest)| rest).to_string(),
+            );
         }
         if entry.family.is_empty() || entry.family == "other" {
             entry.family = infer_model_family(raw_id);
@@ -1116,7 +1112,10 @@ fn fetch_epoch_benchmarks(
                 entry.family = infer_model_family(&key);
             }
             if let Some(e) = eff {
-                update_max(&mut entry.effort_scores.entry(e).or_default().general, norm_score);
+                update_max(
+                    &mut entry.effort_scores.entry(e).or_default().general,
+                    norm_score,
+                );
             } else {
                 update_max(&mut entry.base_scores.general, norm_score);
             }
@@ -1131,7 +1130,11 @@ fn fetch_epoch_benchmarks(
     for (file, col, tag) in [
         ("cursorbench_external.csv", "Score", "epoch-cursorbench"),
         ("frontierswe_external.csv", "Score", "epoch-frontierswe"),
-        ("frontiercode_external.csv", "Main score", "epoch-frontiercode"),
+        (
+            "frontiercode_external.csv",
+            "Main score",
+            "epoch-frontiercode",
+        ),
     ] {
         let rows = read_csv(file);
         let bench_max = rows
@@ -1194,8 +1197,16 @@ fn fetch_epoch_benchmarks(
     //    (Apex Agents, Vending-Bench 2), plus METR time horizons as fallback for older models.
     let mut autonomy_accum: BTreeMap<(String, Option<String>), Vec<f64>> = BTreeMap::new();
     for (file, col, tag) in [
-        ("apex_agents_external.csv", "Pass@1 score", "epoch-apex-agents"),
-        ("vending_bench_2_external.csv", "Score", "epoch-vending-bench-2"),
+        (
+            "apex_agents_external.csv",
+            "Pass@1 score",
+            "epoch-apex-agents",
+        ),
+        (
+            "vending_bench_2_external.csv",
+            "Score",
+            "epoch-vending-bench-2",
+        ),
     ] {
         let rows = read_csv(file);
         let bench_max = rows
@@ -1330,7 +1341,10 @@ fn fetch_epoch_benchmarks(
 /// `"Gemini Helium (High)"`, `"GPT-6.1 Terra (Non-reasoning)"`) and often appends a matching hyphenated suffix to `slug`
 /// (`gemini-helium-high`, `gpt-6-1-terra-non-reasoning`), while keeping non-effort names like `"Qwen3 Max (Preview)"`
 /// intact so `"qwen3-max"` is never misparsed as effort `"max"`.
-pub fn parse_aa_model_key_and_effort(slug: &str, name: Option<&str>) -> (String, String, Option<String>) {
+pub fn parse_aa_model_key_and_effort(
+    slug: &str,
+    name: Option<&str>,
+) -> (String, String, Option<String>) {
     let mut name_effort: Option<String> = None;
     let mut clean_name = name.unwrap_or("").trim().to_string();
 
@@ -1386,8 +1400,7 @@ pub fn parse_aa_model_key_and_effort(slug: &str, name: Option<&str>) -> (String,
         ("-none", "none", true),
     ] {
         if let Some(stripped) = key.strip_suffix(suffix) {
-            let confirmed = !requires_name_confirm
-                || name_effort.as_deref() == Some(mapped_eff);
+            let confirmed = !requires_name_confirm || name_effort.as_deref() == Some(mapped_eff);
             if confirmed && !stripped.is_empty() {
                 key = stripped.to_string();
                 if effort.is_none() {
@@ -1651,18 +1664,17 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
         } else {
             // Inherit unsuffixed `base_scores` ONLY onto a single non-low target effort (never onto
             // `low`/`minimal`/`none` so unsuffixed leaderboard rows cannot inflate cheap low-effort variants).
-            let inherit_effort: Option<String> = if !matches!(
-                default_eff.as_str(),
-                "low" | "minimal" | "none"
-            ) && m.effort_scores.contains_key(&default_eff)
-            {
-                Some(default_eff.clone())
-            } else {
-                ["high", "medium", "xhigh", "max"]
-                    .iter()
-                    .find(|&&cand| m.effort_scores.contains_key(cand))
-                    .map(|&s| s.to_string())
-            };
+            let inherit_effort: Option<String> =
+                if !matches!(default_eff.as_str(), "low" | "minimal" | "none")
+                    && m.effort_scores.contains_key(&default_eff)
+                {
+                    Some(default_eff.clone())
+                } else {
+                    ["high", "medium", "xhigh", "max"]
+                        .iter()
+                        .find(|&&cand| m.effort_scores.contains_key(cand))
+                        .map(|&s| s.to_string())
+                };
 
             for (eff, mut es) in m.effort_scores {
                 if inherit_effort.as_deref() == Some(eff.as_str()) {
@@ -1711,9 +1723,9 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
 pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
     match cli {
         "claude" => format!("claude -p --model {model_arg} --effort {effort} \"<task>\""),
-        "codex" => format!(
-            "codex exec -m {model_arg} -c model_reasoning_effort={effort} \"<task>\""
-        ),
+        "codex" => {
+            format!("codex exec -m {model_arg} -c model_reasoning_effort={effort} \"<task>\"")
+        }
         "grok" => format!("grok -m {model_arg} --effort {effort} \"<task>\""),
         "pi" => {
             let pi_eff = normalize_pi_thinking_level(effort);
@@ -1730,10 +1742,7 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
 
 fn cli_priority_for_family(cli: &str, family: &str) -> u8 {
     match (cli, family) {
-        ("claude", "anthropic")
-        | ("codex", "openai")
-        | ("grok", "xai")
-        | ("agy", "google") => 0,
+        ("claude", "anthropic") | ("codex", "openai") | ("grok", "xai") | ("agy", "google") => 0,
         ("pi", _) => 1,
         ("opencode", _) => 2,
         _ => 3,
@@ -1773,9 +1782,8 @@ pub fn cluster_variants_into_bands(
     let mut raw_candidates: Vec<BandedCandidate> = Vec::new();
     for v in variants {
         let model_allowed = cfg.allows_family(&v.family) && cfg.allows_model(&v.canonical_key);
-        let mut cli_options: Vec<CliLaunchOption> = launch_map
-            .get(&v.canonical_key)
-            .map_or_default(|list| {
+        let mut cli_options: Vec<CliLaunchOption> =
+            launch_map.get(&v.canonical_key).map_or_default(|list| {
                 list.iter()
                     .filter(|m| cfg.allows_model(&m.cli_model_id))
                     .map(|m| CliLaunchOption {
@@ -1853,9 +1861,7 @@ pub fn cluster_variants_into_bands(
                     (Some(cost), Some(b0)) if b0 > 0.0 => cost <= b0 * 0.45,
                     _ => false,
                 };
-                let is_micro_priced = c
-                    .effective_cost_per_1m
-                    .is_some_and(|cost| cost <= 0.35);
+                let is_micro_priced = c.effective_cost_per_1m.is_some_and(|cost| cost <= 0.35);
                 if gap <= 5.0 {
                     c.band = ModelBand::Band0Apex;
                 } else if gap <= 14.0 || (gap <= 18.0 && deep_cost_advantage) {
@@ -1928,11 +1934,7 @@ pub fn cluster_variants_into_bands(
         a.band
             .cmp(&b.band)
             .then_with(|| b.pareto_optimal.cmp(&a.pareto_optimal))
-            .then_with(|| {
-                b.score
-                    .unwrap_or(-1.0)
-                    .total_cmp(&a.score.unwrap_or(-1.0))
-            })
+            .then_with(|| b.score.unwrap_or(-1.0).total_cmp(&a.score.unwrap_or(-1.0)))
             .then_with(|| {
                 a.effective_cost_per_1m
                     .unwrap_or(f64::INFINITY)
@@ -2032,7 +2034,8 @@ pub fn classify_prompt_for_routing(
     let mut axis_criteria = BTreeMap::new();
     axis_criteria.insert(
         "coding".to_string(),
-        "Writing, debugging, refactoring, testing, or auditing code and developer tooling".to_string(),
+        "Writing, debugging, refactoring, testing, or auditing code and developer tooling"
+            .to_string(),
     );
     axis_criteria.insert(
         "general".to_string(),
@@ -2184,29 +2187,27 @@ pub fn derive_route_from_signals(
     };
 
     let signal_alt = signals.needs_independence;
-    let inferred_band = if signals.is_pure_classification
-        && signals.complexity <= 1
-        && signals.blast_radius == 0
-    {
-        ModelBand::Band3Micro
-    } else if signals.complexity >= 3
-        || (signals.complexity >= 2 && signals.blast_radius >= 2)
-        || (signals.complexity >= 2
-            && signals.oracle_speed == "delayed_or_subjective"
-            && axis == RoutingAxis::Autonomy)
-        || signal_alt
-    {
-        ModelBand::Band0Apex
-    } else if (signals.complexity == 0 && signals.blast_radius == 0)
-        || (signals.complexity <= 1
-            && signals.oracle_speed == "fast_deterministic"
-            && signals.blast_radius <= 1
-            && signals.complexity_normalized < 0.40)
-    {
-        ModelBand::Band2Scout
-    } else {
-        ModelBand::Band1Workhorse
-    };
+    let inferred_band =
+        if signals.is_pure_classification && signals.complexity <= 1 && signals.blast_radius == 0 {
+            ModelBand::Band3Micro
+        } else if signals.complexity >= 3
+            || (signals.complexity >= 2 && signals.blast_radius >= 2)
+            || (signals.complexity >= 2
+                && signals.oracle_speed == "delayed_or_subjective"
+                && axis == RoutingAxis::Autonomy)
+            || signal_alt
+        {
+            ModelBand::Band0Apex
+        } else if (signals.complexity == 0 && signals.blast_radius == 0)
+            || (signals.complexity <= 1
+                && signals.oracle_speed == "fast_deterministic"
+                && signals.blast_radius <= 1
+                && signals.complexity_normalized < 0.40)
+        {
+            ModelBand::Band2Scout
+        } else {
+            ModelBand::Band1Workhorse
+        };
 
     // Explicit `--task` locks band; explicit `--role` still lets prompt signals upgrade to Apex or
     // downgrade trivial work to Scout/Micro unless the role is already Apex (Architect/Critic/Autonomous).
@@ -2258,7 +2259,9 @@ pub fn recommend_route(
     stale_fallback: bool,
     now_epoch_s: i64,
 ) -> RouteRecommendation {
-    let (axis, target_band, effective_role, signal_alt) = if let Some(sig) = &req.prompt_signals { derive_route_from_signals(sig, req) } else {
+    let (axis, target_band, effective_role, signal_alt) = if let Some(sig) = &req.prompt_signals {
+        derive_route_from_signals(sig, req)
+    } else {
         let (ax, band, _) = axis_and_band_for_request(req);
         (ax, band, req.role, false)
     };
@@ -2268,8 +2271,9 @@ pub fn recommend_route(
         let target_cli = cli_name.trim().to_ascii_lowercase();
         if !target_cli.is_empty() {
             for c in &mut candidates {
-                c.available_via
-                    .retain(|opt| opt.cli.eq_ignore_ascii_case(&target_cli) || opt.cli == "fireclick-decisions");
+                c.available_via.retain(|opt| {
+                    opt.cli.eq_ignore_ascii_case(&target_cli) || opt.cli == "fireclick-decisions"
+                });
             }
             candidates.retain(|c| {
                 c.available_via
@@ -2328,9 +2332,7 @@ pub fn recommend_route(
                     .to_string(),
             );
         } else {
-            reasons.push(
-                "Cross-family alt model explicitly requested (`--need-alt`).".to_string(),
-            );
+            reasons.push("Cross-family alt model explicitly requested (`--need-alt`).".to_string());
         }
         "cross-family-alt".to_string()
     } else {
@@ -2384,11 +2386,7 @@ pub fn recommend_route(
                             cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
                                 .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
                         })
-                        .then_with(|| {
-                            b.score
-                                .unwrap_or(-1.0)
-                                .total_cmp(&a.score.unwrap_or(-1.0))
-                        }),
+                        .then_with(|| b.score.unwrap_or(-1.0).total_cmp(&a.score.unwrap_or(-1.0))),
                     ModelBand::Band2Scout | ModelBand::Band1Workhorse
                         if matches!(
                             effective_role,
@@ -2399,9 +2397,7 @@ pub fn recommend_route(
                         cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
                             .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
                             .then_with(|| {
-                                b.score
-                                    .unwrap_or(-1.0)
-                                    .total_cmp(&a.score.unwrap_or(-1.0))
+                                b.score.unwrap_or(-1.0).total_cmp(&a.score.unwrap_or(-1.0))
                             })
                     }
                     ModelBand::Band0Apex
@@ -2446,9 +2442,10 @@ pub fn recommend_route(
         .map(|opt| opt.command_hint.clone());
 
     if let Some(ref rec) = recommended {
-        let score_txt = rec
-            .score
-            .map_or_else(|| "unscored (new release)".to_string(), |s| format!("{s:.1}"));
+        let score_txt = rec.score.map_or_else(
+            || "unscored (new release)".to_string(),
+            |s| format!("{s:.1}"),
+        );
         let cost_txt = rec
             .effective_cost_per_1m
             .map_or_else(|| "n/a".to_string(), |c| format!("${c:.3}/1M eff"));
@@ -2473,7 +2470,10 @@ pub fn recommend_route(
     let cache_advice = if trigger_alt
         || matches!(
             effective_role,
-            RoutingRole::Scout | RoutingRole::Executor | RoutingRole::Critic | RoutingRole::Verifier
+            RoutingRole::Scout
+                | RoutingRole::Executor
+                | RoutingRole::Critic
+                | RoutingRole::Verifier
         ) {
         "Spawn at a fresh-context subagent or CLI boundary so the active Director's KV prefix cache remains intact."
             .to_string()
@@ -2547,14 +2547,10 @@ pub fn load_or_refresh_model_bands(
     let mut aa_resolve_err: Option<String> = None;
     let aa_key = match resolve_secret("artificial-analysis", home, aa_cmd) {
         Ok(Some(secret)) => Some(secret.into_inner()),
-        Ok(None) => env::var("AA_API_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty()),
+        Ok(None) => env::var("AA_API_KEY").ok().filter(|s| !s.trim().is_empty()),
         Err(e) => {
             aa_resolve_err = Some(e.to_string());
-            env::var("AA_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
+            env::var("AA_API_KEY").ok().filter(|s| !s.trim().is_empty())
         }
     };
 
@@ -2614,9 +2610,7 @@ pub fn load_or_refresh_model_bands(
         );
     }
 
-    if !any_network_ok
-        && let Some(mut stale) = existing_cache
-    {
+    if !any_network_ok && let Some(mut stale) = existing_cache {
         // Re-apply latest CLI allowlist even on stale network fallback.
         for c in &mut stale.detected_clis {
             c.allowed = cfg.allows_cli(&c.name);
@@ -2770,7 +2764,11 @@ pub fn format_bands_table(
         if cache_hit { "hit" } else { "refreshed" },
         age_mins,
         cache.cache_ttl_secs / 60,
-        if stale_fallback { ", stale-offline-fallback" } else { "" }
+        if stale_fallback {
+            ", stale-offline-fallback"
+        } else {
+            ""
+        }
     ));
     for (src, st) in &cache.sources_status {
         out.push_str(&format!("  source[{src}]: {st}\n"));
@@ -3091,7 +3089,12 @@ mod tests {
                 ),
                 context_length: Some(1_050_000),
                 created_epoch_s: None,
-                supported_efforts: vec!["medium".into(), "high".into(), "xhigh".into(), "max".into()],
+                supported_efforts: vec![
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
                 sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
             },
             CatalogModelVariant {
@@ -3169,7 +3172,12 @@ mod tests {
                 ),
                 context_length: Some(1_048_576),
                 created_epoch_s: None,
-                supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
                 sources: vec!["artificial-analysis".into(), "openrouter".into()],
             },
             CatalogModelVariant {
@@ -3239,7 +3247,12 @@ mod tests {
                         cli: "pi".to_string(),
                         cli_model_id: "google/gemini-helium".to_string(),
                         canonical_key: "gemini-helium".to_string(),
-                        supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                        supported_efforts: vec![
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                            "xhigh".into(),
+                        ],
                         provider_prefix: Some("google".into()),
                     },
                     CliModelAccess {
@@ -3289,11 +3302,20 @@ mod tests {
         let cfg = ModelRoutingConfig::default();
 
         // 1. Carbon (high) is strictly dominated on coding by Neon (high): lower score, higher cost, slower.
-        let bands = cluster_variants_into_bands(&cache.variants, &cache.detected_clis, &cfg, RoutingAxis::Coding, true);
+        let bands = cluster_variants_into_bands(
+            &cache.variants,
+            &cache.detected_clis,
+            &cfg,
+            RoutingAxis::Coding,
+            true,
+        );
         let carbon = bands.iter().find(|c| c.canonical_key == "gemini-4-carbon");
         assert!(carbon.is_some());
         if let Some(c) = carbon {
-            assert!(!c.pareto_optimal, "Carbon (high) should be dominated by Neon (high)");
+            assert!(
+                !c.pareto_optimal,
+                "Carbon (high) should be dominated by Neon (high)"
+            );
         }
 
         // 2. Executor inside Google family picks cheapest Band-1 workhorse (Helium xhigh) over pricier Neon.
@@ -3317,7 +3339,10 @@ mod tests {
         );
         assert_eq!(exec_rec.family_mode, "in-family");
         assert_eq!(
-            exec_rec.recommended.as_ref().map(|r| r.canonical_key.as_str()),
+            exec_rec
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
             Some("gemini-helium")
         );
 
@@ -3345,13 +3370,20 @@ mod tests {
             critic_rec.recommended.as_ref().map(|r| r.family.as_str()),
             Some("openai")
         );
-        assert!(critic_rec.cli_command.as_deref().unwrap_or("").contains("codex exec"));
+        assert!(
+            critic_rec
+                .cli_command
+                .as_deref()
+                .unwrap_or("")
+                .contains("codex exec")
+        );
 
         // 4. Config fingerprint changes whenever allowlist or AA secret source changes (guaranteeing instant cache invalidation).
         let fp1 = compute_config_fingerprint(&cfg, &cache.detected_clis, "cmd=|env=0|cred_mtime=0");
         let mut cfg2 = cfg.clone();
         cfg2.denied_clis.push("codex".to_string());
-        let fp2 = compute_config_fingerprint(&cfg2, &cache.detected_clis, "cmd=|env=0|cred_mtime=0");
+        let fp2 =
+            compute_config_fingerprint(&cfg2, &cache.detected_clis, "cmd=|env=0|cred_mtime=0");
         let fp3 = compute_config_fingerprint(
             &cfg,
             &cache.detected_clis,
@@ -3385,36 +3417,60 @@ mod tests {
     fn aa_v2_parsing_normalizes_scores_extracts_efforts_and_reads_performance_v3() {
         assert_eq!(
             parse_aa_model_key_and_effort("gemini-helium", Some("Gemini Helium (Xhigh)")),
-            ("gemini-helium".to_string(), "Gemini Helium".to_string(), Some("xhigh".to_string()))
+            (
+                "gemini-helium".to_string(),
+                "Gemini Helium".to_string(),
+                Some("xhigh".to_string())
+            )
         );
         assert_eq!(
             parse_aa_model_key_and_effort("gemini-helium-high", Some("Gemini Helium (High)")),
-            ("gemini-helium".to_string(), "Gemini Helium".to_string(), Some("high".to_string()))
+            (
+                "gemini-helium".to_string(),
+                "Gemini Helium".to_string(),
+                Some("high".to_string())
+            )
         );
         assert_eq!(
             parse_aa_model_key_and_effort(
                 "claude-opus-5-5",
                 Some("Claude Opus 5.5 (Max, Default Fallback)")
             ),
-            ("claude-opus-5-5".to_string(), "Claude Opus 5.5".to_string(), Some("max".to_string()))
+            (
+                "claude-opus-5-5".to_string(),
+                "Claude Opus 5.5".to_string(),
+                Some("max".to_string())
+            )
         );
         assert_eq!(
             parse_aa_model_key_and_effort(
                 "claude-fable-5-2-medium",
                 Some("Claude Fable 5.2 (Medium, Default Fallback)")
             ),
-            ("claude-fable-5-2".to_string(), "Claude Fable 5.2".to_string(), Some("medium".to_string()))
+            (
+                "claude-fable-5-2".to_string(),
+                "Claude Fable 5.2".to_string(),
+                Some("medium".to_string())
+            )
         );
         assert_eq!(
             parse_aa_model_key_and_effort(
                 "gpt-6-1-terra-non-reasoning",
                 Some("GPT-6.1 Terra (Non-reasoning)")
             ),
-            ("gpt-6-1-terra".to_string(), "GPT-6.1 Terra".to_string(), Some("none".to_string()))
+            (
+                "gpt-6-1-terra".to_string(),
+                "GPT-6.1 Terra".to_string(),
+                Some("none".to_string())
+            )
         );
         assert_eq!(
             parse_aa_model_key_and_effort("qwen3-max-preview", Some("Qwen3 Max (Preview)")),
-            ("qwen3-max".to_string(), "Qwen3 Max (Preview)".to_string(), None)
+            (
+                "qwen3-max".to_string(),
+                "Qwen3 Max (Preview)".to_string(),
+                None
+            )
         );
 
         let items = vec![
@@ -3736,7 +3792,10 @@ mod tests {
         );
         assert_eq!(ext_rec.target_band, ModelBand::Band3Micro);
         assert_eq!(
-            ext_rec.recommended.as_ref().map(|r| r.canonical_key.as_str()),
+            ext_rec
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
             Some("gemini-decision-2")
         );
 
@@ -3779,21 +3838,45 @@ mod tests {
         };
 
         // 1. Pure classification -> Band3Micro
-        let s_micro = mk_sig(RoutingAxis::Coding, 0, 0.1, "fast_deterministic", 0, false, true);
+        let s_micro = mk_sig(
+            RoutingAxis::Coding,
+            0,
+            0.1,
+            "fast_deterministic",
+            0,
+            false,
+            true,
+        );
         let (_, b_micro, _, alt_micro) =
             derive_route_from_signals(&s_micro, &base_req(false, RoutingRole::Director, false));
         assert_eq!(b_micro, ModelBand::Band3Micro);
         assert!(!alt_micro);
 
         // 2. Trivial lookup / typo -> Band2Scout
-        let s_scout = mk_sig(RoutingAxis::Coding, 0, 0.12, "fast_deterministic", 0, false, false);
+        let s_scout = mk_sig(
+            RoutingAxis::Coding,
+            0,
+            0.12,
+            "fast_deterministic",
+            0,
+            false,
+            false,
+        );
         let (_, b_scout, r_scout, _) =
             derive_route_from_signals(&s_scout, &base_req(false, RoutingRole::Director, false));
         assert_eq!(b_scout, ModelBand::Band2Scout);
         assert_eq!(r_scout, RoutingRole::Scout);
 
         // 3. Routine feature / multi-file refactor with fast tests -> Band1Workhorse
-        let s_work = mk_sig(RoutingAxis::Coding, 2, 0.65, "fast_deterministic", 1, false, false);
+        let s_work = mk_sig(
+            RoutingAxis::Coding,
+            2,
+            0.65,
+            "fast_deterministic",
+            1,
+            false,
+            false,
+        );
         let (_, b_work, r_work, alt_work) =
             derive_route_from_signals(&s_work, &base_req(false, RoutingRole::Director, false));
         assert_eq!(b_work, ModelBand::Band1Workhorse);

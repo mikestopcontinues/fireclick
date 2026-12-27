@@ -14,9 +14,8 @@ use fc_ai::{
     MacOsFoundationExtractor, ProposedEntry, SessionExtractor, cosine_similarity, decode_f32_le,
     encode_f32_le, ensure_bge_small_cached_with_base_url, evaluate_diff_guardrails,
     is_bge_small_cached, l2_normalize, macos_fm_available, macos_fm_circuit_tripped,
-    macos_fm_is_timeout_error, parse_decisions_response,
-    parse_proposed_entries, rerank_entries, serialize_decision_questions, should_extract_turn,
-    verify_drifted_entries,
+    macos_fm_is_timeout_error, parse_decisions_response, parse_proposed_entries, rerank_entries,
+    serialize_decision_questions, should_extract_turn, verify_drifted_entries,
 };
 use fc_core::{
     Authority, DecisionQuestion, Entry, EntryKind, EntryStatus, RuleEffect, ScopeKind, ScopeRef,
@@ -83,7 +82,10 @@ where
                         && let Some(hdr_end) = find_header_end(&raw)
                     {
                         let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-                        if hdr_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                        if hdr_str
+                            .to_ascii_lowercase()
+                            .contains("transfer-encoding: chunked")
+                        {
                             is_chunked = true;
                         } else {
                             let content_len = hdr_str

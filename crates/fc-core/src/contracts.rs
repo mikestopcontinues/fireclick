@@ -125,8 +125,9 @@ pub fn compile_worker_output_contract(task: &TaskRecord) -> WorkerOutputContract
                 required: true,
                 non_empty: false,
                 allowed_values: Vec::new(),
-                description: "Boolean result of verification_command (must be true when status='done')."
-                    .to_string(),
+                description:
+                    "Boolean result of verification_command (must be true when status='done')."
+                        .to_string(),
             });
         }
     }

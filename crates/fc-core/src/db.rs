@@ -202,16 +202,14 @@ impl FromSqlValue for i32 {
 impl FromSqlValue for u32 {
     fn from_row(row: &SqliteRow, idx: usize) -> DbResult<Self> {
         let raw = row.try_get::<i64, _>(idx)?;
-        u32::try_from(raw)
-            .map_err(|e| DbError::Protocol(format!("column {idx} negative u32: {e}")))
+        u32::try_from(raw).map_err(|e| DbError::Protocol(format!("column {idx} negative u32: {e}")))
     }
 }
 
 impl FromSqlValue for u64 {
     fn from_row(row: &SqliteRow, idx: usize) -> DbResult<Self> {
         let raw = row.try_get::<i64, _>(idx)?;
-        u64::try_from(raw)
-            .map_err(|e| DbError::Protocol(format!("column {idx} negative u64: {e}")))
+        u64::try_from(raw).map_err(|e| DbError::Protocol(format!("column {idx} negative u64: {e}")))
     }
 }
 

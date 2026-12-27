@@ -7,12 +7,12 @@ use std::time::Duration;
 use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config as BertConfig, DTYPE};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokenizers::{
     PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationDirection,
     TruncationParams, TruncationStrategy,
 };
-use reqwest::Client;
 
 use crate::http::{block_on_io, build_http_client, read_response_bytes_limited};
 use crate::{AiError, redact_url_secrets};

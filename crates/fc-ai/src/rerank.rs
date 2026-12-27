@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
 use fs_err::{self as fs, OpenOptions};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,12 +10,12 @@ use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{DType, Device, Tensor};
 use candle_transformers::models::xlm_roberta::Config as XLMRobertaConfig;
 use fc_core::Entry;
+use reqwest::Client;
 use serde_json::Value;
 use tokenizers::{
     PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationDirection,
     TruncationParams, TruncationStrategy,
 };
-use reqwest::Client;
 
 use crate::decision::DecisionCallStats;
 use crate::embed::ModelFiles;

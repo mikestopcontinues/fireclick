@@ -838,7 +838,10 @@ fn dispatch_rpc_request_session(
     match method {
         "initialize" => {
             if allow_workspace_rebind {
-                if params.pointer("/capabilities/roots").is_some_and(Value::is_object) {
+                if params
+                    .pointer("/capabilities/roots")
+                    .is_some_and(Value::is_object)
+                {
                     state.client_supports_roots = true;
                 }
                 let init_roots = extract_init_workspace_roots(params);
@@ -895,12 +898,10 @@ fn dispatch_rpc_request_session(
                 .as_ref()
                 .is_some_and(AppRuntime::vault_is_active);
             let mut tools = if remote_mode {
-                let layers = state
-                    .default_slot
-                    .as_ref()
-                    .map_or(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow][..], |rt| {
-                        rt.config.layers.as_slice()
-                    });
+                let layers = state.default_slot.as_ref().map_or(
+                    &[Layer::Knowledge, Layer::Tasks, Layer::Workflow][..],
+                    |rt| rt.config.layers.as_slice(),
+                );
                 build_remote_tool_schemas(layers, include_vault)
             } else if state.default_is_plugin_dir || state.is_ambiguous_multi_root() {
                 let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
@@ -962,7 +963,8 @@ fn dispatch_rpc_request_session(
                         .join(", ");
                     let example_root = state
                         .workspace_roots
-                        .first().map_or_else(|| "/path/to/repo".to_string(), |p| p.display().to_string());
+                        .first()
+                        .map_or_else(|| "/path/to/repo".to_string(), |p| p.display().to_string());
                     Err(CliError::Usage(format!(
                         "Multiple workspaces are active ([{roots_list}]); pass `cwd` set to the target workspace path (e.g. {{\"cwd\": \"{example_root}\", ...}}) so knowledge, tasks, and sessions never cross-contaminate across repositories."
                     )))
@@ -2382,7 +2384,10 @@ fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> 
         }),
     ];
 
-    if let Some(code_tool) = build_code_mode_tool_schemas(layers, false).into_iter().next() {
+    if let Some(code_tool) = build_code_mode_tool_schemas(layers, false)
+        .into_iter()
+        .next()
+    {
         tools.push(code_tool);
     }
     tools
@@ -2403,8 +2408,8 @@ fn invoke_status_extended_mode(
             serde_json::to_value(report).map_err(CliError::from)
         }
         "projects" => {
-            let reg = fc_core::ProjectRegistry::load(&runtime.home.registry_path())
-                .unwrap_or_default();
+            let reg =
+                fc_core::ProjectRegistry::load(&runtime.home.registry_path()).unwrap_or_default();
             let projects: Vec<Value> = reg
                 .projects
                 .into_values()

@@ -8,9 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fc_core::{Authority, EntryKind, RuleEffect};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use reqwest::Client;
 
 use crate::decision::extract_balanced_json;
 use crate::http::{block_on_io, build_http_client, read_response_text_limited};
@@ -612,9 +612,7 @@ pub fn is_extraction_subprocess() -> bool {
         "FABRIKIT_PI_KB_SUBPROCESS",
     ]
     .into_iter()
-    .any(|var| {
-        env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-    })
+    .any(|var| env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE")))
 }
 
 fn find_executable_on_path(bin_name: &str) -> Option<PathBuf> {

@@ -1084,9 +1084,8 @@ impl KnowledgeStore {
             });
         }
 
-        let next_seq_i64 = i64::try_from(token.op_seq).map_err(|_| {
-            LeaseFenceError::Storage(format!("op_seq overflow: {}", token.op_seq))
-        })?;
+        let next_seq_i64 = i64::try_from(token.op_seq)
+            .map_err(|_| LeaseFenceError::Storage(format!("op_seq overflow: {}", token.op_seq)))?;
         let changed = tx
             .execute(
                 "UPDATE workstream_leases

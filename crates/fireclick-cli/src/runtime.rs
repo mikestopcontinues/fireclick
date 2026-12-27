@@ -17,20 +17,18 @@ use fc_ai::{
 use fc_core::{
     AccessScope, Anchor, AnchorKind, Authority, BriefRenderOptions, BriefRequest,
     ClaudeImportOptions, CoreError, DecisionAnswer, DecisionQuestion, DriftedAnchorReport,
-    EmbedModelChangedWarning, Entry,
-    EntryKind, EntryStatus, FireclickHome, FrontierSummary, HybridQuery, JsonlExportReport,
-    KnowledgeStore, Layer, Link, LinkRelation, LlmMode, NewEntry, NewTask, OpenDecisionInput,
-    ProjectRegistry, ProjectRegistryEntry, ResolvedConfig, RuleEffect, ScopeKind, ScopeRef,
-    ScoredEntry, SecretSource, SessionArchive, SessionQueryContext, SupersedeEntry, TargetKind,
-    TaskGateError, TaskKind, TaskRecord, TaskStatus, TransitionOptions, TriagedFinding,
-    ValidationKind, ValidationRun, ValidationTier, ValidationVerdict, VaultHybridQuery,
-    VaultNoteView, VaultWriteMode, VaultWriteOutcome, WorkspaceDiffFingerprint,
-    compute_workspace_diff_fingerprint, current_head_sha,
-    derive_slug_from_project_id, estimate_tokens, export_jsonl, extract_symbols,
-    format_brief_entry, glob_matches, import_claude_export, import_local_jsonl_sessions,
-    is_global_entry_shadowed_by_keys, merge_and_export_jsonl, merge_scoped_hits,
-    normalize_rel_path, resolve_secret, sanitize_slug, short_sha256_hex,
-    sync_from_jsonl_if_changed, write_vault_note_guarded,
+    EmbedModelChangedWarning, Entry, EntryKind, EntryStatus, FireclickHome, FrontierSummary,
+    HybridQuery, JsonlExportReport, KnowledgeStore, Layer, Link, LinkRelation, LlmMode, NewEntry,
+    NewTask, OpenDecisionInput, ProjectRegistry, ProjectRegistryEntry, ResolvedConfig, RuleEffect,
+    ScopeKind, ScopeRef, ScoredEntry, SecretSource, SessionArchive, SessionQueryContext,
+    SupersedeEntry, TargetKind, TaskGateError, TaskKind, TaskRecord, TaskStatus, TransitionOptions,
+    TriagedFinding, ValidationKind, ValidationRun, ValidationTier, ValidationVerdict,
+    VaultHybridQuery, VaultNoteView, VaultWriteMode, VaultWriteOutcome, WorkspaceDiffFingerprint,
+    compute_workspace_diff_fingerprint, current_head_sha, derive_slug_from_project_id,
+    estimate_tokens, export_jsonl, extract_symbols, format_brief_entry, glob_matches,
+    import_claude_export, import_local_jsonl_sessions, is_global_entry_shadowed_by_keys,
+    merge_and_export_jsonl, merge_scoped_hits, normalize_rel_path, resolve_secret, sanitize_slug,
+    short_sha256_hex, sync_from_jsonl_if_changed, write_vault_note_guarded,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -560,21 +558,20 @@ pub fn collapse_worktree_container_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect();
     let mut out = Vec::with_capacity(canon_roots.len());
     for root in &canon_roots {
-        let effective = if let Some(target_repo) =
-            canonical_git_repo_root_if_worktree_container(root)
-        {
-            let name_is_wt = root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|s| s.to_ascii_lowercase().contains("worktree"));
-            if name_is_wt || canon_roots.contains(&target_repo) {
-                target_repo
+        let effective =
+            if let Some(target_repo) = canonical_git_repo_root_if_worktree_container(root) {
+                let name_is_wt = root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("worktree"));
+                if name_is_wt || canon_roots.contains(&target_repo) {
+                    target_repo
+                } else {
+                    root.clone()
+                }
             } else {
                 root.clone()
-            }
-        } else {
-            root.clone()
-        };
+            };
         if !out.contains(&effective) {
             out.push(effective);
         }
@@ -1983,9 +1980,7 @@ impl AppRuntime {
             hits.retain(|h| h.entry.kind == kf);
         }
 
-        if apply_post_scope_filter
-            && let Some(sf) = scope_raw
-        {
+        if apply_post_scope_filter && let Some(sf) = scope_raw {
             let sf_lower = sf.to_ascii_lowercase();
             hits.retain(|h| {
                 h.entry.scope.kind.as_str() == sf_lower
@@ -2017,7 +2012,9 @@ impl AppRuntime {
         let sibling_damp = self.config.memory.sibling_score_damping.clamp(0.10, 0.90);
 
         let mode_label = if use_local_reranker && !query.trim().is_empty() && !hits.is_empty() {
-            let loaded_reranker = if let Some(handle) = reranker_prefetch { handle.join().ok().and_then(Result::ok) } else {
+            let loaded_reranker = if let Some(handle) = reranker_prefetch {
+                handle.join().ok().and_then(Result::ok)
+            } else {
                 let reranker_dir = resolve_reranker_cache_dir(&self.home);
                 cached_local_reranker(&reranker_dir, false).ok()
             };
@@ -2291,8 +2288,12 @@ impl AppRuntime {
         }
 
         if self.config.memory.include_global_memory
-            && let Some(global_block) =
-                self.render_global_memory_brief_block(prompt, touched_files, query_embedding.as_deref(), max_tokens)
+            && let Some(global_block) = self.render_global_memory_brief_block(
+                prompt,
+                touched_files,
+                query_embedding.as_deref(),
+                max_tokens,
+            )
         {
             if let Some(footer_idx) = brief.find("\n## Prior Session Archive") {
                 brief.insert_str(footer_idx, &global_block);
@@ -2336,14 +2337,15 @@ impl AppRuntime {
                 } else {
                     ""
                 };
-                let streams_and_epistemic_line =
-                    if !dag_and_peers_hint.is_empty() || !epistemic_and_loops_hint.is_empty() {
-                        format!(
-                            "\n- Streams, slices & verification:{dag_and_peers_hint}{epistemic_and_loops_hint}"
-                        )
-                    } else {
-                        String::new()
-                    };
+                let streams_and_epistemic_line = if !dag_and_peers_hint.is_empty()
+                    || !epistemic_and_loops_hint.is_empty()
+                {
+                    format!(
+                        "\n- Streams, slices & verification:{dag_and_peers_hint}{epistemic_and_loops_hint}"
+                    )
+                } else {
+                    String::new()
+                };
                 let anchor_hint = playbooks_and_docs_hint;
                 let p5_extra_hints =
                     format!("{playbooks_and_docs_hint}{streams_and_epistemic_line}");
@@ -2891,9 +2893,8 @@ impl AppRuntime {
                         )));
                     }
                 } else if self.config.workspace.is_git_repo {
-                    let fp = compute_workspace_diff_fingerprint(
-                        &self.config.workspace.workspace_root,
-                    );
+                    let fp =
+                        compute_workspace_diff_fingerprint(&self.config.workspace.workspace_root);
                     let requires_code_gate = fp.tier == ValidationTier::Tier1
                         || (existing_task.kind == Some(TaskKind::Build)
                             && fp.diff_sha != "clean"
@@ -3158,9 +3159,9 @@ impl AppRuntime {
             .as_ref()
             .is_some_and(|r| r.verdict == ValidationVerdict::Pass);
         let stale_pass = !current_diff_passed
-            && latest_any
-                .as_ref()
-                .is_some_and(|r| r.verdict == ValidationVerdict::Pass && r.kind == ValidationKind::Code);
+            && latest_any.as_ref().is_some_and(|r| {
+                r.verdict == ValidationVerdict::Pass && r.kind == ValidationKind::Code
+            });
         let needs_validation = fp.tier == ValidationTier::Tier1 && !current_diff_passed;
         json!({
             "current_diff_sha": fp.diff_sha,
@@ -3177,21 +3178,15 @@ impl AppRuntime {
     }
 
     pub fn record_validation_run_from_json(&self, item: &Value) -> Result<ValidationRun, CliError> {
-        let kind_str = item
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("code");
+        let kind_str = item.get("kind").and_then(Value::as_str).unwrap_or("code");
         let kind = ValidationKind::parse(kind_str).ok_or_else(|| {
             CliError::Usage(format!(
                 "Invalid validation kind '{kind_str}' (expected 'code' or 'research')"
             ))
         })?;
-        let verdict_str = item
-            .get("verdict")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                CliError::Usage("validation requires `verdict`: 'pass' | 'fail'".into())
-            })?;
+        let verdict_str = item.get("verdict").and_then(Value::as_str).ok_or_else(|| {
+            CliError::Usage("validation requires `verdict`: 'pass' | 'fail'".into())
+        })?;
         let verdict = ValidationVerdict::parse(verdict_str).ok_or_else(|| {
             CliError::Usage(format!(
                 "Invalid validation verdict '{verdict_str}' (expected 'pass' or 'fail')"
@@ -3354,27 +3349,29 @@ impl AppRuntime {
                     .collect()
             });
 
-        let run = self.store.record_validation_run(fc_core::NewValidationRun {
-            id: item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            task_id,
-            session_id,
-            kind,
-            round,
-            verdict,
-            critical_count,
-            high_count,
-            medium_count,
-            low_count,
-            diff_sha,
-            validator_model,
-            systemic_root_cause,
-            data_check_evidence,
-            triaged_medium_low,
-            findings,
-        })?;
+        let run = self
+            .store
+            .record_validation_run(fc_core::NewValidationRun {
+                id: item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                task_id,
+                session_id,
+                kind,
+                round,
+                verdict,
+                critical_count,
+                high_count,
+                medium_count,
+                low_count,
+                diff_sha,
+                validator_model,
+                systemic_root_cause,
+                data_check_evidence,
+                triaged_medium_low,
+                findings,
+            })?;
         Ok(run)
     }
 
@@ -3675,7 +3672,11 @@ impl AppRuntime {
 
     pub fn snapshot_brief_state(
         &self,
-    ) -> (BTreeMap<String, String>, BTreeMap<String, String>, BTreeSet<String>) {
+    ) -> (
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+        BTreeSet<String>,
+    ) {
         let mut entry_fps = BTreeMap::new();
         let mut drifted_ids = BTreeSet::new();
         if let Ok(entries) = self.store.list_active_entries() {
@@ -3722,7 +3723,9 @@ impl AppRuntime {
                 let fp = format!("{}:{}:{}", e.updated_at, e.open_decision, is_drifted);
                 if is_drifted && !prev_drifted.contains(&e.id) {
                     newly_drifted.push(e);
-                } else if !is_drifted && prev_entries.get(&e.id).map(String::as_str) != Some(fp.as_str()) {
+                } else if !is_drifted
+                    && prev_entries.get(&e.id).map(String::as_str) != Some(fp.as_str())
+                {
                     new_or_updated.push(e);
                 }
             }
@@ -3870,8 +3873,16 @@ impl AppRuntime {
         }
         // Lightweight projection skips deserializing local entry bodies/anchors/links.
         let local_shadow_keys = self.store.list_active_shadow_keys().unwrap_or_default();
-        let ratio = self.config.memory.global_brief_budget_ratio.clamp(0.05, 0.50);
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ratio = self
+            .config
+            .memory
+            .global_brief_budget_ratio
+            .clamp(0.05, 0.50);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
         let budget = ((max_tokens.max(160) as f64) * ratio).round() as usize;
         let global_budget = budget.clamp(60, max_tokens.max(120) / 2);
 
@@ -4188,7 +4199,12 @@ impl AppRuntime {
                         .chars()
                         .take(if symbol_rich { 200 } else { 150 })
                         .collect();
-                    lines.push(format!("- Binding invariant ({}): {} — {}", e.authority.as_str(), e.title, body_snip));
+                    lines.push(format!(
+                        "- Binding invariant ({}): {} — {}",
+                        e.authority.as_str(),
+                        e.title,
+                        body_snip
+                    ));
                     constraint_count += 1;
                 }
             }
@@ -4200,7 +4216,9 @@ impl AppRuntime {
                         break;
                     }
                     let hits_dirty = e.anchors.iter().any(|a| {
-                        dirty_paths.iter().any(|dp| a.path.ends_with(dp) || dp.ends_with(&a.path))
+                        dirty_paths
+                            .iter()
+                            .any(|dp| a.path.ends_with(dp) || dp.ends_with(&a.path))
                     });
                     if hits_dirty {
                         let syms: Vec<String> = e
@@ -4228,7 +4246,11 @@ impl AppRuntime {
                 for ep in eps {
                     lines.push(format!(
                         "- Unresolved L2 failure: {}",
-                        ep.summary.replace('\n', " ").chars().take(120).collect::<String>()
+                        ep.summary
+                            .replace('\n', " ")
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
                     ));
                 }
             }
@@ -4320,7 +4342,10 @@ impl AppRuntime {
         if lines.is_empty() {
             return None;
         }
-        Some(format!("## Active Peers in This Repo\n{}", lines.join("\n")))
+        Some(format!(
+            "## Active Peers in This Repo\n{}",
+            lines.join("\n")
+        ))
     }
 
     pub fn has_nonempty_brief_signal(&mut self) -> bool {
@@ -4332,11 +4357,7 @@ impl AppRuntime {
         {
             return true;
         }
-        if self
-            .store
-            .list_all_tasks()
-            .is_ok_and(|v| !v.is_empty())
-        {
+        if self.store.list_all_tasks().is_ok_and(|v| !v.is_empty()) {
             return true;
         }
         if self
@@ -5397,10 +5418,7 @@ impl AppRuntime {
         prompt: &str,
         sess_ctx: &fc_core::SessionQueryContext,
     ) -> Option<String> {
-        let l1_count = self
-            .store
-            .list_active_entries()
-            .map_or(0, |v| v.len());
+        let l1_count = self.store.list_active_entries().map_or(0, |v| v.len());
         if l1_count > 2 {
             return None;
         }
@@ -6732,11 +6750,7 @@ pub struct StopWorkerJob {
 
 impl AppRuntime {
     pub fn vault_is_active(&self) -> bool {
-        self.config.vault.enabled
-            || self
-                .store
-                .vault_stats()
-                .is_ok_and(|s| s.file_count > 0)
+        self.config.vault.enabled || self.store.vault_stats().is_ok_and(|s| s.file_count > 0)
     }
 
     pub fn vault_index_command(
@@ -7152,9 +7166,7 @@ pub fn resolve_decision_engine_from_config(
         .unwrap_or(&config.llm.decision_provider)
         .trim()
         .to_ascii_lowercase();
-    let configured_model = model_override
-        .unwrap_or(&config.llm.decision_model)
-        .trim();
+    let configured_model = model_override.unwrap_or(&config.llm.decision_model).trim();
     let online_allowed = config.llm.mode != LlmMode::Offline;
 
     match provider.as_str() {
@@ -7406,7 +7418,10 @@ pub fn parse_decision_questions_json(
 }
 
 /// Parses CLI `--choice "Question | key1=desc1, key2=desc2"` (optional leading `id::` prefix).
-pub fn parse_choice_cli_spec(raw: &str, default_id: String) -> Result<(String, DecisionQuestion), CliError> {
+pub fn parse_choice_cli_spec(
+    raw: &str,
+    default_id: String,
+) -> Result<(String, DecisionQuestion), CliError> {
     let (qid, rest) = match raw.split_once("::") {
         Some((id, body)) if !id.trim().is_empty() => (id.trim().to_string(), body.trim()),
         _ => (default_id, raw.trim()),
@@ -7418,7 +7433,9 @@ pub fn parse_choice_cli_spec(raw: &str, default_id: String) -> Result<(String, D
     };
     let instructions = question.trim().to_string();
     if instructions.is_empty() {
-        return Err(CliError::Usage("--choice question text cannot be empty".to_string()));
+        return Err(CliError::Usage(
+            "--choice question text cannot be empty".to_string(),
+        ));
     }
     let mut criteria = BTreeMap::new();
     for part in opts_raw.split(',') {
@@ -7458,12 +7475,19 @@ pub fn parse_choice_cli_spec(raw: &str, default_id: String) -> Result<(String, D
 }
 
 /// Parses CLI `--score "Question | Level 0 | Level 1 | Level 2"` (optional leading `id::` prefix).
-pub fn parse_score_cli_spec(raw: &str, default_id: String) -> Result<(String, DecisionQuestion), CliError> {
+pub fn parse_score_cli_spec(
+    raw: &str,
+    default_id: String,
+) -> Result<(String, DecisionQuestion), CliError> {
     let (qid, rest) = match raw.split_once("::") {
         Some((id, body)) if !id.trim().is_empty() => (id.trim().to_string(), body.trim()),
         _ => (default_id, raw.trim()),
     };
-    let parts: Vec<&str> = rest.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = rest
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.len() < 3 {
         return Err(CliError::Usage(format!(
             "invalid --score spec '{raw}' (expected 'Question | Level 0 | Level 1 [| Level 2 ...]')"
@@ -7549,9 +7573,9 @@ pub fn format_decision_answers_human(
             }
             DecisionAnswer::Score { index, normalized } => {
                 let label = match questions.get(qid) {
-                    Some(DecisionQuestion::Score { criteria, .. }) => criteria
-                        .get(*index)
-                        .map_or_default(|s| format!(" — {s}")),
+                    Some(DecisionQuestion::Score { criteria, .. }) => {
+                        criteria.get(*index).map_or_default(|s| format!(" — {s}"))
+                    }
                     _ => String::new(),
                 };
                 out.push_str(&format!(

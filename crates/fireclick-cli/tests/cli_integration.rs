@@ -1942,7 +1942,10 @@ fn core4_and_hot3_tool_architectures_with_code_mode_sandbox() -> TestResult {
         Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n"),
     )?;
     let hot3_val: Value = serde_json::from_str(hot3_out.stdout.trim())?;
-    assert_eq!(hot3_val["result"]["tools"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        hot3_val["result"]["tools"].as_array().map(Vec::len),
+        Some(3)
+    );
 
     Ok(())
 }
@@ -3758,7 +3761,9 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
     assert!(
         !remote_tools
             .iter()
-            .any(|t| t["name"] == "fc_sessions_ingest" || t["name"] == "fc_kb_withdraw" || t["name"] == "fc_code"),
+            .any(|t| t["name"] == "fc_sessions_ingest"
+                || t["name"] == "fc_kb_withdraw"
+                || t["name"] == "fc_code"),
         "InternalRpc/fc_code tools must remain hidden from tools/list: {remote_tools:?}"
     );
     let raw_list_str = serde_json::to_string(&list_json)?;
@@ -4232,10 +4237,7 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
     let browser_res = browser_sim
         .join()
         .map_err(|_| "browser_sim thread panicked")?;
-    assert!(
-        browser_res.is_ok(),
-        "browser_sim failed: {browser_res:?}"
-    );
+    assert!(browser_res.is_ok(), "browser_sim failed: {browser_res:?}");
     assert_eq!(login_res.code, 0, "stderr: {}", login_res.stderr);
     let login_val: Value = serde_json::from_str(&login_res.stdout)?;
     assert_eq!(login_val["authenticated"], true);
@@ -4504,7 +4506,8 @@ fn uplevel_batch_begin_ready_never_self_blocks_own_session_lease()
 }
 
 #[test]
-fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list() -> Result<(), Box<dyn std::error::Error>> {
+fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list()
+-> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let fc_home = tmp.path().join("fc-home");
     let plugin_dir = tmp.path().join("global-plugin-fireclick");
@@ -4612,7 +4615,11 @@ fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list() -> Result<
         .filter(|l| !l.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    assert_eq!(responses.len(), 7, "expected 7 JSON-RPC responses: {responses:?}");
+    assert_eq!(
+        responses.len(),
+        7,
+        "expected 7 JSON-RPC responses: {responses:?}"
+    );
 
     let tools = responses[1]["result"]["tools"]
         .as_array()
@@ -4621,7 +4628,10 @@ fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list() -> Result<
         tools.len(),
         4,
         "Global Antigravity plugin mode must expose universal 4-action Core4 surface, got: {:?}",
-        tools.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>()
+        tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>()
     );
     for tool in tools {
         assert!(
@@ -4843,7 +4853,11 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
         .filter(|l| !l.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    assert_eq!(responses.len(), 4, "expected 4 JSON-RPC responses: {responses:?}");
+    assert_eq!(
+        responses.len(),
+        4,
+        "expected 4 JSON-RPC responses: {responses:?}"
+    );
 
     assert_eq!(
         responses[1]["result"]["isError"],
@@ -4917,13 +4931,28 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
         &repo_a,
         &fc_home,
         &["hook", "antigravity"],
-        &[("FIRECLICK_DETERMINISTIC_AI", "1"), ("FIRECLICK_SYNC_STOP", "1")],
+        &[
+            ("FIRECLICK_DETERMINISTIC_AI", "1"),
+            ("FIRECLICK_SYNC_STOP", "1"),
+        ],
         Some(&stop_b.to_string()),
     )?;
     assert_eq!(hook_stop.code, 0, "stderr: {}", hook_stop.stderr);
 
-    let sess_a = run_cli(&repo_a, &fc_home, &["sessions", "list", "--json"], &[], None)?;
-    let sess_b = run_cli(&repo_b, &fc_home, &["sessions", "list", "--json"], &[], None)?;
+    let sess_a = run_cli(
+        &repo_a,
+        &fc_home,
+        &["sessions", "list", "--json"],
+        &[],
+        None,
+    )?;
+    let sess_b = run_cli(
+        &repo_b,
+        &fc_home,
+        &["sessions", "list", "--json"],
+        &[],
+        None,
+    )?;
     assert!(
         !sess_a.stdout.contains(sid_b_only),
         "repo_a must NOT receive L2 session from repo_b-only work: {}",
@@ -4973,7 +5002,10 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
         &repo_a,
         &fc_home,
         &["hook", "antigravity"],
-        &[("FIRECLICK_DETERMINISTIC_AI", "1"), ("FIRECLICK_SYNC_STOP", "1")],
+        &[
+            ("FIRECLICK_DETERMINISTIC_AI", "1"),
+            ("FIRECLICK_SYNC_STOP", "1"),
+        ],
         Some(&stop_both.to_string()),
     )?;
     assert_eq!(res_stop_both.code, 0, "stderr: {}", res_stop_both.stderr);
@@ -4999,7 +5031,10 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
     std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"fireclick"}"#)?;
     std::fs::write(plugin_dir.join("hooks.json"), r#"{"hooks":{}}"#)?;
     let stores_before: Vec<String> = std::fs::read_dir(fc_home.join("stores"))?
-        .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().to_string()))
+        .filter_map(|e| {
+            e.ok()
+                .map(|de| de.file_name().to_string_lossy().to_string())
+        })
         .collect();
     let plugin_stop = json!({
         "hook_event_name": "Stop",
@@ -5012,12 +5047,18 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
         &plugin_dir,
         &fc_home,
         &["hook", "antigravity"],
-        &[("FIRECLICK_DETERMINISTIC_AI", "1"), ("FIRECLICK_SYNC_STOP", "1")],
+        &[
+            ("FIRECLICK_DETERMINISTIC_AI", "1"),
+            ("FIRECLICK_SYNC_STOP", "1"),
+        ],
         Some(&plugin_stop.to_string()),
     )?;
     assert_eq!(plugin_res.code, 0, "stderr: {}", plugin_res.stderr);
     let stores_after: Vec<String> = std::fs::read_dir(fc_home.join("stores"))?
-        .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().to_string()))
+        .filter_map(|e| {
+            e.ok()
+                .map(|de| de.file_name().to_string_lossy().to_string())
+        })
         .collect();
     assert_eq!(
         stores_before, stores_after,
@@ -5053,7 +5094,10 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
     )?;
     assert_eq!(parent_res.code, 0, "stderr: {}", parent_res.stderr);
     let stores_final: Vec<String> = std::fs::read_dir(fc_home.join("stores"))?
-        .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().to_string()))
+        .filter_map(|e| {
+            e.ok()
+                .map(|de| de.file_name().to_string_lossy().to_string())
+        })
         .collect();
     assert!(
         stores_final.iter().any(|s| s.starts_with("child-pi-ext-")),
@@ -5185,7 +5229,15 @@ fn wave9b_solo_mcp_lease_and_claude_roots_additional_dirs_zero_bounces()
     let claim_peer = run_cli(
         &repo_a,
         &fc_home,
-        &["task", "claim", "task-solo-mcp", "--owner", "worker-2", "--path", "src/index.mjs"],
+        &[
+            "task",
+            "claim",
+            "task-solo-mcp",
+            "--owner",
+            "worker-2",
+            "--path",
+            "src/index.mjs",
+        ],
         &[],
         None,
     )?;
@@ -5427,9 +5479,7 @@ fn agy_audit_1a_delta_brief_worktree_collapse_plugin_lazy_and_dedupe()
     let rel = run_cli(
         &repo,
         &fc_home,
-        &[
-            "mcp",
-        ],
+        &["mcp"],
         &[],
         Some(&format!(
             "{}\n{}\n",
@@ -5645,7 +5695,10 @@ fn agy_optb_compact_cheat_default_and_code_mode_hot3_global_and_l2_autoswitch() 
         vec!["fc_batch", "fc_code", "fc_status"],
         "global plugin CodeModeHot3 must expose all 3 hot tools"
     );
-    for tool in list_msg["result"]["tools"].as_array().ok_or("missing tools")? {
+    for tool in list_msg["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?
+    {
         assert!(
             tool["inputSchema"]["properties"]["cwd"].is_object(),
             "global plugin CodeModeHot3 tool must include cwd property: {tool}"
@@ -5925,7 +5978,10 @@ fn global_user_memory_damping_guardrails_cross_project_peek_and_prune_end_to_end
     assert_eq!(q_both.code, 0, "stderr: {}", q_both.stderr);
     let q_both_json: Value = serde_json::from_str(&q_both.stdout)?;
     let results = q_both_json["results"].as_array().ok_or("missing results")?;
-    assert!(results.len() >= 2, "expected local + global hits: {q_both_json}");
+    assert!(
+        results.len() >= 2,
+        "expected local + global hits: {q_both_json}"
+    );
     assert_eq!(results[0]["entry"]["id"], "fact-alpha-currency");
     let global_hit = results
         .iter()
@@ -6058,7 +6114,14 @@ fn global_user_memory_damping_guardrails_cross_project_peek_and_prune_end_to_end
     let peek_all = run_cli(
         &repo_beta,
         &fc_home,
-        &["kb", "query", "eighth-bps payroll webhook", "--scope", "all", "--json"],
+        &[
+            "kb",
+            "query",
+            "eighth-bps payroll webhook",
+            "--scope",
+            "all",
+            "--json",
+        ],
         &[],
         None,
     )?;
@@ -6164,7 +6227,15 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
         .current_dir(&repo)
         .status();
     let _ = std::process::Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init"])
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "init",
+        ])
         .current_dir(&repo)
         .status();
 
@@ -6241,7 +6312,9 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
     )?;
     assert_eq!(ambient_out.code, 0, "stderr: {}", ambient_out.stderr);
     assert!(
-        ambient_out.stdout.contains("Never use float Math.round for fees"),
+        ambient_out
+            .stdout
+            .contains("Never use float Math.round for fees"),
         "expected ambient $HOME TurnStart to route into ledger-api brief: {}",
         ambient_out.stdout
     );
@@ -6271,7 +6344,9 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
         compact_out.stdout
     );
     assert!(
-        compact_out.stdout.contains("Never use float Math.round for fees"),
+        compact_out
+            .stdout
+            .contains("Never use float Math.round for fees"),
         "expected negative human constraint in capsule: {}",
         compact_out.stdout
     );
@@ -6645,7 +6720,11 @@ fn core4_exposes_compact_orthogonal_schemas_and_dispatch_end_to_end()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
     let tools4 = lines[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools4.len(), 4, "zero-flag default must expose exactly 4 tools");
+    assert_eq!(
+        tools4.len(),
+        4,
+        "zero-flag default must expose exactly 4 tools"
+    );
     assert_eq!(tools4[0]["name"], "fc_status");
     assert_eq!(tools4[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools4[1]["name"], "fc_search");
@@ -6653,9 +6732,23 @@ fn core4_exposes_compact_orthogonal_schemas_and_dispatch_end_to_end()
     assert_eq!(tools4[2]["name"], "fc_batch");
     assert_eq!(tools4[2]["annotations"]["readOnlyHint"], false);
     assert_eq!(tools4[3]["name"], "fc_code");
-    assert_eq!(lines[2]["result"]["isError"], false, "fc_batch failed: {}", lines[2]);
-    assert!(lines[3]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("Core4 rule"));
-    assert!(lines[4]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("t-core4"));
+    assert_eq!(
+        lines[2]["result"]["isError"], false,
+        "fc_batch failed: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Core4 rule")
+    );
+    assert!(
+        lines[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("t-core4")
+    );
     assert_eq!(lines[5]["result"]["isError"], false);
     assert_eq!(lines[6]["result"]["isError"], false);
 
@@ -6740,7 +6833,9 @@ fn secretary_lifecycle_auto_closes_on_reply_formats_cleanly_and_skips_missing_di
         human1.stdout
     );
     assert!(
-        human1.stdout.contains("Once you pick, I will wire the workflow."),
+        human1
+            .stdout
+            .contains("Once you pick, I will wire the workflow."),
         "lead text after bold title must be preserved in body: {}",
         human1.stdout
     );
@@ -6781,7 +6876,11 @@ fn secretary_lifecycle_auto_closes_on_reply_formats_cleanly_and_skips_missing_di
     assert_eq!(out_t2.code, 0, "stderr: {}", out_t2.stderr);
 
     let sec_after_reply = run_cli(&repo, &fc_home, &["secretary", "--json"], &[], None)?;
-    assert_eq!(sec_after_reply.code, 0, "stderr: {}", sec_after_reply.stderr);
+    assert_eq!(
+        sec_after_reply.code, 0,
+        "stderr: {}",
+        sec_after_reply.stderr
+    );
     let sec_val_reply: Value = serde_json::from_str(&sec_after_reply.stdout)?;
     assert_eq!(
         sec_val_reply["total_open_decisions"],
@@ -6937,9 +7036,7 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
         "unflagged supersede block must coerce to verify: {sup_val}"
     );
     assert!(
-        sup_val["notes"]
-            .as_array()
-            .is_some_and(|n| !n.is_empty()),
+        sup_val["notes"].as_array().is_some_and(|n| !n.is_empty()),
         "coercion note must be returned in batch notes: {sup_val}"
     );
 

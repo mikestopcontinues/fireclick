@@ -517,12 +517,16 @@ fn is_non_test_source_file(rel: &str) -> bool {
     if is_ignored_diff_path(&norm) {
         return false;
     }
-    if Path::new(&norm).extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "md" | "txt" | "rst" | "svg" | "png" | "jpg" | "jpeg"
-        )
-    }) {
+    if Path::new(&norm)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "txt" | "rst" | "svg" | "png" | "jpg" | "jpeg"
+            )
+        })
+    {
         return false;
     }
     if norm.starts_with("tests/")
@@ -677,7 +681,10 @@ pub fn compute_workspace_diff_fingerprint(repo_root: &Path) -> WorkspaceDiffFing
             let line_count = if bytes.is_empty() {
                 0
             } else {
-                String::from_utf8_lossy(&bytes[..cap]).lines().count().max(1)
+                String::from_utf8_lossy(&bytes[..cap])
+                    .lines()
+                    .count()
+                    .max(1)
             };
             changed_lines = changed_lines.saturating_add(line_count);
         }

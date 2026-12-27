@@ -49,7 +49,10 @@ impl ProjectRegistryEntry {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProjectResolveError {
-    #[error("project '{selector}' not found in registry (known projects: {})", format_known(known))]
+    #[error(
+        "project '{selector}' not found in registry (known projects: {})",
+        format_known(known)
+    )]
     NotFound {
         selector: String,
         known: Vec<String>,
@@ -62,7 +65,9 @@ pub enum ProjectResolveError {
         selector: String,
         candidates: Vec<String>,
     },
-    #[error("project '{project_id}' is marked isolated and cannot be peeked from sibling workspaces")]
+    #[error(
+        "project '{project_id}' is marked isolated and cannot be peeked from sibling workspaces"
+    )]
     Isolated { project_id: String },
 }
 
@@ -352,7 +357,8 @@ pub fn prune_empty_stores(home: &FireclickHome, dry_run: bool) -> CoreResult<Pru
             }
             scanned_stores += 1;
 
-            let (total_entries, total_tasks, total_vault) = inspect_store_totals(&dir.join("store.db"));
+            let (total_entries, total_tasks, total_vault) =
+                inspect_store_totals(&dir.join("store.db"));
             let total_sessions = inspect_session_total(&dir.join("sessions.db"));
 
             if total_entries == 0 && total_tasks == 0 && total_vault == 0 {
@@ -535,7 +541,10 @@ mod tests {
         let loaded = ProjectRegistry::load(&home.registry_path()).expect("load registry");
 
         assert_eq!(
-            loaded.resolve_project("alpha").expect("resolve alpha").project_id,
+            loaded
+                .resolve_project("alpha")
+                .expect("resolve alpha")
+                .project_id,
             "alpha-111111111111"
         );
         assert!(matches!(
@@ -556,7 +565,13 @@ mod tests {
         assert_eq!(applied.pruned_stores, vec!["scratch-333333333333"]);
         assert_eq!(applied.skipped_with_sessions, 1);
         assert!(!empty_dir.exists());
-        assert!(sess_only_dir.is_dir(), "session-bearing store must be preserved");
-        assert!(home.user_store_db_path().is_file(), "user store must never be pruned");
+        assert!(
+            sess_only_dir.is_dir(),
+            "session-bearing store must be preserved"
+        );
+        assert!(
+            home.user_store_db_path().is_file(),
+            "user store must never be pruned"
+        );
     }
 }

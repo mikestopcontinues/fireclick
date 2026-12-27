@@ -127,7 +127,9 @@ pub fn open_backend(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let raw_url = if let Some(u) = url_from_override { u.to_string() } else {
+            let raw_url = if let Some(u) = url_from_override {
+                u.to_string()
+            } else {
                 let cfg_url = config
                     .backend
                     .url
@@ -226,7 +228,10 @@ pub fn execute_local_op(
             if prune_empty {
                 let prune_report = fc_core::prune_empty_stores(&runtime.home, dry_run)?;
                 if let Some(obj) = doc.as_object_mut() {
-                    obj.insert("prune_empty".to_string(), serde_json::to_value(prune_report)?);
+                    obj.insert(
+                        "prune_empty".to_string(),
+                        serde_json::to_value(prune_report)?,
+                    );
                 }
             }
             if let Some(obj) = doc.as_object_mut() {
@@ -1607,32 +1612,31 @@ impl RemoteMcpBackend {
         }
         req = req.body(body_bytes);
 
-        let res: Result<(Value, Option<String>), RemoteHttpErr> =
-            fc_ai::block_on_io(async move {
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => return Ok(Err(RemoteHttpErr::Unreachable(e.to_string()))),
-                };
-                let status = resp.status().as_u16();
-                if status == 401 || status == 403 {
-                    return Ok(Err(RemoteHttpErr::Unauthorized));
-                }
-                if !(200..300).contains(&status) {
-                    return Ok(Err(RemoteHttpErr::Other(format!("HTTP status {status}"))));
-                }
-                let sid_hdr = resp
-                    .headers()
-                    .get("mcp-session-id")
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string);
-                match resp.json::<Value>().await {
-                    Ok(json_val) => Ok(Ok((json_val, sid_hdr))),
-                    Err(e) => Ok(Err(RemoteHttpErr::Other(format!(
-                        "invalid JSON-RPC response: {e}"
-                    )))),
-                }
-            })
-            .unwrap_or_else(|e| Err(RemoteHttpErr::Unreachable(e)));
+        let res: Result<(Value, Option<String>), RemoteHttpErr> = fc_ai::block_on_io(async move {
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(RemoteHttpErr::Unreachable(e.to_string()))),
+            };
+            let status = resp.status().as_u16();
+            if status == 401 || status == 403 {
+                return Ok(Err(RemoteHttpErr::Unauthorized));
+            }
+            if !(200..300).contains(&status) {
+                return Ok(Err(RemoteHttpErr::Other(format!("HTTP status {status}"))));
+            }
+            let sid_hdr = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            match resp.json::<Value>().await {
+                Ok(json_val) => Ok(Ok((json_val, sid_hdr))),
+                Err(e) => Ok(Err(RemoteHttpErr::Other(format!(
+                    "invalid JSON-RPC response: {e}"
+                )))),
+            }
+        })
+        .unwrap_or_else(|e| Err(RemoteHttpErr::Unreachable(e)));
         res
     }
 
@@ -1767,8 +1771,7 @@ pub fn validate_and_normalize_remote_mcp_url(raw: &str) -> Result<(String, Strin
 
 pub fn remote_auth_status(home: &FireclickHome, raw_url: &str) -> Result<Value, CliError> {
     let (mcp_url, origin_key) = validate_and_normalize_remote_mcp_url(raw_url)?;
-    if std::env::var("FIRECLICK_MCP_BEARER_TOKEN").is_ok_and(|s| !s.trim().is_empty())
-    {
+    if std::env::var("FIRECLICK_MCP_BEARER_TOKEN").is_ok_and(|s| !s.trim().is_empty()) {
         return Ok(json!({
             "url": mcp_url,
             "origin": origin_key,
@@ -1852,7 +1855,11 @@ pub fn run_remote_oauth_login(
         Ok(doc) => doc["authorization_servers"]
             .as_array()
             .and_then(|a| a.first())
-            .and_then(Value::as_str).map_or_else(|| origin_key.clone(), |s| s.trim_end_matches('/').to_string()),
+            .and_then(Value::as_str)
+            .map_or_else(
+                || origin_key.clone(),
+                |s| s.trim_end_matches('/').to_string(),
+            ),
         Err(_) => origin_key.clone(),
     };
 

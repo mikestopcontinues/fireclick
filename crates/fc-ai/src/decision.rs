@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fc_core::{DecisionAnswer, DecisionQuestion, Entry, RuleEffect};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use reqwest::Client;
 
 use crate::embed::{
     DeterministicHashEmbedder, cosine_similarity, deterministic_ai_enabled, simple_stem,

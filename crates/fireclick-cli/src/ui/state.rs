@@ -270,8 +270,7 @@ impl InspectorApp {
             InspectorTab::Entries
         };
         let active_tab = initial_tab.unwrap_or(default_tab);
-        let search_query = initial_filter
-            .map_or_default(|s| s.trim().to_string());
+        let search_query = initial_filter.map_or_default(|s| s.trim().to_string());
 
         let mut app = Self {
             source,

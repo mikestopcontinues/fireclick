@@ -665,7 +665,12 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     bind_fn(&tasks_obj, "block", host_tasks_block, context)?;
     bind_fn(&tasks_obj, "claim", host_tasks_claim, context)?;
     bind_fn(&tasks_obj, "brief", host_tasks_brief, context)?;
-    bind_fn(&tasks_obj, "validateOutput", host_tasks_validate_output, context)?;
+    bind_fn(
+        &tasks_obj,
+        "validateOutput",
+        host_tasks_validate_output,
+        context,
+    )?;
     bind_fn(&tasks_obj, "list", host_tasks_list, context)?;
 
     let leases_obj = JsObject::with_object_proto(context.intrinsics());
@@ -865,11 +870,7 @@ fn host_kb_query(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     })
 }
 
-fn host_projects_list(
-    _: &JsValue,
-    _args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn host_projects_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
         let reg = rt.load_registry_with_backfill();
         let current_id = rt.config.workspace.project_id.clone();
@@ -1947,7 +1948,9 @@ fn host_mcp_reconcile(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
         .map(ToString::to_string);
     if op_id.is_empty() {
         return Err(JsNativeError::typ()
-            .with_message("fc.mcp.reconcile(operationId, 'committed'|'failed', note?) requires operationId")
+            .with_message(
+                "fc.mcp.reconcile(operationId, 'committed'|'failed', note?) requires operationId",
+            )
             .into());
     }
     let Some(resolved) = ExternalEffectOutcome::parse(&outcome_raw) else {
@@ -2190,7 +2193,10 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 })?
                 .clone();
             let is_readonly = is_readonly_mcp_tool(&tool);
-            if r2_enabled && !is_readonly && !allow_replay && !batch_mut_op_ids.insert(op_id.clone())
+            if r2_enabled
+                && !is_readonly
+                && !allow_replay
+                && !batch_mut_op_ids.insert(op_id.clone())
             {
                 return Err(CliError::Usage(format!(
                     "[fc_effect_barrier] Refused duplicate non-idempotent external MCP mutation '{server}.{tool}' (operation_id='{op_id}') within the same parallel batch."
@@ -2437,11 +2443,7 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     })
 }
 
-fn host_rlm_decide(
-    _: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
+fn host_rlm_decide(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let input_text = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")

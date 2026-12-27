@@ -228,7 +228,10 @@ fn validation_ledger_enforces_severity_and_triage_invariants() {
         }),
     )
     .expect("atomic validation + finish batch should succeed");
-    assert_eq!(res["recorded_validations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        res["recorded_validations"].as_array().map(Vec::len),
+        Some(1)
+    );
     assert_eq!(res["transitioned_tasks"].as_array().map(Vec::len), Some(1));
 }
 
@@ -348,7 +351,10 @@ fn cli_validation_gate_blocks_unvalidated_tier1_finish_and_stop_hook_then_allows
             }
         }),
     );
-    assert!(ok_pass, "expected atomic validation + finish to pass, got: {out_pass}");
+    assert!(
+        ok_pass,
+        "expected atomic validation + finish to pass, got: {out_pass}"
+    );
 
     // 4. Subsequent Stop hook now passes cleanly (diff_sha matches PASS).
     let stop2 = run_hook(json!({
@@ -380,7 +386,10 @@ fn batched_memoized_anchor_drift_handles_head_moves_uncommitted_deletes_and_path
     .trim()
     .to_string();
     // Pure-Rust current_head_sha must match git rev-parse HEAD exactly.
-    assert_eq!(fc_core::current_head_sha(dir.path()).as_deref(), Some(git_head.as_str()));
+    assert_eq!(
+        fc_core::current_head_sha(dir.path()).as_deref(),
+        Some(git_head.as_str())
+    );
 
     let rt = fireclick_cli::runtime::AppRuntime::open_for_home(
         dir.path(),
@@ -405,7 +414,12 @@ fn batched_memoized_anchor_drift_handles_head_moves_uncommitted_deletes_and_path
     rt.store.record_entry(entry).expect("record entry");
 
     // Clean repo: 0 drifted anchors.
-    assert!(rt.store.mark_drifted_anchors_fast(dir.path()).expect("fast check").is_empty());
+    assert!(
+        rt.store
+            .mark_drifted_anchors_fast(dir.path())
+            .expect("fast check")
+            .is_empty()
+    );
 
     // Path-scoped check on unrelated file returns 0 drifted without touching src/a.ts.
     assert!(
@@ -443,9 +457,15 @@ fn batched_memoized_anchor_drift_handles_head_moves_uncommitted_deletes_and_path
             .expect("git commit")
             .success()
     );
-    let head_drifted = rt.store.mark_drifted_anchors_fast(dir.path()).expect("post-commit drift");
+    let head_drifted = rt
+        .store
+        .mark_drifted_anchors_fast(dir.path())
+        .expect("post-commit drift");
     assert_eq!(head_drifted.len(), 1);
     // Repeated check at same HEAD uses SQLite meta cache and still reports the exact drifted entry!
-    let cached_drifted = rt.store.mark_drifted_anchors_fast(dir.path()).expect("cached drift");
+    let cached_drifted = rt
+        .store
+        .mark_drifted_anchors_fast(dir.path())
+        .expect("cached drift");
     assert_eq!(cached_drifted.len(), 1);
 }

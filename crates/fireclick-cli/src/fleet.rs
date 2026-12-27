@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use fc_core::{FireclickHome, ResolvedConfig, sanitize_slug};
 use fc_core::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
 use fc_core::fc_params as params;
+use fc_core::{FireclickHome, ResolvedConfig, sanitize_slug};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -114,8 +114,9 @@ impl FleetStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .map_err(|e| CliError::Usage(format!("failed to open fleet db '{}': {e}", path.display())))?;
+        let conn = Connection::open(path).map_err(|e| {
+            CliError::Usage(format!("failed to open fleet db '{}': {e}", path.display()))
+        })?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -375,7 +376,10 @@ impl FleetStore {
             )
             .map_err(|e| CliError::Usage(format!("fleet recent_messages prepare failed: {e}")))?;
         let rows = stmt
-            .query_map(params![norm, i64::try_from(limit).unwrap_or(20)], row_to_message)
+            .query_map(
+                params![norm, i64::try_from(limit).unwrap_or(20)],
+                row_to_message,
+            )
             .map_err(|e| CliError::Usage(format!("fleet recent_messages query failed: {e}")))?;
         let mut msgs = Vec::new();
         for row in rows {
@@ -507,9 +511,7 @@ fn row_to_message(row: &DbRow) -> DbResult<FleetMessage> {
 pub fn sanitize_peer_id(raw: &str) -> Result<String, CliError> {
     let slug = sanitize_slug(raw.trim());
     if slug.is_empty() {
-        return Err(CliError::Usage(format!(
-            "invalid peer identifier '{raw}'"
-        )));
+        return Err(CliError::Usage(format!("invalid peer identifier '{raw}'")));
     }
     Ok(slug)
 }
@@ -774,7 +776,10 @@ pub fn spawn_peer(
     let mut launched_via = "dry-run".to_string();
     let mut rex_warning: Option<String> = None;
 
-    if !input.dry_run && !input.no_rex && let Some(rex_bin) = find_binary_in_path("rex") {
+    if !input.dry_run
+        && !input.no_rex
+        && let Some(rex_bin) = find_binary_in_path("rex")
+    {
         let mut rex_args: Vec<String> = Vec::new();
         if let Some(ref dir) = input.split {
             rex_args.push("split".to_string());
@@ -1084,7 +1089,12 @@ mod tests {
 
         // Director assigns work -> peer receives it on poll; director does NOT echo its own message.
         let _ = store
-            .post_message("director", "auth-refactor", "steer", "Rebase onto master first")
+            .post_message(
+                "director",
+                "auth-refactor",
+                "steer",
+                "Rebase onto master first",
+            )
             .expect("post steer");
 
         let (peer_msgs, cursor1) = store
@@ -1159,13 +1169,8 @@ mod tests {
                 "Refactor auth"
             ]
         );
-        let codex_argv = build_peer_launch_argv(
-            "codex",
-            "gpt-6.3-astra",
-            "max",
-            "sec-audit",
-            "Audit OAuth",
-        );
+        let codex_argv =
+            build_peer_launch_argv("codex", "gpt-6.3-astra", "max", "sec-audit", "Audit OAuth");
         assert_eq!(
             codex_argv,
             vec![
