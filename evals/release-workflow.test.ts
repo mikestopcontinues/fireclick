@@ -190,10 +190,15 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.doesNotMatch(yaml, /actions\/checkout@v4|actions\/setup-node@v4/);
     assert.match(yaml, /package-manager-cache:\s*false/);
 
-    // All 3 targets + exact asset names + runner images (Intel macOS retired in favor of single arm64 macos-26).
+    // All 3 binary targets + fireclick-plugins.tar.gz + exact asset names + runner images.
     assert.doesNotMatch(yaml, /x86_64-apple-darwin|fireclick-darwin-x86_64|macos-15/);
     assert.match(yaml, /Accelerate\.framework/);
     assert.match(yaml, /FoundationModels\.framework/);
+    assert.ok(
+      yaml.includes("dist/fireclick-plugins.tar.gz") &&
+        yaml.includes("dist/fireclick-plugins.tar.gz.sha256"),
+      "Release publish list must include fireclick-plugins.tar.gz and its .sha256 sidecar",
+    );
     for (const entry of EXPECTED_TARGETS) {
       assert.ok(
         yaml.includes(`target: ${entry.rustTarget}`),
@@ -250,7 +255,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     }
   });
 
-  it("bumps patch by default, supports minor/major/explicit SemVer, and enforces 12-file lockstep consistency", () => {
+  it("bumps patch by default, supports minor/major/explicit SemVer, and enforces 14-file lockstep consistency", () => {
     assert.equal(resolveNextSemVer("0.1.0").version, "0.1.1");
     assert.equal(resolveNextSemVer("0.1.0", "patch").tag, "v0.1.1");
     assert.equal(resolveNextSemVer("0.1.4", "minor").version, "0.2.0");
@@ -260,7 +265,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.throws(() => resolveNextSemVer("0.2.0", "0.2.0"), /strictly greater/);
     assert.throws(() => resolveNextSemVer("0.2.0", "not-semver"), /Invalid SemVer/);
 
-    // Copy all 12 versioned files into an isolated sandbox and test patch -> minor -> major lockstep bumps + drift detection.
+    // Copy all 14 versioned files into an isolated sandbox and test patch -> minor -> major lockstep bumps + drift detection.
     const tmp = mkdtempSync(join(tmpdir(), "as-semver-sync-"));
     try {
       const relFiles = ["Cargo.toml", "Cargo.lock", ...VERSIONED_PLUGIN_JSONS, ...LAUNCHER_SCRIPTS];
@@ -273,7 +278,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
       const start = verifyRepoVersionConsistency(tmp);
       const patchRes = syncRepoVersion(tmp, undefined, { verifyCargoLocked: false });
       assert.equal(patchRes.bump, "patch");
-      assert.equal(patchRes.filesUpdated.length, 12);
+      assert.equal(patchRes.filesUpdated.length, 14);
       assert.equal(verifyRepoVersionConsistency(tmp, patchRes.tag).version, patchRes.version);
       assert.notEqual(patchRes.version, start.version);
 
@@ -379,7 +384,48 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         assert.equal(sidecarText, `${expectedHex}  ${entry.asset}`);
       }
 
-      // Assemble and verify consolidated SHA256SUMS across all 3 targets.
+      // Package versioned plugin bundle (`fireclick-plugins.tar.gz`) + `.sha256` sidecar using the exact release.yml pipeline.
+      const pluginsPkgStep = spawnSync(
+        "sh",
+        [
+          "-eu",
+          "-c",
+          `
+            rm -rf "$1/plugins-pkg"
+            mkdir -p "$1/plugins-pkg/.claude-plugin" "$1/plugins-pkg/.agents/plugins" "$1/plugins-pkg/plugins"
+            cp "$2/.claude-plugin/marketplace.json" "$1/plugins-pkg/.claude-plugin/marketplace.json"
+            cp "$2/.agents/plugins/marketplace.json" "$1/plugins-pkg/.agents/plugins/marketplace.json"
+            for dir in antigravity claude-code codex grok pi; do
+              cp -R "$2/plugins/$dir" "$1/plugins-pkg/plugins/$dir"
+            done
+            find "$1/plugins-pkg" -name '.DS_Store' -delete
+            COPYFILE_DISABLE=1 tar -C "$1/plugins-pkg" -czf "$3/fireclick-plugins.tar.gz" .claude-plugin .agents plugins
+            (
+              cd "$3"
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum fireclick-plugins.tar.gz > fireclick-plugins.tar.gz.sha256
+                sha256sum -c fireclick-plugins.tar.gz.sha256
+              else
+                shasum -a 256 fireclick-plugins.tar.gz > fireclick-plugins.tar.gz.sha256
+                shasum -a 256 -c fireclick-plugins.tar.gz.sha256
+              fi
+            )
+            rm -rf "$1/plugins-pkg"
+          `,
+          "sh",
+          sandbox,
+          REPO_ROOT,
+          distDir,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(
+        pluginsPkgStep.status,
+        0,
+        `Plugin bundle packaging failed:\n${pluginsPkgStep.stderr}`,
+      );
+
+      // Assemble and verify consolidated SHA256SUMS across all 4 release archives (3 binaries + plugins bundle).
       const sumsStep = spawnSync(
         "sh",
         [
@@ -391,6 +437,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
               fireclick-darwin-aarch64.tar.gz.sha256 \
               fireclick-linux-aarch64.tar.gz.sha256 \
               fireclick-linux-x86_64.tar.gz.sha256 \
+              fireclick-plugins.tar.gz.sha256 \
               > SHA256SUMS
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum -c SHA256SUMS
@@ -405,13 +452,14 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
       );
       assert.equal(sumsStep.status, 0, `Consolidated SHA256SUMS check failed:\n${sumsStep.stderr}`);
       const sumsLines = readFileSync(join(distDir, "SHA256SUMS"), "utf8").trim().split("\n");
-      assert.equal(sumsLines.length, 3);
+      assert.equal(sumsLines.length, 4);
       assert.deepEqual(
         sumsLines.map((line) => line.split(/\s+/)[1]),
         [
           "fireclick-darwin-aarch64.tar.gz",
           "fireclick-linux-aarch64.tar.gz",
           "fireclick-linux-x86_64.tar.gz",
+          "fireclick-plugins.tar.gz",
         ],
       );
 

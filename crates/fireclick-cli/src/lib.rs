@@ -13,3 +13,4 @@ pub mod runtime;
 pub mod secretary;
 pub mod serve;
 pub mod ui;
+pub mod update;

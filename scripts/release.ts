@@ -1,23 +1,11 @@
 #!/usr/bin/env node
 // Clean-room SemVer release manager for `fireclick`:
 //   - Defaults to `patch` bump (`0.1.0` -> `0.1.1`), with `minor`, `major`, or explicit `X.Y.Z` overrides.
-//   - Keeps Cargo.toml, Cargo.lock, all 4 versioned plugin manifests, and all 6 harness launcher scripts
+//   - Keeps Cargo.toml, Cargo.lock, all 6 versioned plugin manifests, and all 6 harness launcher scripts
 //     in strict lockstep (`tag="${FIRECLICK_RELEASE_TAG:-vX.Y.Z}"` + byte-identical launcher invariant).
 //   - Supports `--dry-run`, `--check`, `--check-tag <vX.Y.Z>`, `--apply-only`, `--no-verify`, `--no-push`, and `--json`.
 import { spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -35,6 +23,8 @@ export interface SemVer {
 export const WORKSPACE_CRATE_NAMES = ["fc-ai", "fc-core", "fireclick-cli"] as const;
 
 export const VERSIONED_PLUGIN_JSONS = [
+  "plugins/antigravity/plugin.json",
+  ".agents/plugins/fireclick/plugin.json",
   "plugins/claude-code/.claude-plugin/plugin.json",
   "plugins/codex/.codex-plugin/plugin.json",
   "plugins/grok/.grok-plugin/plugin.json",
@@ -459,59 +449,7 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
 function syncLocalChannels(repoRoot: string): void {
   runChecked("cargo", ["build", "--release", "--bin", "fireclick"], repoRoot);
   const binSrc = join(repoRoot, "target", "release", "fireclick");
-  const fcHome = process.env["FIRECLICK_HOME"] || join(homedir(), ".agents", "fireclick");
-  const binDir = join(fcHome, "bin");
-  mkdirSync(binDir, { recursive: true });
-  const binTmp = join(binDir, `fireclick.new.${String(process.pid)}`);
-  const binDest = join(binDir, "fireclick");
-  copyFileSync(binSrc, binTmp);
-  chmodSync(binTmp, 0o755);
-  renameSync(binTmp, binDest);
-
-  // Ensure global Antigravity plugin dir stays symlinked to repo plugins/antigravity when installed.
-  const agyPluginsDir = join(homedir(), ".gemini", "config", "plugins");
-  const agyTarget = join(agyPluginsDir, "fireclick");
-  const agySrc = join(repoRoot, "plugins", "antigravity");
-  if (existsSync(agyPluginsDir) && existsSync(agySrc)) {
-    let needsLink = true;
-    if (existsSync(agyTarget)) {
-      try {
-        needsLink = !lstatSync(agyTarget).isSymbolicLink();
-      } catch {
-        needsLink = true;
-      }
-      if (needsLink) rmSync(agyTarget, { recursive: true, force: true });
-    }
-    if (needsLink) {
-      symlinkSync(agySrc, agyTarget);
-    }
-  }
-
-  // Refresh Claude Code's cached plugin install when `claude` CLI is available.
-  const claudeCheck = spawnSync("claude", ["--version"], { encoding: "utf8" });
-  if (claudeCheck.status === 0) {
-    spawnSync("claude", ["plugin", "marketplace", "update", "fireclick-plugins"], {
-      encoding: "utf8",
-    });
-    spawnSync("claude", ["plugin", "update", "fireclick@fireclick-plugins"], {
-      encoding: "utf8",
-    });
-  }
-
-  // Refresh Grok's copied plugin install when `grok` CLI is available.
-  const grokCheck = spawnSync("grok", ["--version"], { encoding: "utf8" });
-  if (grokCheck.status === 0) {
-    spawnSync("grok", ["plugin", "uninstall", "fireclick"], { encoding: "utf8" });
-    spawnSync("grok", ["plugin", "install", join(repoRoot, "plugins", "grok"), "--trust"], {
-      encoding: "utf8",
-    });
-  }
-
-  // Terminate any long-lived local `fireclick ... mcp` process (regardless of binary path)
-  // so hosts respawn cleanly on the newly installed binary.
-  spawnSync("pkill", ["-TERM", "-f", "(^|/)fireclick( .*)? mcp($| )"], {
-    encoding: "utf8",
-  });
+  runChecked(binSrc, ["update", "--from-repo", repoRoot, "--force"], repoRoot);
 }
 
 function main(): void {
@@ -524,7 +462,7 @@ function main(): void {
       console.log(JSON.stringify({ ok: true, ...checked }, null, 2));
     } else {
       console.log(
-        `Verified version consistency: ${checked.version} (${checked.tag}) across Cargo.toml, Cargo.lock, 4 plugin manifests, and 6 launchers.`,
+        `Verified version consistency: ${checked.version} (${checked.tag}) across Cargo.toml, Cargo.lock, 6 plugin manifests, and 6 launchers.`,
       );
     }
     return;

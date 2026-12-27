@@ -280,12 +280,36 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout repository for plugin bundle
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
       - name: Download all target artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
+
+      - name: Package versioned plugin bundle and SHA-256 sidecar
+        run: |
+          set -eu
+          rm -rf plugins-pkg
+          mkdir -p plugins-pkg/.claude-plugin plugins-pkg/.agents/plugins plugins-pkg/plugins
+          cp .claude-plugin/marketplace.json plugins-pkg/.claude-plugin/marketplace.json
+          cp .agents/plugins/marketplace.json plugins-pkg/.agents/plugins/marketplace.json
+          for dir in antigravity claude-code codex grok pi; do
+            cp -R "plugins/${dir}" "plugins-pkg/plugins/${dir}"
+          done
+          find plugins-pkg -name '.DS_Store' -delete
+          COPYFILE_DISABLE=1 tar -C plugins-pkg -czf dist/fireclick-plugins.tar.gz .claude-plugin .agents plugins
+          (
+            cd dist
+            sha256sum fireclick-plugins.tar.gz > fireclick-plugins.tar.gz.sha256
+            sha256sum -c fireclick-plugins.tar.gz.sha256
+          )
+          rm -rf plugins-pkg
 
       - name: Assemble and verify consolidated SHA256SUMS
         run: |
@@ -294,7 +318,8 @@ jobs:
           for asset in \
             fireclick-darwin-aarch64.tar.gz \
             fireclick-linux-aarch64.tar.gz \
-            fireclick-linux-x86_64.tar.gz
+            fireclick-linux-x86_64.tar.gz \
+            fireclick-plugins.tar.gz
           do
             test -s "${asset}"
             test -s "${asset}.sha256"
@@ -303,8 +328,9 @@ jobs:
             fireclick-darwin-aarch64.tar.gz.sha256 \
             fireclick-linux-aarch64.tar.gz.sha256 \
             fireclick-linux-x86_64.tar.gz.sha256 \
+            fireclick-plugins.tar.gz.sha256 \
             > SHA256SUMS
-          test "$(wc -l < SHA256SUMS | tr -d ' ')" = "3"
+          test "$(wc -l < SHA256SUMS | tr -d ' ')" = "4"
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -341,13 +367,9 @@ jobs:
             dist/fireclick-linux-aarch64.tar.gz.sha256
             dist/fireclick-linux-x86_64.tar.gz
             dist/fireclick-linux-x86_64.tar.gz.sha256
+            dist/fireclick-plugins.tar.gz
+            dist/fireclick-plugins.tar.gz.sha256
             dist/SHA256SUMS
-
-      - name: Advance published release-channel ref
-        if: startsWith(github.ref, 'refs/tags/v') || needs.prepare.outputs.publish == 'true'
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Push refs/tags/published pointer
         if: startsWith(github.ref, 'refs/tags/v') || needs.prepare.outputs.publish == 'true'

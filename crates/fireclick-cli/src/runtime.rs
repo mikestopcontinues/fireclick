@@ -1581,6 +1581,15 @@ impl AppRuntime {
                 self.build_friction_telemetry_json(friction_limit.clamp(1, 50)),
             );
         }
+        if let Ok(paths) = crate::update::HostPaths::resolve()
+            && let Some(obj) = doc.as_object_mut()
+        {
+            let health =
+                crate::update::inspect_host_health(&paths, env!("CARGO_PKG_VERSION"), false, None);
+            if let Ok(val) = serde_json::to_value(&health) {
+                obj.insert("install_health".to_string(), val);
+            }
+        }
         doc
     }
 

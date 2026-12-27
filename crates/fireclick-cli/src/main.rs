@@ -36,6 +36,10 @@ use fireclick_cli::secretary::{
 };
 use fireclick_cli::serve::{ServeArgs, run_serve_command};
 use fireclick_cli::ui::{UiArgs, run_ui_command_with_overrides};
+use fireclick_cli::update::{
+    HostPaths, UpdateOptions, check_latest_release, parse_harness_list, render_update_human,
+    run_update,
+};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
@@ -85,7 +89,13 @@ enum Commands {
         /// Preview empty store pruning without deleting any directories.
         #[arg(long)]
         dry_run: bool,
+        /// Check GitHub Releases to verify whether the local binary is up to date (opt-in network probe).
+        #[arg(long)]
+        check_updates: bool,
     },
+
+    /// Update the local fireclick binary, staged plugins, and installed coding harness plugins (defaults to all detected harnesses).
+    Update(UpdateArgs),
 
     /// Show the constant-re-entry project frontier (Needs you, Stale, In progress, Ready, Blocked).
     Status {
@@ -726,6 +736,34 @@ enum ConfigCommand {
     TrustRemote,
 }
 
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Target harness(es) to update (comma-separated or repeated: antigravity, claude, codex, grok, pi, or all). Defaults to all detected harnesses.
+    #[arg(long = "harness", value_delimiter = ',')]
+    harnesses: Vec<String>,
+    /// Check remote release freshness and local harness installation health without modifying anything (exits 2 if update or repair is needed).
+    #[arg(long)]
+    check: bool,
+    /// Only update the local `fireclick` binary (skip plugin bundle and harness reconciliation).
+    #[arg(long)]
+    binary_only: bool,
+    /// Only update staged plugins and harnesses (skip binary installation).
+    #[arg(long)]
+    plugins_only: bool,
+    /// Install a specific release version tag (e.g. `v0.6.0` or `0.6.0`) instead of the latest GitHub Release.
+    #[arg(long)]
+    version: Option<String>,
+    /// Install binary and plugins from a local source checkout instead of downloading from GitHub Releases.
+    #[arg(long)]
+    from_repo: Option<PathBuf>,
+    /// Force re-installing binary, plugins, and target harnesses even if versions already match.
+    #[arg(long)]
+    force: bool,
+    /// Preview actions without modifying files or running harness installers.
+    #[arg(long)]
+    dry_run: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
     /// Store a provider API key in OS Keychain (falling back to 0600 credentials file).
@@ -1132,10 +1170,66 @@ fn main() -> ExitCode {
         remote_url: cli.remote_url,
     };
 
+    if let Commands::Update(update_args) = command {
+        if let Err(err) = ensure_not_forced_remote("update", &overrides) {
+            if cli.json {
+                eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+            } else {
+                eprintln!("error: {err}");
+            }
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+        }
+        return run_update_cli(update_args, cli.json);
+    }
+
     match run_command(command, cli.cwd.as_deref(), &overrides, cli.json) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             if cli.json {
+                eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1))
+        }
+    }
+}
+
+fn run_update_cli(args: UpdateArgs, as_json: bool) -> ExitCode {
+    let result = (|| -> Result<ExitCode, CliError> {
+        let paths = HostPaths::resolve()?;
+        let harnesses = parse_harness_list(&args.harnesses)?;
+        let opts = UpdateOptions {
+            harnesses,
+            check_only: args.check,
+            binary_only: args.binary_only,
+            plugins_only: args.plugins_only,
+            version: args.version,
+            from_repo: args.from_repo,
+            force: args.force,
+            dry_run: args.dry_run,
+            api_url: None,
+            release_base_url: None,
+        };
+        let report = run_update(&paths, &opts)?;
+        if as_json {
+            print_json(&serde_json::to_value(&report)?)?;
+        } else {
+            print!("{}", render_update_human(&report));
+        }
+        if args.check && !report.health.all_ok {
+            return Ok(ExitCode::from(2));
+        }
+        if report.actions.iter().any(|a| a.status == "failed") {
+            return Ok(ExitCode::from(1));
+        }
+        Ok(ExitCode::SUCCESS)
+    })();
+
+    match result {
+        Ok(code) => code,
+        Err(err) => {
+            if as_json {
                 eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
             } else {
                 eprintln!("error: {err}");
@@ -1322,17 +1416,42 @@ fn run_command(
             limit,
             prune_empty,
             dry_run,
-        } => execute_and_present(
-            explicit_cwd,
-            overrides,
-            as_json,
-            SkillOp::Doctor {
-                friction,
-                limit,
-                prune_empty,
-                dry_run,
-            },
-        ),
+            check_updates,
+        } => {
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
+            let ctx = ExecutionContext::detect_cli();
+            let mut out = backend.execute(
+                &ctx,
+                SkillOp::Doctor {
+                    friction,
+                    limit,
+                    prune_empty,
+                    dry_run,
+                },
+            )?;
+            if check_updates && let SkillOut::Doctor(ref mut doc) = out {
+                let current_ver = doc
+                    .get("install_health")
+                    .and_then(|ih| ih.get("installed_binary_version"))
+                    .and_then(Value::as_str)
+                    .or_else(|| doc.get("version").and_then(Value::as_str))
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string();
+                let rem = check_latest_release(&current_ver, None);
+                if let Some(ih) = doc.get_mut("install_health").and_then(Value::as_object_mut) {
+                    let remote_ok = !rem.update_available;
+                    if let Ok(rem_val) = serde_json::to_value(&rem) {
+                        ih.insert("remote".to_string(), rem_val);
+                    }
+                    if !remote_ok {
+                        ih.insert("all_ok".to_string(), Value::Bool(false));
+                    }
+                }
+            }
+            present_skill_out(&out, as_json)
+        }
+        Commands::Update(_) => unreachable!("handled directly in main"),
         Commands::Status { stream, orient } => execute_and_present(
             explicit_cwd,
             overrides,

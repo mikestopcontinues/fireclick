@@ -1531,6 +1531,11 @@ fn render_doctor_human_str(doc: &Value) -> String {
         doc["counts"]["archived_sessions"],
         doc["counts"]["archived_turns"]
     ));
+    if let Some(ih) = doc.get("install_health")
+        && let Ok(parsed) = serde_json::from_value::<crate::update::HostInstallHealth>(ih.clone())
+    {
+        out.push_str(&crate::update::render_install_health_human(&parsed));
+    }
     if let Some(ft) = doc.get("friction_telemetry") {
         let corr = ft["user_corrections"].as_array().map_or(0, Vec::len);
         let gate = ft["guardrail_and_gate_bounces"]

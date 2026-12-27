@@ -1,0 +1,465 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::Duration;
+
+use fireclick_cli::update::{
+    HarnessKind, HarnessStatus, HostPaths, PLUGINS_ARCHIVE_ASSET, UpdateOptions,
+    inspect_host_health, platform_binary_asset, run_update,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn write_executable_script(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    fs::write(path, body).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+}
+
+fn build_test_tar_gz(stage_dir: &Path, archive_path: &Path, entries: &[&str]) -> Vec<u8> {
+    let status = Command::new("tar")
+        .arg("-C")
+        .arg(stage_dir)
+        .arg("-czf")
+        .arg(archive_path)
+        .args(entries)
+        .status()
+        .expect("tar create");
+    assert!(status.success(), "tar create failed");
+    fs::read(archive_path).expect("read archive")
+}
+
+fn seed_plugin_tree(root: &Path, version: &str) {
+    fs::create_dir_all(root.join(".claude-plugin")).expect("mkdir");
+    fs::create_dir_all(root.join(".agents/plugins")).expect("mkdir");
+    fs::create_dir_all(root.join("plugins/antigravity")).expect("mkdir");
+    fs::create_dir_all(root.join("plugins/claude-code/.claude-plugin")).expect("mkdir");
+    fs::create_dir_all(root.join("plugins/codex/.codex-plugin")).expect("mkdir");
+    fs::create_dir_all(root.join("plugins/grok/.grok-plugin")).expect("mkdir");
+    fs::create_dir_all(root.join("plugins/pi")).expect("mkdir");
+
+    fs::write(
+        root.join(".claude-plugin/marketplace.json"),
+        r#"{"name":"fireclick-plugins"}"#,
+    )
+    .expect("write");
+    fs::write(
+        root.join(".agents/plugins/marketplace.json"),
+        r#"{"name":"fireclick-plugins"}"#,
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/antigravity/plugin.json"),
+        json!({"name": "fireclick", "version": version}).to_string(),
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/claude-code/.claude-plugin/plugin.json"),
+        json!({"name": "fireclick", "version": version}).to_string(),
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/codex/.codex-plugin/plugin.json"),
+        json!({"name": "fireclick", "version": version}).to_string(),
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/grok/.grok-plugin/plugin.json"),
+        json!({"name": "fireclick", "version": version}).to_string(),
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/pi/package.json"),
+        json!({"name": "fireclick-pi", "version": version}).to_string(),
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/pi/index.ts"),
+        "export default () => {};\n",
+    )
+    .expect("write");
+}
+
+struct MockHttpServer {
+    addr: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    fn start(routes: HashMap<String, (u16, Vec<u8>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = format!("http://{}", listener.local_addr().expect("local_addr"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0_u8; 4096];
+                        if let Ok(n) = stream.read(&mut buf)
+                            && n > 0
+                        {
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let (status, body) = routes
+                                .get(path)
+                                .cloned()
+                                .unwrap_or_else(|| (404, b"not found".to_vec()));
+                            let reason = if status == 200 { "OK" } else { "Not Found" };
+                            let header = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn inspect_host_health_flags_stale_codex_broken_antigravity_and_missing_pi() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    let bin_dir = fc_home.join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir");
+
+    // Fake installed fireclick binary reporting 0.6.0.
+    write_executable_script(
+        &bin_dir.join("fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.6.0\"}'\n",
+    );
+
+    // 1. Antigravity: broken symlink.
+    fs::create_dir_all(home.join(".gemini/config/plugins")).expect("mkdir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        tmp.path().join("does-not-exist"),
+        home.join(".gemini/config/plugins/fireclick"),
+    )
+    .expect("symlink");
+
+    // 2. Claude Code: up-to-date 0.6.0.
+    let claude_install = home.join(".claude/plugins/cache/fireclick-plugins/fireclick/0.6.0");
+    fs::create_dir_all(claude_install.join(".claude-plugin")).expect("mkdir");
+    fs::write(
+        home.join(".claude/plugins/installed_plugins.json"),
+        json!({
+            "plugins": {
+                "fireclick@fireclick-plugins": [{
+                    "version": "0.6.0",
+                    "installPath": claude_install
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write");
+
+    // 3. Codex: stale 0.4.3 cached.
+    let codex_cache = home.join(".codex/plugins/cache/fireclick-plugins/fireclick/0.4.3");
+    fs::create_dir_all(codex_cache.join(".codex-plugin")).expect("mkdir");
+    fs::write(
+        codex_cache.join(".codex-plugin/plugin.json"),
+        r#"{"name":"fireclick","version":"0.4.3"}"#,
+    )
+    .expect("write");
+    fs::write(
+        home.join(".codex/config.toml"),
+        "[plugins.\"fireclick@fireclick-plugins\"]\nenabled = true\n",
+    )
+    .expect("write");
+
+    // 4. Grok: not detected at all.
+    // 5. Pi: detected via ~/.pi dir, but fireclick missing from settings.json.
+    fs::create_dir_all(home.join(".pi/agent")).expect("mkdir");
+    fs::write(home.join(".pi/agent/settings.json"), r#"{"packages":[]}"#).expect("write");
+
+    let paths = HostPaths {
+        home_dir: home,
+        fireclick_home: fc_home,
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+    let health = inspect_host_health(&paths, "0.6.0", false, None);
+    assert!(!health.all_ok);
+    assert_eq!(health.installed_binary_version.as_deref(), Some("0.6.0"));
+
+    let by_kind = |k: HarnessKind| {
+        health
+            .harnesses
+            .iter()
+            .find(|h| h.harness == k)
+            .expect("harness present")
+    };
+    assert_eq!(
+        by_kind(HarnessKind::Antigravity).status,
+        HarnessStatus::BrokenSymlink
+    );
+    assert_eq!(by_kind(HarnessKind::Claude).status, HarnessStatus::Ok);
+    assert_eq!(by_kind(HarnessKind::Codex).status, HarnessStatus::Stale);
+    assert_eq!(
+        by_kind(HarnessKind::Codex).installed_version.as_deref(),
+        Some("0.4.3")
+    );
+    assert_eq!(
+        by_kind(HarnessKind::Grok).status,
+        HarnessStatus::NotInstalled
+    );
+    assert_eq!(by_kind(HarnessKind::Pi).status, HarnessStatus::Missing);
+}
+
+#[test]
+fn update_downloads_verifies_sha256_stages_plugins_reconciles_harnesses_and_rejects_tampering() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    let fake_bin_dir = tmp.path().join("fake-path");
+    fs::create_dir_all(home.join(".gemini/config/plugins")).expect("mkdir");
+    fs::create_dir_all(home.join(".pi/agent")).expect("mkdir");
+    fs::write(
+        home.join(".pi/agent/settings.json"),
+        r#"{"packages":["npm:example"]}"#,
+    )
+    .expect("write");
+    fs::create_dir_all(&fake_bin_dir).expect("mkdir");
+
+    // Stage fake v0.9.0 binary + plugins archives for mock release server.
+    let dist_stage = tmp.path().join("dist-stage");
+    let bin_stage = dist_stage.join("bin-pkg");
+    let plugins_stage = dist_stage.join("plugins-pkg");
+    fs::create_dir_all(&bin_stage).expect("mkdir");
+    write_executable_script(
+        &bin_stage.join("fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.0\"}'\n",
+    );
+    seed_plugin_tree(&plugins_stage, "0.9.0");
+
+    let bin_asset = platform_binary_asset().expect("supported platform");
+    let bin_tar = build_test_tar_gz(&bin_stage, &dist_stage.join(bin_asset), &["fireclick"]);
+    let bin_sha = format!("{}  {bin_asset}\n", sha256_hex(&bin_tar));
+    let plugins_tar = build_test_tar_gz(
+        &plugins_stage,
+        &dist_stage.join(PLUGINS_ARCHIVE_ASSET),
+        &[".claude-plugin", ".agents", "plugins"],
+    );
+    let plugins_sha = format!("{}  {PLUGINS_ARCHIVE_ASSET}\n", sha256_hex(&plugins_tar));
+
+    let mut routes: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+    routes.insert(
+        "/api/latest".to_string(),
+        (200, br#"{"tag_name":"v0.9.0"}"#.to_vec()),
+    );
+    routes.insert(format!("/ok/{bin_asset}"), (200, bin_tar.clone()));
+    routes.insert(
+        format!("/ok/{bin_asset}.sha256"),
+        (200, bin_sha.into_bytes()),
+    );
+    routes.insert(
+        format!("/ok/{PLUGINS_ARCHIVE_ASSET}"),
+        (200, plugins_tar.clone()),
+    );
+    routes.insert(
+        format!("/ok/{PLUGINS_ARCHIVE_ASSET}.sha256"),
+        (200, plugins_sha.into_bytes()),
+    );
+    routes.insert(format!("/tampered/{bin_asset}"), (200, bin_tar));
+    routes.insert(
+        format!("/tampered/{bin_asset}.sha256"),
+        (
+            200,
+            format!("{}  {bin_asset}\n", "0".repeat(64)).into_bytes(),
+        ),
+    );
+
+    let server = MockHttpServer::start(routes);
+    let paths = HostPaths {
+        home_dir: home.clone(),
+        fireclick_home: fc_home.clone(),
+        path_env: format!("{}:/usr/bin:/bin", fake_bin_dir.display()),
+    };
+
+    // 1. Negative control: tampered SHA-256 MUST fail and install nothing.
+    let tampered_err = run_update(
+        &paths,
+        &UpdateOptions {
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/tampered", server.addr)),
+            ..UpdateOptions::default()
+        },
+    );
+    assert!(tampered_err.is_err(), "tampered archive must be rejected");
+    assert!(!fc_home.join("bin/fireclick").exists());
+
+    // 2. Check-only mode reports update_available without modifying disk.
+    let check_rep = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("check_only");
+    assert!(!check_rep.health.all_ok);
+    assert_eq!(check_rep.target_version, "0.9.0");
+    assert!(!fc_home.join("bin/fireclick").exists());
+
+    // 3. Full update downloads, verifies, stages, and reconciles Antigravity + Pi.
+    let rep = run_update(
+        &paths,
+        &UpdateOptions {
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("update ok");
+    assert!(rep.binary_updated);
+    assert!(rep.plugins_updated);
+    assert!(rep.health.all_ok, "expected all_ok, got: {:?}", rep.health);
+    assert_eq!(
+        rep.health.installed_binary_version.as_deref(),
+        Some("0.9.0")
+    );
+    assert_eq!(rep.health.staged_plugins_version.as_deref(), Some("0.9.0"));
+
+    // Verify Pi settings preserved existing package and appended staged fireclick plugin.
+    let pi_settings: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".pi/agent/settings.json")).expect("read pi settings"),
+    )
+    .expect("parse pi settings");
+    let pkgs = pi_settings["packages"].as_array().expect("packages array");
+    assert_eq!(pkgs.len(), 2);
+    assert_eq!(pkgs[0].as_str(), Some("npm:example"));
+    assert_eq!(
+        pkgs[1].as_str(),
+        Some(
+            PathBuf::from(&fc_home)
+                .join("plugins/plugins/pi")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+
+    // 4. Re-running `fireclick update` is an idempotent no-op.
+    let noop_rep = run_update(
+        &paths,
+        &UpdateOptions {
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("noop update");
+    assert!(!noop_rep.binary_updated);
+    assert!(!noop_rep.plugins_updated);
+    assert!(noop_rep.health.all_ok);
+}
+
+#[test]
+fn update_from_repo_installs_offline_and_targets_specific_harness() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    seed_plugin_tree(&repo, "0.7.1");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.7.1\"\n",
+    )
+    .expect("write Cargo.toml");
+    write_executable_script(
+        &repo.join("target/release/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.7.1\"}'\n",
+    );
+
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    fs::create_dir_all(home.join(".gemini/config/plugins")).expect("mkdir");
+    fs::create_dir_all(home.join(".pi/agent")).expect("mkdir");
+    fs::write(home.join(".pi/agent/settings.json"), r#"{"packages":[]}"#).expect("write");
+
+    let paths = HostPaths {
+        home_dir: home.clone(),
+        fireclick_home: fc_home,
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+
+    // Update only Antigravity from local repo.
+    let rep = run_update(
+        &paths,
+        &UpdateOptions {
+            harnesses: vec![HarnessKind::Antigravity],
+            from_repo: Some(repo),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("from_repo update");
+
+    assert!(rep.binary_updated);
+    let agy = rep
+        .health
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessKind::Antigravity)
+        .expect("agy");
+    let pi = rep
+        .health
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessKind::Pi)
+        .expect("pi");
+    assert_eq!(agy.status, HarnessStatus::Ok);
+    assert_eq!(pi.status, HarnessStatus::Missing);
+}
