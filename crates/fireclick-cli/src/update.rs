@@ -1560,6 +1560,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         .clone()
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
+    let mut local_ahead_of_remote = false;
     // Resolve target version & tag.
     let (target_version, target_tag, remote_status) = if let Some(ref repo) = opts.from_repo {
         let ver = read_cargo_workspace_version(repo)?;
@@ -1579,15 +1580,25 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                 remote.source
             )));
         }
-        let ver = remote
+        let remote_ver = remote
             .latest_version
             .clone()
             .unwrap_or_else(|| previous_version.clone());
-        let tag = remote
-            .latest_tag
-            .clone()
-            .unwrap_or_else(|| format!("v{ver}"));
-        (ver, tag, Some(remote))
+        let is_ahead = previous_health.installed_binary_exists
+            && parse_semver(&previous_version)
+                .zip(parse_semver(&remote_ver))
+                .is_some_and(|(cur, lat)| cur > lat);
+        if is_ahead && !opts.force {
+            local_ahead_of_remote = true;
+            let tag = format!("v{previous_version}");
+            (previous_version.clone(), tag, Some(remote))
+        } else {
+            let tag = remote
+                .latest_tag
+                .clone()
+                .unwrap_or_else(|| format!("v{remote_ver}"));
+            (remote_ver, tag, Some(remote))
+        }
     };
 
     if opts.check_only {
@@ -1698,16 +1709,27 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
     } else {
         let staged_dir = paths.staged_plugins_dir();
         if !opts.binary_only {
-            let need_plugins = opts.force
-                || !staged_dir.join("plugins/antigravity/plugin.json").is_file()
-                || previous_health.staged_plugins_version.as_deref()
-                    != Some(target_version.as_str());
+            let need_plugins = if local_ahead_of_remote {
+                false
+            } else {
+                opts.force
+                    || !staged_dir.join("plugins/antigravity/plugin.json").is_file()
+                    || previous_health.staged_plugins_version.as_deref()
+                        != Some(target_version.as_str())
+            };
 
             if !need_plugins {
+                let detail = if local_ahead_of_remote {
+                    format!(
+                        "local v{target_version} is ahead of latest published release; skipping older bundle"
+                    )
+                } else {
+                    format!("staged bundle already at v{target_version}")
+                };
                 actions.push(UpdateActionResult {
                     target: "plugins".to_string(),
                     status: "up_to_date".to_string(),
-                    detail: format!("staged bundle already at v{target_version}"),
+                    detail,
                 });
             } else if opts.dry_run {
                 actions.push(UpdateActionResult {

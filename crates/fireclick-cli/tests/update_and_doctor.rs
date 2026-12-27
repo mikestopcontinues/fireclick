@@ -463,3 +463,54 @@ fn update_from_repo_installs_offline_and_targets_specific_harness() {
     assert_eq!(agy.status, HarnessStatus::Ok);
     assert_eq!(pi.status, HarnessStatus::Missing);
 }
+
+#[test]
+fn update_never_downgrades_newer_local_build_against_older_remote_release() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    let bin_dir = fc_home.join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir");
+    write_executable_script(
+        &bin_dir.join("fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.7.0\"}'\n",
+    );
+
+    let mut routes: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+    routes.insert(
+        "/api/latest".to_string(),
+        (200, br#"{"tag_name":"v0.5.4"}"#.to_vec()),
+    );
+    let server = MockHttpServer::start(routes);
+
+    let paths = HostPaths {
+        home_dir: home,
+        fireclick_home: fc_home,
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+
+    let check = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("check ok");
+    assert!(check.health.all_ok);
+    assert_eq!(check.target_version, "0.7.0");
+
+    let rep = run_update(
+        &paths,
+        &UpdateOptions {
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("update no-op ok");
+    assert!(!rep.binary_updated);
+    assert!(!rep.plugins_updated);
+    assert!(rep.health.all_ok);
+    assert_eq!(rep.target_version, "0.7.0");
+}
