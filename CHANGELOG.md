@@ -2,6 +2,14 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.6.3]
+
+### Changed
+- **Unified Staged Plugin Root for `--from-repo` (`update.rs`):** `fireclick update --from-repo <path>` (used by `scripts/release.ts`) now stages the repo's validated plugin bundle atomically into `~/.agents/fireclick/plugins` and wires all harnesses there instead of pointing live harnesses directly at a mutable source checkout, aligning `scripts/release.ts`, `fireclick update`, and host config managers on one canonical path.
+- **Documented Scheduler Ownership Boundary (`AGENTS.md`, `docs/architecture.md`):** Recorded that `fireclick` owns the `fireclick update` CLI and release artifacts, while host configuration managers own periodic background update timers (`launchd`/`systemd`).
+
+---
+
 ## [0.6.2]
 
 ### Fixed

@@ -1151,6 +1151,78 @@ fn install_binary_atomically(src_bin: &Path, dest_bin: &Path) -> Result<(), CliE
     Ok(())
 }
 
+fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), CliError> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str == "node_modules" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_filtered(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            {
+                let perms = fs::metadata(&src_path)?.permissions();
+                fs::set_permissions(&dst_path, perms)?;
+            }
+        } else if file_type.is_symlink() {
+            // Dereference symlinks inside repo plugin trees so staged bundles are self-contained.
+            if src_path.is_dir() {
+                copy_dir_filtered(&src_path, &dst_path)?;
+            } else if src_path.is_file() {
+                fs::copy(&src_path, &dst_path)?;
+                #[cfg(unix)]
+                {
+                    let perms = fs::metadata(&src_path)?.permissions();
+                    fs::set_permissions(&dst_path, perms)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_plugins_from_repo(repo_root: &Path, stage_dir: &Path) -> Result<(), CliError> {
+    fs::create_dir_all(stage_dir.join(".claude-plugin"))?;
+    fs::create_dir_all(stage_dir.join(".agents/plugins"))?;
+    fs::create_dir_all(stage_dir.join("plugins"))?;
+
+    let claude_mkt = repo_root.join(".claude-plugin/marketplace.json");
+    if claude_mkt.is_file() {
+        fs::copy(
+            &claude_mkt,
+            stage_dir.join(".claude-plugin/marketplace.json"),
+        )?;
+    }
+    let agents_mkt = repo_root.join(".agents/plugins/marketplace.json");
+    if agents_mkt.is_file() {
+        fs::copy(
+            &agents_mkt,
+            stage_dir.join(".agents/plugins/marketplace.json"),
+        )?;
+    }
+
+    for dir in ["antigravity", "claude-code", "codex", "grok", "pi"] {
+        let src_dir = repo_root.join("plugins").join(dir);
+        if !src_dir.is_dir() {
+            return Err(CliError::Usage(format!(
+                "missing expected plugin directory '{}' in --from-repo '{}'",
+                src_dir.display(),
+                repo_root.display()
+            )));
+        }
+        copy_dir_filtered(&src_dir, &stage_dir.join("plugins").join(dir))?;
+    }
+    Ok(())
+}
+
 fn swap_directory_atomically(staged_dir: &Path, target_dir: &Path) -> Result<(), CliError> {
     if let Some(parent) = target_dir.parent() {
         fs::create_dir_all(parent)?;
@@ -1718,12 +1790,64 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         }
     }
 
-    // 2. Stage versioned plugins bundle (when not --binary-only and not --from-repo).
-    let effective_plugin_root = if let Some(ref repo) = opts.from_repo {
-        repo.clone()
-    } else {
-        let staged_dir = paths.staged_plugins_dir();
-        if !opts.binary_only {
+    // 2. Stage versioned plugins bundle into `~/.agents/fireclick/plugins` (both release and --from-repo)
+    //    so live harnesses never point directly at a mutable source checkout.
+    let staged_dir = paths.staged_plugins_dir();
+    if !opts.binary_only {
+        if let Some(ref repo) = opts.from_repo {
+            let need_plugins = opts.force
+                || !staged_dir.join("plugins/antigravity/plugin.json").is_file()
+                || previous_health.staged_plugins_version.as_deref()
+                    != Some(target_version.as_str());
+
+            if !need_plugins {
+                actions.push(UpdateActionResult {
+                    target: "plugins".to_string(),
+                    status: "up_to_date".to_string(),
+                    detail: format!("staged bundle already at v{target_version}"),
+                });
+            } else if opts.dry_run {
+                actions.push(UpdateActionResult {
+                    target: "plugins".to_string(),
+                    status: "updated".to_string(),
+                    detail: format!(
+                        "[dry-run] would stage plugins from {} into {} (v{target_version})",
+                        repo.display(),
+                        staged_dir.display()
+                    ),
+                });
+                plugins_updated = true;
+            } else {
+                let stage_dir = paths
+                    .fireclick_home
+                    .join(format!("plugins.new.{}", std::process::id()));
+                if stage_dir.exists() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                }
+                if let Err(err) = stage_plugins_from_repo(repo, &stage_dir) {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(err);
+                }
+                if !stage_dir.join("plugins/antigravity/plugin.json").is_file() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(CliError::Usage(format!(
+                        "staged repo '{}' missing expected plugins/antigravity/plugin.json",
+                        repo.display()
+                    )));
+                }
+                swap_directory_atomically(&stage_dir, &staged_dir)?;
+                plugins_updated = true;
+                actions.push(UpdateActionResult {
+                    target: "plugins".to_string(),
+                    status: "updated".to_string(),
+                    detail: format!(
+                        "staged v{target_version} from {} into {}",
+                        repo.display(),
+                        staged_dir.display()
+                    ),
+                });
+            }
+        } else {
             let need_plugins = if local_ahead_of_remote {
                 false
             } else {
@@ -1788,8 +1912,8 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                 });
             }
         }
-        staged_dir
-    };
+    }
+    let effective_plugin_root = staged_dir;
 
     // 3. Reconcile selected (or all detected) harnesses.
     if !opts.binary_only {

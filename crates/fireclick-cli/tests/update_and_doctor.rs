@@ -432,22 +432,57 @@ fn update_from_repo_installs_offline_and_targets_specific_harness() {
 
     let paths = HostPaths {
         home_dir: home.clone(),
-        fireclick_home: fc_home,
+        fireclick_home: fc_home.clone(),
         path_env: "/usr/bin:/bin".to_string(),
     };
 
-    // Update only Antigravity from local repo.
+    // Seed an executable launcher script inside repo plugins to prove permissions survive staging.
+    write_executable_script(
+        &repo.join("plugins/antigravity/scripts/fireclick.sh"),
+        "#!/bin/sh\necho ok\n",
+    );
+
+    // Update only Antigravity from local repo: must stage atomically into fc_home/plugins
+    // and wire the live symlink to fc_home/plugins (never directly to the mutable repo checkout).
     let rep = run_update(
         &paths,
         &UpdateOptions {
             harnesses: vec![HarnessKind::Antigravity],
-            from_repo: Some(repo),
+            from_repo: Some(repo.clone()),
             ..UpdateOptions::default()
         },
     )
     .expect("from_repo update");
 
     assert!(rep.binary_updated);
+    assert!(rep.plugins_updated);
+    assert_eq!(rep.health.staged_plugins_version.as_deref(), Some("0.7.1"));
+    assert!(
+        fc_home
+            .join("plugins/.claude-plugin/marketplace.json")
+            .is_file()
+    );
+    assert!(
+        fc_home
+            .join("plugins/.agents/plugins/marketplace.json")
+            .is_file()
+    );
+    let staged_launcher = fc_home.join("plugins/plugins/antigravity/scripts/fireclick.sh");
+    assert!(staged_launcher.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            fs::metadata(&staged_launcher)
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o111,
+            0,
+            "staged launcher script must retain executable bit"
+        );
+    }
+
     let agy = rep
         .health
         .harnesses
@@ -461,6 +496,16 @@ fn update_from_repo_installs_offline_and_targets_specific_harness() {
         .find(|h| h.harness == HarnessKind::Pi)
         .expect("pi");
     assert_eq!(agy.status, HarnessStatus::Ok);
+    assert_eq!(
+        agy.source_path.as_deref(),
+        Some(
+            fc_home
+                .join("plugins/plugins/antigravity")
+                .to_string_lossy()
+                .as_ref()
+        ),
+        "live Antigravity link must point to staged ~/.agents/fireclick/plugins, not mutable repo checkout"
+    );
     assert_eq!(pi.status, HarnessStatus::Missing);
 }
 
