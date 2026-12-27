@@ -1,10 +1,19 @@
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::time::Duration;
 
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 static SHARED_IO_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+static RUSTLS_PQ_PROVIDER: Once = Once::new();
+
+/// Installs `rustls::crypto::aws_lc_rs::default_provider()` (compiled with `prefer-post-quantum`
+/// so `X25519MLKEM768` is `kx_groups[0]`) idempotently as the process-wide default crypto provider.
+pub fn ensure_rustls_pq_provider() {
+    RUSTLS_PQ_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
 
 fn shared_io_runtime() -> Result<&'static Runtime, String> {
     SHARED_IO_RUNTIME
@@ -51,6 +60,7 @@ where
 }
 
 pub fn build_http_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
+    ensure_rustls_pq_provider();
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(timeout)
@@ -78,4 +88,20 @@ pub async fn read_response_text_limited(
 ) -> Result<String, String> {
     let bytes = read_response_bytes_limited(resp, max_bytes).await?;
     String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 HTTP body: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_rustls_provider_prefers_x25519mlkem768() {
+        ensure_rustls_pq_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls default crypto provider should be installed");
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }

@@ -11,7 +11,8 @@ pub use embed::*;
 pub use extract::*;
 pub use fc_core::{DecisionAnswer, DecisionQuestion};
 pub use http::{
-    block_on_io, build_http_client, read_response_bytes_limited, read_response_text_limited,
+    block_on_io, build_http_client, ensure_rustls_pq_provider, read_response_bytes_limited,
+    read_response_text_limited,
 };
 pub use rerank::*;
 

@@ -1079,6 +1079,7 @@ enum EvalCommand {
 }
 
 fn main() -> ExitCode {
+    fc_ai::ensure_rustls_pq_provider();
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -1108,17 +1109,21 @@ fn main() -> ExitCode {
     };
 
     let parsed_mode = match cli.backend.as_deref() {
-        Some(raw) => if let Some(m) = BackendMode::parse(raw) { Some(m) } else {
-            let err = CliError::Usage(format!(
-                "invalid `--backend` value '{raw}' (expected 'local' or 'remote')"
-            ));
-            if cli.json {
-                eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+        Some(raw) => {
+            if let Some(m) = BackendMode::parse(raw) {
+                Some(m)
             } else {
-                eprintln!("error: {err}");
+                let err = CliError::Usage(format!(
+                    "invalid `--backend` value '{raw}' (expected 'local' or 'remote')"
+                ));
+                if cli.json {
+                    eprintln!("{}", json!({ "error": err.to_string(), "isError": true }));
+                } else {
+                    eprintln!("error: {err}");
+                }
+                return ExitCode::from(2);
             }
-            return ExitCode::from(2);
-        },
+        }
         None => None,
     };
 
@@ -1206,7 +1211,9 @@ fn run_command(
             run_import_command(import_cmd, explicit_cwd, as_json)
         }
         Commands::Batch { payload } => {
-            let raw = if let Some(p) = payload { p } else {
+            let raw = if let Some(p) = payload {
+                p
+            } else {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)?;
                 buf
@@ -1222,7 +1229,9 @@ fn run_command(
             print_json(out.as_json())
         }
         Commands::Code { eval } => {
-            let raw = if let Some(s) = eval { s } else {
+            let raw = if let Some(s) = eval {
+                s
+            } else {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)?;
                 buf
@@ -2373,7 +2382,11 @@ fn run_models_command(
             };
             let home = FireclickHome::resolve()?;
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
-            let prompt_signals = match prompt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let prompt_signals = match prompt_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(text) => {
                     let engine = fireclick_cli::runtime::resolve_decision_engine_from_config(
                         &config, &home, false, None, None,
@@ -2487,9 +2500,7 @@ fn run_models_command(
             }
             Ok(())
         }
-        other @ (ModelsCommand::Pull { .. }
-        | ModelsCommand::Reindex
-        | ModelsCommand::Status) => {
+        other @ (ModelsCommand::Pull { .. } | ModelsCommand::Reindex | ModelsCommand::Status) => {
             let mut rt = AppRuntime::open(&cwd)?;
             match other {
                 ModelsCommand::Pull { reranker, all } => {
@@ -3003,7 +3014,9 @@ fn run_classify_command(
             }
         };
         if instr.is_empty() {
-            return Err(CliError::Usage("--yes-no question cannot be empty".to_string()));
+            return Err(CliError::Usage(
+                "--yes-no question cannot be empty".to_string(),
+            ));
         }
         questions.insert(
             qid,
@@ -3214,7 +3227,10 @@ fn run_fleet_command(
                     println!("  worktree: {}", rec.worktree);
                 }
                 if !rec.rex_block_id.is_empty() {
-                    println!("  rex_block: {} (window: {})", rec.rex_block_id, rec.rex_window_id);
+                    println!(
+                        "  rex_block: {} (window: {})",
+                        rec.rex_block_id, rec.rex_window_id
+                    );
                 }
                 if !rec.last_summary.is_empty() {
                     println!("  last_summary: {}", rec.last_summary);

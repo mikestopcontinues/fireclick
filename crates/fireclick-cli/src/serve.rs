@@ -487,9 +487,7 @@ async fn handle_oauth_authorize(
         );
     };
 
-    let response_type = params
-        .get("response_type")
-        .map_or("", String::as_str);
+    let response_type = params.get("response_type").map_or("", String::as_str);
     if response_type != "code" {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -731,10 +729,11 @@ async fn handle_oauth_callback(
 
     let callback_uri = format!("{}/oauth/callback", state.public_base_url);
     let verifier = flow.upstream_code_verifier.clone();
-    let subject = match verify_upstream_oidc_code(&oidc, &upstream_code, &callback_uri, &verifier).await {
-        Ok(sub) => sub,
-        Err((code, msg)) => return oauth_error(code, "access_denied", &msg),
-    };
+    let subject =
+        match verify_upstream_oidc_code(&oidc, &upstream_code, &callback_uri, &verifier).await {
+            Ok(sub) => sub,
+            Err((code, msg)) => return oauth_error(code, "access_denied", &msg),
+        };
 
     let Ok(downstream_code) = random_token_url_safe(32) else {
         return oauth_error(
@@ -2138,7 +2137,8 @@ fn extract_basic_auth_client(headers: &HeaderMap) -> (Option<String>, Option<Str
     };
     let decode_part = |s: &str| -> String {
         url::form_urlencoded::parse(format!("v={s}").as_bytes())
-            .next().map_or_else(|| s.to_string(), |(_, v)| v.into_owned())
+            .next()
+            .map_or_else(|| s.to_string(), |(_, v)| v.into_owned())
     };
     (Some(decode_part(id)), Some(decode_part(sec)))
 }
@@ -2367,6 +2367,7 @@ mod tests {
         let verifier = "gemini-pkce-verifier-0123456789abcdef0123456789abcdef";
         let challenge = pkce_s256_challenge(verifier);
 
+        fc_ai::ensure_rustls_pq_provider();
         let no_redir_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
