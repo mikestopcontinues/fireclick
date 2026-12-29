@@ -2094,25 +2094,30 @@ fn atomic_exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
             _ => Err(err),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
-        use std::ffi::{c_char, c_int, c_uint};
-        const AT_FDCWD: c_int = -100;
-        const RENAME_EXCHANGE: c_uint = 2;
+        use std::ffi::c_long;
+        const AT_FDCWD: c_long = -100;
+        const RENAME_EXCHANGE: c_long = 2;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: c_long = 316;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: c_long = 276;
+        // Invoke `renameat2` via `syscall(2)` rather than a glibc-only `renameat2` wrapper symbol
+        // so static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries link cleanly.
         unsafe extern "C" {
-            fn renameat2(
-                olddirfd: c_int,
-                oldpath: *const c_char,
-                newdirfd: c_int,
-                newpath: *const c_char,
-                flags: c_uint,
-            ) -> c_int;
+            fn syscall(num: c_long, ...) -> c_long;
         }
         let ca = path_to_cstring(a)?;
         let cb = path_to_cstring(b)?;
-        // SAFETY: `ca` and `cb` are valid NUL-terminated C strings alive across the syscall.
+        // SAFETY: `ca` and `cb` are valid NUL-terminated C strings alive across the syscall;
+        // all integer arguments are passed as `c_long` matching Linux's 64-bit syscall ABI.
         let rc = unsafe {
-            renameat2(
+            syscall(
+                SYS_RENAMEAT2,
                 AT_FDCWD,
                 ca.as_ptr(),
                 AT_FDCWD,
@@ -2132,7 +2137,13 @@ fn atomic_exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
             _ => Err(err),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
     {
         let _ = (a, b);
         Err(std::io::Error::new(

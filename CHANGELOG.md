@@ -2,6 +2,13 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.7.1]
+
+### Fixed
+- **Static Linux musl Linking (`fc-core::projection`):** Invoke Linux `renameat2(RENAME_EXCHANGE)` via `syscall(SYS_renameat2, ...)` (`316` on `x86_64`, `276` on `aarch64`) instead of a glibc-only `renameat2` C wrapper symbol so static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` release binaries link cleanly.
+
+---
+
 ## [0.7.0]
 
 ### Changed (Core Architecture v2)
