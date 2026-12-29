@@ -16,19 +16,19 @@ use fc_ai::{
 };
 use fc_core::{
     AccessScope, Anchor, AnchorKind, Authority, BriefRenderOptions, BriefRequest,
-    ClaudeImportOptions, CoreError, DecisionAnswer, DecisionQuestion, DriftedAnchorReport,
-    EmbedModelChangedWarning, Entry, EntryKind, EntryStatus, FireclickHome, FrontierSummary,
-    HybridQuery, JsonlExportReport, KnowledgeStore, Layer, Link, LinkRelation, LlmMode, NewEntry,
-    NewTask, OpenDecisionInput, ProjectRegistry, ProjectRegistryEntry, ResolvedConfig, RuleEffect,
+    ClaudeImportOptions, CoreError, DecisionAnswer, DecisionQuestion, DocsHybridQuery,
+    DocsNoteView, DocsWriteOutcome, DriftedAnchorReport, EmbedModelChangedWarning, Entry,
+    EntryKind, EntryStatus, FireclickHome, FrontierSummary, HybridQuery, KnowledgeStore, Layer,
+    Link, LinkRelation, LlmMode, NewEntry, NewTask, OpenDecisionInput, ProjectRegistry,
+    ProjectRegistryEntry, ProjectionExportReport, ProjectionFormat, ResolvedConfig, RuleEffect,
     ScopeKind, ScopeRef, ScoredEntry, SecretSource, SessionArchive, SessionQueryContext,
     SupersedeEntry, TargetKind, TaskGateError, TaskKind, TaskRecord, TaskStatus, TransitionOptions,
     TriagedFinding, ValidationKind, ValidationRun, ValidationTier, ValidationVerdict,
-    VaultHybridQuery, VaultNoteView, VaultWriteMode, VaultWriteOutcome, WorkspaceDiffFingerprint,
-    compute_workspace_diff_fingerprint, current_head_sha, derive_slug_from_project_id,
-    estimate_tokens, export_jsonl, extract_symbols, format_brief_entry, glob_matches,
-    import_claude_export, import_local_jsonl_sessions, is_global_entry_shadowed_by_keys,
-    merge_and_export_jsonl, merge_scoped_hits, normalize_rel_path, resolve_secret, sanitize_slug,
-    short_sha256_hex, sync_from_jsonl_if_changed, write_vault_note_guarded,
+    WorkspaceDiffFingerprint, compute_workspace_diff_fingerprint, current_head_sha,
+    derive_slug_from_project_id, estimate_tokens, extract_symbols, format_brief_entry,
+    glob_matches, import_claude_export, import_local_jsonl_sessions,
+    is_global_entry_shadowed_by_keys, merge_scoped_hits, normalize_rel_path, projection_for_config,
+    resolve_secret, sanitize_slug, short_sha256_hex, write_doc_inbox_guarded,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -801,7 +801,9 @@ pub struct AppRuntime {
     pub store: KnowledgeStore,
     pub sessions: SessionArchive,
     pub embed_warning: Option<EmbedModelChangedWarning>,
-    pub defer_jsonl_sync: bool,
+    pub defer_projection_sync: bool,
+    pub in_transaction: bool,
+    pub suppress_global_memory: bool,
 }
 
 impl AppRuntime {
@@ -811,8 +813,14 @@ impl AppRuntime {
     }
 
     pub fn open_for_home(cwd: &Path, home: FireclickHome) -> Result<Self, CliError> {
-        let mut config = ResolvedConfig::load_for_home(cwd, &home, &|k| env::var(k).ok())?;
+        let config = ResolvedConfig::load_for_home(cwd, &home, &|k| env::var(k).ok())?;
+        Self::open_from_resolved_config(home, config)
+    }
 
+    pub fn open_from_resolved_config(
+        home: FireclickHome,
+        mut config: ResolvedConfig,
+    ) -> Result<Self, CliError> {
         if env_flag_truthy("FIRECLICK_OFFLINE") {
             config.llm.mode = LlmMode::Offline;
         }
@@ -843,43 +851,129 @@ impl AppRuntime {
             store,
             sessions,
             embed_warning: None,
-            defer_jsonl_sync: false,
+            defer_projection_sync: false,
+            in_transaction: false,
+            suppress_global_memory: false,
         };
 
-        rt.sync_jsonl_on_open()?;
+        rt.sync_projection_on_open()?;
         Ok(rt)
     }
 
-    pub fn sync_jsonl_on_open(&mut self) -> Result<(), CliError> {
-        if self.config.git_entries && self.config.workspace.entries_jsonl_path.is_file() {
-            let sync_report =
-                sync_from_jsonl_if_changed(&self.store, &self.config.workspace.entries_jsonl_path)?;
-            if sync_report.changed {
-                let _ = self.ensure_missing_embeddings(false);
-            }
+    pub fn sync_projection_on_open(&mut self) -> Result<(), CliError> {
+        if !self.config.projection.is_enabled() || self.config.workspace.is_global_user() {
+            return Ok(());
+        }
+        let proj = projection_for_config(&self.config.projection);
+        let rep = proj.import_if_changed(&mut self.store, &self.config.workspace.workspace_root)?;
+        if rep.changed {
+            let _ = self.ensure_missing_embeddings(false);
         }
         Ok(())
     }
 
-    pub fn sync_jsonl_after_write(&self) -> Result<Option<JsonlExportReport>, CliError> {
-        if self.defer_jsonl_sync {
+    pub fn projection_pending_error(&self) -> Option<String> {
+        self.store
+            .get_meta("projection.pending_error")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn clear_projection_pending_error(&self) {
+        if self.projection_pending_error().is_some() {
+            let _ = self.store.set_meta("projection.pending_error", "");
+            let _ = self.store.set_meta("projection.pending_at", "");
+        }
+    }
+
+    fn record_projection_pending_error(&self, err: &CliError) {
+        let _ = self
+            .store
+            .set_meta("projection.pending_error", &err.to_string());
+        let _ = self
+            .store
+            .set_meta("projection.pending_at", &jiff::Timestamp::now().to_string());
+    }
+
+    pub fn sync_projection_after_write(&self) -> Result<Option<ProjectionExportReport>, CliError> {
+        if self.defer_projection_sync {
             return Ok(None);
         }
         self.refresh_project_registry();
-        if self.config.git_entries && self.config.workspace.is_git_repo {
-            let report = if exp_p5_streams_intake_enabled() {
-                merge_and_export_jsonl(&self.store, &self.config.workspace.entries_jsonl_path)?
-            } else {
-                export_jsonl(&self.store, &self.config.workspace.entries_jsonl_path)?
-            };
-            return Ok(Some(report));
+        if !self.config.projection.is_enabled() || self.config.workspace.is_global_user() {
+            return Ok(None);
         }
-        Ok(None)
+        let proj = projection_for_config(&self.config.projection);
+        match proj.export(&self.store, &self.config.workspace.workspace_root) {
+            Ok(report) => {
+                self.clear_projection_pending_error();
+                Ok(Some(report))
+            }
+            Err(err) => {
+                let cli_err = CliError::from(err);
+                self.record_projection_pending_error(&cli_err);
+                Err(cli_err)
+            }
+        }
+    }
+
+    /// Runs post-commit workspace projection export without disguising an already-committed SQLite
+    /// transaction as a rollback failure. On export failure, persists `projection.pending_error`
+    /// in SQLite metadata (surfaced in `fc_status`) and returns an actionable warning message.
+    pub fn sync_projection_committed_warning(&self) -> Option<String> {
+        match self.sync_projection_after_write() {
+            Ok(_) => None,
+            Err(err) => Some(format!(
+                "[fc_projection_pending] SQLite write committed, but workspace projection export is pending ({err}); run `fireclick sync` to reconcile."
+            )),
+        }
+    }
+
+    pub fn sync_projection_command(&mut self, allow_download: bool) -> Result<Value, CliError> {
+        if self.config.workspace.is_global_user() {
+            return Ok(json!({
+                "format": "none",
+                "dir": self.config.projection.dir,
+                "changed": false,
+                "entries_written": 0,
+                "note": "GlobalUser (~/.agents/fireclick/stores/user) never exports workspace projections.",
+            }));
+        }
+        if !self.config.projection.is_enabled() {
+            return Ok(json!({
+                "format": "none",
+                "dir": self.config.projection.dir,
+                "changed": false,
+                "entries_written": 0,
+                "note": "No workspace projection is configured ([projection] format = \"jsonl\" | \"markdown\").",
+            }));
+        }
+        let proj = projection_for_config(&self.config.projection);
+        match proj.sync(&mut self.store, &self.config.workspace.workspace_root) {
+            Ok(rep) => {
+                self.clear_projection_pending_error();
+                if rep.imported.changed {
+                    let _ = self.ensure_missing_embeddings(allow_download);
+                }
+                Ok(serde_json::to_value(rep)?)
+            }
+            Err(err) => {
+                let cli_err = CliError::from(err);
+                self.record_projection_pending_error(&cli_err);
+                Err(cli_err)
+            }
+        }
     }
 
     /// Opens the global user store (`~/.agents/fireclick/stores/user/store.db`) strictly read-only
-    /// when it already exists on disk. Never creates an empty file or runs schema DDL on reads.
+    /// when it already exists on disk, global memory is not suppressed (single-workspace mode),
+    /// and this runtime is NOT already operating directly on `GlobalUser`.
     pub fn open_user_store_read_only(&self) -> Option<KnowledgeStore> {
+        if self.suppress_global_memory || self.config.workspace.is_global_user() {
+            return None;
+        }
         let path = &self.config.workspace.user_store_db_path;
         if !path.is_file() {
             return None;
@@ -888,8 +982,14 @@ impl AppRuntime {
     }
 
     /// Opens (or initializes) the global user store (`~/.agents/fireclick/stores/user/store.db`)
-    /// for writing `scope='user'` entries.
+    /// for writing `scope='user'` entries. Refuses cross-store writes when `suppress_global_memory`
+    /// is active.
     pub fn open_user_store_rw(&self) -> Result<KnowledgeStore, CliError> {
+        if self.suppress_global_memory && !self.config.workspace.is_global_user() {
+            return Err(CliError::Usage(
+                "[fc_authz] GlobalUser store writes are disabled in single-workspace mode".into(),
+            ));
+        }
         Ok(KnowledgeStore::open(
             &self.config.workspace.user_store_db_path,
         )?)
@@ -897,7 +997,11 @@ impl AppRuntime {
 
     /// Updates this workspace's entry in `~/.agents/fireclick/registry.json` only when its
     /// metadata or active counts actually changed (0 disk writes on steady-state hooks).
+    /// Never registers `GlobalUser` (`stores/user`) as a project.
     pub fn refresh_project_registry(&self) {
+        if self.config.workspace.is_global_user() {
+            return;
+        }
         let reg_path = self.home.registry_path();
         let mut reg = ProjectRegistry::load_or_default(&reg_path);
         let active_entry_count = self.store.active_entry_count().unwrap_or(0);
@@ -924,30 +1028,37 @@ impl AppRuntime {
         let reg_path = self.home.registry_path();
         let mut reg = ProjectRegistry::load_or_default(&reg_path);
         let added = reg.backfill_from_stores_dir(&self.home.stores_dir());
-        let current = ProjectRegistryEntry {
-            project_id: self.config.workspace.project_id.clone(),
-            slug: derive_slug_from_project_id(&self.config.workspace.project_id),
-            workspace_root: self.config.workspace.workspace_root.clone(),
-            store_dir: self.config.workspace.store_dir.clone(),
-            is_git_repo: self.config.workspace.is_git_repo,
-            active_entry_count: self.store.active_entry_count().unwrap_or(0),
-            open_task_count: self.store.open_task_count().unwrap_or(0),
-            isolated: self.config.memory.isolated,
-            last_active_at: jiff::Timestamp::now().to_string(),
-        };
-        let changed = reg.upsert_if_changed(current);
+        let mut changed = false;
+        if !self.config.workspace.is_global_user() {
+            let current = ProjectRegistryEntry {
+                project_id: self.config.workspace.project_id.clone(),
+                slug: derive_slug_from_project_id(&self.config.workspace.project_id),
+                workspace_root: self.config.workspace.workspace_root.clone(),
+                store_dir: self.config.workspace.store_dir.clone(),
+                is_git_repo: self.config.workspace.is_git_repo,
+                active_entry_count: self.store.active_entry_count().unwrap_or(0),
+                open_task_count: self.store.open_task_count().unwrap_or(0),
+                isolated: self.config.memory.isolated,
+                last_active_at: jiff::Timestamp::now().to_string(),
+            };
+            changed = reg.upsert_if_changed(current);
+        }
         if added > 0 || changed {
             let _ = reg.save(&reg_path);
         }
         reg
     }
 
-    /// Re-imports any newer records appended to `.fireclick/entries.jsonl` by a concurrent peer
-    /// process or sibling worktree while this runtime/MCP server has been open.
+    /// Re-imports any newer records written to the active workspace projection by a concurrent
+    /// peer process or sibling worktree while this runtime/MCP server has been open.
     pub fn refresh_external_intake(&self) {
-        if self.config.git_entries && self.config.workspace.entries_jsonl_path.is_file() {
-            let _ =
-                sync_from_jsonl_if_changed(&self.store, &self.config.workspace.entries_jsonl_path);
+        if self.config.projection.format == ProjectionFormat::Jsonl
+            && !self.config.workspace.is_global_user()
+        {
+            let _ = fc_core::sync_from_jsonl_if_changed(
+                &self.store,
+                &self.config.projection_jsonl_path(),
+            );
         }
     }
 
@@ -1023,7 +1134,11 @@ impl AppRuntime {
     }
 
     pub fn default_scope(&self) -> ScopeRef {
-        ScopeRef::project(self.config.workspace.project_id.clone())
+        if self.config.workspace.is_global_user() {
+            ScopeRef::user()
+        } else {
+            ScopeRef::project(self.config.workspace.project_id.clone())
+        }
     }
 
     pub fn parse_scope(&self, raw_scope: Option<&str>) -> ScopeRef {
@@ -1513,6 +1628,7 @@ impl AppRuntime {
             "name": "fireclick",
             "version": env!("CARGO_PKG_VERSION"),
             "workspace": {
+                "kind": self.config.workspace.kind,
                 "root": self.config.workspace.workspace_root,
                 "is_git_repo": self.config.workspace.is_git_repo,
                 "project_id": self.config.workspace.project_id,
@@ -1534,7 +1650,15 @@ impl AppRuntime {
                 "registered_projects": registered_projects,
             },
             "layers": self.config.layers,
-            "git_entries": self.config.git_entries,
+            "projection": {
+                "format": self.config.projection.format.as_str(),
+                "dir": self.config.projection.dir,
+            },
+            "docs": {
+                "enabled": self.docs_is_active(),
+                "inbox_dir": self.config.docs.inbox_dir,
+                "writable_dirs": self.config.docs.writable_dirs,
+            },
             "is_unconfigured": self.config.is_unconfigured,
             "macos_foundation_models": {
                 "available": fm_avail,
@@ -1820,8 +1944,33 @@ impl AppRuntime {
         });
         let target_project_selector = explicit_project.or(project_from_scope);
 
+        if params.single_workspace_only {
+            if target_project_selector.is_some() {
+                return Err(CliError::Usage(
+                    "[fc_authz] Cross-project peek is not permitted in single-workspace mode"
+                        .into(),
+                ));
+            }
+            if let Some(ref sc) = scope_lower
+                && !matches!(sc.as_str(), "project" | "local")
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Cross-store scope '{sc}' is not permitted in single-workspace mode"
+                )));
+            }
+        }
+
         let mut apply_post_scope_filter = false;
-        let mut hits: Vec<ScoredEntry> = if let Some(selector) = target_project_selector {
+        let mut hits: Vec<ScoredEntry> = if params.single_workspace_only {
+            self.store.query_hybrid(&HybridQuery {
+                query: query.to_string(),
+                query_embedding: query_embedding.clone(),
+                touched_files: params.touched_files.clone(),
+                configured_lenses: self.config.lenses.clone(),
+                limit: candidate_cap,
+                include_drifted: params.include_drifted,
+            })?
+        } else if let Some(selector) = target_project_selector {
             let cur_id = &self.config.workspace.project_id;
             let cur_slug = derive_slug_from_project_id(cur_id);
             if selector.eq_ignore_ascii_case(cur_id) || selector.eq_ignore_ascii_case(&cur_slug) {
@@ -1859,7 +2008,16 @@ impl AppRuntime {
         } else {
             match scope_lower.as_deref() {
                 Some("user" | "global") => {
-                    if let Some(user_store) = self.open_user_store_read_only() {
+                    if self.config.workspace.is_global_user() {
+                        self.store.query_hybrid(&HybridQuery {
+                            query: query.to_string(),
+                            query_embedding: query_embedding.clone(),
+                            touched_files: params.touched_files.clone(),
+                            configured_lenses: Vec::new(),
+                            limit: candidate_cap,
+                            include_drifted: params.include_drifted,
+                        })?
+                    } else if let Some(user_store) = self.open_user_store_read_only() {
                         user_store.query_hybrid(&HybridQuery {
                             query: query.to_string(),
                             query_embedding: query_embedding.clone(),
@@ -2143,7 +2301,7 @@ impl AppRuntime {
                 .unwrap_or_default();
             let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
-                let _ = self.sync_jsonl_after_write();
+                let _ = self.sync_projection_after_write();
             }
         }
 
@@ -2441,7 +2599,7 @@ impl AppRuntime {
                         ToolArchMode::Core4 => {
                             brief.push_str(&format!(
                                 "\n## State & Status Contract\n\
-- Core 4 tools: `fc_status` (frontier/orient/validate/secretary/check/doctor), `fc_search` (`target`: `kb`|`sessions`|`vault`), `fc_batch` (atomic single/batched entries/decisions/tasks/transitions), and `fc_code`. Complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
+- Core 4 tools: `fc_status` (frontier/orient/validate/secretary/check/doctor), `fc_search` (`target`: `kb`|`sessions`|`docs`), `fc_batch` (atomic single/batched entries/decisions/tasks/transitions), and `fc_code`. Complete all `Ready` work and recheck `Stale` premises before closing tasks.{anchor_hint}\n\
 - In chat, use plain human names (never raw IDs); end state-changing turns with `Summary` -> context -> non-empty `Decided`, `Stale`, active `In progress`, and numbered `Needs you` LAST (`(Recommended)` first).\n"
                             ));
                         }
@@ -2557,10 +2715,10 @@ impl AppRuntime {
             || consolidation
                 .as_ref()
                 .is_some_and(|c| c.merged_duplicates > 0 || c.flagged_contradictions > 0))
-            && self.config.git_entries
-            && self.config.workspace.is_git_repo
+            && self.config.projection.is_enabled()
+            && !self.config.workspace.is_global_user()
         {
-            let _ = self.sync_jsonl_after_write();
+            let _ = self.sync_projection_after_write();
         }
 
         Ok(KbCheckSummary {
@@ -2679,7 +2837,7 @@ impl AppRuntime {
         }
 
         if !recorded.is_empty() {
-            let _ = self.sync_jsonl_after_write();
+            let _ = self.sync_projection_after_write();
         }
         Ok(recorded)
     }
@@ -2805,6 +2963,7 @@ impl AppRuntime {
                     existing.links = links;
                 }
             }
+            existing.updated_at = fc_core::next_timestamp_after([existing.updated_at.as_str()]);
             self.store.put_task(&existing)?;
             existing
         } else {
@@ -2831,7 +2990,7 @@ impl AppRuntime {
             )?
         };
 
-        let _ = self.sync_jsonl_after_write();
+        let _ = self.sync_projection_after_write();
         Ok(task)
     }
 
@@ -2981,7 +3140,7 @@ impl AppRuntime {
             self.store.transition_task(id, to_status, opts)?
         };
 
-        let _ = self.sync_jsonl_after_write();
+        let _ = self.sync_projection_after_write();
         Ok(task)
     }
 
@@ -3008,7 +3167,7 @@ impl AppRuntime {
                 .unwrap_or_default();
             let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
-                let _ = self.sync_jsonl_after_write();
+                let _ = self.sync_projection_after_write();
             }
         }
         let clean_stream = stream.map(str::trim).filter(|s| !s.is_empty());
@@ -3036,6 +3195,14 @@ impl AppRuntime {
             "blocked": frontier.blocked,
             "done_count": frontier.done_count,
         });
+        if let Some(pending_err) = self.projection_pending_error()
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                "projection_pending_error".to_string(),
+                Value::String(pending_err),
+            );
+        }
         if let Some(st) = clean_stream
             && let Some(obj) = val.as_object_mut()
         {
@@ -3395,7 +3562,7 @@ impl AppRuntime {
                 .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
                 .unwrap_or_default();
             if !drifted.is_empty() {
-                let _ = self.sync_jsonl_after_write();
+                let _ = self.sync_projection_after_write();
             }
         }
         let active_entries = self.store.list_active_entries()?;
@@ -3424,7 +3591,7 @@ impl AppRuntime {
             "project_id": self.config.workspace.project_id,
             "layers": self.config.layers,
             "knowledge_only": true,
-            "vault_enabled": self.vault_is_active(),
+            "docs_enabled": self.docs_is_active(),
             "active_entries_count": active_entries.len(),
             "entries_by_kind": {
                 "fact": facts,
@@ -3816,18 +3983,35 @@ impl AppRuntime {
         target_id: &str,
         overrides: SupersedeEntry,
     ) -> Result<Entry, CliError> {
-        let entry = self.store.supersede_entry(target_id, overrides)?;
-        let _ = self.embed_single_entry(&entry);
-        let _ = self.store.materialize_stale_tasks();
-        let _ = self.sync_jsonl_after_write();
+        let (entry, _) = self.supersede_command_with_warning(target_id, overrides)?;
         Ok(entry)
     }
 
+    pub fn supersede_command_with_warning(
+        &mut self,
+        target_id: &str,
+        overrides: SupersedeEntry,
+    ) -> Result<(Entry, Option<String>), CliError> {
+        let entry = self.store.supersede_entry(target_id, overrides)?;
+        let _ = self.embed_single_entry(&entry);
+        let _ = self.store.materialize_stale_tasks();
+        let proj_warn = self.sync_projection_committed_warning();
+        Ok((entry, proj_warn))
+    }
+
     pub fn open_decision_command(&mut self, input: OpenDecisionInput) -> Result<Entry, CliError> {
+        let (entry, _) = self.open_decision_command_with_warning(input)?;
+        Ok(entry)
+    }
+
+    pub fn open_decision_command_with_warning(
+        &mut self,
+        input: OpenDecisionInput,
+    ) -> Result<(Entry, Option<String>), CliError> {
         let entry = self.store.open_decision(input)?;
         let _ = self.embed_single_entry(&entry);
-        let _ = self.sync_jsonl_after_write();
-        Ok(entry)
+        let proj_warn = self.sync_projection_committed_warning();
+        Ok((entry, proj_warn))
     }
 
     pub fn answer_decision_command(
@@ -3837,6 +4021,22 @@ impl AppRuntime {
         source_quote: Option<&str>,
         authority: Option<Authority>,
     ) -> Result<Entry, CliError> {
+        let (entry, _) = self.answer_decision_command_with_warning(
+            decision_id,
+            answer_text,
+            source_quote,
+            authority,
+        )?;
+        Ok(entry)
+    }
+
+    pub fn answer_decision_command_with_warning(
+        &mut self,
+        decision_id: &str,
+        answer_text: &str,
+        source_quote: Option<&str>,
+        authority: Option<Authority>,
+    ) -> Result<(Entry, Option<String>), CliError> {
         let existing = self
             .store
             .get_entry(decision_id)?
@@ -3854,8 +4054,8 @@ impl AppRuntime {
             .store
             .answer_decision(decision_id, &combined_body, quote, authority)?;
         let _ = self.embed_single_entry(&entry);
-        let _ = self.sync_jsonl_after_write();
-        Ok(entry)
+        let proj_warn = self.sync_projection_committed_warning();
+        Ok((entry, proj_warn))
     }
 
     fn render_global_memory_brief_block(
@@ -4358,11 +4558,19 @@ impl AppRuntime {
     }
 
     pub fn has_nonempty_brief_signal(&mut self) -> bool {
-        let _ = self.sync_jsonl_on_open();
+        let _ = self.sync_projection_on_open();
         if self
             .store
             .list_active_entries()
             .is_ok_and(|v| !v.is_empty())
+        {
+            return true;
+        }
+        if self.config.memory.include_global_memory
+            && let Some(user_store) = self.open_user_store_read_only()
+            && user_store
+                .list_active_entries()
+                .is_ok_and(|v| !v.is_empty())
         {
             return true;
         }
@@ -4446,7 +4654,7 @@ impl AppRuntime {
                 .unwrap_or_default();
             let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
-                let _ = self.sync_jsonl_after_write();
+                let _ = self.sync_projection_after_write();
             }
         }
         let effective_stream = stream
@@ -5140,7 +5348,7 @@ impl AppRuntime {
                 }
             }
             if refreshed_any {
-                let _ = self.sync_jsonl_after_write();
+                let _ = self.sync_projection_after_write();
             }
         }
 
@@ -5925,7 +6133,11 @@ impl AppRuntime {
                     let a_wins = match (a.authority, b.authority) {
                         (Authority::AgentObserved, Authority::AgentInferred) => true,
                         (Authority::AgentInferred, Authority::AgentObserved) => false,
-                        _ => a.updated_at >= b.updated_at,
+                        _ => fc_core::compare_timestamps_rfc3339(&a.updated_at, &b.updated_at)
+                            .map_or_else(
+                                || a.updated_at >= b.updated_at,
+                                |ord| ord != std::cmp::Ordering::Less,
+                            ),
                     };
                     let (mut winner, mut loser) = if a_wins {
                         (a.clone(), b.clone())
@@ -5949,7 +6161,13 @@ impl AppRuntime {
                     if winner.supersedes_id.is_none() {
                         winner.supersedes_id = Some(loser.id.clone());
                     }
+                    let ts = fc_core::next_timestamp_after([
+                        loser.updated_at.as_str(),
+                        winner.updated_at.as_str(),
+                    ]);
                     loser.status = EntryStatus::Superseded;
+                    loser.updated_at.clone_from(&ts);
+                    winner.updated_at = ts;
                     self.store.put_entry(&loser)?;
                     self.store.put_entry(&winner)?;
                     let _ = self.embed_single_entry(&winner);
@@ -6051,6 +6269,8 @@ impl AppRuntime {
                     }
                 }
                 if changed {
+                    ag_entry.updated_at =
+                        fc_core::next_timestamp_after([ag_entry.updated_at.as_str()]);
                     self.store.put_entry(&ag_entry)?;
                     report.flagged_contradictions += 1;
                     report.contradiction_ids.push(agent_id);
@@ -6060,7 +6280,7 @@ impl AppRuntime {
 
         if report.merged_duplicates > 0 || report.flagged_contradictions > 0 {
             let _ = self.store.materialize_stale_tasks();
-            let _ = self.sync_jsonl_after_write();
+            let _ = self.sync_projection_after_write();
             if let Ok(post_fp) = self.store.active_entries_fingerprint() {
                 let _ = self.store.set_meta(META_CONSOLIDATED_FP, &post_fp);
             }
@@ -6082,6 +6302,7 @@ pub struct KbQueryParams {
     pub limit: usize,
     pub include_drifted: bool,
     pub force_rerank: Option<bool>,
+    pub single_workspace_only: bool,
 }
 
 #[derive(Debug, Default)]
@@ -6755,38 +6976,74 @@ pub struct StopWorkerJob {
     pub title: Option<String>,
     #[serde(default)]
     pub remote_turns: Vec<fc_core::TurnInput>,
+    #[serde(default)]
+    pub destination_url: Option<String>,
+    #[serde(default)]
+    pub delivery_id: Option<String>,
+    #[serde(default)]
+    pub seq: u64,
 }
 
 impl AppRuntime {
-    pub fn vault_is_active(&self) -> bool {
-        self.config.vault.enabled || self.store.vault_stats().is_ok_and(|s| s.file_count > 0)
+    /// Renders a dedicated personal-chat standing brief for hookless consumer MCP clients
+    /// (ChatGPT, Gemini, Claude.ai) — strictly omitting coding-agent harness contracts, `fc_code`,
+    /// git worktree notices, and CLI workflow text even when `Layer::Tasks` is enabled.
+    pub fn run_personal_chat_brief(&mut self, max_tokens: usize) -> Result<String, CliError> {
+        let mut enabled_layers = Vec::new();
+        if self.config.layers.contains(&Layer::Knowledge) {
+            enabled_layers.push(Layer::Knowledge);
+        }
+        if self.config.layers.contains(&Layer::Tasks) {
+            enabled_layers.push(Layer::Tasks);
+        }
+        if enabled_layers.is_empty() {
+            return Ok(String::new());
+        }
+        let mut brief = self.store.render_brief(&BriefRequest {
+            prompt: String::new(),
+            touched_files: Vec::new(),
+            enabled_layers,
+            max_tokens: max_tokens.clamp(120, 1_600),
+            reranked_ids: None,
+            session_archive_summary: None,
+            include_onboarding_notice: false,
+        })?;
+        if let Some(footer_idx) = brief.find("\n## Prior Session Archive") {
+            brief.truncate(footer_idx);
+        }
+        Ok(brief.trim().to_string())
     }
 
-    pub fn vault_index_command(
+    pub fn docs_is_active(&self) -> bool {
+        self.config.docs.enabled || self.store.docs_stats().is_ok_and(|s| s.file_count > 0)
+    }
+
+    pub fn docs_index_command(
         &mut self,
         allow_download: bool,
-        render_agent_dir: bool,
+        sync_projection: bool,
     ) -> Result<Value, CliError> {
         let ws_root = self.config.workspace.workspace_root.clone();
-        let vault_cfg = self.config.vault.clone();
+        let docs_cfg = self.config.docs.clone();
 
-        let agent_render = if render_agent_dir {
-            Some(
-                self.store
-                    .render_agent_memory_dir(&ws_root, &vault_cfg, 800)?,
-            )
+        let projection_sync = if sync_projection && self.config.projection.is_enabled() {
+            Some(self.sync_projection_command(allow_download)?)
         } else {
             None
         };
 
-        let index_report = self.store.index_vault_directory(&ws_root, &vault_cfg)?;
+        let index_report = self.store.index_docs_directory(
+            &ws_root,
+            &docs_cfg,
+            self.config.projection.active_dir(),
+        )?;
         let mut chunks_embedded = 0usize;
         let mut embed_model = None;
 
         if let Some(embedder) = self.resolve_embedder(allow_download) {
             let model_id = embedder.model_id().to_string();
             let _ = self.store.set_active_embed_model(&model_id)?;
-            let mut missing = self.store.list_vault_chunks_missing_embeddings(&model_id)?;
+            let mut missing = self.store.list_docs_chunks_missing_embeddings(&model_id)?;
             missing.sort_by_key(|c| c.embed_text.len());
             for batch in missing.chunks(128) {
                 let refs: Vec<&str> = batch.iter().map(|c| c.embed_text.as_str()).collect();
@@ -6797,23 +7054,23 @@ impl AppRuntime {
                 }
                 chunks_embedded += self
                     .store
-                    .upsert_vault_embeddings_batch(&model_id, &payload)?;
+                    .upsert_docs_embeddings_batch(&model_id, &payload)?;
             }
             embed_model = Some(model_id);
         }
 
-        let stats = self.store.vault_stats()?;
+        let stats = self.store.docs_stats()?;
         Ok(json!({
             "workspace_root": ws_root,
             "index": index_report,
             "chunks_embedded": chunks_embedded,
             "embed_model": embed_model,
             "stats": stats,
-            "agent_render": agent_render,
+            "projection_sync": projection_sync,
         }))
     }
 
-    pub fn vault_search_command(
+    pub fn docs_search_command(
         &mut self,
         query: &str,
         folder_prefix: Option<&str>,
@@ -6824,7 +7081,7 @@ impl AppRuntime {
         let q_vec = self.embed_query_with_sync(query);
         let cap = if limit == 0 { 10 } else { limit.min(50) };
 
-        let vault_hits = self.store.query_vault_hybrid(&VaultHybridQuery {
+        let docs_hits = self.store.query_docs_hybrid(&DocsHybridQuery {
             query: query.to_string(),
             query_embedding: q_vec.clone(),
             folder_prefix: folder_prefix.map(ToString::to_string),
@@ -6856,18 +7113,18 @@ impl AppRuntime {
 
         Ok(json!({
             "query": query,
-            "vault_hits": vault_hits,
+            "docs_hits": docs_hits,
             "memory_entries": l1_hits,
         }))
     }
 
-    pub fn vault_read_command(
+    pub fn docs_read_command(
         &self,
         rel_path: &str,
         heading: Option<&str>,
         max_chars: Option<usize>,
-    ) -> Result<VaultNoteView, CliError> {
-        let view = self.store.read_vault_note(
+    ) -> Result<DocsNoteView, CliError> {
+        let view = self.store.read_docs_note(
             &self.config.workspace.workspace_root,
             rel_path,
             heading,
@@ -6876,49 +7133,25 @@ impl AppRuntime {
         Ok(view)
     }
 
-    pub fn vault_write_inbox_command(
+    pub fn docs_write_inbox_command(
         &mut self,
         rel_path_or_title: &str,
         content: &str,
         append: bool,
-    ) -> Result<VaultWriteOutcome, CliError> {
-        let raw = rel_path_or_title.trim();
-        if raw.is_empty() {
-            return Err(CliError::Usage(
-                "vault inbox write requires a non-empty 'path' or 'title'".to_string(),
-            ));
-        }
-
-        let target_rel = if raw.contains('/') || raw.contains('\\') {
-            if raw.to_ascii_lowercase().ends_with(".md") {
-                raw.to_string()
-            } else {
-                format!("{raw}.md")
-            }
-        } else {
-            let stem = raw
-                .strip_suffix(".md")
-                .or_else(|| raw.strip_suffix(".MD"))
-                .unwrap_or(raw);
-            let slug = sanitize_slug(stem);
-            format!(
-                "{}/{slug}.md",
-                self.config.vault.inbox_dir.trim_matches('/')
-            )
-        };
-
-        let mode = if append {
-            VaultWriteMode::Append
-        } else {
-            VaultWriteMode::CreateNew
-        };
-
+    ) -> Result<DocsWriteOutcome, CliError> {
         let ws_root = self.config.workspace.workspace_root.clone();
-        let vault_cfg = self.config.vault.clone();
-        let outcome = write_vault_note_guarded(&ws_root, &vault_cfg, &target_rel, content, mode)?;
+        let docs_cfg = self.config.docs.clone();
+        let outcome = write_doc_inbox_guarded(
+            &ws_root,
+            &docs_cfg,
+            self.config.projection.active_dir(),
+            rel_path_or_title,
+            content,
+            append,
+        )?;
 
         // Incrementally index the newly written note so it is immediately searchable.
-        let _ = self.vault_index_command(false, false);
+        let _ = self.docs_index_command(false, false);
         Ok(outcome)
     }
 
@@ -6929,21 +7162,22 @@ impl AppRuntime {
         export_project_docs: bool,
     ) -> Result<Value, CliError> {
         let ws_root = self.config.workspace.workspace_root.clone();
-        let vault_cfg = self.config.vault.clone();
+        let docs_cfg = self.config.docs.clone();
+        let proj_dir = self.config.projection.active_dir().map(ToString::to_string);
         let mut opts = ClaudeImportOptions::new(self.config.workspace.project_id.clone());
         opts.scope = self.default_scope();
         opts.dry_run = dry_run;
         if export_project_docs {
-            opts.export_project_docs_to_vault = Some((&ws_root, &vault_cfg));
+            opts.export_project_docs = Some((&ws_root, &docs_cfg, proj_dir.as_deref()));
         }
 
         let report = import_claude_export(source_path, &mut self.store, &self.sessions, &opts)?;
         let mut embedded = 0usize;
         if !dry_run {
             embedded = self.ensure_missing_embeddings(false).unwrap_or(0);
-            let _ = self.sync_jsonl_after_write();
+            let _ = self.sync_projection_after_write();
             if export_project_docs && report.project_docs_exported > 0 {
-                let _ = self.vault_index_command(false, false);
+                let _ = self.docs_index_command(false, false);
             }
         }
 
@@ -7115,7 +7349,7 @@ impl AppRuntime {
 
         let embedded = self.ensure_missing_embeddings(false).unwrap_or(0);
         let consolidation = self.consolidate_agent_entries()?;
-        let _ = self.sync_jsonl_after_write();
+        let _ = self.sync_projection_after_write();
 
         Ok(json!({
             "extractor": extractor_name,

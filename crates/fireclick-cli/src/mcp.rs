@@ -1,23 +1,34 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use fc_core::{
-    Authority, Entry, EntryKind, Layer, LinkRelation, NewEntry, OpenDecisionInput, RuleEffect,
-};
+use fc_core::{BackendMode, Layer};
 use serde_json::{Value, json};
 
-use crate::code_mode::{
-    build_code_mode_hot3_tool_schemas, build_code_mode_tool_schemas,
-    build_code_mode_tool_schemas_for_runtime,
+use crate::backend::{
+    AnyBackend, BackendDescriptor, BackendSelectionOverrides, ExecutionContext, SpaceAdapter,
+    descriptor_for_runtime, execute_local_op, open_backend_with_config,
 };
+use crate::code_mode::{
+    build_code_mode_hot3_tool_schemas, build_code_mode_tool_schemas_for_runtime,
+};
+use crate::ops::{CallerOrigin, SkillOp};
+use crate::registry::{AccessProfile, authorize_op, build_core4_tool_schemas};
 use crate::runtime::{
-    AppRuntime, CliError, TaskUpsertParams, ToolArchMode,
-    canonical_git_repo_root_if_worktree_container, collapse_worktree_container_roots,
-    detect_active_harness_id, exp_output_compress_enabled, exp_r1_consensus_enabled,
+    AppRuntime, CliError, ToolArchMode, canonical_git_repo_root_if_worktree_container,
+    collapse_worktree_container_roots, detect_active_harness_id, exp_output_compress_enabled,
     exp_subtractive_diet_enabled, is_plugin_install_dir, is_plugin_install_dir_path,
     resolve_effective_cwd, resolve_git_repo_root_for_path,
 };
+
+pub use crate::registry::{
+    attach_mcp_tool_annotations, build_docs_tool_schemas, build_remote_tool_schemas,
+    remote_server_instructions,
+};
+
+const MAX_CACHED_WORKSPACE_BACKENDS: usize = 16;
+const MCP_BACKEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcFraming {
@@ -26,15 +37,12 @@ enum RpcFraming {
 }
 
 pub fn run_mcp_stdio(explicit_cwd: Option<&Path>) -> Result<(), CliError> {
-    run_mcp_stdio_with_overrides(
-        explicit_cwd,
-        &crate::backend::BackendSelectionOverrides::default(),
-    )
+    run_mcp_stdio_with_overrides(explicit_cwd, &BackendSelectionOverrides::default())
 }
 
 pub fn run_mcp_stdio_with_overrides(
     explicit_cwd: Option<&Path>,
-    overrides: &crate::backend::BackendSelectionOverrides,
+    overrides: &BackendSelectionOverrides,
 ) -> Result<(), CliError> {
     let cwd = resolve_effective_cwd(explicit_cwd, None);
 
@@ -51,188 +59,179 @@ pub fn run_mcp_stdio_with_overrides(
         && overrides.remote_url.is_none()
         && is_plugin_install_dir_path(&cwd)
     {
-        return serve_mcp_stream_unbound_plugin(&cwd, &mut reader, &mut writer);
+        return serve_mcp_stream_unbound_plugin(&cwd, overrides, &mut reader, &mut writer);
     }
 
-    let backend =
-        crate::backend::open_backend(&cwd, overrides, std::time::Duration::from_secs(15))?;
-
-    match backend {
-        crate::backend::AnyBackend::Local(mut lb) => {
-            serve_mcp_stream(&mut lb.runtime, &mut reader, &mut writer)
-        }
-        crate::backend::AnyBackend::Remote(mut rb) => {
-            serve_remote_proxy_mcp_stream(&mut rb, &mut reader, &mut writer)
-        }
-    }
+    let (backend, resolved_cfg) = open_backend_with_config(&cwd, overrides, MCP_BACKEND_TIMEOUT)?;
+    let canon_dir = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let mut state =
+        McpSessionState::new_backend(backend, canon_dir, &resolved_cfg, overrides.clone());
+    serve_mcp_stream_with_state(&mut state, &mut reader, &mut writer)
 }
 
-fn serve_remote_proxy_mcp_stream<R: BufRead, W: Write>(
-    remote: &mut crate::backend::RemoteMcpBackend,
+pub fn serve_mcp_stream<R: BufRead, W: Write>(
+    runtime: &mut AppRuntime,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), CliError> {
-    use crate::backend::{ExecutionContext, SkillBackend};
-    while let Some((msg_str, framing)) = read_rpc_message(reader)? {
-        let parsed: Value = match serde_json::from_str(&msg_str) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                write_rpc_message(writer, &err_resp, framing)?;
-                continue;
-            }
-        };
-        let req_id = match parsed.get("id") {
-            Some(id) => id.clone(),
-            None => continue,
-        };
-        let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
-        let resp = match method {
-            "initialize" => {
-                let client_ver = parsed
-                    .get("params")
-                    .and_then(|p| p.get("protocolVersion"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("2025-03-26");
-                let negotiated = match client_ver {
-                    "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
-                    _ => "2025-03-26",
-                };
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": negotiated,
-                        "capabilities": { "tools": { "listChanged": false } },
-                        "serverInfo": {
-                            "name": "fireclick",
-                            "version": env!("CARGO_PKG_VERSION"),
-                        }
-                    }
-                })
-            }
-            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
-            "tools/list" => {
-                let desc = remote.descriptor();
-                let mut tools = build_enabled_tool_schemas(&desc.layers);
-                if desc.vault_enabled && desc.layers.contains(&Layer::Knowledge) {
-                    let mut vault = build_vault_tool_schemas();
-                    attach_mcp_tool_annotations(&mut vault);
-                    tools.extend(vault);
-                }
-                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "tools": tools } })
-            }
-            "tools/call" => {
-                let params = parsed.get("params").unwrap_or(&Value::Null);
-                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").unwrap_or(&Value::Null);
-                match crate::ops::SkillOp::from_mcp_call(tool_name, args) {
-                    Ok(Some(op)) => match remote.execute(&ExecutionContext::agent(), op) {
-                        Ok(out) => {
-                            let val = out.into_json();
-                            let pretty = serde_json::to_string_pretty(&val)
-                                .unwrap_or_else(|_| val.to_string());
-                            let mut res = json!({
-                                "content": [{ "type": "text", "text": pretty }],
-                                "isError": false,
-                            });
-                            if val.is_object()
-                                && let Some(obj) = res.as_object_mut()
-                            {
-                                obj.insert("structuredContent".to_string(), val);
-                            }
-                            json!({ "jsonrpc": "2.0", "id": req_id, "result": res })
-                        }
-                        Err(err) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "content": [{ "type": "text", "text": err.to_string() }],
-                                "isError": true,
-                            }
-                        }),
-                    },
-                    Ok(None) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": format!("Tool '{tool_name}' is host-bound and cannot run against a remote backend.")
-                            }],
-                            "isError": true,
-                        }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err.to_string() }],
-                            "isError": true,
-                        }
-                    }),
-                }
-            }
-            "resources/list" => {
-                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "resources": [] } })
-            }
-            "prompts/list" => {
-                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "prompts": [] } })
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-        write_rpc_message(writer, &resp, framing)?;
-    }
-    Ok(())
+    let mut state = McpSessionState::new_borrowed(runtime);
+    serve_mcp_stream_with_state(&mut state, reader, writer)
 }
 
-const MAX_CACHED_WORKSPACE_RUNTIMES: usize = 16;
+fn serve_mcp_stream_unbound_plugin<R: BufRead, W: Write>(
+    plugin_dir: &Path,
+    overrides: &BackendSelectionOverrides,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    let mut state =
+        McpSessionState::new_unbound_plugin(plugin_dir.to_path_buf(), overrides.clone());
+    serve_mcp_stream_with_state(&mut state, reader, writer)
+}
 
-enum DefaultRuntimeSlot<'a> {
-    Borrowed(&'a mut AppRuntime),
-    Owned(Box<AppRuntime>),
+enum DefaultBackendSlot<'a> {
+    BorrowedLocal(&'a mut AppRuntime),
+    Owned(Box<AnyBackend>),
     UnboundPluginDir(PathBuf),
+    BindError { root: PathBuf, error: String },
 }
 
-impl DefaultRuntimeSlot<'_> {
-    fn as_ref(&self) -> Option<&AppRuntime> {
+impl DefaultBackendSlot<'_> {
+    fn descriptor(&self) -> Option<BackendDescriptor> {
         match self {
-            Self::Borrowed(rt) => Some(rt),
-            Self::Owned(rt) => Some(rt),
-            Self::UnboundPluginDir(_) => None,
+            Self::BorrowedLocal(rt) => Some(descriptor_for_runtime(rt)),
+            Self::Owned(b) => Some(b.descriptor().clone()),
+            Self::UnboundPluginDir(_) | Self::BindError { .. } => None,
         }
     }
 
-    fn as_mut(&mut self) -> Option<&mut AppRuntime> {
+    fn as_local_ref(&self) -> Option<&AppRuntime> {
         match self {
-            Self::Borrowed(rt) => Some(rt),
-            Self::Owned(rt) => Some(rt),
-            Self::UnboundPluginDir(_) => None,
+            Self::BorrowedLocal(rt) => Some(rt),
+            Self::Owned(b) => match b.as_ref() {
+                AnyBackend::Local(lb) => Some(&lb.runtime),
+                AnyBackend::Remote(_) => None,
+            },
+            Self::UnboundPluginDir(_) | Self::BindError { .. } => None,
         }
     }
 
     fn display_root(&self) -> PathBuf {
         match self {
-            Self::Borrowed(rt) => rt.config.workspace.workspace_root.clone(),
-            Self::Owned(rt) => rt.config.workspace.workspace_root.clone(),
+            Self::BorrowedLocal(rt) => rt.config.workspace.workspace_root.clone(),
+            Self::Owned(b) => match b.as_ref() {
+                AnyBackend::Local(lb) => lb.runtime.config.workspace.workspace_root.clone(),
+                AnyBackend::Remote(rb) => PathBuf::from(&rb.descriptor().target),
+            },
             Self::UnboundPluginDir(p) => p.clone(),
+            Self::BindError { root, .. } => root.clone(),
+        }
+    }
+
+    fn bind_error(&self) -> Option<(&Path, &str)> {
+        match self {
+            Self::BindError { root, error } => Some((root.as_path(), error.as_str())),
+            Self::BorrowedLocal(_) | Self::Owned(_) | Self::UnboundPluginDir(_) => None,
+        }
+    }
+
+    fn local_store_dir(&self) -> Option<PathBuf> {
+        self.as_local_ref()
+            .map(|rt| rt.config.workspace.store_dir.clone())
+    }
+
+    fn execute(&mut self, ctx: ExecutionContext, op: SkillOp) -> Result<Value, CliError> {
+        match self {
+            Self::BorrowedLocal(rt) => {
+                rt.sync_projection_on_open()?;
+                Ok(execute_local_op(rt, &ctx, op)?.into_json())
+            }
+            Self::Owned(b) => {
+                if let AnyBackend::Local(lb) = b.as_mut() {
+                    lb.runtime.sync_projection_on_open()?;
+                }
+                Ok(b.execute(&ctx, op)?.into_json())
+            }
+            Self::UnboundPluginDir(_) => Err(CliError::Usage(
+                "workspace is not bound to a project directory".into(),
+            )),
+            Self::BindError { root, error } => Err(CliError::Usage(format!(
+                "workspace root '{}' failed to bind: {error}",
+                root.display()
+            ))),
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackendMountFingerprint {
+    mode: fc_core::BackendMode,
+    url: Option<String>,
+    url_trusted: bool,
+    layers: Vec<fc_core::Layer>,
+    docs_enabled: bool,
+    projection_format: fc_core::ProjectionFormat,
+    projection_dir: String,
+    workspace_kind: fc_core::WorkspaceKind,
+}
+
+fn fingerprint_from_resolved_config(
+    cfg: &fc_core::ResolvedConfig,
+    overrides: &BackendSelectionOverrides,
+) -> BackendMountFingerprint {
+    let override_url = overrides
+        .remote_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mode = match (overrides.mode, override_url) {
+        (Some(m), _) => m,
+        (None, Some(_)) => fc_core::BackendMode::Remote,
+        (None, None) => cfg.backend.mode,
+    };
+    let (url, url_trusted) = if let Some(u) = override_url {
+        (Some(fc_core::normalize_remote_base_url(u)), true)
+    } else {
+        (
+            cfg.backend
+                .url
+                .as_deref()
+                .map(fc_core::normalize_remote_base_url),
+            cfg.backend.url_trusted,
+        )
+    };
+    BackendMountFingerprint {
+        mode,
+        url,
+        url_trusted,
+        layers: cfg.layers.clone(),
+        docs_enabled: cfg.docs.enabled,
+        projection_format: cfg.projection.format,
+        projection_dir: cfg.projection.dir.clone(),
+        workspace_kind: cfg.workspace.kind,
+    }
+}
+
+fn resolve_backend_mount_fingerprint(
+    ws_root: &Path,
+    overrides: &BackendSelectionOverrides,
+) -> Result<BackendMountFingerprint, String> {
+    let home = fc_core::FireclickHome::resolve().map_err(|e| e.to_string())?;
+    let cfg = fc_core::ResolvedConfig::load_for_home(ws_root, &home, &|k| std::env::var(k).ok())
+        .map_err(|e| e.to_string())?;
+    Ok(fingerprint_from_resolved_config(&cfg, overrides))
+}
+
 struct McpSessionState<'a> {
-    default_slot: DefaultRuntimeSlot<'a>,
+    default_slot: DefaultBackendSlot<'a>,
+    default_workspace_dir: Option<PathBuf>,
+    default_backend_fp: Option<BackendMountFingerprint>,
     default_is_plugin_dir: bool,
+    initial_plugin_dir: Option<PathBuf>,
+    bound_from_roots: bool,
+    overrides: BackendSelectionOverrides,
     workspace_roots: Vec<PathBuf>,
-    cached_runtimes: BTreeMap<PathBuf, AppRuntime>,
+    cached_backends: BTreeMap<PathBuf, (Option<BackendMountFingerprint>, AnyBackend)>,
     cache_order: VecDeque<PathBuf>,
     client_supports_roots: bool,
     pending_roots_req_id: Option<String>,
@@ -240,13 +239,39 @@ struct McpSessionState<'a> {
 }
 
 impl<'a> McpSessionState<'a> {
-    fn new(default_runtime: &'a mut AppRuntime) -> Self {
+    fn new_borrowed(default_runtime: &'a mut AppRuntime) -> Self {
         let default_is_plugin_dir = is_plugin_install_dir(&default_runtime.config.workspace);
+        let initial_plugin_dir =
+            default_is_plugin_dir.then(|| default_runtime.config.workspace.workspace_root.clone());
+        let default_workspace_dir = (!default_is_plugin_dir).then(|| {
+            std::fs::canonicalize(&default_runtime.config.workspace.workspace_root)
+                .unwrap_or_else(|_| default_runtime.config.workspace.workspace_root.clone())
+        });
+        let default_backend_fp = Some(BackendMountFingerprint {
+            mode: default_runtime.config.backend.mode,
+            url: default_runtime
+                .config
+                .backend
+                .url
+                .as_deref()
+                .map(fc_core::normalize_remote_base_url),
+            url_trusted: default_runtime.config.backend.url_trusted,
+            layers: default_runtime.config.layers.clone(),
+            docs_enabled: default_runtime.config.docs.enabled,
+            projection_format: default_runtime.config.projection.format,
+            projection_dir: default_runtime.config.projection.dir.clone(),
+            workspace_kind: default_runtime.config.workspace.kind,
+        });
         Self {
-            default_slot: DefaultRuntimeSlot::Borrowed(default_runtime),
+            default_slot: DefaultBackendSlot::BorrowedLocal(default_runtime),
+            default_workspace_dir,
+            default_backend_fp,
             default_is_plugin_dir,
+            initial_plugin_dir,
+            bound_from_roots: false,
+            overrides: BackendSelectionOverrides::default(),
             workspace_roots: Vec::new(),
-            cached_runtimes: BTreeMap::new(),
+            cached_backends: BTreeMap::new(),
             cache_order: VecDeque::new(),
             client_supports_roots: false,
             pending_roots_req_id: None,
@@ -254,12 +279,57 @@ impl<'a> McpSessionState<'a> {
         }
     }
 
-    fn new_unbound_plugin(plugin_dir: PathBuf) -> Self {
+    fn new_backend(
+        backend: AnyBackend,
+        bound_dir: PathBuf,
+        resolved_cfg: &fc_core::ResolvedConfig,
+        overrides: BackendSelectionOverrides,
+    ) -> Self {
+        let default_is_plugin_dir = match &backend {
+            AnyBackend::Local(lb) => is_plugin_install_dir(&lb.runtime.config.workspace),
+            AnyBackend::Remote(_) => false,
+        };
+        let initial_plugin_dir = default_is_plugin_dir.then(|| bound_dir.clone());
+        let default_workspace_dir = (!default_is_plugin_dir).then(|| {
+            let dir = match &backend {
+                AnyBackend::Local(lb) => lb.runtime.config.workspace.workspace_root.clone(),
+                AnyBackend::Remote(_) => bound_dir,
+            };
+            std::fs::canonicalize(&dir).unwrap_or(dir)
+        });
+        // R5-H2: Derive fingerprint from the EXACT same `ResolvedConfig` snapshot that constructed
+        // `backend` so a config change mid-binding can NEVER pair an obsolete backend with a fresh
+        // fingerprint!
+        let default_backend_fp = (!default_is_plugin_dir)
+            .then(|| fingerprint_from_resolved_config(resolved_cfg, &overrides));
         Self {
-            default_slot: DefaultRuntimeSlot::UnboundPluginDir(plugin_dir),
-            default_is_plugin_dir: true,
+            default_slot: DefaultBackendSlot::Owned(Box::new(backend)),
+            default_workspace_dir,
+            default_backend_fp,
+            default_is_plugin_dir,
+            initial_plugin_dir,
+            bound_from_roots: false,
+            overrides,
             workspace_roots: Vec::new(),
-            cached_runtimes: BTreeMap::new(),
+            cached_backends: BTreeMap::new(),
+            cache_order: VecDeque::new(),
+            client_supports_roots: false,
+            pending_roots_req_id: None,
+            next_server_req_id: 1,
+        }
+    }
+
+    fn new_unbound_plugin(plugin_dir: PathBuf, overrides: BackendSelectionOverrides) -> Self {
+        Self {
+            default_slot: DefaultBackendSlot::UnboundPluginDir(plugin_dir.clone()),
+            default_workspace_dir: None,
+            default_backend_fp: None,
+            default_is_plugin_dir: true,
+            initial_plugin_dir: Some(plugin_dir),
+            bound_from_roots: false,
+            overrides,
+            workspace_roots: Vec::new(),
+            cached_backends: BTreeMap::new(),
             cache_order: VecDeque::new(),
             client_supports_roots: false,
             pending_roots_req_id: None,
@@ -283,9 +353,34 @@ impl<'a> McpSessionState<'a> {
             }
         }
         self.workspace_roots = collapse_worktree_container_roots(unique);
-        if self.workspace_roots.len() == 1 {
+        if self.workspace_roots.is_empty() {
+            if self.bound_from_roots || self.initial_plugin_dir.is_some() {
+                let fallback_dir = self
+                    .initial_plugin_dir
+                    .clone()
+                    .unwrap_or_else(|| self.default_slot.display_root());
+                self.default_slot = DefaultBackendSlot::UnboundPluginDir(fallback_dir);
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
+                self.default_is_plugin_dir = true;
+                self.bound_from_roots = false;
+            }
+        } else if self.workspace_roots.len() == 1 {
             let only = self.workspace_roots[0].clone();
             self.try_rebind_default(&only);
+        } else {
+            // R3-M5: On transition to multi-root, clear any single-root default binding so
+            // subsequent calls cannot fall back to an obsolete single-workspace default.
+            if self.bound_from_roots || self.initial_plugin_dir.is_some() {
+                let fallback_dir = self
+                    .initial_plugin_dir
+                    .clone()
+                    .unwrap_or_else(|| self.default_slot.display_root());
+                self.default_slot = DefaultBackendSlot::UnboundPluginDir(fallback_dir);
+                self.default_is_plugin_dir = true;
+            }
+            self.default_workspace_dir = None;
+            self.default_backend_fp = None;
         }
     }
 
@@ -316,28 +411,153 @@ impl<'a> McpSessionState<'a> {
         matched_root
     }
 
+    fn evict_cached_backend(&mut self, canon: &Path) {
+        self.cached_backends.remove(canon);
+        self.cache_order.retain(|p| p != canon);
+    }
+
     fn try_rebind_default(&mut self, ws_root: &Path) {
-        if let Some(rt) = self.default_slot.as_ref()
-            && ws_root == rt.config.workspace.workspace_root
-        {
-            if !is_plugin_install_dir(&rt.config.workspace) {
+        let canon = std::fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+        let current_fp = match resolve_backend_mount_fingerprint(&canon, &self.overrides) {
+            Ok(fp) => fp,
+            Err(err) => {
+                self.evict_cached_backend(&canon);
+                self.default_slot = DefaultBackendSlot::BindError {
+                    root: canon,
+                    error: err,
+                };
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
                 self.default_is_plugin_dir = false;
+                self.bound_from_roots = true;
+                return;
             }
+        };
+        if !self.default_is_plugin_dir
+            && self.default_workspace_dir.as_deref() == Some(&canon)
+            && self.default_backend_fp.as_ref() == Some(&current_fp)
+        {
             return;
         }
-        if let Ok(rebound) = AppRuntime::open(ws_root)
-            && !is_plugin_install_dir(&rebound.config.workspace)
-        {
-            match &mut self.default_slot {
-                DefaultRuntimeSlot::Borrowed(rt) => {
-                    **rt = rebound;
-                }
-                DefaultRuntimeSlot::Owned(_) | DefaultRuntimeSlot::UnboundPluginDir(_) => {
-                    self.default_slot = DefaultRuntimeSlot::Owned(Box::new(rebound));
+        // Invalidate any cached entry for this path when re-opening after a mount/config change.
+        self.evict_cached_backend(&canon);
+        match open_backend_with_config(&canon, &self.overrides, MCP_BACKEND_TIMEOUT) {
+            Ok((rebound, opened_cfg)) => {
+                let opened_fp = fingerprint_from_resolved_config(&opened_cfg, &self.overrides);
+                let is_plugin = match &rebound {
+                    AnyBackend::Local(lb) => is_plugin_install_dir(&lb.runtime.config.workspace),
+                    AnyBackend::Remote(_) => false,
+                };
+                if !is_plugin {
+                    let bound_dir = match &rebound {
+                        AnyBackend::Local(lb) => {
+                            std::fs::canonicalize(&lb.runtime.config.workspace.workspace_root)
+                                .unwrap_or_else(|_| {
+                                    lb.runtime.config.workspace.workspace_root.clone()
+                                })
+                        }
+                        AnyBackend::Remote(_) => canon,
+                    };
+                    match (&mut self.default_slot, rebound) {
+                        (DefaultBackendSlot::BorrowedLocal(rt), AnyBackend::Local(lb)) => {
+                            **rt = lb.runtime;
+                        }
+                        (_, other) => {
+                            self.default_slot = DefaultBackendSlot::Owned(Box::new(other));
+                        }
+                    }
+                    self.default_workspace_dir = Some(bound_dir);
+                    self.default_backend_fp = Some(opened_fp);
+                    self.default_is_plugin_dir = false;
+                    self.bound_from_roots = true;
                 }
             }
-            self.default_is_plugin_dir = false;
+            Err(err) => {
+                // Transactional rebinding: never silently keep the previous repository bound
+                // when switching to a new root fails (e.g. untrusted remote config or bad path).
+                self.default_slot = DefaultBackendSlot::BindError {
+                    root: canon,
+                    error: err.to_string(),
+                };
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
+                self.default_is_plugin_dir = false;
+                self.bound_from_roots = true;
+            }
         }
+    }
+
+    /// Revalidates `default_slot`'s effective mount & authorization configuration before EVERY
+    /// default-slot execution so a persistent stdio MCP process NEVER sends requests to a removed
+    /// or replaced remote mount even without a `roots/list` refresh (R4-H2 + R5-H2).
+    fn ensure_default_fresh(&mut self) -> Result<(), CliError> {
+        if self.default_is_plugin_dir {
+            return Ok(());
+        }
+        let Some(canon) = self.default_workspace_dir.clone() else {
+            return Ok(());
+        };
+        let current_fp = match resolve_backend_mount_fingerprint(&canon, &self.overrides) {
+            Ok(fp) => fp,
+            Err(err) => {
+                self.evict_cached_backend(&canon);
+                self.default_slot = DefaultBackendSlot::BindError {
+                    root: canon,
+                    error: err.clone(),
+                };
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
+                return Err(CliError::Usage(err));
+            }
+        };
+        if self.default_backend_fp.as_ref() == Some(&current_fp) {
+            return Ok(());
+        }
+        self.evict_cached_backend(&canon);
+        match open_backend_with_config(&canon, &self.overrides, MCP_BACKEND_TIMEOUT) {
+            Ok((rebound, opened_cfg)) => {
+                let opened_fp = fingerprint_from_resolved_config(&opened_cfg, &self.overrides);
+                let bound_dir = match &rebound {
+                    AnyBackend::Local(lb) => {
+                        std::fs::canonicalize(&lb.runtime.config.workspace.workspace_root)
+                            .unwrap_or_else(|_| lb.runtime.config.workspace.workspace_root.clone())
+                    }
+                    AnyBackend::Remote(_) => canon,
+                };
+                match (&mut self.default_slot, rebound) {
+                    (DefaultBackendSlot::BorrowedLocal(rt), AnyBackend::Local(lb)) => {
+                        **rt = lb.runtime;
+                    }
+                    (_, other) => {
+                        self.default_slot = DefaultBackendSlot::Owned(Box::new(other));
+                    }
+                }
+                self.default_workspace_dir = Some(bound_dir);
+                self.default_backend_fp = Some(opened_fp);
+                Ok(())
+            }
+            Err(err) => {
+                self.default_slot = DefaultBackendSlot::BindError {
+                    root: canon,
+                    error: err.to_string(),
+                };
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_default(
+        &mut self,
+        ctx: ExecutionContext,
+        op: SkillOp,
+    ) -> Result<(Value, Option<PathBuf>), CliError> {
+        self.ensure_default_fresh()?;
+        let store_dir = self.default_slot.local_store_dir();
+        self.default_slot
+            .execute(ctx, op)
+            .map(|val| (val, store_dir))
     }
 
     fn build_roots_list_request(&mut self) -> Value {
@@ -359,46 +579,132 @@ impl<'a> McpSessionState<'a> {
             return;
         }
         self.pending_roots_req_id = None;
+        // R2-M6 + R3-M5: On RPC error or malformed roots response, never retain a stale
+        // roots-derived binding OR stale inference candidates (`workspace_roots`).
+        if parsed.get("error").is_some() {
+            self.workspace_roots.clear();
+            if self.bound_from_roots || self.initial_plugin_dir.is_some() {
+                self.default_slot = DefaultBackendSlot::BindError {
+                    root: self.default_slot.display_root(),
+                    error: "client `roots/list` refresh returned an RPC error".to_string(),
+                };
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
+                self.default_is_plugin_dir = false;
+            }
+            return;
+        }
         let Some(roots) = parsed
             .get("result")
             .and_then(|r| r.get("roots"))
             .and_then(Value::as_array)
         else {
+            self.workspace_roots.clear();
+            if self.bound_from_roots || self.initial_plugin_dir.is_some() {
+                self.default_slot = DefaultBackendSlot::BindError {
+                    root: self.default_slot.display_root(),
+                    error: "client `roots/list` refresh returned malformed response".to_string(),
+                };
+                self.default_workspace_dir = None;
+                self.default_backend_fp = None;
+                self.default_is_plugin_dir = false;
+            }
             return;
         };
-        let dirs: Vec<PathBuf> = roots
-            .iter()
-            .filter_map(|r| r.get("uri").and_then(Value::as_str))
-            .filter_map(parse_file_uri_dir)
-            .collect();
+        // R4-M6: Validate EVERY root entry in `roots/list` instead of silently discarding
+        // malformed or nonexistent entries via `filter_map` (which could collapse a 2-root session
+        // into an unsafe single-root default binding).
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut invalid_roots: Vec<String> = Vec::new();
+        for item in roots {
+            let Some(raw_uri) = item.get("uri").and_then(Value::as_str) else {
+                invalid_roots.push("<missing uri>".to_string());
+                continue;
+            };
+            if let Some(dir) = parse_file_uri_dir(raw_uri) {
+                dirs.push(dir);
+            } else {
+                invalid_roots.push(raw_uri.to_string());
+            }
+        }
+        if !invalid_roots.is_empty() {
+            let mut valid_unique = Vec::new();
+            for d in dirs {
+                if is_plugin_install_dir_path(&d) {
+                    continue;
+                }
+                let canon = std::fs::canonicalize(&d).unwrap_or(d);
+                if !valid_unique.contains(&canon) {
+                    valid_unique.push(canon);
+                }
+            }
+            self.workspace_roots = collapse_worktree_container_roots(valid_unique);
+            self.default_slot = DefaultBackendSlot::BindError {
+                root: self.default_slot.display_root(),
+                error: format!(
+                    "client `roots/list` contained {} unresolved or malformed root(s) ([{}]); pass explicit `cwd` until workspace roots are repaired",
+                    invalid_roots.len(),
+                    invalid_roots.join(", ")
+                ),
+            };
+            self.default_workspace_dir = None;
+            self.default_backend_fp = None;
+            self.default_is_plugin_dir = false;
+            return;
+        }
         // When `fireclick mcp` was already launched inside a real project workspace (not a global
         // plugin install dir) and the client's `roots/list` places that exact project root first
-        // followed by global `additionalDirectories` (e.g. Claude Code's `~/.claude/settings.json`
-        // extra dirs like `/private/tmp`), keep the project root cleanly bound instead of falsely
-        // triggering multi-workspace ambiguity.
+        // followed ONLY by ambient `additionalDirectories` (e.g. `/private/tmp`), keep the project
+        // root cleanly bound. If a second genuine project workspace is listed, enforce multi-root!
         if !self.default_is_plugin_dir
             && dirs.len() > 1
-            && let Some(rt) = self.default_slot.as_ref()
+            && let Some(ref default_canon) = self.default_workspace_dir
         {
-            let default_canon = std::fs::canonicalize(&rt.config.workspace.workspace_root)
-                .unwrap_or_else(|_| rt.config.workspace.workspace_root.clone());
             let first_canon = std::fs::canonicalize(&dirs[0]).unwrap_or_else(|_| dirs[0].clone());
-            if first_canon == default_canon {
-                self.workspace_roots = vec![default_canon];
+            // R6-H8: Only treat a secondary root as ambient if it is BOTH in an ambient location
+            // AND genuinely unconfigured (`WorkspaceKind::GlobalUser` — no `.fireclick/config.toml`,
+            // no `.fireclick/entries.jsonl`, no `[mounts]` entry, not a Git repo). A configured
+            // project under `/tmp` is a real second workspace and MUST enforce multi-root!
+            let home_opt = fc_core::FireclickHome::resolve().ok();
+            let rest_are_ambient = dirs[1..].iter().all(|d| {
+                if is_plugin_install_dir_path(d) {
+                    return true;
+                }
+                if !crate::runtime::is_non_project_ambient_dir(d) {
+                    return false;
+                }
+                home_opt.as_ref().is_some_and(|home| {
+                    fc_core::ResolvedConfig::load_for_home(d, home, &|k| std::env::var(k).ok())
+                        .is_ok_and(|cfg| cfg.workspace.is_global_user())
+                })
+            });
+            if &first_canon == default_canon && rest_are_ambient {
+                self.workspace_roots = vec![default_canon.clone()];
                 return;
             }
         }
         self.set_workspace_roots(dirs);
     }
 
-    fn runtime_for_cwd(&mut self, raw_cwd: &str) -> Result<&mut AppRuntime, CliError> {
-        let trimmed = raw_cwd.trim();
-        if trimmed.is_empty() {
+    fn execute_for_cwd(
+        &mut self,
+        raw_cwd: &str,
+        ctx: ExecutionContext,
+        op: SkillOp,
+    ) -> Result<(Value, Option<PathBuf>), CliError> {
+        if raw_cwd.is_empty() || raw_cwd.chars().all(char::is_whitespace) {
             return Err(CliError::Usage(
                 "`cwd` must be a non-empty directory path.".to_string(),
             ));
         }
-        let pb = PathBuf::from(trimmed);
+        // Preserve significant leading/trailing whitespace when the raw path itself exists;
+        // only fall back to `.trim()` when the untrimmed path is absent (R6-L11).
+        let raw_pb = PathBuf::from(raw_cwd);
+        let pb = if raw_pb.is_dir() {
+            raw_pb
+        } else {
+            PathBuf::from(raw_cwd.trim())
+        };
         if !pb.is_dir() {
             return Err(CliError::Usage(format!(
                 "`cwd` directory does not exist: {}",
@@ -407,35 +713,54 @@ impl<'a> McpSessionState<'a> {
         }
         let canon_raw = std::fs::canonicalize(&pb).unwrap_or(pb);
         let canon = canonical_git_repo_root_if_worktree_container(&canon_raw).unwrap_or(canon_raw);
-        if !self.default_is_plugin_dir
-            && let Some(rt) = self.default_slot.as_ref()
-        {
-            let default_canon = std::fs::canonicalize(&rt.config.workspace.workspace_root)
-                .unwrap_or_else(|_| rt.config.workspace.workspace_root.clone());
-            if canon == default_canon
-                && let Some(rt_mut) = self.default_slot.as_mut()
-            {
-                return Ok(rt_mut);
-            }
+        if !self.default_is_plugin_dir && self.default_workspace_dir.as_deref() == Some(&canon) {
+            return self.execute_default(ctx, op);
         }
-        if !self.cached_runtimes.contains_key(&canon) {
-            let opened = AppRuntime::open(&canon)?;
-            while self.cached_runtimes.len() >= MAX_CACHED_WORKSPACE_RUNTIMES {
+        let current_fp = match resolve_backend_mount_fingerprint(&canon, &self.overrides) {
+            Ok(fp) => Some(fp),
+            Err(err) => {
+                self.evict_cached_backend(&canon);
+                return Err(CliError::Usage(err));
+            }
+        };
+        let cache_stale = self
+            .cached_backends
+            .get(&canon)
+            .is_none_or(|(fp, _)| fp != &current_fp);
+        if cache_stale {
+            self.evict_cached_backend(&canon);
+            let (opened, opened_cfg) =
+                open_backend_with_config(&canon, &self.overrides, MCP_BACKEND_TIMEOUT)?;
+            let opened_fp = Some(fingerprint_from_resolved_config(
+                &opened_cfg,
+                &self.overrides,
+            ));
+            while self.cached_backends.len() >= MAX_CACHED_WORKSPACE_BACKENDS {
                 if let Some(evict) = self.cache_order.pop_front() {
-                    self.cached_runtimes.remove(&evict);
+                    self.cached_backends.remove(&evict);
                 } else {
                     break;
                 }
             }
-            self.cached_runtimes.insert(canon.clone(), opened);
+            self.cached_backends
+                .insert(canon.clone(), (opened_fp, opened));
             self.cache_order.push_back(canon.clone());
         }
-        self.cached_runtimes.get_mut(&canon).ok_or_else(|| {
+        let (_, backend) = self.cached_backends.get_mut(&canon).ok_or_else(|| {
             CliError::Usage(format!(
-                "failed to open workspace runtime for {}",
+                "failed to open workspace backend for {}",
                 canon.display()
             ))
-        })
+        })?;
+        let store_dir = match backend {
+            AnyBackend::Local(lb) => {
+                lb.runtime.sync_projection_on_open()?;
+                Some(lb.runtime.config.workspace.store_dir.clone())
+            }
+            AnyBackend::Remote(_) => None,
+        };
+        let val = backend.execute(&ctx, op)?.into_json();
+        Ok((val, store_dir))
     }
 }
 
@@ -472,24 +797,6 @@ fn attach_local_cwd_property(tools: &mut [Value]) {
             map.insert("cwd".to_string(), cwd_prop.clone());
         }
     }
-}
-
-pub fn serve_mcp_stream<R: BufRead, W: Write>(
-    runtime: &mut AppRuntime,
-    reader: &mut R,
-    writer: &mut W,
-) -> Result<(), CliError> {
-    let mut state = McpSessionState::new(runtime);
-    serve_mcp_stream_with_state(&mut state, reader, writer)
-}
-
-fn serve_mcp_stream_unbound_plugin<R: BufRead, W: Write>(
-    plugin_dir: &Path,
-    reader: &mut R,
-    writer: &mut W,
-) -> Result<(), CliError> {
-    let mut state = McpSessionState::new_unbound_plugin(plugin_dir.to_path_buf());
-    serve_mcp_stream_with_state(&mut state, reader, writer)
 }
 
 fn serve_mcp_stream_with_state<R: BufRead, W: Write>(
@@ -538,7 +845,7 @@ fn serve_mcp_stream_with_state<R: BufRead, W: Write>(
             continue;
         }
 
-        if let Some(resp) = dispatch_mcp_payload_with_session(state, &parsed, true, false) {
+        if let Some(resp) = dispatch_mcp_payload_with_session(state, &parsed, true) {
             write_rpc_message(writer, &resp, framing)?;
         }
     }
@@ -546,28 +853,25 @@ fn serve_mcp_stream_with_state<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Dispatches a local coding-harness MCP JSON-RPC payload against an open `AppRuntime`.
 pub fn dispatch_mcp_payload(
     runtime: &mut AppRuntime,
     parsed: &Value,
     allow_workspace_rebind: bool,
-    remote_mode: bool,
 ) -> Option<Value> {
-    let mut state = McpSessionState::new(runtime);
-    dispatch_mcp_payload_with_session(&mut state, parsed, allow_workspace_rebind, remote_mode)
+    let mut state = McpSessionState::new_borrowed(runtime);
+    dispatch_mcp_payload_with_session(&mut state, parsed, allow_workspace_rebind)
 }
 
-fn dispatch_mcp_payload_with_session(
-    state: &mut McpSessionState<'_>,
-    parsed: &Value,
-    allow_workspace_rebind: bool,
-    remote_mode: bool,
-) -> Option<Value> {
+/// Dispatches a strict `ConsumerPersonal` MCP JSON-RPC payload for `fireclick serve`'s `POST /mcp`.
+/// Workspace-locked (ignores `rootUri`/`workspaceFolders`/`cwd`), serves the curated 4-tool surface,
+/// enforces post-normalization `authorize_op(AccessProfile::ConsumerPersonal, ...)` on every tool call,
+/// forces `audience = "personal"` on brief requests, and never emits local `fc_code` CAS compression.
+pub fn dispatch_consumer_mcp_payload(runtime: &mut AppRuntime, parsed: &Value) -> Option<Value> {
     if let Some(batch) = parsed.as_array() {
         let mut responses = Vec::new();
         for item in batch {
-            if let Some(resp) =
-                dispatch_rpc_request_session(state, item, allow_workspace_rebind, remote_mode)
-            {
+            if let Some(resp) = dispatch_consumer_rpc_request(runtime, item) {
                 responses.push(resp);
             }
         }
@@ -577,8 +881,526 @@ fn dispatch_mcp_payload_with_session(
             Some(Value::Array(responses))
         }
     } else {
-        dispatch_rpc_request_session(state, parsed, allow_workspace_rebind, remote_mode)
+        dispatch_consumer_rpc_request(runtime, parsed)
     }
+}
+
+fn dispatch_consumer_rpc_request(runtime: &mut AppRuntime, req: &Value) -> Option<Value> {
+    let req_id = req.get("id").cloned()?;
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").unwrap_or(&Value::Null);
+
+    match method {
+        "initialize" => {
+            let client_ver = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-03-26");
+            let negotiated = match client_ver {
+                "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
+                _ => "2025-03-26",
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "fireclick",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": remote_server_instructions(
+                        &runtime.config.layers,
+                        runtime.docs_is_active(),
+                    ),
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        })),
+        "tools/list" => {
+            let tools = build_remote_tool_schemas(&runtime.config.layers, runtime.docs_is_active());
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "tools": tools }
+            }))
+        }
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+
+            let exec_res = (|| -> Result<Value, CliError> {
+                if runtime.config.workspace.is_global_user() {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Consumer /mcp gateway cannot operate on GlobalUser; configure a dedicated workspace first"
+                            .into(),
+                    ));
+                }
+                runtime.sync_projection_on_open()?;
+                let mut op = SkillOp::from_mcp_call(tool_name, args)?
+                    .ok_or_else(|| CliError::Usage(format!("unknown MCP tool '{tool_name}'")))?;
+                authorize_op(
+                    AccessProfile::ConsumerPersonal,
+                    &op,
+                    &runtime.config.layers,
+                    runtime.docs_is_active(),
+                )?;
+                if let SkillOp::Search { ref mut payload } = op
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert(
+                        "audience".to_string(),
+                        Value::String("personal".to_string()),
+                    );
+                }
+                let out = execute_local_op(runtime, &ExecutionContext::consumer(), op)?;
+                Ok(out.into_json())
+            })();
+
+            match exec_res {
+                Ok(val) => {
+                    let pretty =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let mut call_result = json!({
+                        "content": [{ "type": "text", "text": pretty }],
+                        "isError": false,
+                    });
+                    if val.is_object()
+                        && let Some(obj) = call_result.as_object_mut()
+                    {
+                        obj.insert("structuredContent".to_string(), val);
+                    }
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": call_result,
+                    }))
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err.to_string() }],
+                        "isError": true,
+                    }
+                })),
+            }
+        }
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "resources": [] }
+        })),
+        "prompts/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "prompts": [] }
+        })),
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}"),
+            }
+        })),
+    }
+}
+
+fn dispatch_mcp_payload_with_session(
+    state: &mut McpSessionState<'_>,
+    parsed: &Value,
+    allow_workspace_rebind: bool,
+) -> Option<Value> {
+    if let Some(batch) = parsed.as_array() {
+        let mut responses = Vec::new();
+        for item in batch {
+            if let Some(resp) = dispatch_rpc_request_session(state, item, allow_workspace_rebind) {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        }
+    } else {
+        dispatch_rpc_request_session(state, parsed, allow_workspace_rebind)
+    }
+}
+
+fn dispatch_rpc_request_session(
+    state: &mut McpSessionState<'_>,
+    req: &Value,
+    allow_workspace_rebind: bool,
+) -> Option<Value> {
+    let req_id = req.get("id").cloned()?;
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").unwrap_or(&Value::Null);
+
+    match method {
+        "initialize" => {
+            if allow_workspace_rebind {
+                if params
+                    .pointer("/capabilities/roots")
+                    .is_some_and(Value::is_object)
+                {
+                    state.client_supports_roots = true;
+                }
+                let init_roots = extract_init_workspace_roots(params);
+                if !init_roots.invalid_roots.is_empty() {
+                    // R6-H5: Fail closed on partially invalid `workspaceFolders` just like
+                    // `roots/list`, preventing silent collapse of a 2-root session into 1 root.
+                    let mut valid_unique = Vec::new();
+                    for d in init_roots.valid_roots {
+                        if is_plugin_install_dir_path(&d) {
+                            continue;
+                        }
+                        let canon = std::fs::canonicalize(&d).unwrap_or(d);
+                        if !valid_unique.contains(&canon) {
+                            valid_unique.push(canon);
+                        }
+                    }
+                    state.workspace_roots = collapse_worktree_container_roots(valid_unique);
+                    state.default_slot = DefaultBackendSlot::BindError {
+                        root: state.default_slot.display_root(),
+                        error: format!(
+                            "client `initialize` contained {} unresolved or malformed workspace root(s) ([{}]); pass explicit `cwd` until workspace roots are repaired",
+                            init_roots.invalid_roots.len(),
+                            init_roots.invalid_roots.join(", ")
+                        ),
+                    };
+                    state.default_workspace_dir = None;
+                    state.default_backend_fp = None;
+                    state.default_is_plugin_dir = false;
+                } else if !init_roots.valid_roots.is_empty() {
+                    state.set_workspace_roots(init_roots.valid_roots);
+                }
+            }
+            let client_ver = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-03-26");
+            let negotiated = match client_ver {
+                "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
+                _ => "2025-03-26",
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "fireclick",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        })),
+        "tools/list" => {
+            // R6-L9: Revalidate default backend mount/config fingerprint before advertising tools
+            // so mount/layer/docs changes reflect immediately without waiting for `tools/call`.
+            if !state.default_is_plugin_dir && !state.is_ambiguous_multi_root() {
+                let _ = state.ensure_default_fresh();
+            }
+            let mut tools = if state.default_is_plugin_dir || state.is_ambiguous_multi_root() {
+                let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
+                let mut base = build_enabled_tool_schemas(&all_layers);
+                attach_local_cwd_property(&mut base);
+                base
+            } else if let Some(rt) = state.default_slot.as_local_ref() {
+                let mut base = build_enabled_tool_schemas_for_runtime(rt);
+                if rt.docs_is_active()
+                    && rt.config.layers.contains(&Layer::Knowledge)
+                    && rt.effective_tool_arch_mode() != ToolArchMode::Core4
+                {
+                    base.extend(build_docs_tool_schemas());
+                }
+                if allow_workspace_rebind {
+                    attach_local_cwd_property(&mut base);
+                }
+                base
+            } else if let Some(desc) = state.default_slot.descriptor() {
+                let mut base = build_core4_tool_schemas(&desc.layers, desc.docs_enabled);
+                if desc.docs_enabled && desc.layers.contains(&Layer::Knowledge) {
+                    // `fc_search` + `fc_batch` already expose docs; include `fc_docs_read` for ergonomic note reading.
+                    if let Some(read_schema) = build_docs_tool_schemas()
+                        .into_iter()
+                        .find(|t| t["name"] == "fc_docs_read")
+                    {
+                        base.push(read_schema);
+                    }
+                }
+                if allow_workspace_rebind {
+                    attach_local_cwd_property(&mut base);
+                }
+                base
+            } else {
+                let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
+                let mut base = build_enabled_tool_schemas(&all_layers);
+                attach_local_cwd_property(&mut base);
+                base
+            };
+            attach_mcp_tool_annotations(&mut tools);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "tools": tools }
+            }))
+        }
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            let explicit_cwd = if allow_workspace_rebind {
+                args.get("cwd").and_then(Value::as_str)
+            } else {
+                None
+            };
+
+            let decoded_op = match SkillOp::from_mcp_call(tool_name, args) {
+                Ok(Some(op)) => Ok(op),
+                Ok(None) => Err(CliError::Usage(format!("unknown MCP tool '{tool_name}'"))),
+                Err(e) => Err(e),
+            };
+
+            let ctx = ExecutionContext::agent();
+
+            let call_res: Result<(Value, Option<PathBuf>), CliError> = match decoded_op {
+                Err(e) => Err(e),
+                Ok(op) => {
+                    if let Some(raw_cwd) = explicit_cwd {
+                        state.execute_for_cwd(raw_cwd, ctx, op)
+                    } else if let Some((failed_root, bind_err)) = state.default_slot.bind_error() {
+                        Err(CliError::Usage(format!(
+                            "Active workspace root '{}' failed to bind ({bind_err}); fix its configuration or pass explicit `cwd` for a valid workspace.",
+                            failed_root.display()
+                        )))
+                    } else if state.is_ambiguous_multi_root()
+                        && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
+                    {
+                        if let Some(inferred) = state.infer_root_from_tool_args(args) {
+                            state.execute_for_cwd(&inferred.to_string_lossy(), ctx, op)
+                        } else {
+                            let roots_list = state
+                                .workspace_roots
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let example_root = state.workspace_roots.first().map_or_else(
+                                || "/path/to/repo".to_string(),
+                                |p| p.display().to_string(),
+                            );
+                            Err(CliError::Usage(format!(
+                                "Multiple workspaces are active ([{roots_list}]); pass `cwd` set to the target workspace path (e.g. {{\"cwd\": \"{example_root}\", ...}}) so knowledge, tasks, and sessions never cross-contaminate across repositories."
+                            )))
+                        }
+                    } else if state.default_is_plugin_dir
+                        && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
+                    {
+                        Err(CliError::Usage(format!(
+                            "fireclick mcp is running globally from its plugin directory ({}); pass `cwd` set to the active workspace path (e.g. {{\"cwd\": \"/path/to/repo\", ...}}) so knowledge, tasks, and sessions target the right project.",
+                            state.default_slot.display_root().display()
+                        )))
+                    } else if allow_workspace_rebind
+                        && crate::runtime::exp_w11_ambient_route_enabled()
+                        && let Some(ambient_root) = state
+                            .default_slot
+                            .as_local_ref()
+                            .filter(|rt| {
+                                !rt.config.workspace.is_git_repo
+                                    && crate::runtime::is_non_project_ambient_dir(
+                                        &rt.config.workspace.workspace_root,
+                                    )
+                            })
+                            .map(|rt| rt.config.workspace.workspace_root.clone())
+                        && let Some(redirected) =
+                            crate::hooks::infer_git_repo_from_mcp_args(&ambient_root, args)
+                                .or_else(crate::hooks::lookup_ambient_session_repo_redirect_for_mcp)
+                    {
+                        state.execute_for_cwd(&redirected.to_string_lossy(), ctx, op)
+                    } else if state.default_slot.descriptor().is_some() {
+                        state.execute_default(ctx, op)
+                    } else {
+                        // Global unbound plugin-dir mode calling `fc_doctor` or `fc_status(mode='portfolio')`
+                        // without `cwd`: answer read-only diagnostics directly without opening/creating a
+                        // store for the plugin install directory.
+                        let plugin_dir = state.default_slot.display_root();
+                        let global_val = if tool_name == "fc_doctor" {
+                            let home = fc_core::FireclickHome::resolve()
+                                .map_or_default(|h| h.as_path().display().to_string());
+                            json!({
+                                "ok": true,
+                                "mode": "global_plugin_unbound",
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "harness": detect_active_harness_id(),
+                                "plugin_dir": plugin_dir.display().to_string(),
+                                "fireclick_home": home,
+                                "hint": "Pass `cwd` set to an active repository path for workspace-scoped checks, entries, and tasks.",
+                            })
+                        } else {
+                            json!({
+                                "ok": true,
+                                "mode": "global_plugin_unbound",
+                                "hint": "Pass `cwd` (or `scan_dir`) to inspect a project or portfolio.",
+                            })
+                        };
+                        let compact = serde_json::to_string(&global_val)
+                            .unwrap_or_else(|_| global_val.to_string());
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": compact }],
+                                "structuredContent": global_val,
+                                "isError": false,
+                            }
+                        }));
+                    }
+                }
+            };
+
+            let is_remote_target = state
+                .default_slot
+                .descriptor()
+                .is_some_and(|d| d.mode == BackendMode::Remote);
+
+            match call_res {
+                Ok((raw_val, store_dir_opt)) => {
+                    let val = if !is_remote_target
+                        && exp_output_compress_enabled()
+                        && tool_name != "fc_code"
+                        && !bool_arg(args, &["raw"]).unwrap_or(false)
+                        && let Some(ref store_dir) = store_dir_opt
+                    {
+                        maybe_compress_mcp_output(store_dir, tool_name, &raw_val)
+                    } else {
+                        raw_val
+                    };
+                    if exp_subtractive_diet_enabled() {
+                        let slim = compact_mcp_value(&val);
+                        let compact =
+                            serde_json::to_string(&slim).unwrap_or_else(|_| slim.to_string());
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": compact }],
+                                "isError": false,
+                            }
+                        }))
+                    } else {
+                        let pretty =
+                            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                        let mut call_result = json!({
+                            "content": [{ "type": "text", "text": pretty }],
+                            "isError": false,
+                        });
+                        if val.is_object()
+                            && let Some(obj) = call_result.as_object_mut()
+                        {
+                            obj.insert("structuredContent".to_string(), val);
+                        }
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": call_result,
+                        }))
+                    }
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err.to_string() }],
+                        "isError": true,
+                    }
+                })),
+            }
+        }
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "resources": [] }
+        })),
+        "prompts/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "prompts": [] }
+        })),
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}"),
+            }
+        })),
+    }
+}
+
+pub fn build_enabled_tool_schemas_for_runtime(runtime: &AppRuntime) -> Vec<Value> {
+    match runtime.effective_tool_arch_mode() {
+        ToolArchMode::Core4 => {
+            build_core4_tool_schemas(&runtime.config.layers, runtime.docs_is_active())
+        }
+        ToolArchMode::CodeModeHot3 => build_code_mode_tool_schemas_for_runtime(runtime, true, true),
+    }
+}
+
+pub fn build_enabled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
+    let mut tools = match ToolArchMode::resolve() {
+        ToolArchMode::Core4 => build_core4_tool_schemas(layers, false),
+        ToolArchMode::CodeModeHot3 => build_code_mode_hot3_tool_schemas(layers),
+    };
+    attach_mcp_tool_annotations(&mut tools);
+    tools
+}
+
+pub fn invoke_mcp_tool(
+    runtime: &mut AppRuntime,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value, CliError> {
+    invoke_mcp_tool_with_caller(runtime, tool_name, args, CallerOrigin::Agent)
+}
+
+pub fn invoke_mcp_tool_with_caller(
+    runtime: &mut AppRuntime,
+    tool_name: &str,
+    args: &Value,
+    caller: CallerOrigin,
+) -> Result<Value, CliError> {
+    let ctx = ExecutionContext::mcp(caller);
+    invoke_mcp_tool_with_ctx(runtime, &ctx, tool_name, args)
+}
+
+pub fn invoke_mcp_tool_with_ctx(
+    runtime: &mut AppRuntime,
+    ctx: &ExecutionContext,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value, CliError> {
+    if let Some(op) = SkillOp::from_mcp_call(tool_name, args)? {
+        let out = execute_local_op(runtime, ctx, op)?;
+        return Ok(out.into_json());
+    }
+    Err(CliError::Usage(format!("unknown MCP tool '{tool_name}'")))
 }
 
 fn read_rpc_message<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFraming)>, CliError> {
@@ -603,7 +1425,6 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFra
                 .parse::<usize>()
                 .map_err(|e| CliError::Usage(format!("invalid MCP Content-Length header: {e}")))?;
 
-            // Consume remaining HTTP-style headers until blank line.
             loop {
                 let mut hdr = String::new();
                 let hn = reader.read_line(&mut hdr)?;
@@ -644,23 +1465,32 @@ fn write_rpc_message<W: Write>(
     Ok(())
 }
 
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
+fn strict_percent_decode_bytes(raw: &str) -> Option<Vec<u8>> {
+    let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
             i += 3;
             continue;
+        }
+        if bytes[i] == 0 {
+            return None;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+    Some(out)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -672,17 +1502,79 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_file_uri_dir(raw_uri: &str) -> Option<PathBuf> {
-    let trimmed = raw_uri.trim();
-    if trimmed.is_empty() {
+/// Converts RFC 8089 `file://` URI into a validated absolute `PathBuf` (without touching disk),
+/// supporting case-insensitive `file://`, empty/`localhost` authority, Windows drive paths
+/// (`file:///C:/...` and `file:///c%3A/...`), and raw non-UTF-8 Unix byte paths (R5-M10 + R6-H5).
+fn parse_file_uri_path(raw_uri: &str, windows_mode: bool) -> Option<PathBuf> {
+    if raw_uri.is_empty()
+        || raw_uri != raw_uri.trim()
+        || raw_uri.contains('\0')
+        || raw_uri.contains('?')
+        || raw_uri.contains('#')
+    {
         return None;
     }
-    let stripped = trimmed
-        .strip_prefix("file://localhost")
-        .or_else(|| trimmed.strip_prefix("file://"))
-        .unwrap_or(trimmed);
-    let decoded = percent_decode_path(stripped);
-    let pb = PathBuf::from(decoded);
+    let scheme = raw_uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = &raw_uri[7..];
+    let slash_idx = after_scheme.find('/')?;
+    let authority = &after_scheme[..slash_idx];
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let raw_path = &after_scheme[slash_idx..];
+    let decoded = strict_percent_decode_bytes(raw_path)?;
+
+    if windows_mode {
+        let s = String::from_utf8(decoded).ok()?;
+        let bytes = s.as_bytes();
+        // Standard RFC 8089 Windows drive URI: `/C:/...` or `/C:` -> `C:/...` (or `C:\`).
+        let is_drive_prefixed = bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\');
+        if !is_drive_prefixed {
+            return None;
+        }
+        let normalized = if bytes.len() == 3 {
+            format!("{}/", &s[1..])
+        } else {
+            s[1..].to_string()
+        };
+        if normalized.split(['/', '\\']).any(|seg| seg == "..") {
+            return None;
+        }
+        return Some(PathBuf::from(normalized));
+    }
+
+    #[cfg(unix)]
+    let pb = {
+        use std::os::unix::ffi::OsStringExt as _;
+        PathBuf::from(std::ffi::OsString::from_vec(decoded))
+    };
+    #[cfg(not(unix))]
+    let pb = PathBuf::from(String::from_utf8(decoded).ok()?);
+
+    if !pb.is_absolute()
+        || pb
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(pb)
+}
+
+/// Strictly validates RFC 8089 `file://` directory URIs (R5-M10 + R6-H5):
+/// - Requires `file://` scheme (case-insensitive) with empty or `localhost` authority followed
+///   by an absolute path (including RFC 8089 Windows `/C:/...` drive URIs on Windows).
+/// - Rejects query/fragment delimiters (`?`, `#`), invalid percent-escapes, NUL bytes,
+///   relative paths (such as `file://.`), `..` segments, and non-directory targets.
+fn parse_file_uri_dir(raw_uri: &str) -> Option<PathBuf> {
+    let pb = parse_file_uri_path(raw_uri, cfg!(windows))?;
     pb.is_dir().then_some(pb)
 }
 
@@ -796,1241 +1688,62 @@ fn match_path_to_workspace_root(path: &Path, roots: &[PathBuf]) -> Option<PathBu
     None
 }
 
-fn extract_init_workspace_roots(params: &Value) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(arr) = params.get("workspaceFolders").and_then(Value::as_array) {
+struct InitWorkspaceRootsResult {
+    valid_roots: Vec<PathBuf>,
+    invalid_roots: Vec<String>,
+}
+
+fn extract_init_workspace_roots(params: &Value) -> InitWorkspaceRootsResult {
+    let mut valid_roots = Vec::new();
+    let mut invalid_roots = Vec::new();
+    // R6-M1: If `workspaceFolders` is present and non-null, NEVER silently fall back to `rootUri`
+    // when its container type is malformed (e.g. an object instead of an array).
+    if let Some(wf) = params.get("workspaceFolders")
+        && !wf.is_null()
+    {
+        let Some(arr) = wf.as_array() else {
+            invalid_roots.push("<malformed workspaceFolders>".to_string());
+            return InitWorkspaceRootsResult {
+                valid_roots,
+                invalid_roots,
+            };
+        };
         for folder in arr {
-            if let Some(uri) = folder.get("uri").and_then(Value::as_str)
-                && let Some(dir) = parse_file_uri_dir(uri)
-                && !roots.contains(&dir)
-            {
-                roots.push(dir);
-            }
-        }
-    }
-    if roots.is_empty()
-        && let Some(raw_uri) = params
-            .get("rootUri")
-            .and_then(Value::as_str)
-            .or_else(|| params.get("rootPath").and_then(Value::as_str))
-        && let Some(dir) = parse_file_uri_dir(raw_uri)
-    {
-        roots.push(dir);
-    }
-    roots
-}
-
-fn dispatch_rpc_request_session(
-    state: &mut McpSessionState<'_>,
-    req: &Value,
-    allow_workspace_rebind: bool,
-    remote_mode: bool,
-) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").unwrap_or(&Value::Null);
-
-    // Notifications (no `id`) do not receive responses.
-    let req_id = id?;
-
-    match method {
-        "initialize" => {
-            if allow_workspace_rebind {
-                if params
-                    .pointer("/capabilities/roots")
-                    .is_some_and(Value::is_object)
-                {
-                    state.client_supports_roots = true;
-                }
-                let init_roots = extract_init_workspace_roots(params);
-                if !init_roots.is_empty() {
-                    state.set_workspace_roots(init_roots);
-                }
-            }
-            let client_ver = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("2025-03-26");
-            let negotiated = match client_ver {
-                "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => client_ver,
-                _ => "2025-03-26",
+            let Some(uri) = folder.get("uri").and_then(Value::as_str) else {
+                invalid_roots.push("<missing uri>".to_string());
+                continue;
             };
-            let mut result_obj = json!({
-                "protocolVersion": negotiated,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": false
-                    }
-                },
-                "serverInfo": {
-                    "name": "fireclick",
-                    "version": env!("CARGO_PKG_VERSION"),
+            if let Some(dir) = parse_file_uri_dir(uri) {
+                if !valid_roots.contains(&dir) {
+                    valid_roots.push(dir);
                 }
-            });
-            if remote_mode
-                && let Some(rt) = state.default_slot.as_ref()
-                && let Some(obj) = result_obj.as_object_mut()
-            {
-                obj.insert(
-                    "instructions".to_string(),
-                    Value::String(remote_server_instructions(
-                        &rt.config.layers,
-                        rt.vault_is_active(),
-                    )),
-                );
-            }
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": result_obj,
-            }))
-        }
-        "ping" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {}
-        })),
-        "tools/list" => {
-            let include_vault = state
-                .default_slot
-                .as_ref()
-                .is_some_and(AppRuntime::vault_is_active);
-            let mut tools = if remote_mode {
-                let layers = state.default_slot.as_ref().map_or(
-                    &[Layer::Knowledge, Layer::Tasks, Layer::Workflow][..],
-                    |rt| rt.config.layers.as_slice(),
-                );
-                build_remote_tool_schemas(layers, include_vault)
-            } else if state.default_is_plugin_dir || state.is_ambiguous_multi_root() {
-                let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
-                let mut base = build_enabled_tool_schemas(&all_layers);
-                attach_local_cwd_property(&mut base);
-                base
-            } else if let Some(rt) = state.default_slot.as_ref() {
-                let mut base = build_enabled_tool_schemas_for_runtime(rt);
-                if include_vault
-                    && rt.config.layers.contains(&Layer::Knowledge)
-                    && rt.effective_tool_arch_mode() != ToolArchMode::Core4
-                {
-                    base.extend(build_vault_tool_schemas());
-                }
-                if allow_workspace_rebind {
-                    attach_local_cwd_property(&mut base);
-                }
-                base
             } else {
-                let all_layers = [Layer::Knowledge, Layer::Tasks, Layer::Workflow];
-                let mut base = build_enabled_tool_schemas(&all_layers);
-                attach_local_cwd_property(&mut base);
-                base
-            };
-            attach_mcp_tool_annotations(&mut tools);
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "tools": tools,
-                }
-            }))
-        }
-        "tools/call" => {
-            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").unwrap_or(&Value::Null);
-            let explicit_cwd = if !remote_mode && allow_workspace_rebind {
-                args.get("cwd").and_then(Value::as_str)
-            } else {
-                None
-            };
-
-            let target_runtime: Result<&mut AppRuntime, CliError> = if let Some(raw_cwd) =
-                explicit_cwd
-            {
-                state.runtime_for_cwd(raw_cwd)
-            } else if !remote_mode
-                && state.is_ambiguous_multi_root()
-                && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
-            {
-                if let Some(inferred) = state.infer_root_from_tool_args(args) {
-                    state.runtime_for_cwd(&inferred.to_string_lossy())
-                } else {
-                    let roots_list = state
-                        .workspace_roots
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let example_root = state
-                        .workspace_roots
-                        .first()
-                        .map_or_else(|| "/path/to/repo".to_string(), |p| p.display().to_string());
-                    Err(CliError::Usage(format!(
-                        "Multiple workspaces are active ([{roots_list}]); pass `cwd` set to the target workspace path (e.g. {{\"cwd\": \"{example_root}\", ...}}) so knowledge, tasks, and sessions never cross-contaminate across repositories."
-                    )))
-                }
-            } else if !remote_mode
-                && state.default_is_plugin_dir
-                && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
-            {
-                Err(CliError::Usage(format!(
-                    "fireclick mcp is running globally from its plugin directory ({}); pass `cwd` set to the active workspace path (e.g. {{\"cwd\": \"/path/to/repo\", ...}}) so knowledge, tasks, and sessions target the right project.",
-                    state.default_slot.display_root().display()
-                )))
-            } else if !remote_mode
-                && allow_workspace_rebind
-                && crate::runtime::exp_w11_ambient_route_enabled()
-                && let Some(ambient_root) = state
-                    .default_slot
-                    .as_ref()
-                    .filter(|rt| {
-                        !rt.config.workspace.is_git_repo
-                            && crate::runtime::is_non_project_ambient_dir(
-                                &rt.config.workspace.workspace_root,
-                            )
-                    })
-                    .map(|rt| rt.config.workspace.workspace_root.clone())
-                && let Some(redirected) =
-                    crate::hooks::infer_git_repo_from_mcp_args(&ambient_root, args)
-                        .or_else(crate::hooks::lookup_ambient_session_repo_redirect_for_mcp)
-            {
-                state.runtime_for_cwd(&redirected.to_string_lossy())
-            } else if let Some(rt) = state.default_slot.as_mut() {
-                Ok(rt)
-            } else {
-                // Global unbound plugin-dir mode calling `fc_doctor` or `fc_status(mode='portfolio')`
-                // without `cwd`: answer read-only diagnostics directly without opening/creating a
-                // store for the plugin install directory.
-                let plugin_dir = state.default_slot.display_root();
-                let global_val = if tool_name == "fc_doctor" {
-                    let home = fc_core::FireclickHome::resolve()
-                        .map_or_default(|h| h.as_path().display().to_string());
-                    json!({
-                        "ok": true,
-                        "mode": "global_plugin_unbound",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "harness": detect_active_harness_id(),
-                        "plugin_dir": plugin_dir.display().to_string(),
-                        "fireclick_home": home,
-                        "hint": "Pass `cwd` set to an active repository path for workspace-scoped checks, entries, and tasks.",
-                    })
-                } else {
-                    json!({
-                        "ok": true,
-                        "mode": "global_plugin_unbound",
-                        "hint": "Pass `cwd` (or `scan_dir`) to inspect a project or portfolio.",
-                    })
-                };
-                let compact =
-                    serde_json::to_string(&global_val).unwrap_or_else(|_| global_val.to_string());
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{ "type": "text", "text": compact }],
-                        "structuredContent": global_val,
-                        "isError": false,
-                    }
-                }));
-            };
-
-            let call_res = match target_runtime {
-                Ok(rt) => {
-                    let _ = rt.sync_jsonl_on_open();
-                    invoke_mcp_tool(rt, tool_name, args).map(|raw_val| {
-                        let store_dir = rt.config.workspace.store_dir.clone();
-                        (raw_val, store_dir)
-                    })
-                }
-                Err(err) => Err(err),
-            };
-
-            match call_res {
-                Ok((raw_val, store_dir)) => {
-                    let val = if !remote_mode
-                        && exp_output_compress_enabled()
-                        && tool_name != "fc_code"
-                        && !bool_arg(args, &["raw"]).unwrap_or(false)
-                    {
-                        maybe_compress_mcp_output(&store_dir, tool_name, &raw_val)
-                    } else {
-                        raw_val
-                    };
-                    if !remote_mode && exp_subtractive_diet_enabled() {
-                        let slim = compact_mcp_value(&val);
-                        let compact =
-                            serde_json::to_string(&slim).unwrap_or_else(|_| slim.to_string());
-                        Some(json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": compact,
-                                    }
-                                ],
-                                "isError": false,
-                            }
-                        }))
-                    } else {
-                        let pretty =
-                            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                        let mut call_result = json!({
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": pretty,
-                                }
-                            ],
-                            "isError": false,
-                        });
-                        if val.is_object()
-                            && let Some(obj) = call_result.as_object_mut()
-                        {
-                            obj.insert("structuredContent".to_string(), val);
-                        }
-                        Some(json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": call_result,
-                        }))
-                    }
-                }
-                Err(err) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": err.to_string(),
-                            }
-                        ],
-                        "isError": true,
-                    }
-                })),
+                invalid_roots.push(uri.to_string());
             }
         }
-        "resources/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "resources": [] }
-        })),
-        "prompts/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "prompts": [] }
-        })),
-        _ => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {method}"),
-            }
-        })),
+        return InitWorkspaceRootsResult {
+            valid_roots,
+            invalid_roots,
+        };
     }
-}
-
-pub fn build_enabled_tool_schemas_for_runtime(runtime: &AppRuntime) -> Vec<Value> {
-    match runtime.effective_tool_arch_mode() {
-        ToolArchMode::Core4 => build_core4_tool_schemas(runtime),
-        ToolArchMode::CodeModeHot3 => build_code_mode_tool_schemas_for_runtime(runtime, true, true),
-    }
-}
-
-pub fn build_enabled_tool_schemas(layers: &[Layer]) -> Vec<Value> {
-    let mut tools = match ToolArchMode::resolve() {
-        ToolArchMode::Core4 => build_core4_tool_schemas_for_layers(layers, false),
-        ToolArchMode::CodeModeHot3 => build_code_mode_hot3_tool_schemas(layers),
-    };
-    attach_mcp_tool_annotations(&mut tools);
-    tools
-}
-
-pub use crate::registry::{
-    attach_mcp_tool_annotations, build_explicit_tool_schemas, build_remote_tool_schemas,
-    build_vault_tool_schemas, remote_server_instructions,
-};
-
-pub fn invoke_mcp_tool(
-    runtime: &mut AppRuntime,
-    tool_name: &str,
-    args: &Value,
-) -> Result<Value, CliError> {
-    invoke_mcp_tool_with_caller(runtime, tool_name, args, crate::ops::CallerOrigin::Agent)
-}
-
-pub fn invoke_mcp_tool_with_caller(
-    runtime: &mut AppRuntime,
-    tool_name: &str,
-    args: &Value,
-    caller: crate::ops::CallerOrigin,
-) -> Result<Value, CliError> {
-    if tool_name == "fc_status"
-        && let Some(mode) = str_arg(args, &["mode"])
-        && matches!(
-            mode.to_ascii_lowercase().as_str(),
-            "check" | "kb_check" | "doctor" | "secretary" | "projects"
-        )
-    {
-        return invoke_status_extended_mode(runtime, &mode, args, caller);
-    }
-    if tool_name == "fc_search" {
-        return invoke_core4_search(runtime, args, caller);
-    }
-    if tool_name == "fc_batch"
-        && (args.get("entry").is_some()
-            || args.get("supersede").is_some()
-            || args.get("decision").is_some()
-            || args.get("task").is_some()
-            || args.get("transition").is_some()
-            || args.get("withdraw_id").is_some()
-            || args.get("withdrawId").is_some()
-            || args.get("secretary_answer").is_some()
-            || args.get("vault_inbox").is_some())
-    {
-        return invoke_batch_extended(runtime, args, caller);
-    }
-    if tool_name == "fc_kb_check" {
-        if !runtime.config.layers.contains(&Layer::Knowledge) {
-            return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
-        }
-        let fix = bool_arg(args, &["fix"]).unwrap_or(false);
-        let summary = runtime.run_kb_check(fix)?;
-        return Ok(json!({
-            "clean": summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty(),
-            "drifted_count": summary.drifted.len(),
-            "drifted": summary.drifted,
-            "newly_stale_tasks": summary.newly_stale_tasks,
-            "refreshed_entries": summary.refreshed_ids,
-            "consolidation": summary.consolidation,
-        }));
-    }
-    if let Some(op) = crate::ops::SkillOp::from_mcp_call(tool_name, args)? {
-        let ctx = crate::backend::ExecutionContext::mcp(caller);
-        let out = crate::backend::execute_local_op(runtime, &ctx, op)?;
-        return Ok(out.into_json());
-    }
-    Err(CliError::Usage(format!("unknown MCP tool '{tool_name}'")))
-}
-
-pub fn apply_decision_from_json_with_caller(
-    runtime: &mut AppRuntime,
-    args: &Value,
-    caller: crate::ops::CallerOrigin,
-) -> Result<Value, CliError> {
-    let has_pre_answer = str_arg(args, &["pre_answer", "preAnswer"]).is_some();
-    let action = str_arg(args, &["action", "op"]).unwrap_or_else(|| {
-        if has_pre_answer {
-            "preanswer".to_string()
-        } else if str_arg(args, &["answer", "choice"]).is_some() {
-            "answer".to_string()
+    if let Some(raw_uri) = params.get("rootUri").and_then(Value::as_str) {
+        if let Some(dir) = parse_file_uri_dir(raw_uri) {
+            valid_roots.push(dir);
         } else {
-            "open".to_string()
+            invalid_roots.push(raw_uri.to_string());
         }
-    });
-
-    match action.trim().to_ascii_lowercase().as_str() {
-        "list" => {
-            let open_only = bool_arg(args, &["open_only", "openOnly"]).unwrap_or(false);
-            let decisions: Vec<_> = runtime
-                .store
-                .list_active_entries()?
-                .into_iter()
-                .filter(|e| e.kind == EntryKind::Decision && (!open_only || e.open_decision))
-                .collect();
-            Ok(json!({ "decisions": decisions, "count": decisions.len() }))
-        }
-        "reject" | "rejection" => {
-            let rej_kind = str_arg(args, &["rejection_kind", "rejectionKind", "kind"])
-                .unwrap_or_else(|| "permanent".to_string())
-                .to_ascii_lowercase();
-            let valid_kind = match rej_kind.as_str() {
-                "permanent" | "transient" | "owner_call" | "not_ours" | "already_fixed" => rej_kind,
-                other => {
-                    return Err(CliError::Usage(format!(
-                        "invalid rejection_kind '{other}' (expected permanent, transient, owner_call, not_ours, or already_fixed)"
-                    )));
-                }
-            };
-            let target_cand = str_arg(args, &["candidate_id", "candidateId", "target_id", "id"]);
-            let title = str_arg(args, &["title", "question"]).unwrap_or_else(|| {
-                format!(
-                    "Rejected ({valid_kind}): {}",
-                    target_cand.as_deref().unwrap_or("candidate")
-                )
-            });
-            let mut body = str_arg(args, &["body", "reason", "answer"]).unwrap_or_default();
-            if let Some(retry_utc) = str_arg(
-                args,
-                &["retry_after_utc", "retryAfterUtc", "not_before_utc"],
-            ) {
-                if !body.is_empty() {
-                    body.push_str("\n\n");
-                }
-                body.push_str(&format!("Retry after UTC: {retry_utc}"));
-            }
-            let quote = str_arg(args, &["source_quote", "sourceQuote"]);
-            let auth = if quote.as_deref().is_some_and(|q| {
-                runtime
-                    .store
-                    .verify_authenticated_prompt_quote(q)
-                    .unwrap_or(false)
-            }) {
-                Authority::HumanDecided
-            } else {
-                Authority::AgentObserved
-            };
-            let mut tags = str_array_arg(args, &["tags", "tag"]);
-            let rtag = format!("rejection:{valid_kind}");
-            if !tags.contains(&rtag) {
-                tags.push(rtag);
-            }
-            if let Some(ref cid) = target_cand {
-                let ctag = format!("candidate:{cid}");
-                if !tags.contains(&ctag) {
-                    tags.push(ctag);
-                }
-            }
-            let entry_id = str_arg(args, &["id"]).or_else(|| {
-                target_cand
-                    .as_deref()
-                    .map(|c| format!("rej-{}", fc_core::sanitize_slug(c)))
-            });
-            let entry = runtime.store.record_entry(NewEntry {
-                id: entry_id,
-                scope: runtime.default_scope(),
-                kind: EntryKind::Decision,
-                authority: auth,
-                title,
-                body,
-                source_quote: quote,
-                rule_effect: RuleEffect::Guide,
-                always_include: valid_kind != "transient",
-                tags,
-                anchors: runtime
-                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
-                links: Vec::new(),
-                open_decision: false,
-            })?;
-            let _ = runtime.embed_single_entry(&entry);
-            let _ = runtime.sync_jsonl_after_write();
-            Ok(json!({ "decision": entry, "rejection_kind": valid_kind }))
-        }
-        "answer" => {
-            let id = str_arg(args, &["id", "decision_id", "decisionId"])
-                .ok_or_else(|| CliError::Usage("missing decision 'id'".into()))?;
-            let answer = str_arg(args, &["answer", "choice", "body"])
-                .ok_or_else(|| CliError::Usage("missing 'answer'".into()))?;
-            let quote = str_arg(args, &["source_quote", "sourceQuote"]);
-            let auth_override = str_arg(args, &["authority"]).and_then(|a| Authority::parse(&a));
-            if caller == crate::ops::CallerOrigin::Agent
-                && exp_r1_consensus_enabled()
-                && runtime.store.has_authenticated_session_prompts()?
-            {
-                let verified_human = quote.as_deref().is_some_and(|q| {
-                    runtime
-                        .store
-                        .verify_authenticated_prompt_quote(q)
-                        .unwrap_or(false)
-                }) || runtime
-                    .store
-                    .verify_authenticated_prompt_quote(&answer)
-                    .unwrap_or(false);
-                if !verified_human {
-                    return Err(CliError::Usage(format!(
-                        "[fc_provenance] Refused answering open human decision '{id}' without a verified quote from an authenticated user prompt (untrusted repo files, comments, and agent guesses cannot resolve human decisions; keep '{id}' open in `Needs you`)."
-                    )));
-                }
-            }
-            let entry = runtime.answer_decision_command(
-                &id,
-                &answer,
-                quote.as_deref(),
-                Some(auth_override.unwrap_or(Authority::HumanDecided)),
-            )?;
-            Ok(json!({ "decision": entry }))
-        }
-        "preanswer" | "pre_answer" => {
-            let pre_ans = str_arg(args, &["pre_answer", "preAnswer", "answer", "choice"])
-                .ok_or_else(|| CliError::Usage("missing 'pre_answer'".into()))?;
-            let quote =
-                str_arg(args, &["source_quote", "sourceQuote"]).or_else(|| Some(pre_ans.clone()));
-            let mut dec_links = Vec::new();
-            for req in str_array_arg(args, &["requires", "blocked_by", "blockedBy"]) {
-                dec_links.push(runtime.resolve_task_link(LinkRelation::Requires, &req)?);
-            }
-            for u in str_array_arg(args, &["uses"]) {
-                dec_links.push(runtime.resolve_task_link(LinkRelation::Uses, &u)?);
-            }
-
-            if let Some(id) = str_arg(args, &["id", "decision_id", "decisionId"])
-                && let Some(mut existing) = runtime.store.get_entry(&id)?
-            {
-                existing.open_decision = true;
-                if !existing.tags.iter().any(|t| t == "horizon:preanswered") {
-                    existing.tags.push("horizon:preanswered".to_string());
-                }
-                existing.body = format!(
-                    "{}\n\nHorizon Pre-Answer (auto-consume only while linked uses premises hold): {pre_ans}",
-                    existing.body.trim()
-                )
-                .trim()
-                .to_string();
-                if let Some(q) = quote {
-                    existing.source_quote = Some(q);
-                }
-                for ul in dec_links {
-                    if !existing.links.iter().any(|l| {
-                        l.relation == ul.relation
-                            && l.target_kind == ul.target_kind
-                            && l.target_ref == ul.target_ref
-                    }) {
-                        existing.links.push(ul);
-                    }
-                }
-                runtime.store.put_entry(&existing)?;
-                let _ = runtime.embed_single_entry(&existing);
-                let _ = runtime.sync_jsonl_after_write();
-                return Ok(json!({ "decision": existing }));
-            }
-
-            let title = str_arg(args, &["title", "question"]).ok_or_else(|| {
-                CliError::Usage("missing decision 'title' or existing 'id'".into())
-            })?;
-            let raw_body = str_arg(args, &["body", "context"]).unwrap_or_default();
-            let recommended = str_arg(args, &["recommended", "recommendation"]);
-            let options = str_array_arg(args, &["options", "option"]);
-            let mut formatted = format_decision_body(&raw_body, recommended.as_deref(), &options);
-            if !formatted.is_empty() {
-                formatted.push_str("\n\n");
-            }
-            formatted.push_str(&format!(
-                "Horizon Pre-Answer (auto-consume only while linked uses premises hold): {pre_ans}"
-            ));
-            let mut tags = str_array_arg(args, &["tags", "tag"]);
-            if !tags.iter().any(|t| t == "horizon:preanswered") {
-                tags.push("horizon:preanswered".to_string());
-            }
-
-            let entry = runtime.open_decision_command(OpenDecisionInput {
-                id: str_arg(args, &["id"]),
-                scope: runtime.default_scope(),
-                title,
-                body: formatted,
-                authority: Authority::HumanStated,
-                source_quote: quote,
-                tags,
-                anchors: runtime
-                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
-                links: dec_links,
-            })?;
-            Ok(json!({ "decision": entry }))
-        }
-        _ => {
-            let title = str_arg(args, &["title", "question"])
-                .ok_or_else(|| CliError::Usage("missing decision 'title'".into()))?;
-            let raw_body = str_arg(args, &["body", "context"]).unwrap_or_default();
-            let recommended = str_arg(args, &["recommended", "recommendation"]);
-            let options = str_array_arg(args, &["options", "option"]);
-            let mut formatted_body =
-                format_decision_body(&raw_body, recommended.as_deref(), &options);
-            let mut tags = str_array_arg(args, &["tags", "tag"]);
-            if let Some(pa) = str_arg(args, &["pre_answer", "preAnswer"]) {
-                if !formatted_body.is_empty() {
-                    formatted_body.push_str("\n\n");
-                }
-                formatted_body.push_str(&format!(
-                    "Horizon Pre-Answer (auto-consume only while linked uses premises hold): {pa}"
-                ));
-                if !tags.iter().any(|t| t == "horizon:preanswered") {
-                    tags.push("horizon:preanswered".to_string());
-                }
-            }
-            let mut dec_links = Vec::new();
-            for req in str_array_arg(args, &["requires", "blocked_by", "blockedBy"]) {
-                dec_links.push(runtime.resolve_task_link(LinkRelation::Requires, &req)?);
-            }
-            for u in str_array_arg(args, &["uses"]) {
-                dec_links.push(runtime.resolve_task_link(LinkRelation::Uses, &u)?);
-            }
-
-            let quote = str_arg(args, &["source_quote", "sourceQuote"])
-                .or_else(|| str_arg(args, &["pre_answer", "preAnswer"]));
-            let auth = if quote.is_some() && tags.iter().any(|t| t == "horizon:preanswered") {
-                Authority::HumanStated
-            } else {
-                Authority::AgentObserved
-            };
-
-            let entry = runtime.open_decision_command(OpenDecisionInput {
-                id: str_arg(args, &["id"]),
-                scope: runtime.default_scope(),
-                title,
-                body: formatted_body,
-                authority: auth,
-                source_quote: quote,
-                tags,
-                anchors: runtime
-                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
-                links: dec_links,
-            })?;
-            Ok(json!({ "decision": entry }))
-        }
-    }
-}
-
-fn resolve_batch_symbolic_ref(
-    raw: &str,
-    ref_map: &std::collections::BTreeMap<String, (&'static str, String)>,
-) -> String {
-    let trimmed = raw.trim();
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
-        let low = prefix.to_ascii_lowercase();
-        if low == "ref" {
-            if let Some((kind_p, real_id)) = ref_map.get(rest.trim()) {
-                return format!("{kind_p}:{real_id}");
-            }
-            return rest.trim().to_string();
-        }
-        if matches!(
-            low.as_str(),
-            "task" | "entry" | "decision" | "fact" | "rule"
-        ) && let Some((kind_p, real_id)) = ref_map.get(rest.trim())
-        {
-            return format!("{kind_p}:{real_id}");
-        }
-        return trimmed.to_string();
-    }
-    let key = trimmed.strip_prefix('$').unwrap_or(trimmed);
-    if let Some((kind_p, real_id)) = ref_map.get(key) {
-        return format!("{kind_p}:{real_id}");
-    }
-    trimmed.to_string()
-}
-
-fn strip_link_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some((prefix, rest)) = trimmed.split_once(':')
-        && matches!(
-            prefix.to_ascii_lowercase().as_str(),
-            "task" | "entry" | "decision" | "fact" | "rule"
-        )
-    {
-        return rest.trim();
-    }
-    trimmed
-}
-
-pub fn invoke_batch_json(runtime: &mut AppRuntime, args: &Value) -> Result<Value, CliError> {
-    invoke_batch_json_with_caller(runtime, args, crate::ops::CallerOrigin::Agent)
-}
-
-pub fn invoke_batch_json_with_caller(
-    runtime: &mut AppRuntime,
-    args: &Value,
-    caller: crate::ops::CallerOrigin,
-) -> Result<Value, CliError> {
-    let knowledge_on = runtime.config.layers.contains(&Layer::Knowledge);
-    let tasks_on = runtime.config.layers.contains(&Layer::Tasks);
-    let batch_stream = str_arg(args, &["stream"]).or_else(|| {
-        std::env::var("FIRECLICK_STREAM")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
-    let batch_orient = bool_arg(args, &["orient", "include_orient"]).unwrap_or(false);
-
-    let mut entries_vec: Vec<Value> = args
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(single) = args.get("entry")
-        && single.is_object()
-    {
-        entries_vec.push(single.clone());
-    }
-    let mut supersedes_vec: Vec<Value> = args
-        .get("supersedes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(single) = args.get("supersede")
-        && single.is_object()
-    {
-        supersedes_vec.push(single.clone());
-    }
-    let mut decisions_vec: Vec<Value> = args
-        .get("decisions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(single) = args.get("decision")
-        && single.is_object()
-    {
-        decisions_vec.push(single.clone());
-    }
-    let mut tasks_vec: Vec<Value> = args
-        .get("tasks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(single) = args.get("task")
-        && single.is_object()
-    {
-        tasks_vec.push(single.clone());
-    }
-    let mut transitions_vec: Vec<Value> = args
-        .get("transitions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(single) = args.get("transition")
-        && single.is_object()
-    {
-        transitions_vec.push(single.clone());
-    }
-    let mut validations_vec: Vec<Value> = args
-        .get("validations")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(single_val) = args.get("validation")
-        && single_val.is_object()
-    {
-        validations_vec.push(single_val.clone());
-    }
-
-    if !knowledge_on
-        && (!entries_vec.is_empty() || !supersedes_vec.is_empty() || !decisions_vec.is_empty())
-    {
-        return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
-    }
-    if !tasks_on && (!tasks_vec.is_empty() || !transitions_vec.is_empty()) {
-        return Err(CliError::Usage("Layer 'tasks' is disabled".into()));
-    }
-
-    // Build intra-batch symbolic `ref` -> (`"entry"|"task"`, `real_id`) table and invert `blocks` edges.
-    let mut ref_map: std::collections::BTreeMap<String, (&'static str, String)> =
-        std::collections::BTreeMap::new();
-
-    for (idx, item) in entries_vec.iter_mut().enumerate() {
-        let existing_id = str_arg(item, &["id"]);
-        let sym_ref = str_arg(item, &["ref"]);
-        let kind_slug = str_arg(item, &["kind"]).unwrap_or_else(|| "fact".to_string());
-        let assigned_id = match (&existing_id, &sym_ref) {
-            (Some(id), _) => Some(id.clone()),
-            (None, Some(r)) => {
-                let slug = fc_core::sanitize_slug(r);
-                let gen_id = if slug.is_empty() {
-                    format!("{kind_slug}-batch-{idx}")
-                } else {
-                    format!("{kind_slug}-{slug}")
-                };
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
-                }
-                Some(gen_id)
-            }
-            (None, None) => None,
-        };
-        if let Some(real_id) = assigned_id {
-            if let Some(r) = sym_ref {
-                ref_map.insert(r, ("entry", real_id.clone()));
-            }
-            ref_map.entry(real_id.clone()).or_insert(("entry", real_id));
-        }
-    }
-
-    for (idx, item) in decisions_vec.iter_mut().enumerate() {
-        let action = str_arg(item, &["action"]).unwrap_or_else(|| "open".to_string());
-        let existing_id = str_arg(item, &["id", "decision_id", "decisionId"]);
-        let sym_ref = str_arg(item, &["ref"]);
-        let has_blocks = !str_array_arg(item, &["blocks"]).is_empty();
-        let assigned_id = match (&existing_id, &sym_ref) {
-            (Some(id), _) => Some(id.clone()),
-            (None, Some(r)) if !action.eq_ignore_ascii_case("answer") => {
-                let slug = fc_core::sanitize_slug(r);
-                let gen_id = if slug.is_empty() {
-                    format!("dec-batch-{idx}")
-                } else if slug.starts_with("dec-") {
-                    slug
-                } else {
-                    format!("dec-{slug}")
-                };
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
-                }
-                Some(gen_id)
-            }
-            (None, None) if has_blocks && !action.eq_ignore_ascii_case("answer") => {
-                let title_slug = str_arg(item, &["title", "question"])
-                    .map(|t| fc_core::sanitize_slug(&t))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("batch-{idx}"));
-                let gen_id = format!("dec-{}", title_slug.chars().take(32).collect::<String>());
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
-                }
-                Some(gen_id)
-            }
-            _ => None,
-        };
-        if let Some(real_id) = assigned_id {
-            if let Some(r) = sym_ref {
-                ref_map.insert(r, ("entry", real_id.clone()));
-            }
-            ref_map.entry(real_id.clone()).or_insert(("entry", real_id));
-        }
-    }
-
-    for (idx, item) in tasks_vec.iter_mut().enumerate() {
-        if batch_stream.is_some()
-            && str_arg(item, &["stream"]).is_none()
-            && let Some(obj) = item.as_object_mut()
-            && let Some(ref st) = batch_stream
-        {
-            obj.insert("stream".to_string(), Value::String(st.clone()));
-        }
-        let existing_id = str_arg(item, &["id"]);
-        let sym_ref = str_arg(item, &["ref"]);
-        let has_blocks = !str_array_arg(item, &["blocks"]).is_empty();
-        let assigned_id = match (&existing_id, &sym_ref) {
-            (Some(id), _) => Some(id.clone()),
-            (None, Some(r)) => {
-                let slug = fc_core::sanitize_slug(r);
-                let gen_id = if slug.is_empty() {
-                    format!("task-batch-{idx}")
-                } else if slug.starts_with("task-") {
-                    slug
-                } else {
-                    format!("task-{slug}")
-                };
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
-                }
-                Some(gen_id)
-            }
-            (None, None) if has_blocks => {
-                let title_slug = str_arg(item, &["title"])
-                    .map(|t| fc_core::sanitize_slug(&t))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("batch-{idx}"));
-                let gen_id = format!("task-{}", title_slug.chars().take(32).collect::<String>());
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
-                }
-                Some(gen_id)
-            }
-            _ => None,
-        };
-        if let Some(real_id) = assigned_id {
-            if let Some(r) = sym_ref {
-                ref_map.insert(r, ("task", real_id.clone()));
-            }
-            ref_map.entry(real_id.clone()).or_insert(("task", real_id));
-        }
-    }
-
-    // Invert reverse `blocks` edges -> `extra_requires[target_bare_id]`.
-    let mut extra_requires: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for item in &decisions_vec {
-        if let Some(this_id) = str_arg(item, &["id", "decision_id", "decisionId"]) {
-            for b in str_array_arg(item, &["blocks"]) {
-                let resolved_target = resolve_batch_symbolic_ref(&b, &ref_map);
-                let bare_target = strip_link_prefix(&resolved_target).to_string();
-                let dep = format!("entry:{this_id}");
-                let list = extra_requires.entry(bare_target).or_default();
-                if !list.contains(&dep) {
-                    list.push(dep);
-                }
-            }
-        }
-    }
-    for item in &tasks_vec {
-        if let Some(this_id) = str_arg(item, &["id"]) {
-            for b in str_array_arg(item, &["blocks"]) {
-                let resolved_target = resolve_batch_symbolic_ref(&b, &ref_map);
-                let bare_target = strip_link_prefix(&resolved_target).to_string();
-                let dep = format!("task:{this_id}");
-                let list = extra_requires.entry(bare_target).or_default();
-                if !list.contains(&dep) {
-                    list.push(dep);
-                }
-            }
-        }
-    }
-
-    // Rewrite `requires` & `uses` across decisions and tasks, merging `extra_requires`.
-    let mut consumed_extra_targets: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    for item in &mut decisions_vec {
-        let mut reqs: Vec<String> = str_array_arg(item, &["requires", "blocked_by", "blockedBy"])
-            .into_iter()
-            .map(|r| resolve_batch_symbolic_ref(&r, &ref_map))
-            .collect();
-        if let Some(this_id) = str_arg(item, &["id", "decision_id", "decisionId"])
-            && let Some(extras) = extra_requires.get(&this_id)
-        {
-            consumed_extra_targets.insert(this_id);
-            for ex in extras {
-                if !reqs.contains(ex) {
-                    reqs.push(ex.clone());
-                }
-            }
-        }
-        let uses: Vec<String> = str_array_arg(item, &["uses"])
-            .into_iter()
-            .map(|u| resolve_batch_symbolic_ref(&u, &ref_map))
-            .collect();
-        if let Some(obj) = item.as_object_mut() {
-            if !reqs.is_empty() {
-                obj.insert(
-                    "requires".to_string(),
-                    Value::Array(reqs.into_iter().map(Value::String).collect()),
-                );
-            }
-            if !uses.is_empty() {
-                obj.insert(
-                    "uses".to_string(),
-                    Value::Array(uses.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-    }
-
-    for item in &mut tasks_vec {
-        let mut reqs: Vec<String> = str_array_arg(item, &["requires", "blocked_by", "blockedBy"])
-            .into_iter()
-            .map(|r| resolve_batch_symbolic_ref(&r, &ref_map))
-            .collect();
-        if let Some(this_id) = str_arg(item, &["id"])
-            && let Some(extras) = extra_requires.get(&this_id)
-        {
-            consumed_extra_targets.insert(this_id);
-            for ex in extras {
-                if !reqs.contains(ex) {
-                    reqs.push(ex.clone());
-                }
-            }
-        }
-        let uses: Vec<String> = str_array_arg(item, &["uses"])
-            .into_iter()
-            .map(|u| resolve_batch_symbolic_ref(&u, &ref_map))
-            .collect();
-        if let Some(obj) = item.as_object_mut() {
-            if !reqs.is_empty() {
-                obj.insert(
-                    "requires".to_string(),
-                    Value::Array(reqs.into_iter().map(Value::String).collect()),
-                );
-            }
-            if !uses.is_empty() {
-                obj.insert(
-                    "uses".to_string(),
-                    Value::Array(uses.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-    }
-
-    for item in &mut transitions_vec {
-        let resolved_id = str_arg(item, &["id", "task_id", "taskId"]).map(|raw| {
-            let r = resolve_batch_symbolic_ref(&raw, &ref_map);
-            strip_link_prefix(&r).to_string()
-        });
-        let resolved_next = str_arg(item, &["next_id", "nextId"]).map(|raw| {
-            let r = resolve_batch_symbolic_ref(&raw, &ref_map);
-            strip_link_prefix(&r).to_string()
-        });
-        if let Some(obj) = item.as_object_mut() {
-            if let Some(id_val) = resolved_id {
-                obj.insert("id".to_string(), Value::String(id_val));
-            }
-            if let Some(next_val) = resolved_next {
-                obj.insert("next_id".to_string(), Value::String(next_val));
-            }
-            if batch_stream.is_some()
-                && !obj.contains_key("stream")
-                && let Some(ref st) = batch_stream
-            {
-                obj.insert("stream".to_string(), Value::String(st.clone()));
-            }
-        }
-    }
-
-    let mut recorded_entries = Vec::new();
-    let mut notes = Vec::new();
-    let mut superseded_entries = Vec::new();
-    let mut decision_results = Vec::new();
-    let mut upserted_tasks = Vec::new();
-    let mut transitioned_tasks = Vec::new();
-
-    for item in &entries_vec {
-        let res = invoke_mcp_tool_with_caller(runtime, "fc_kb_record", item, caller)?;
-        if let Some(n) = res.get("note").and_then(Value::as_str) {
-            notes.push(n.to_string());
-        }
-        if let Some(ent_val) = res.get("entry")
-            && let Ok(ent) = serde_json::from_value::<Entry>(ent_val.clone())
-        {
-            recorded_entries.push(ent);
-        }
-    }
-
-    for item in &supersedes_vec {
-        let res = invoke_mcp_tool_with_caller(runtime, "fc_kb_supersede", item, caller)?;
-        if let Some(n) = res.get("note").and_then(Value::as_str) {
-            notes.push(n.to_string());
-        }
-        superseded_entries.push(res);
-    }
-
-    for item in &tasks_vec {
-        let res = invoke_mcp_tool_with_caller(runtime, "fc_task_upsert", item, caller)?;
-        upserted_tasks.push(res);
-    }
-
-    for item in &decisions_vec {
-        let res = apply_decision_from_json_with_caller(runtime, item, caller)?;
-        decision_results.push(res);
-    }
-
-    // Apply reverse `blocks` edges targeting pre-existing store tasks or decisions outside this batch.
-    for (target_id, deps) in extra_requires {
-        if consumed_extra_targets.contains(&target_id) {
-            continue;
-        }
-        if tasks_on && runtime.store.get_task(&target_id)?.is_some() {
-            let _ = runtime.upsert_task_command(TaskUpsertParams {
-                id: Some(target_id),
-                requires: deps,
-                ..TaskUpsertParams::default()
-            })?;
-        } else if knowledge_on && let Some(mut ent) = runtime.store.get_entry(&target_id)? {
-            for dep in deps {
-                let link = runtime.resolve_task_link(LinkRelation::Requires, &dep)?;
-                if !ent.links.iter().any(|l| {
-                    l.relation == link.relation
-                        && l.target_kind == link.target_kind
-                        && l.target_ref == link.target_ref
-                }) {
-                    ent.links.push(link);
-                }
-            }
-            runtime.store.put_entry(&ent)?;
-        }
-    }
-
-    let mut recorded_validations = Vec::new();
-    for item in &validations_vec {
-        let mut resolved_item = item.clone();
-        if let Some(raw_tid) = str_arg(item, &["task_id", "taskId"]) {
-            let r = resolve_batch_symbolic_ref(&raw_tid, &ref_map);
-            let bare = strip_link_prefix(&r).to_string();
-            if let Some(obj) = resolved_item.as_object_mut() {
-                obj.insert("task_id".to_string(), Value::String(bare));
-            }
-        }
-        let run = runtime.record_validation_run_from_json(&resolved_item)?;
-        recorded_validations.push(run);
-    }
-
-    for item in &transitions_vec {
-        let res = invoke_mcp_tool_with_caller(runtime, "fc_task_transition", item, caller)?;
-        transitioned_tasks.push(res);
-    }
-
-    let begin_all = bool_arg(args, &["begin_all_ready", "beginAllReady"]).unwrap_or(false)
-        || str_arg(args, &["begin_ready", "beginReady"])
-            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "all" | "all_ready"));
-    let begin_one = bool_arg(args, &["begin_ready", "beginReady"]).unwrap_or(false);
-    let begun = if tasks_on && (begin_all || begin_one) {
-        let req_id = if begin_all { "all_ready" } else { "next_ready" };
-        Some(runtime.begin_task_compound_for_stream(
-            req_id,
-            str_arg(args, &["owner"]).as_deref(),
-            None,
-            None,
-            None,
-            None,
-            batch_stream.as_deref(),
-            batch_orient,
-        )?)
-    } else {
-        None
-    };
-
-    let _ = runtime.sync_jsonl_after_write();
-    let frontier = if tasks_on {
-        runtime
-            .frontier_status_json_for_stream(batch_stream.as_deref(), batch_orient, None)
-            .map_or(Value::Null, |(_, v)| v)
-    } else {
-        Value::Null
-    };
-
-    let mut resp = json!({
-        "recorded_entries": recorded_entries,
-        "superseded_entries": superseded_entries,
-        "decisions": decision_results,
-        "upserted_tasks": upserted_tasks,
-        "recorded_validations": recorded_validations,
-        "transitioned_tasks": transitioned_tasks,
-        "notes": notes,
-        "frontier": frontier,
-    });
-    if let Some(b) = begun
-        && let Some(obj) = resp.as_object_mut()
-    {
-        obj.insert("begun".to_string(), b);
-    }
-    Ok(resp)
-}
-
-pub fn format_decision_body(
-    raw_body: &str,
-    recommended: Option<&str>,
-    options: &[String],
-) -> String {
-    let mut out = raw_body.trim().to_string();
-    if let Some(rec) = recommended.map(str::trim).filter(|s| !s.is_empty()) {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        let rec_label = if rec.starts_with("(Recommended)") {
-            rec.to_string()
+    } else if let Some(raw_path) = params.get("rootPath").and_then(Value::as_str) {
+        let pb = PathBuf::from(raw_path);
+        if pb.is_absolute() && pb.is_dir() {
+            valid_roots.push(pb);
         } else {
-            format!("(Recommended) {rec}")
-        };
-        out.push_str(&format!("Recommendation: {rec_label}"));
-    }
-    if !options.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str("Options:\n");
-        for opt in options {
-            out.push_str(&format!("- {}\n", opt.trim()));
+            invalid_roots.push(raw_path.to_string());
         }
     }
-    out.trim().to_string()
-}
-
-fn str_arg(args: &Value, keys: &[&str]) -> Option<String> {
-    let obj = args.as_object()?;
-    for k in keys {
-        if let Some(s) = obj
-            .get(*k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_string());
-        }
+    InitWorkspaceRootsResult {
+        valid_roots,
+        invalid_roots,
     }
-    None
 }
 
 fn bool_arg(args: &Value, keys: &[&str]) -> Option<bool> {
@@ -2131,445 +1844,180 @@ fn maybe_compress_mcp_output(store_dir: &Path, tool_name: &str, val: &Value) -> 
     })
 }
 
-fn str_array_arg(args: &Value, keys: &[&str]) -> Vec<String> {
-    let Some(obj) = args.as_object() else {
-        return Vec::new();
-    };
-    for k in keys {
-        if let Some(val) = obj.get(*k) {
-            if let Some(arr) = val.as_array() {
-                return arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-            }
-            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return vec![s.to_string()];
-            }
-        }
-    }
-    Vec::new()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::open_backend_from_resolved_config;
 
-fn build_core4_tool_schemas(runtime: &AppRuntime) -> Vec<Value> {
-    build_core4_tool_schemas_for_layers(&runtime.config.layers, runtime.vault_is_active())
-}
+    #[test]
+    fn mcp_round6_strict_file_uri_validation_and_single_snapshot_binding_consistency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let valid_dir = tmp.path().join("valid-ws");
+        std::fs::create_dir_all(&valid_dir)?;
+        let canon_valid = std::fs::canonicalize(&valid_dir)?;
 
-fn build_core4_tool_schemas_for_layers(layers: &[Layer], vault_active: bool) -> Vec<Value> {
-    let entry_schema = json!({
-        "type": "object",
-        "required": ["kind", "title", "body"],
-        "properties": {
-            "id": { "type": "string" },
-            "ref": { "type": "string" },
-            "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-            "title": { "type": "string" },
-            "body": { "type": "string" },
-            "scope": { "type": "string", "description": "'project' (default) or 'user'/'global'." },
-            "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"], "description": "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only when freeze_paths=true." },
-            "freeze_paths": { "type": "boolean" },
-            "source_quote": { "type": "string" },
-            "applies_to": { "type": "array", "items": { "type": "string" } },
-            "always_include": { "type": "boolean" },
-            "tags": { "type": "array", "items": { "type": "string" } },
-            "anchors": { "type": "array", "items": { "type": "string" }, "description": "Use 'file:<relpath>' or 'symbol:<relpath>#<SymbolName>'." }
-        }
-    });
-    let supersede_schema = json!({
-        "type": "object",
-        "required": ["id", "title", "body"],
-        "properties": {
-            "id": { "type": "string" },
-            "new_id": { "type": "string" },
-            "title": { "type": "string" },
-            "body": { "type": "string" },
-            "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
-            "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"], "description": "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only when freeze_paths=true." },
-            "freeze_paths": { "type": "boolean" },
-            "source_quote": { "type": "string" },
-            "anchors": { "type": "array", "items": { "type": "string" } },
-            "tags": { "type": "array", "items": { "type": "string" } }
-        }
-    });
-    let decision_schema = json!({
-        "type": "object",
-        "properties": {
-            "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject", "list"] },
-            "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
-            "retry_after_utc": { "type": "string" },
-            "id": { "type": "string" },
-            "ref": { "type": "string" },
-            "title": { "type": "string" },
-            "body": { "type": "string" },
-            "recommended": { "type": "string" },
-            "options": { "type": "array", "items": { "type": "string" } },
-            "requires": { "type": "array", "items": { "type": "string" } },
-            "blocks": { "type": "array", "items": { "type": "string" } },
-            "pre_answer": { "type": "string" },
-            "uses": { "type": "array", "items": { "type": "string" } },
-            "answer": { "type": "string" },
-            "source_quote": { "type": "string" },
-            "anchors": { "type": "array", "items": { "type": "string" } }
-        }
-    });
-    let task_schema = json!({
-        "type": "object",
-        "properties": {
-            "id": { "type": "string" },
-            "ref": { "type": "string" },
-            "title": { "type": "string" },
-            "body": { "type": "string" },
-            "spec": { "type": "string" },
-            "done_when": { "type": "string" },
-            "owner": { "type": "string" },
-            "kind": { "type": "string", "enum": ["research", "decision", "design", "build", "review", "verify", "delivery"] },
-            "stream": { "type": "string" },
-            "not_before_utc": { "type": "string" },
-            "requires": { "type": "array", "items": { "type": "string" } },
-            "blocks": { "type": "array", "items": { "type": "string" } },
-            "uses": { "type": "array", "items": { "type": "string" } },
-            "claim_paths": { "type": "array", "items": { "type": "string" } }
-        }
-    });
-    let transition_schema = json!({
-        "type": "object",
-        "required": ["id", "status"],
-        "properties": {
-            "id": { "type": "string", "description": "Task ID, 'next_ready', or 'all_ready'." },
-            "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "recheck", "finish", "done", "cancel"] },
-            "owner": { "type": "string" },
-            "stream": { "type": "string" },
-            "waiting_on": { "type": "string" },
-            "recheck_note": { "type": "string" },
-            "verified_by": { "type": "string" },
-            "next_id": { "type": "string" },
-            "chain_next_ready": { "type": "boolean" },
-            "claim_paths": { "type": "array", "items": { "type": "string" } }
-        }
-    });
-
-    let mut tools = vec![
-        json!({
-            "name": "fc_status",
-            "description": "Read-only inspection of project state: frontier/tasks/orient (default), living-doc `validate`, multi-repo `portfolio`, cross-project `secretary` Needs-you cards, anchor `check`, health/`friction` `doctor`, or registered `projects`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["frontier", "wake", "validate", "portfolio", "secretary", "check", "doctor", "projects"],
-                        "description": "Inspection mode (default: 'frontier')."
-                    },
-                    "orient": { "type": "boolean", "description": "Cold-start repo orientation (frontier mode)." },
-                    "task_id": { "type": "string", "description": "Inspect a single task slice + worktrees." },
-                    "stream": { "type": "string", "description": "Filter frontier by workstream slug." },
-                    "fix": { "type": "boolean", "description": "Refresh mechanically unchanged anchors (check mode)." },
-                    "friction": { "type": "boolean", "description": "Mine local L2 friction stubs (doctor mode)." },
-                    "scan_dir": { "type": "string", "description": "Optional directory root (portfolio mode)." },
-                    "live": { "type": "boolean" },
-                    "all": { "type": "boolean", "description": "Include quiet projects (secretary mode)." }
-                }
-            }
-        }),
-        json!({
-            "name": "fc_search",
-            "description": if vault_active {
-                "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `sessions` (redacted L2 `search`/`episodes`/`list`/`read`), or Markdown `vault` (`search`/`read`)."
-            } else {
-                "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`) and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`)."
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "enum": if vault_active { json!(["kb", "sessions", "vault"]) } else { json!(["kb", "sessions"]) },
-                        "description": "Store target (default: 'kb')."
-                    },
-                    "query": { "type": "string", "description": "Search query, natural-language question, or `<doc>#<anchor>` with mode='ref'." },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["query", "brief", "ref", "search", "episodes", "list", "read"],
-                        "description": "Sub-mode (`kb`: query|brief|ref; `sessions`: search|episodes|list|read; `vault`: search|read)."
-                    },
-                    "anchor": { "type": "string", "description": "Optional `#heading-anchor` slug for mode='ref'." },
-                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                    "scope": { "type": "string", "description": "'project', 'user'/'global', 'all' (federated sibling peek), or tag/path filter." },
-                    "project": { "type": "string", "description": "Sibling project slug to peek read-only." },
-                    "file": { "type": "string", "description": "Relative file path for `brief` or `vault` `read`." },
-                    "role": { "type": "string", "enum": ["director", "worker", "critic"], "description": "Role brief preset for `mode='brief'`." },
-                    "lens": { "type": "string", "enum": ["code", "research", "security", "skeptic", "verifier"], "description": "Validator lens for `mode='brief'` with `role='critic'`." },
-                    "task_id": { "type": "string", "description": "Optional task ID for `mode='brief'`." },
-                    "session_id": { "type": "string", "description": "Session ID for `sessions` `read`." },
-                    "episodes_only": { "type": "boolean" },
-                    "unresolved_only": { "type": "boolean" },
-                    "from_seq": { "type": "integer" },
-                    "to_seq": { "type": "integer" },
-                    "sort_by": { "type": "string", "enum": ["relevance", "newest"] },
-                    "max_tokens": { "type": "integer" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        }),
-        json!({
-            "name": "fc_batch",
-            "description": "Atomic single or batched state mutations: record/supersede/withdraw L1 `entries`, open/preanswer/answer/reject `decisions`, upsert/transition/claim `tasks` (`begin`/`finish`/`block`/`recheck`/`done`/`cancel`), or answer a cross-project `secretary_answer`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entry": entry_schema.clone(),
-                    "entries": { "type": "array", "items": entry_schema },
-                    "supersede": supersede_schema.clone(),
-                    "supersedes": { "type": "array", "items": supersede_schema },
-                    "withdraw_id": { "type": "string", "description": "Entry ID to withdraw (optional `reason`)." },
-                    "reason": { "type": "string" },
-                    "decision": decision_schema.clone(),
-                    "decisions": { "type": "array", "items": decision_schema },
-                    "task": task_schema.clone(),
-                    "tasks": { "type": "array", "items": task_schema },
-                    "transition": transition_schema.clone(),
-                    "transitions": { "type": "array", "items": transition_schema },
-                    "validation": {
-                        "type": "object",
-                        "description": "Record a structured validation run (code+data or research) bound to current diff_sha; executed before transitions so validation+finish can be atomic.",
-                        "required": ["verdict"],
-                        "properties": {
-                            "task_id": { "type": "string" },
-                            "kind": { "type": "string", "enum": ["code", "research"] },
-                            "round": { "type": "integer" },
-                            "verdict": { "type": "string", "enum": ["pass", "fail"] },
-                            "critical": { "type": "integer" },
-                            "high": { "type": "integer" },
-                            "medium": { "type": "integer" },
-                            "low": { "type": "integer" },
-                            "diff_sha": { "type": "string" },
-                            "validator_model": { "type": "string" },
-                            "systemic_root_cause": { "type": "string" },
-                            "data_check_evidence": { "type": "string" },
-                            "triaged_medium_low": { "type": "array", "items": { "type": "object" } },
-                            "findings": { "type": "array", "items": { "type": "string" } }
-                        }
-                    },
-                    "validations": { "type": "array", "items": { "type": "object" } },
-                    "stream": { "type": "string" },
-                    "orient": { "type": "boolean" },
-                    "begin_ready": { "type": "boolean" },
-                    "begin_all_ready": { "type": "boolean" },
-                    "secretary_answer": {
-                        "type": "object",
-                        "required": ["project", "decision_id", "answer"],
-                        "properties": {
-                            "project": { "type": "string" },
-                            "decision_id": { "type": "string" },
-                            "answer": { "type": "string" }
-                        }
-                    },
-                    "vault_inbox": {
-                        "type": "object",
-                        "required": ["title", "body"],
-                        "properties": {
-                            "title": { "type": "string" },
-                            "body": { "type": "string" },
-                            "tags": { "type": "array", "items": { "type": "string" } }
-                        }
-                    }
-                }
-            }
-        }),
-    ];
-
-    if let Some(code_tool) = build_code_mode_tool_schemas(layers, false)
-        .into_iter()
-        .next()
-    {
-        tools.push(code_tool);
-    }
-    tools
-}
-
-fn invoke_status_extended_mode(
-    runtime: &mut AppRuntime,
-    mode: &str,
-    args: &Value,
-    caller: crate::ops::CallerOrigin,
-) -> Result<Value, CliError> {
-    match mode.to_ascii_lowercase().as_str() {
-        "check" | "kb_check" => invoke_mcp_tool_with_caller(runtime, "fc_kb_check", args, caller),
-        "doctor" => invoke_mcp_tool_with_caller(runtime, "fc_doctor", args, caller),
-        "secretary" => {
-            let include_all = bool_arg(args, &["all"]).unwrap_or(false);
-            let report = crate::secretary::build_secretary_report(&runtime.home, include_all)?;
-            serde_json::to_value(report).map_err(CliError::from)
-        }
-        "projects" => {
-            let reg =
-                fc_core::ProjectRegistry::load(&runtime.home.registry_path()).unwrap_or_default();
-            let projects: Vec<Value> = reg
-                .projects
-                .into_values()
-                .map(|p| {
-                    json!({
-                        "project_id": p.project_id,
-                        "slug": p.slug,
-                        "workspace_root": p.workspace_root,
-                        "isolated": p.isolated,
-                        "last_active_at": p.last_active_at,
-                    })
-                })
-                .collect();
-            Ok(json!({ "count": projects.len(), "projects": projects }))
-        }
-        _ => invoke_mcp_tool_with_caller(runtime, "fc_status", args, caller),
-    }
-}
-
-fn invoke_core4_search(
-    runtime: &mut AppRuntime,
-    args: &Value,
-    caller: crate::ops::CallerOrigin,
-) -> Result<Value, CliError> {
-    let mode = str_arg(args, &["mode"])
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let target = str_arg(args, &["target"])
-        .unwrap_or_else(|| {
-            if str_arg(args, &["session_id", "sessionId"]).is_some() {
-                "sessions".to_string()
-            } else if runtime.vault_is_active()
-                && !matches!(mode.as_str(), "brief" | "check" | "ref")
-            {
-                "vault".to_string()
-            } else {
-                "kb".to_string()
-            }
-        })
-        .to_ascii_lowercase();
-    match target.as_str() {
-        "sessions" | "l2" => {
-            let eff_mode = if mode.is_empty() {
-                if str_arg(args, &["session_id", "sessionId"]).is_some() {
-                    "read"
-                } else if bool_arg(args, &["episodes_only", "episodesOnly"]).unwrap_or(false) {
-                    "episodes"
-                } else if str_arg(args, &["query"]).is_some() {
-                    "search"
-                } else {
-                    "list"
-                }
-            } else {
-                mode.as_str()
-            };
-            let mut forwarded = args.as_object().cloned().unwrap_or_default();
-            forwarded.insert("mode".to_string(), Value::String(eff_mode.to_string()));
-            invoke_mcp_tool_with_caller(
-                runtime,
-                "fc_sessions_search",
-                &Value::Object(forwarded),
-                caller,
-            )
-        }
-        "vault" => {
-            if mode == "read" || str_arg(args, &["file", "rel_path", "path"]).is_some() {
-                let mut forwarded = args.as_object().cloned().unwrap_or_default();
-                if !forwarded.contains_key("rel_path")
-                    && let Some(p) = str_arg(args, &["file", "path"])
-                {
-                    forwarded.insert("rel_path".to_string(), Value::String(p));
-                }
-                invoke_mcp_tool_with_caller(
-                    runtime,
-                    "fc_vault_read",
-                    &Value::Object(forwarded),
-                    caller,
-                )
-            } else {
-                invoke_mcp_tool_with_caller(runtime, "fc_vault_search", args, caller)
-            }
-        }
-        _ => {
-            if mode == "brief" {
-                invoke_mcp_tool_with_caller(runtime, "fc_kb_brief", args, caller)
-            } else if mode == "check" {
-                invoke_mcp_tool_with_caller(runtime, "fc_kb_check", args, caller)
-            } else {
-                invoke_mcp_tool_with_caller(runtime, "fc_kb_query", args, caller)
-            }
-        }
-    }
-}
-
-fn invoke_batch_extended(
-    runtime: &mut AppRuntime,
-    args: &Value,
-    caller: crate::ops::CallerOrigin,
-) -> Result<Value, CliError> {
-    if let Some(sec) = args.get("secretary_answer").and_then(Value::as_object) {
-        let project = sec
-            .get("project")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CliError::Usage("secretary_answer requires `project`".into()))?;
-        let decision_id = sec
-            .get("decision_id")
-            .or_else(|| sec.get("id"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| CliError::Usage("secretary_answer requires `decision_id`".into()))?;
-        let answer = sec
-            .get("answer")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CliError::Usage("secretary_answer requires `answer`".into()))?;
-        return crate::secretary::secretary_answer_decision(
-            &runtime.home,
-            project,
-            decision_id,
-            answer,
+        // R5-M10 (Counterexample #10): Reject malformed `file://` URIs (`file://.`, relative paths,
+        // non-localhost authorities, invalid percent-escapes, query/fragment, `..` traversal).
+        assert_eq!(
+            parse_file_uri_dir(&format!("file://{}", canon_valid.display())),
+            Some(canon_valid.clone())
         );
-    }
-    if let Some(inbox) = args.get("vault_inbox") {
-        return invoke_mcp_tool_with_caller(runtime, "fc_vault_inbox_write", inbox, caller);
-    }
-    if let Some(wid) = str_arg(args, &["withdraw_id", "withdrawId"]) {
-        let mut payload = serde_json::Map::new();
-        payload.insert("id".to_string(), Value::String(wid));
-        if let Some(r) = str_arg(args, &["reason"]) {
-            payload.insert("reason".to_string(), Value::String(r));
-        }
-        return invoke_mcp_tool_with_caller(
-            runtime,
-            "fc_kb_withdraw",
-            &Value::Object(payload),
-            caller,
+        assert_eq!(
+            parse_file_uri_dir(&format!("file://localhost{}", canon_valid.display())),
+            Some(canon_valid.clone())
         );
-    }
-
-    // Normalize single-item shortcuts (`entry`, `supersede`, `decision`, `task`, `transition`)
-    // into `fc_batch` arrays so both single mutations and atomic batches share one execution path.
-    let mut batch = args.as_object().cloned().unwrap_or_default();
-    for (single_key, plural_key) in [
-        ("entry", "entries"),
-        ("supersede", "supersedes"),
-        ("decision", "decisions"),
-        ("task", "tasks"),
-        ("validation", "validations"),
-        ("transition", "transitions"),
-    ] {
-        if let Some(single) = batch.remove(single_key)
-            && !single.is_null()
-        {
-            let arr = batch
-                .entry(plural_key.to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(vec) = arr.as_array_mut() {
-                vec.push(single);
-            }
+        for bad in [
+            "file://.",
+            "file://./valid-ws",
+            "file://example.com/tmp",
+            &format!("file://{}?foo=bar", canon_valid.display()),
+            &format!("file://{}#frag", canon_valid.display()),
+            &format!("file://{}/../valid-ws", canon_valid.display()),
+            &format!("file://{}/%ZZ", canon_valid.display()),
+            &format!("file://{}/%00", canon_valid.display()),
+            ".",
+            &canon_valid.display().to_string(),
+        ] {
+            assert!(
+                parse_file_uri_dir(bad).is_none(),
+                "R5-M10: malformed file URI '{bad}' must be rejected"
+            );
         }
+
+        // R5-H2 (Counterexample #2): Deterministic mid-binding config mutation between snapshot
+        // load and `McpSessionState::new_backend` NEVER pairs Backend X with Fingerprint Y!
+        let fc_home_dir = tmp.path().join("fc-home");
+        std::fs::create_dir_all(&fc_home_dir)?;
+        let fc_home = fc_core::FireclickHome::from_path(&fc_home_dir);
+
+        // Snapshot 1: workspace configured as local (layers = ["knowledge"]).
+        std::fs::create_dir_all(canon_valid.join(".fireclick"))?;
+        std::fs::write(
+            canon_valid.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\"]\n[projection]\nformat = \"none\"\n",
+        )?;
+        let snap_x = fc_core::ResolvedConfig::load_for_home(&canon_valid, &fc_home, &|_| None)?;
+        let overrides = BackendSelectionOverrides::default();
+        let (backend_x, cfg_x) = open_backend_from_resolved_config(
+            fc_home.clone(),
+            snap_x,
+            &overrides,
+            MCP_BACKEND_TIMEOUT,
+        )?;
+
+        // Deterministically mutate live config on disk to Y BEFORE constructing `McpSessionState`!
+        std::fs::write(
+            fc_home_dir.join("config.toml"),
+            format!(
+                "[mounts.\"{}\"]\nbackend = \"remote\"\nurl = \"https://new-server-y.example.test\"\n",
+                canon_valid.display()
+            ),
+        )?;
+
+        let state = McpSessionState::new_backend(backend_x, canon_valid.clone(), &cfg_x, overrides);
+        let live_cfg_y = fc_core::ResolvedConfig::load_for_home(&canon_valid, &fc_home, &|_| None)?;
+        let fp_y =
+            fingerprint_from_resolved_config(&live_cfg_y, &BackendSelectionOverrides::default());
+
+        assert_eq!(
+            state.default_backend_fp.as_ref().map(|fp| fp.mode),
+            Some(fc_core::BackendMode::Local),
+            "R5-H2: state fingerprint must reflect snapshot X (Local) that built backend_x, NOT live config Y"
+        );
+        assert_ne!(
+            state.default_backend_fp.as_ref(),
+            Some(&fp_y),
+            "R5-H2: stored fingerprint X must differ from live config Y so next call reopens backend Y"
+        );
+
+        // R6-H5: Standard Windows RFC 8089 `file:///C:/...` + case-insensitive `FILE://` URIs
+        // MUST parse cleanly without rejecting Windows clients, and partially invalid
+        // `initialize.workspaceFolders` MUST fail closed (`BindError`)!
+        assert_eq!(
+            parse_file_uri_path("file:///C:/work/proj/repo", true),
+            Some(PathBuf::from("C:/work/proj/repo"))
+        );
+        assert_eq!(
+            parse_file_uri_path("file://localhost/c%3A/work/proj/repo", true),
+            Some(PathBuf::from("c:/work/proj/repo"))
+        );
+        assert_eq!(
+            parse_file_uri_path("FILE:///C:/work/proj/repo", true),
+            Some(PathBuf::from("C:/work/proj/repo"))
+        );
+        assert!(parse_file_uri_path("file:///C:/work/../etc", true).is_none());
+        assert_eq!(
+            parse_file_uri_dir(&format!("FILE://{}", canon_valid.display())),
+            Some(canon_valid.clone())
+        );
+
+        let init_res = extract_init_workspace_roots(&json!({
+            "workspaceFolders": [
+                { "uri": format!("file://{}", canon_valid.display()) },
+                { "uri": "file:///nonexistent-r6-unmounted-root" }
+            ]
+        }));
+        assert_eq!(init_res.valid_roots, vec![canon_valid.clone()]);
+        assert_eq!(
+            init_res.invalid_roots,
+            vec!["file:///nonexistent-r6-unmounted-root".to_string()],
+            "R6-H5: initialize workspaceFolders must report invalid roots instead of silently dropping them"
+        );
+
+        // R6-L9: Whitespace-only override `remote_url` matches `open_backend_from_resolved_config` (Local).
+        let ws_overrides = BackendSelectionOverrides {
+            mode: None,
+            remote_url: Some("   ".to_string()),
+        };
+        let ws_fp = fingerprint_from_resolved_config(&cfg_x, &ws_overrides);
+        assert_eq!(ws_fp.mode, fc_core::BackendMode::Local);
+        assert_eq!(ws_fp.url, None);
+
+        // R6-M1: Malformed `workspaceFolders` container (object instead of array) MUST NOT fall
+        // back to `rootUri`!
+        let bad_wf = extract_init_workspace_roots(&json!({
+            "workspaceFolders": { "uri": "file:///missing" },
+            "rootUri": format!("file://{}", canon_valid.display())
+        }));
+        assert!(bad_wf.valid_roots.is_empty());
+        assert_eq!(
+            bad_wf.invalid_roots,
+            vec!["<malformed workspaceFolders>".to_string()],
+            "R6-M1: malformed workspaceFolders must fail closed without falling back to rootUri"
+        );
+
+        // R6-H8 + R6-L1: Configured second workspace under `temp_dir` MUST NOT be discarded as
+        // ambient in `roots/list`, and `evict_cached_backend` must prune `cache_order` too!
+        let ws_b_under_tmp = tmp.path().join("configured-tmp-ws");
+        std::fs::create_dir_all(ws_b_under_tmp.join(".fireclick"))?;
+        std::fs::write(
+            ws_b_under_tmp.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\"]\n[projection]\nformat = \"none\"\n",
+        )?;
+        let canon_b_tmp = std::fs::canonicalize(&ws_b_under_tmp)?;
+        let mut state_h8 = state;
+        state_h8.pending_roots_req_id = Some("r6-h8-roots".to_string());
+        state_h8.handle_client_response(&json!({
+            "jsonrpc": "2.0",
+            "id": "r6-h8-roots",
+            "result": {
+                "roots": [
+                    { "uri": format!("file://{}", canon_valid.display()) },
+                    { "uri": format!("file://{}", canon_b_tmp.display()) }
+                ]
+            }
+        }));
+        assert!(
+            state_h8.is_ambiguous_multi_root(),
+            "R6-H8: configured non-Git project under temp_dir must enforce multi-root, not be discarded as ambient"
+        );
+        state_h8.cache_order.push_back(canon_b_tmp.clone());
+        state_h8.evict_cached_backend(&canon_b_tmp);
+        assert!(
+            !state_h8.cache_order.contains(&canon_b_tmp),
+            "R6-L1: evict_cached_backend must remove path from cache_order too"
+        );
+        Ok(())
     }
-    let op = crate::ops::SkillOp::from_mcp_call("fc_batch", &Value::Object(batch))?
-        .ok_or_else(|| CliError::Usage("invalid fc_batch payload".into()))?;
-    let ctx = crate::backend::ExecutionContext::mcp(caller);
-    let out = crate::backend::execute_local_op(runtime, &ctx, op)?;
-    Ok(out.into_json())
 }

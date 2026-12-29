@@ -2,22 +2,23 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use fc_core::{
-    Authority, BackendMode, EntryKind, FireclickHome, Layer, Link, LinkRelation, NewEntry,
-    NewSession, ResolvedConfig, RuleEffect, SecretSource, SupersedeEntry, TargetKind, TaskStatus,
-    TransitionOptions, diversify_session_hits, normalize_rel_path, resolve_secret_with_options,
-    store_secret_with_options,
+    Authority, BackendMode, Entry, EntryKind, FireclickHome, Layer, Link, LinkRelation, NewEntry,
+    NewSession, OpenDecisionInput, ProjectionFormat, ResolvedConfig, RuleEffect, SecretSource,
+    SupersedeEntry, TargetKind, TaskStatus, TransitionOptions, WorkspaceKind,
+    diversify_session_hits, normalize_rel_path, normalize_remote_base_url,
+    resolve_secret_with_options, store_secret_with_options,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::code_mode::execute_code_mode;
-use crate::mcp::{apply_decision_from_json_with_caller, invoke_batch_json_with_caller};
+use crate::code_mode::execute_code_mode_with_ctx;
 use crate::ops::{CallerOrigin, SkillOp, SkillOut};
 use crate::runtime::{
     AppRuntime, CliError, KbQueryParams, TaskUpsertParams, exp_l2_scout_enabled,
@@ -26,10 +27,23 @@ use crate::runtime::{
     exp_subtractive_diet_enabled, safety_anchor_and_upsert_enabled,
 };
 
+static SERVE_PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_serve_process_active() {
+    SERVE_PROCESS_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+pub fn is_serve_process_active() -> bool {
+    SERVE_PROCESS_ACTIVE.load(Ordering::SeqCst)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionContext {
     pub caller: CallerOrigin,
     pub enforce_layer_gates: bool,
+    pub single_workspace_only: bool,
+    pub allow_host_admin: bool,
+    pub restrict_consumer_ops: bool,
 }
 
 impl ExecutionContext {
@@ -37,6 +51,37 @@ impl ExecutionContext {
         Self {
             caller: CallerOrigin::Agent,
             enforce_layer_gates: true,
+            single_workspace_only: false,
+            allow_host_admin: true,
+            restrict_consumer_ops: false,
+        }
+    }
+
+    pub const fn consumer() -> Self {
+        Self {
+            caller: CallerOrigin::Agent,
+            enforce_layer_gates: true,
+            single_workspace_only: true,
+            allow_host_admin: false,
+            restrict_consumer_ops: true,
+        }
+    }
+
+    pub const fn space_rpc(
+        is_admin: bool,
+        req_caller: CallerOrigin,
+        req_enforce_layer_gates: bool,
+    ) -> Self {
+        Self {
+            caller: if is_admin {
+                req_caller
+            } else {
+                CallerOrigin::Agent
+            },
+            enforce_layer_gates: !is_admin || req_enforce_layer_gates,
+            single_workspace_only: true,
+            allow_host_admin: false,
+            restrict_consumer_ops: false,
         }
     }
 
@@ -44,6 +89,9 @@ impl ExecutionContext {
         Self {
             caller,
             enforce_layer_gates: true,
+            single_workspace_only: false,
+            allow_host_admin: true,
+            restrict_consumer_ops: false,
         }
     }
 
@@ -51,6 +99,9 @@ impl ExecutionContext {
         Self {
             caller: CallerOrigin::HumanOperator,
             enforce_layer_gates: false,
+            single_workspace_only: false,
+            allow_host_admin: true,
+            restrict_consumer_ops: false,
         }
     }
 
@@ -58,6 +109,9 @@ impl ExecutionContext {
         Self {
             caller: CallerOrigin::detect_cli_default(),
             enforce_layer_gates: false,
+            single_workspace_only: false,
+            allow_host_admin: true,
+            restrict_consumer_ops: false,
         }
     }
 }
@@ -66,8 +120,16 @@ impl ExecutionContext {
 pub struct BackendDescriptor {
     pub mode: BackendMode,
     pub target: String,
+    #[serde(default)]
+    pub space_kind: WorkspaceKind,
+    #[serde(default)]
+    pub project_id: String,
     pub layers: Vec<Layer>,
-    pub vault_enabled: bool,
+    pub docs_enabled: bool,
+    #[serde(default)]
+    pub projection_format: ProjectionFormat,
+    #[serde(default)]
+    pub projection_dir: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,17 +138,19 @@ pub struct BackendSelectionOverrides {
     pub remote_url: Option<String>,
 }
 
-pub trait SkillBackend {
+/// Canonical storage adapter seam implemented identically by `LocalBackend` (local SQLite +
+/// optional workspace projection) and `RemoteSpaceAdapter` (typed HTTPS `/v1/space` client).
+pub trait SpaceAdapter {
     fn descriptor(&self) -> &BackendDescriptor;
     fn execute(&mut self, ctx: &ExecutionContext, op: SkillOp) -> Result<SkillOut, CliError>;
 }
 
 pub enum AnyBackend {
     Local(Box<LocalBackend>),
-    Remote(RemoteMcpBackend),
+    Remote(Box<RemoteSpaceAdapter>),
 }
 
-impl SkillBackend for AnyBackend {
+impl SpaceAdapter for AnyBackend {
     fn descriptor(&self) -> &BackendDescriptor {
         match self {
             Self::Local(b) => b.descriptor(),
@@ -107,19 +171,39 @@ pub fn open_backend(
     overrides: &BackendSelectionOverrides,
     remote_timeout: Duration,
 ) -> Result<AnyBackend, CliError> {
+    let (backend, _) = open_backend_with_config(cwd, overrides, remote_timeout)?;
+    Ok(backend)
+}
+
+/// Opens a backend AND returns the exact `ResolvedConfig` snapshot from which it was constructed
+/// so callers (such as `McpSessionState`) derive their mount fingerprint from the SAME single
+/// configuration snapshot with zero TOCTOU race between config load and backend creation (R5-H2).
+pub fn open_backend_with_config(
+    cwd: &Path,
+    overrides: &BackendSelectionOverrides,
+    remote_timeout: Duration,
+) -> Result<(AnyBackend, ResolvedConfig), CliError> {
     let home = FireclickHome::resolve()?;
     let config = ResolvedConfig::load_for_home(cwd, &home, &|k| std::env::var(k).ok())?;
+    open_backend_from_resolved_config(home, config, overrides, remote_timeout)
+}
 
+pub fn open_backend_from_resolved_config(
+    home: FireclickHome,
+    config: ResolvedConfig,
+    overrides: &BackendSelectionOverrides,
+    remote_timeout: Duration,
+) -> Result<(AnyBackend, ResolvedConfig), CliError> {
     let effective_mode = match (overrides.mode, overrides.remote_url.as_ref()) {
         (Some(m), _) => m,
         (None, Some(_)) => BackendMode::Remote,
         (None, None) => config.backend.mode,
     };
 
-    match effective_mode {
+    let backend = match effective_mode {
         BackendMode::Local => {
-            let runtime = AppRuntime::open(cwd)?;
-            Ok(AnyBackend::Local(Box::new(LocalBackend::new(runtime))))
+            let runtime = AppRuntime::open_from_resolved_config(home, config.clone())?;
+            AnyBackend::Local(Box::new(LocalBackend::new(runtime)))
         }
         BackendMode::Remote => {
             let url_from_override = overrides
@@ -138,28 +222,30 @@ pub fn open_backend(
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         CliError::Usage(
-                            "remote backend selected (`--backend remote`), but no remote URL is configured; pass `--remote-url <https://.../mcp>` or set `backend.url` in `~/.agents/fireclick/config.toml` (or pass `--backend local` to use the local store)."
+                            "remote backend selected (`--backend remote`), but no remote URL is configured; pass `--remote-url <https://...>` or configure `[mounts.\"<path>\"]` / `[backend]` in `~/.agents/fireclick/config.toml` (or pass `--backend local` to use the local store)."
                                 .to_string(),
                         )
                     })?;
                 if !config.backend.url_trusted {
                     return Err(CliError::Usage(format!(
-                        "[fc_security] Refused untrusted repository `backend.url` ('{cfg_url}'): repository config files cannot redirect memory or transcript traffic to remote endpoints without explicit local trust. Run `fireclick config trust-remote` to approve this repository endpoint, configure `~/.agents/fireclick/config.toml`, or pass `--backend local`."
+                        "[fc_security] Refused untrusted repository `backend.url` ('{cfg_url}'): repository config files cannot redirect memory or transcript traffic to remote endpoints without explicit local trust. Configure `[mounts]` in `~/.agents/fireclick/config.toml`, run `fireclick config trust-remote`, or pass `--backend local`."
                     )));
                 }
                 cfg_url.to_string()
             };
 
-            let remote = RemoteMcpBackend::new(
+            let mut remote = RemoteSpaceAdapter::new(
                 home,
                 &raw_url,
                 config.layers.clone(),
-                config.vault.enabled,
+                config.docs.enabled,
                 remote_timeout,
             )?;
-            Ok(AnyBackend::Remote(remote))
+            let _ = remote.refresh_descriptor();
+            AnyBackend::Remote(Box::new(remote))
         }
-    }
+    };
+    Ok((backend, config))
 }
 
 // ---------------------------------------------------------------------------
@@ -173,17 +259,7 @@ pub struct LocalBackend {
 
 impl LocalBackend {
     pub fn new(runtime: AppRuntime) -> Self {
-        let descriptor = BackendDescriptor {
-            mode: BackendMode::Local,
-            target: runtime
-                .config
-                .workspace
-                .workspace_root
-                .to_string_lossy()
-                .to_string(),
-            layers: runtime.config.layers.clone(),
-            vault_enabled: runtime.vault_is_active(),
-        };
+        let descriptor = descriptor_for_runtime(&runtime);
         Self {
             runtime,
             descriptor,
@@ -191,7 +267,25 @@ impl LocalBackend {
     }
 }
 
-impl SkillBackend for LocalBackend {
+pub fn descriptor_for_runtime(runtime: &AppRuntime) -> BackendDescriptor {
+    BackendDescriptor {
+        mode: BackendMode::Local,
+        target: runtime
+            .config
+            .workspace
+            .workspace_root
+            .to_string_lossy()
+            .to_string(),
+        space_kind: runtime.config.workspace.kind,
+        project_id: runtime.config.workspace.project_id.clone(),
+        layers: runtime.config.layers.clone(),
+        docs_enabled: runtime.docs_is_active(),
+        projection_format: runtime.config.projection.format,
+        projection_dir: runtime.config.projection.dir.clone(),
+    }
+}
+
+impl SpaceAdapter for LocalBackend {
     fn descriptor(&self) -> &BackendDescriptor {
         &self.descriptor
     }
@@ -204,6 +298,20 @@ impl SkillBackend for LocalBackend {
 pub fn execute_local_op(
     runtime: &mut AppRuntime,
     ctx: &ExecutionContext,
+    op: SkillOp,
+) -> Result<SkillOut, CliError> {
+    let prev_suppress_global = runtime.suppress_global_memory;
+    if ctx.single_workspace_only {
+        runtime.suppress_global_memory = true;
+    }
+    let res = execute_local_op_inner(runtime, *ctx, op);
+    runtime.suppress_global_memory = prev_suppress_global;
+    res
+}
+
+fn execute_local_op_inner(
+    runtime: &mut AppRuntime,
+    ctx: ExecutionContext,
     op: SkillOp,
 ) -> Result<SkillOut, CliError> {
     let knowledge_on =
@@ -224,6 +332,12 @@ pub fn execute_local_op(
             prune_empty,
             dry_run,
         } => {
+            if prune_empty && !ctx.allow_host_admin {
+                return Err(CliError::Usage(
+                    "[fc_authz] Host-wide store pruning (`prune_empty`) is not permitted over server RPC"
+                        .into(),
+                ));
+            }
             let mut doc = runtime.build_doctor_json_with_options(friction, limit);
             if prune_empty {
                 let prune_report = fc_core::prune_empty_stores(&runtime.home, dry_run)?;
@@ -254,6 +368,8 @@ pub fn execute_local_op(
             scan_dir,
             stall_hours,
             live,
+            all,
+            fix,
             session_id,
             remotes,
         } => {
@@ -274,6 +390,15 @@ pub fn execute_local_op(
                         ));
                     }
                     "portfolio" => {
+                        if ctx.single_workspace_only
+                            || !ctx.allow_host_admin
+                            || is_serve_process_active()
+                        {
+                            return Err(CliError::Usage(
+                                "[fc_authz] Portfolio/remote federation scans are not permitted inside server RPC"
+                                    .into(),
+                            ));
+                        }
                         let scan_pb = scan_dir.map(std::path::PathBuf::from);
                         let rep = crate::portfolio::build_portfolio_report_with_remotes(
                             &runtime.config.workspace.workspace_root,
@@ -285,6 +410,60 @@ pub fn execute_local_op(
                         return Ok(SkillOut::Status(
                             crate::portfolio::portfolio_report_to_json(&rep),
                         ));
+                    }
+                    "check" | "kb_check" => {
+                        let out = execute_local_op(runtime, &ctx, SkillOp::KbCheck { fix })?;
+                        return Ok(SkillOut::Status(out.into_json()));
+                    }
+                    "doctor" => {
+                        let out = execute_local_op(
+                            runtime,
+                            &ctx,
+                            SkillOp::Doctor {
+                                friction: false,
+                                limit: 10,
+                                prune_empty: false,
+                                dry_run: false,
+                            },
+                        )?;
+                        return Ok(SkillOut::Status(out.into_json()));
+                    }
+                    "secretary" => {
+                        if !ctx.allow_host_admin || ctx.single_workspace_only {
+                            return Err(CliError::Usage(
+                                "[fc_authz] Host-wide secretary enumeration is not permitted over server RPC"
+                                    .into(),
+                            ));
+                        }
+                        let report = crate::secretary::build_secretary_report(&runtime.home, all)?;
+                        return Ok(SkillOut::Status(serde_json::to_value(report)?));
+                    }
+                    "projects" => {
+                        if !ctx.allow_host_admin || ctx.single_workspace_only {
+                            return Err(CliError::Usage(
+                                "[fc_authz] Host-wide project registry enumeration is not permitted over server RPC"
+                                    .into(),
+                            ));
+                        }
+                        let reg = fc_core::ProjectRegistry::load(&runtime.home.registry_path())
+                            .unwrap_or_default();
+                        let projects: Vec<Value> = reg
+                            .projects
+                            .into_values()
+                            .map(|p| {
+                                json!({
+                                    "project_id": p.project_id,
+                                    "slug": p.slug,
+                                    "workspace_root": p.workspace_root,
+                                    "isolated": p.isolated,
+                                    "last_active_at": p.last_active_at,
+                                })
+                            })
+                            .collect();
+                        return Ok(SkillOut::Status(json!({
+                            "count": projects.len(),
+                            "projects": projects,
+                        })));
                     }
                     _ => {}
                 }
@@ -311,6 +490,29 @@ pub fn execute_local_op(
             Ok(SkillOut::Status(val))
         }
 
+        SkillOp::Search { payload } => {
+            if !knowledge_on {
+                return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+            }
+            let val = execute_search_op(runtime, ctx, &payload)?;
+            Ok(SkillOut::Search(val))
+        }
+
+        SkillOp::SpaceInfo => {
+            let desc = descriptor_for_runtime(runtime);
+            let fp = runtime.compute_state_fingerprint();
+            let mut val = serde_json::to_value(&desc)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("state_fingerprint".to_string(), Value::String(fp));
+            }
+            Ok(SkillOut::SpaceInfo(val))
+        }
+
+        SkillOp::Sync { pull_models } => {
+            let val = runtime.sync_projection_command(pull_models)?;
+            Ok(SkillOut::Sync(val))
+        }
+
         SkillOp::KbBrief {
             query,
             files,
@@ -320,9 +522,25 @@ pub fn execute_local_op(
             max_tokens,
             stream,
             holder,
+            audience,
         } => {
             if !knowledge_on {
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+            }
+            if ctx.restrict_consumer_ops
+                || audience
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("personal"))
+            {
+                let brief = runtime.run_personal_chat_brief(max_tokens)?;
+                let digest = sha256_hex_str(&brief);
+                return Ok(SkillOut::KbBrief(json!({
+                    "brief": brief,
+                    "briefMarkdown": brief,
+                    "digest": digest,
+                    "max_tokens": max_tokens,
+                    "audience": "personal",
+                })));
             }
             if crate::runtime::exp_p5_parallel_briefs_enabled()
                 && role.as_deref() == Some("worker")
@@ -351,10 +569,27 @@ pub fn execute_local_op(
                 task_id.as_deref(),
                 lens.as_deref(),
             )?;
+            let digest = sha256_hex_str(&brief);
             Ok(SkillOut::KbBrief(json!({
                 "brief": brief,
                 "briefMarkdown": brief,
+                "digest": digest,
                 "max_tokens": max_tokens,
+            })))
+        }
+
+        SkillOp::KbCheck { fix } => {
+            if !knowledge_on {
+                return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+            }
+            let summary = runtime.run_kb_check(fix)?;
+            Ok(SkillOut::KbCheck(json!({
+                "clean": summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty(),
+                "drifted_count": summary.drifted.len(),
+                "drifted": summary.drifted,
+                "newly_stale_tasks": summary.newly_stale_tasks,
+                "refreshed_entries": summary.refreshed_ids,
+                "consolidation": summary.consolidation,
             })))
         }
 
@@ -379,7 +614,7 @@ pub fn execute_local_op(
                     "brief" => {
                         return execute_local_op(
                             runtime,
-                            ctx,
+                            &ctx,
                             SkillOp::KbBrief {
                                 query,
                                 files,
@@ -389,10 +624,17 @@ pub fn execute_local_op(
                                 max_tokens: 1200,
                                 stream: None,
                                 holder: None,
+                                audience: ctx.restrict_consumer_ops.then(|| "personal".to_string()),
                             },
                         );
                     }
                     "check" => {
+                        if ctx.restrict_consumer_ops {
+                            return Err(CliError::Usage(
+                                "[fc_authz] Mode 'check' is not permitted on the consumer gateway"
+                                    .into(),
+                            ));
+                        }
                         let summary = runtime.run_kb_check(false)?;
                         return Ok(SkillOut::KbQuery(json!({
                             "clean": summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty(),
@@ -404,6 +646,12 @@ pub fn execute_local_op(
                         })));
                     }
                     "ref" | "reference" => {
+                        if ctx.restrict_consumer_ops {
+                            return Err(CliError::Usage(
+                                "[fc_authz] Mode 'ref' is not permitted on the consumer gateway"
+                                    .into(),
+                            ));
+                        }
                         let val = crate::references::resolve_reference_query(
                             runtime,
                             &query,
@@ -415,6 +663,12 @@ pub fn execute_local_op(
                 }
             }
             if query.trim_start().starts_with("ref:") {
+                if ctx.restrict_consumer_ops {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Reference lookups are not permitted on the consumer gateway"
+                            .into(),
+                    ));
+                }
                 let val =
                     crate::references::resolve_reference_query(runtime, &query, anchor.as_deref())?;
                 return Ok(SkillOut::KbQuery(val));
@@ -436,6 +690,7 @@ pub fn execute_local_op(
                 limit,
                 include_drifted,
                 force_rerank: rerank,
+                single_workspace_only: ctx.single_workspace_only,
             })?;
             let entries: Vec<_> = hits.iter().map(|h| h.entry.clone()).collect();
             Ok(SkillOut::KbQuery(json!({
@@ -556,6 +811,15 @@ pub fn execute_local_op(
             }
 
             let resolved_scope = runtime.parse_scope(scope.as_deref());
+            if ctx.single_workspace_only
+                && resolved_scope.kind == fc_core::ScopeKind::User
+                && !runtime.config.workspace.is_global_user()
+            {
+                return Err(CliError::Usage(
+                    "[fc_authz] Cross-store user-scope writes are not permitted in single-workspace mode"
+                        .into(),
+                ));
+            }
             let new_entry = NewEntry {
                 id,
                 scope: resolved_scope.clone(),
@@ -571,29 +835,48 @@ pub fn execute_local_op(
                 links,
                 open_decision: false,
             };
-            let entry = if resolved_scope.kind == fc_core::ScopeKind::User {
+            let (entry, proj_warn) = if resolved_scope.kind == fc_core::ScopeKind::User
+                && !runtime.config.workspace.is_global_user()
+            {
+                if runtime.in_transaction {
+                    return Err(CliError::Usage(
+                        "[fc_tx] Cannot execute cross-connection global user-store write inside an active SQLite SAVEPOINT"
+                            .into(),
+                    ));
+                }
                 let user_store = runtime.open_user_store_rw()?;
                 let entry = user_store.record_entry(new_entry)?;
                 let _ = runtime.embed_entry_in_store(&user_store, &entry);
-                entry
+                (entry, None)
             } else {
                 let entry = runtime.store.record_entry(new_entry)?;
                 let _ = runtime.embed_single_entry(&entry);
-                let _ = runtime.sync_jsonl_after_write();
-                entry
+                let proj_warn = runtime.sync_projection_committed_warning();
+                (entry, proj_warn)
             };
 
-            let combined_note = match (provenance_note, coerced_note) {
-                (Some(p), Some(c)) => Some(format!("{p} {c}")),
-                (Some(p), None) => Some(p),
-                (None, Some(c)) => Some(c),
-                (None, None) => None,
-            };
-            if let Some(note) = combined_note {
-                Ok(SkillOut::KbRecord(json!({ "entry": entry, "note": note })))
-            } else {
-                Ok(SkillOut::KbRecord(json!({ "entry": entry })))
+            let mut note_parts = Vec::new();
+            if let Some(p) = provenance_note {
+                note_parts.push(p);
             }
+            if let Some(c) = coerced_note {
+                note_parts.push(c);
+            }
+            if let Some(w) = proj_warn.clone() {
+                note_parts.push(w);
+            }
+            let mut out = json!({ "entry": entry });
+            if !note_parts.is_empty()
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("note".to_string(), Value::String(note_parts.join(" ")));
+            }
+            if let Some(w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("projection_warning".to_string(), Value::String(w));
+            }
+            Ok(SkillOut::KbRecord(out))
         }
 
         SkillOp::KbSupersede {
@@ -642,7 +925,8 @@ pub fn execute_local_op(
             let tags = (!tags_vec.is_empty()).then_some(tags_vec);
 
             let local_existing = runtime.store.get_entry(&target_id)?;
-            let target_in_user_store = local_existing.is_none()
+            let target_in_user_store = !ctx.single_workspace_only
+                && local_existing.is_none()
                 && runtime
                     .open_user_store_read_only()
                     .and_then(|us| us.get_entry(&target_id).ok().flatten())
@@ -773,23 +1057,37 @@ pub fn execute_local_op(
                 links: None,
                 open_decision: Some(false),
             };
-            let entry = if target_in_user_store {
+            let (entry, proj_warn) = if target_in_user_store {
+                if runtime.in_transaction {
+                    return Err(CliError::Usage(
+                        "[fc_tx] Cannot execute cross-connection global user-store supersede inside an active SQLite SAVEPOINT"
+                            .into(),
+                    ));
+                }
                 let user_store = runtime.open_user_store_rw()?;
                 let entry = user_store.supersede_entry(&target_id, overrides)?;
                 let _ = runtime.embed_entry_in_store(&user_store, &entry);
-                entry
+                (entry, None)
             } else {
-                runtime.supersede_command(&target_id, overrides)?
+                runtime.supersede_command_with_warning(&target_id, overrides)?
             };
-            if let Some(note) = coerced_note {
-                Ok(SkillOut::KbSupersede(
-                    json!({ "entry": entry, "superseded_id": target_id, "note": note }),
-                ))
-            } else {
-                Ok(SkillOut::KbSupersede(
-                    json!({ "entry": entry, "superseded_id": target_id }),
-                ))
+            let mut out = json!({ "entry": entry, "superseded_id": target_id });
+            let mut note_parts = Vec::new();
+            if let Some(n) = coerced_note {
+                note_parts.push(n);
             }
+            if let Some(ref w) = proj_warn {
+                note_parts.push(w.clone());
+            }
+            if let Some(obj) = out.as_object_mut() {
+                if !note_parts.is_empty() {
+                    obj.insert("note".to_string(), Value::String(note_parts.join(" ")));
+                }
+                if let Some(w) = proj_warn {
+                    obj.insert("projection_warning".to_string(), Value::String(w));
+                }
+            }
+            Ok(SkillOut::KbSupersede(out))
         }
 
         SkillOp::KbWithdraw { id } => {
@@ -797,7 +1095,8 @@ pub fn execute_local_op(
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
             let local_existing = runtime.store.get_entry(&id)?;
-            let target_in_user_store = local_existing.is_none()
+            let target_in_user_store = !ctx.single_workspace_only
+                && local_existing.is_none()
                 && runtime
                     .open_user_store_read_only()
                     .and_then(|us| us.get_entry(&id).ok().flatten())
@@ -821,16 +1120,28 @@ pub fn execute_local_op(
                     "[fc_provenance] Refused withdrawing `human_decided` entry '{id}' from an automated agent caller without explicit human authorization."
                 )));
             }
-            let entry = if target_in_user_store {
+            let (entry, proj_warn) = if target_in_user_store {
+                if runtime.in_transaction {
+                    return Err(CliError::Usage(
+                        "[fc_tx] Cannot execute cross-connection global user-store withdrawal inside an active SQLite SAVEPOINT"
+                            .into(),
+                    ));
+                }
                 let user_store = runtime.open_user_store_rw()?;
-                user_store.withdraw_entry(&id)?
+                (user_store.withdraw_entry(&id)?, None)
             } else {
                 let entry = runtime.store.withdraw_entry(&id)?;
                 let _ = runtime.store.materialize_stale_tasks();
-                let _ = runtime.sync_jsonl_after_write();
-                entry
+                let proj_warn = runtime.sync_projection_committed_warning();
+                (entry, proj_warn)
             };
-            Ok(SkillOut::KbWithdraw(json!({ "entry": entry })))
+            let mut out = json!({ "entry": entry });
+            if let Some(w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("projection_warning".to_string(), Value::String(w));
+            }
+            Ok(SkillOut::KbWithdraw(out))
         }
 
         SkillOp::Decide { .. } => {
@@ -838,7 +1149,7 @@ pub fn execute_local_op(
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
             let (_, args_json) = op.to_mcp_call();
-            let val = apply_decision_from_json_with_caller(runtime, &args_json, ctx.caller)?;
+            let val = apply_decision_from_json_with_ctx(runtime, &args_json, &ctx)?;
             Ok(SkillOut::Decide(val))
         }
 
@@ -943,6 +1254,43 @@ pub fn execute_local_op(
                 id.to_ascii_lowercase().as_str(),
                 "next_ready" | "next-ready" | "auto" | "all_ready" | "all-ready"
             );
+            if ctx.restrict_consumer_ops {
+                if is_auto_id
+                    || force
+                    || !show.is_empty()
+                    || orient
+                    || !claim_paths.is_empty()
+                    || lease_ttl_secs.is_some()
+                    || matches!(status_norm.as_str(), "begin" | "finish")
+                    || next_id.is_some()
+                    || chain_next_ready == Some(true)
+                {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Privileged task transition options (`force`, `show`, leases, compound `begin`/`finish`, or automatic/chained claiming) are not permitted on the consumer /mcp gateway"
+                            .into(),
+                    ));
+                }
+                let effective_recheck = if status_norm == "cancel" || status_norm == "canceled" {
+                    recheck_note.or(reason)
+                } else {
+                    recheck_note
+                };
+                let task = runtime.transition_task_command(
+                    &id,
+                    &status,
+                    TransitionOptions {
+                        owner: None,
+                        waiting_on,
+                        recheck_note: effective_recheck,
+                        verified_by,
+                        require_verified_by: None,
+                        soft_claim_paths: None,
+                        force: None,
+                        lease_fence: None,
+                    },
+                )?;
+                return Ok(SkillOut::TaskTransition(json!({ "task": task })));
+            }
             if status_norm == "begin"
                 || (is_agent
                     && (status_norm == "start" || status_norm == "in_progress")
@@ -1149,12 +1497,12 @@ pub fn execute_local_op(
         }
 
         SkillOp::Batch { payload } => {
-            let val = invoke_batch_json_with_caller(runtime, &payload, ctx.caller)?;
+            let val = execute_batch_op(runtime, &ctx, &payload)?;
             Ok(SkillOut::Batch(val))
         }
 
         SkillOp::Code { code } => {
-            let val = execute_code_mode(runtime, &code)?;
+            let val = execute_code_mode_with_ctx(runtime, &ctx, &code)?;
             Ok(SkillOut::Code(val))
         }
 
@@ -1306,6 +1654,8 @@ pub fn execute_local_op(
             harness,
             title,
             turns,
+            from_turn,
+            delivery_id,
         } => {
             if !knowledge_on {
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
@@ -1316,11 +1666,27 @@ pub fn execute_local_op(
                 harness,
             );
             meta.title = title;
-            let stored = runtime.sessions.ingest_session(meta, &turns)?;
+            let stored = runtime.sessions.ingest_session_idempotent(
+                meta,
+                &turns,
+                delivery_id.as_deref(),
+                from_turn,
+            )?;
             Ok(SkillOut::SessionsIngest(json!({ "session": stored })))
         }
 
-        SkillOp::VaultSearch {
+        SkillOp::DocsIndex {
+            pull_models,
+            sync_projection,
+        } => {
+            if !knowledge_on {
+                return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+            }
+            let out = runtime.docs_index_command(pull_models, sync_projection)?;
+            Ok(SkillOut::DocsIndex(out))
+        }
+
+        SkillOp::DocsSearch {
             query,
             folder,
             tags,
@@ -1330,17 +1696,17 @@ pub fn execute_local_op(
             if !knowledge_on {
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
-            let out = runtime.vault_search_command(
+            let out = runtime.docs_search_command(
                 &query,
                 folder.as_deref(),
                 &tags,
                 limit,
                 include_memories,
             )?;
-            Ok(SkillOut::VaultSearch(out))
+            Ok(SkillOut::DocsSearch(out))
         }
 
-        SkillOp::VaultRead {
+        SkillOp::DocsRead {
             path,
             heading,
             max_chars,
@@ -1348,11 +1714,11 @@ pub fn execute_local_op(
             if !knowledge_on {
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
-            let view = runtime.vault_read_command(&path, heading.as_deref(), max_chars)?;
-            Ok(SkillOut::VaultRead(serde_json::to_value(view)?))
+            let view = runtime.docs_read_command(&path, heading.as_deref(), max_chars)?;
+            Ok(SkillOut::DocsRead(serde_json::to_value(view)?))
         }
 
-        SkillOp::VaultInboxWrite {
+        SkillOp::DocsInboxWrite {
             title,
             content,
             append,
@@ -1360,10 +1726,1303 @@ pub fn execute_local_op(
             if !knowledge_on {
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
-            let outcome = runtime.vault_write_inbox_command(&title, &content, append)?;
-            Ok(SkillOut::VaultInboxWrite(serde_json::to_value(outcome)?))
+            if runtime.in_transaction {
+                return Err(CliError::Usage(
+                    "[fc_tx] Cannot execute filesystem `docs_inbox` write inside an active SQLite SAVEPOINT"
+                        .into(),
+                ));
+            }
+            let outcome = runtime.docs_write_inbox_command(&title, &content, append)?;
+            Ok(SkillOut::DocsInboxWrite(serde_json::to_value(outcome)?))
         }
     }
+}
+
+fn execute_search_op(
+    runtime: &mut AppRuntime,
+    ctx: ExecutionContext,
+    args: &Value,
+) -> Result<Value, CliError> {
+    let mode = str_arg(args, &["mode"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let target = str_arg(args, &["target"])
+        .unwrap_or_else(|| {
+            if str_arg(args, &["session_id", "sessionId"]).is_some() {
+                "sessions".to_string()
+            } else if runtime.docs_is_active()
+                && !matches!(mode.as_str(), "brief" | "check" | "ref")
+            {
+                "docs".to_string()
+            } else {
+                "kb".to_string()
+            }
+        })
+        .to_ascii_lowercase();
+
+    match target.as_str() {
+        "session_read" => {
+            let op = SkillOp::from_mcp_call("fc_sessions_read", args)?
+                .ok_or_else(|| CliError::Usage("invalid session_read arguments".into()))?;
+            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+        }
+        "sessions" | "l2" => {
+            let eff_mode = if mode.is_empty() {
+                if str_arg(args, &["session_id", "sessionId"]).is_some() {
+                    "read"
+                } else if bool_arg(args, &["episodes_only", "episodesOnly"]).unwrap_or(false) {
+                    "episodes"
+                } else if str_arg(args, &["query", "q"]).is_some() {
+                    "search"
+                } else {
+                    "list"
+                }
+            } else {
+                mode.as_str()
+            };
+            let mut forwarded = args.as_object().cloned().unwrap_or_default();
+            forwarded.insert("mode".to_string(), Value::String(eff_mode.to_string()));
+            let op = SkillOp::from_mcp_call("fc_sessions_search", &Value::Object(forwarded))?
+                .ok_or_else(|| CliError::Usage("invalid sessions search arguments".into()))?;
+            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+        }
+        "docs" => {
+            if mode == "read" || str_arg(args, &["file", "rel_path", "path"]).is_some() {
+                let mut forwarded = args.as_object().cloned().unwrap_or_default();
+                if !forwarded.contains_key("path")
+                    && let Some(p) = str_arg(args, &["file", "rel_path"])
+                {
+                    forwarded.insert("path".to_string(), Value::String(p));
+                }
+                let op = SkillOp::from_mcp_call("fc_docs_read", &Value::Object(forwarded))?
+                    .ok_or_else(|| CliError::Usage("invalid docs read arguments".into()))?;
+                Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            } else {
+                let op = SkillOp::from_mcp_call("fc_docs_search", args)?
+                    .ok_or_else(|| CliError::Usage("invalid docs search arguments".into()))?;
+                Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            }
+        }
+        "ref" | "reference" => {
+            let mut forwarded = args.as_object().cloned().unwrap_or_default();
+            forwarded.insert("mode".to_string(), Value::String("ref".to_string()));
+            let op = SkillOp::from_mcp_call("fc_kb_query", &Value::Object(forwarded))?
+                .ok_or_else(|| CliError::Usage("invalid reference search arguments".into()))?;
+            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+        }
+        "brief" => {
+            let op = SkillOp::from_mcp_call("fc_kb_brief", args)?
+                .ok_or_else(|| CliError::Usage("invalid brief arguments".into()))?;
+            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+        }
+        _ => {
+            let tool = match mode.as_str() {
+                "brief" => "fc_kb_brief",
+                "check" => "fc_kb_check",
+                _ => "fc_kb_query",
+            };
+            let op = SkillOp::from_mcp_call(tool, args)?
+                .ok_or_else(|| CliError::Usage(format!("invalid {tool} arguments")))?;
+            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+        }
+    }
+}
+
+pub fn apply_decision_from_json_with_ctx(
+    runtime: &mut AppRuntime,
+    args: &Value,
+    ctx: &ExecutionContext,
+) -> Result<Value, CliError> {
+    let caller = ctx.caller;
+    let has_pre_answer = str_arg(args, &["pre_answer", "preAnswer"]).is_some();
+    let action = str_arg(args, &["action", "op"]).unwrap_or_else(|| {
+        if has_pre_answer {
+            "preanswer".to_string()
+        } else if str_arg(args, &["answer", "choice"]).is_some() {
+            "answer".to_string()
+        } else {
+            "open".to_string()
+        }
+    });
+    let action_norm = action.trim().to_ascii_lowercase();
+    if ctx.restrict_consumer_ops
+        && (has_pre_answer || !matches!(action_norm.as_str(), "open" | "answer" | "list"))
+    {
+        return Err(CliError::Usage(format!(
+            "[fc_authz] Decision action '{action_norm}' is not permitted on the consumer /mcp gateway"
+        )));
+    }
+
+    match action_norm.as_str() {
+        "list" => {
+            let open_only = bool_arg(args, &["open_only", "openOnly"]).unwrap_or(false);
+            let decisions: Vec<_> = runtime
+                .store
+                .list_active_entries()?
+                .into_iter()
+                .filter(|e| e.kind == EntryKind::Decision && (!open_only || e.open_decision))
+                .collect();
+            Ok(json!({ "decisions": decisions, "count": decisions.len() }))
+        }
+        "reject" | "rejection" => {
+            let rej_kind = str_arg(args, &["rejection_kind", "rejectionKind", "kind"])
+                .unwrap_or_else(|| "permanent".to_string())
+                .to_ascii_lowercase();
+            let valid_kind = match rej_kind.as_str() {
+                "permanent" | "transient" | "owner_call" | "not_ours" | "already_fixed" => rej_kind,
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "invalid rejection_kind '{other}' (expected permanent, transient, owner_call, not_ours, or already_fixed)"
+                    )));
+                }
+            };
+            let target_cand = str_arg(args, &["candidate_id", "candidateId", "target_id", "id"]);
+            let title = str_arg(args, &["title", "question"]).unwrap_or_else(|| {
+                format!(
+                    "Rejected ({valid_kind}): {}",
+                    target_cand.as_deref().unwrap_or("candidate")
+                )
+            });
+            let mut body = str_arg(args, &["body", "reason", "answer"]).unwrap_or_default();
+            if let Some(retry_utc) = str_arg(
+                args,
+                &["retry_after_utc", "retryAfterUtc", "not_before_utc"],
+            ) {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(&format!("Retry after UTC: {retry_utc}"));
+            }
+            let quote = str_arg(args, &["source_quote", "sourceQuote"]);
+            let auth = if quote.as_deref().is_some_and(|q| {
+                runtime
+                    .store
+                    .verify_authenticated_prompt_quote(q)
+                    .unwrap_or(false)
+            }) {
+                Authority::HumanDecided
+            } else {
+                Authority::AgentObserved
+            };
+            let mut tags = str_array_arg(args, &["tags", "tag"]);
+            let rtag = format!("rejection:{valid_kind}");
+            if !tags.contains(&rtag) {
+                tags.push(rtag);
+            }
+            if let Some(ref cid) = target_cand {
+                let ctag = format!("candidate:{cid}");
+                if !tags.contains(&ctag) {
+                    tags.push(ctag);
+                }
+            }
+            let entry_id = str_arg(args, &["id"]).or_else(|| {
+                target_cand
+                    .as_deref()
+                    .map(|c| format!("rej-{}", fc_core::sanitize_slug(c)))
+            });
+            let entry = runtime.store.record_entry(NewEntry {
+                id: entry_id,
+                scope: runtime.default_scope(),
+                kind: EntryKind::Decision,
+                authority: auth,
+                title,
+                body,
+                source_quote: quote,
+                rule_effect: RuleEffect::Guide,
+                always_include: valid_kind != "transient",
+                tags,
+                anchors: runtime
+                    .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
+                links: Vec::new(),
+                open_decision: false,
+            })?;
+            let _ = runtime.embed_single_entry(&entry);
+            let proj_warn = runtime.sync_projection_committed_warning();
+            let mut out = json!({ "decision": entry, "rejection_kind": valid_kind });
+            if let Some(w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("projection_warning".to_string(), Value::String(w));
+            }
+            Ok(out)
+        }
+        "answer" => {
+            let id = str_arg(args, &["id", "decision_id", "decisionId"])
+                .ok_or_else(|| CliError::Usage("missing decision 'id'".into()))?;
+            let answer = str_arg(args, &["answer", "choice", "body"])
+                .ok_or_else(|| CliError::Usage("missing 'answer'".into()))?;
+            let quote = str_arg(args, &["source_quote", "sourceQuote"]);
+            let auth_override = str_arg(args, &["authority"]).and_then(|a| Authority::parse(&a));
+            if caller == CallerOrigin::Agent
+                && exp_r1_consensus_enabled()
+                && runtime.store.has_authenticated_session_prompts()?
+            {
+                let verified_human = quote.as_deref().is_some_and(|q| {
+                    runtime
+                        .store
+                        .verify_authenticated_prompt_quote(q)
+                        .unwrap_or(false)
+                }) || runtime
+                    .store
+                    .verify_authenticated_prompt_quote(&answer)
+                    .unwrap_or(false);
+                if !verified_human {
+                    return Err(CliError::Usage(format!(
+                        "[fc_provenance] Refused answering open human decision '{id}' without a verified quote from an authenticated user prompt (untrusted repo files, comments, and agent guesses cannot resolve human decisions; keep '{id}' open in `Needs you`)."
+                    )));
+                }
+            }
+            let (entry, proj_warn) = runtime.answer_decision_command_with_warning(
+                &id,
+                &answer,
+                quote.as_deref(),
+                Some(auth_override.unwrap_or(Authority::HumanDecided)),
+            )?;
+            let mut out = json!({ "decision": entry });
+            if let Some(w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("projection_warning".to_string(), Value::String(w));
+            }
+            Ok(out)
+        }
+        "preanswer" | "pre_answer" => {
+            let pre_ans = str_arg(args, &["pre_answer", "preAnswer", "answer", "choice"])
+                .ok_or_else(|| CliError::Usage("missing 'pre_answer'".into()))?;
+            let quote =
+                str_arg(args, &["source_quote", "sourceQuote"]).or_else(|| Some(pre_ans.clone()));
+            let mut dec_links = Vec::new();
+            for req in str_array_arg(args, &["requires", "blocked_by", "blockedBy"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Requires, &req)?);
+            }
+            for u in str_array_arg(args, &["uses"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Uses, &u)?);
+            }
+
+            if let Some(id) = str_arg(args, &["id", "decision_id", "decisionId"])
+                && let Some(mut existing) = runtime.store.get_entry(&id)?
+            {
+                if existing.kind != EntryKind::Decision {
+                    return Err(CliError::Usage(format!(
+                        "cannot pre-answer entry '{id}': entry kind is '{}', expected 'decision'",
+                        existing.kind.as_str()
+                    )));
+                }
+                existing.open_decision = true;
+                if !existing.tags.iter().any(|t| t == "horizon:preanswered") {
+                    existing.tags.push("horizon:preanswered".to_string());
+                }
+                existing.body = format!(
+                    "{}\n\nHorizon Pre-Answer (auto-consume only while linked uses premises hold): {pre_ans}",
+                    existing.body.trim()
+                )
+                .trim()
+                .to_string();
+                if let Some(q) = quote {
+                    existing.source_quote = Some(q);
+                }
+                for ul in dec_links {
+                    if !existing.links.iter().any(|l| {
+                        l.relation == ul.relation
+                            && l.target_kind == ul.target_kind
+                            && l.target_ref == ul.target_ref
+                    }) {
+                        existing.links.push(ul);
+                    }
+                }
+                existing.updated_at = fc_core::next_timestamp_after([existing.updated_at.as_str()]);
+                runtime.store.put_entry(&existing)?;
+                let _ = runtime.embed_single_entry(&existing);
+                let proj_warn = runtime.sync_projection_committed_warning();
+                let mut out = json!({ "decision": existing });
+                if let Some(w) = proj_warn
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert("projection_warning".to_string(), Value::String(w));
+                }
+                return Ok(out);
+            }
+
+            let title = str_arg(args, &["title", "question"]).ok_or_else(|| {
+                CliError::Usage("missing decision 'title' or existing 'id'".into())
+            })?;
+            let raw_body = str_arg(args, &["body", "context"]).unwrap_or_default();
+            let recommended = str_arg(args, &["recommended", "recommendation"]);
+            let options = str_array_arg(args, &["options", "option"]);
+            let mut formatted = format_decision_body(&raw_body, recommended.as_deref(), &options);
+            if !formatted.is_empty() {
+                formatted.push_str("\n\n");
+            }
+            formatted.push_str(&format!(
+                "Horizon Pre-Answer (auto-consume only while linked uses premises hold): {pre_ans}"
+            ));
+            let mut tags = str_array_arg(args, &["tags", "tag"]);
+            if !tags.iter().any(|t| t == "horizon:preanswered") {
+                tags.push("horizon:preanswered".to_string());
+            }
+
+            let (entry, proj_warn) =
+                runtime.open_decision_command_with_warning(OpenDecisionInput {
+                    id: str_arg(args, &["id"]),
+                    scope: runtime.default_scope(),
+                    title,
+                    body: formatted,
+                    authority: Authority::HumanStated,
+                    source_quote: quote,
+                    tags,
+                    anchors: runtime
+                        .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
+                    links: dec_links,
+                })?;
+            let mut out = json!({ "decision": entry });
+            if let Some(w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("projection_warning".to_string(), Value::String(w));
+            }
+            Ok(out)
+        }
+        _ => {
+            let title = str_arg(args, &["title", "question"])
+                .ok_or_else(|| CliError::Usage("missing decision 'title'".into()))?;
+            let raw_body = str_arg(args, &["body", "context"]).unwrap_or_default();
+            let recommended = str_arg(args, &["recommended", "recommendation"]);
+            let options = str_array_arg(args, &["options", "option"]);
+            let mut formatted_body =
+                format_decision_body(&raw_body, recommended.as_deref(), &options);
+            let mut tags = str_array_arg(args, &["tags", "tag"]);
+            if let Some(pa) = str_arg(args, &["pre_answer", "preAnswer"]) {
+                if !formatted_body.is_empty() {
+                    formatted_body.push_str("\n\n");
+                }
+                formatted_body.push_str(&format!(
+                    "Horizon Pre-Answer (auto-consume only while linked uses premises hold): {pa}"
+                ));
+                if !tags.iter().any(|t| t == "horizon:preanswered") {
+                    tags.push("horizon:preanswered".to_string());
+                }
+            }
+            let mut dec_links = Vec::new();
+            for req in str_array_arg(args, &["requires", "blocked_by", "blockedBy"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Requires, &req)?);
+            }
+            for u in str_array_arg(args, &["uses"]) {
+                dec_links.push(runtime.resolve_task_link(LinkRelation::Uses, &u)?);
+            }
+
+            let quote = str_arg(args, &["source_quote", "sourceQuote"])
+                .or_else(|| str_arg(args, &["pre_answer", "preAnswer"]));
+            let auth = if quote.is_some() && tags.iter().any(|t| t == "horizon:preanswered") {
+                Authority::HumanStated
+            } else {
+                Authority::AgentObserved
+            };
+
+            let (entry, proj_warn) =
+                runtime.open_decision_command_with_warning(OpenDecisionInput {
+                    id: str_arg(args, &["id"]),
+                    scope: runtime.default_scope(),
+                    title,
+                    body: formatted_body,
+                    authority: auth,
+                    source_quote: quote,
+                    tags,
+                    anchors: runtime
+                        .parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?,
+                    links: dec_links,
+                })?;
+            let mut out = json!({ "decision": entry });
+            if let Some(w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("projection_warning".to_string(), Value::String(w));
+            }
+            Ok(out)
+        }
+    }
+}
+
+pub fn format_decision_body(
+    raw_body: &str,
+    recommended: Option<&str>,
+    options: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    let trimmed = raw_body.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    if let Some(rec) = recommended.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("Recommended: {rec}"));
+    }
+    if !options.is_empty() {
+        let mut opt_block = String::from("Options:\n");
+        for o in options {
+            opt_block.push_str(&format!("- {o}\n"));
+        }
+        parts.push(opt_block.trim_end().to_string());
+    }
+    parts.join("\n\n")
+}
+
+/// Transactional batch executor wrapping all SQLite mutations in one named SQLite `SAVEPOINT`
+/// (rolling back cleanly on any error) and deferring projection export until after commit.
+pub fn execute_batch_op(
+    runtime: &mut AppRuntime,
+    ctx: &ExecutionContext,
+    args: &Value,
+) -> Result<Value, CliError> {
+    let knowledge_on =
+        !ctx.enforce_layer_gates || runtime.config.layers.contains(&Layer::Knowledge);
+    let tasks_on = !ctx.enforce_layer_gates || runtime.config.layers.contains(&Layer::Tasks);
+    let batch_stream = str_arg(args, &["stream"]).or_else(|| {
+        std::env::var("FIRECLICK_STREAM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let batch_orient = bool_arg(args, &["orient", "include_orient"]).unwrap_or(false);
+
+    let mut entries_vec: Vec<Value> = args
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single) = args.get("entry")
+        && single.is_object()
+    {
+        entries_vec.push(single.clone());
+    }
+    let mut supersedes_vec: Vec<Value> = args
+        .get("supersedes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single) = args.get("supersede")
+        && single.is_object()
+    {
+        supersedes_vec.push(single.clone());
+    }
+    let mut decisions_vec: Vec<Value> = args
+        .get("decisions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single) = args.get("decision")
+        && single.is_object()
+    {
+        decisions_vec.push(single.clone());
+    }
+    let mut tasks_vec: Vec<Value> = args
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single) = args.get("task")
+        && single.is_object()
+    {
+        tasks_vec.push(single.clone());
+    }
+    let mut transitions_vec: Vec<Value> = args
+        .get("transitions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single) = args.get("transition")
+        && single.is_object()
+    {
+        transitions_vec.push(single.clone());
+    }
+    let mut validations_vec: Vec<Value> = args
+        .get("validations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(single_val) = args.get("validation")
+        && single_val.is_object()
+    {
+        validations_vec.push(single_val.clone());
+    }
+    let withdraw_id = str_arg(args, &["withdraw_id", "withdrawId"]);
+    let docs_inbox = args.get("docs_inbox").filter(|v| v.is_object()).cloned();
+    let secretary_answer = args
+        .get("secretary_answer")
+        .and_then(Value::as_object)
+        .cloned();
+
+    if !knowledge_on
+        && (!entries_vec.is_empty()
+            || !supersedes_vec.is_empty()
+            || !decisions_vec.is_empty()
+            || withdraw_id.is_some()
+            || docs_inbox.is_some())
+    {
+        return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+    }
+    if !tasks_on && (!tasks_vec.is_empty() || !transitions_vec.is_empty()) {
+        return Err(CliError::Usage("Layer 'tasks' is disabled".into()));
+    }
+
+    // Build intra-batch symbolic `ref` -> (`"entry"|"task"`, `real_id`) table and invert `blocks` edges.
+    let mut ref_map: std::collections::BTreeMap<String, (&'static str, String)> =
+        std::collections::BTreeMap::new();
+
+    for (idx, item) in entries_vec.iter_mut().enumerate() {
+        let existing_id = str_arg(item, &["id"]);
+        let sym_ref = str_arg(item, &["ref"]);
+        let kind_slug = str_arg(item, &["kind"]).unwrap_or_else(|| "fact".to_string());
+        let assigned_id = match (&existing_id, &sym_ref) {
+            (Some(id), _) => Some(id.clone()),
+            (None, Some(r)) => {
+                let slug = fc_core::sanitize_slug(r);
+                let gen_id = if slug.is_empty() {
+                    format!("{kind_slug}-batch-{idx}")
+                } else {
+                    format!("{kind_slug}-{slug}")
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            (None, None) => None,
+        };
+        if let Some(real_id) = assigned_id {
+            if let Some(r) = sym_ref {
+                ref_map.insert(r, ("entry", real_id.clone()));
+            }
+            ref_map.entry(real_id.clone()).or_insert(("entry", real_id));
+        }
+    }
+
+    for (idx, item) in decisions_vec.iter_mut().enumerate() {
+        let action = str_arg(item, &["action"]).unwrap_or_else(|| "open".to_string());
+        let existing_id = str_arg(item, &["id", "decision_id", "decisionId"]);
+        let sym_ref = str_arg(item, &["ref"]);
+        let has_blocks = !str_array_arg(item, &["blocks"]).is_empty();
+        let assigned_id = match (&existing_id, &sym_ref) {
+            (Some(id), _) => Some(id.clone()),
+            (None, Some(r)) if !action.eq_ignore_ascii_case("answer") => {
+                let slug = fc_core::sanitize_slug(r);
+                let gen_id = if slug.is_empty() {
+                    format!("dec-batch-{idx}")
+                } else if slug.starts_with("dec-") {
+                    slug
+                } else {
+                    format!("dec-{slug}")
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            (None, None) if has_blocks && !action.eq_ignore_ascii_case("answer") => {
+                let title_slug = str_arg(item, &["title", "question"])
+                    .map(|t| fc_core::sanitize_slug(&t))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("batch-{idx}"));
+                let gen_id = format!("dec-{}", title_slug.chars().take(32).collect::<String>());
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            _ => None,
+        };
+        if let Some(real_id) = assigned_id {
+            if let Some(r) = sym_ref {
+                ref_map.insert(r, ("entry", real_id.clone()));
+            }
+            ref_map.entry(real_id.clone()).or_insert(("entry", real_id));
+        }
+    }
+
+    for (idx, item) in tasks_vec.iter_mut().enumerate() {
+        if batch_stream.is_some()
+            && str_arg(item, &["stream"]).is_none()
+            && let Some(obj) = item.as_object_mut()
+            && let Some(ref st) = batch_stream
+        {
+            obj.insert("stream".to_string(), Value::String(st.clone()));
+        }
+        let existing_id = str_arg(item, &["id"]);
+        let sym_ref = str_arg(item, &["ref"]);
+        let has_blocks = !str_array_arg(item, &["blocks"]).is_empty();
+        let assigned_id = match (&existing_id, &sym_ref) {
+            (Some(id), _) => Some(id.clone()),
+            (None, Some(r)) => {
+                let slug = fc_core::sanitize_slug(r);
+                let gen_id = if slug.is_empty() {
+                    format!("task-batch-{idx}")
+                } else if slug.starts_with("task-") {
+                    slug
+                } else {
+                    format!("task-{slug}")
+                };
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            (None, None) if has_blocks => {
+                let title_slug = str_arg(item, &["title"])
+                    .map(|t| fc_core::sanitize_slug(&t))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("batch-{idx}"));
+                let gen_id = format!("task-{}", title_slug.chars().take(32).collect::<String>());
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(gen_id.clone()));
+                }
+                Some(gen_id)
+            }
+            _ => None,
+        };
+        if let Some(real_id) = assigned_id {
+            if let Some(r) = sym_ref {
+                ref_map.insert(r, ("task", real_id.clone()));
+            }
+            ref_map.entry(real_id.clone()).or_insert(("task", real_id));
+        }
+    }
+
+    // Invert reverse `blocks` edges -> `extra_requires[target_bare_id]`.
+    let mut extra_requires: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for item in &decisions_vec {
+        if let Some(this_id) = str_arg(item, &["id", "decision_id", "decisionId"]) {
+            for b in str_array_arg(item, &["blocks"]) {
+                let resolved_target = resolve_batch_symbolic_ref(&b, &ref_map);
+                let bare_target = strip_link_prefix(&resolved_target).to_string();
+                let dep = format!("entry:{this_id}");
+                let list = extra_requires.entry(bare_target).or_default();
+                if !list.contains(&dep) {
+                    list.push(dep);
+                }
+            }
+        }
+    }
+    for item in &tasks_vec {
+        if let Some(this_id) = str_arg(item, &["id"]) {
+            for b in str_array_arg(item, &["blocks"]) {
+                let resolved_target = resolve_batch_symbolic_ref(&b, &ref_map);
+                let bare_target = strip_link_prefix(&resolved_target).to_string();
+                let dep = format!("task:{this_id}");
+                let list = extra_requires.entry(bare_target).or_default();
+                if !list.contains(&dep) {
+                    list.push(dep);
+                }
+            }
+        }
+    }
+
+    let mut consumed_extra_targets: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for item in &mut decisions_vec {
+        let mut reqs: Vec<String> = str_array_arg(item, &["requires", "blocked_by", "blockedBy"])
+            .into_iter()
+            .map(|r| resolve_batch_symbolic_ref(&r, &ref_map))
+            .collect();
+        if let Some(this_id) = str_arg(item, &["id", "decision_id", "decisionId"])
+            && let Some(extras) = extra_requires.get(&this_id)
+        {
+            consumed_extra_targets.insert(this_id);
+            for ex in extras {
+                if !reqs.contains(ex) {
+                    reqs.push(ex.clone());
+                }
+            }
+        }
+        let uses: Vec<String> = str_array_arg(item, &["uses"])
+            .into_iter()
+            .map(|u| resolve_batch_symbolic_ref(&u, &ref_map))
+            .collect();
+        if let Some(obj) = item.as_object_mut() {
+            if !reqs.is_empty() {
+                obj.insert(
+                    "requires".to_string(),
+                    Value::Array(reqs.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !uses.is_empty() {
+                obj.insert(
+                    "uses".to_string(),
+                    Value::Array(uses.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+    }
+
+    for item in &mut tasks_vec {
+        let mut reqs: Vec<String> = str_array_arg(item, &["requires", "blocked_by", "blockedBy"])
+            .into_iter()
+            .map(|r| resolve_batch_symbolic_ref(&r, &ref_map))
+            .collect();
+        if let Some(this_id) = str_arg(item, &["id"])
+            && let Some(extras) = extra_requires.get(&this_id)
+        {
+            consumed_extra_targets.insert(this_id);
+            for ex in extras {
+                if !reqs.contains(ex) {
+                    reqs.push(ex.clone());
+                }
+            }
+        }
+        let uses: Vec<String> = str_array_arg(item, &["uses"])
+            .into_iter()
+            .map(|u| resolve_batch_symbolic_ref(&u, &ref_map))
+            .collect();
+        if let Some(obj) = item.as_object_mut() {
+            if !reqs.is_empty() {
+                obj.insert(
+                    "requires".to_string(),
+                    Value::Array(reqs.into_iter().map(Value::String).collect()),
+                );
+            }
+            if !uses.is_empty() {
+                obj.insert(
+                    "uses".to_string(),
+                    Value::Array(uses.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+    }
+
+    for item in &mut transitions_vec {
+        let resolved_id = str_arg(item, &["id", "task_id", "taskId"]).map(|raw| {
+            let r = resolve_batch_symbolic_ref(&raw, &ref_map);
+            strip_link_prefix(&r).to_string()
+        });
+        let resolved_next = str_arg(item, &["next_id", "nextId"]).map(|raw| {
+            let r = resolve_batch_symbolic_ref(&raw, &ref_map);
+            strip_link_prefix(&r).to_string()
+        });
+        if let Some(obj) = item.as_object_mut() {
+            if let Some(id_val) = resolved_id {
+                obj.insert("id".to_string(), Value::String(id_val));
+            }
+            if let Some(next_val) = resolved_next {
+                obj.insert("next_id".to_string(), Value::String(next_val));
+            }
+            if batch_stream.is_some()
+                && !obj.contains_key("stream")
+                && let Some(ref st) = batch_stream
+            {
+                obj.insert("stream".to_string(), Value::String(st.clone()));
+            }
+        }
+    }
+
+    let begin_all = bool_arg(args, &["begin_all_ready", "beginAllReady"]).unwrap_or(false)
+        || str_arg(args, &["begin_ready", "beginReady"])
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "all" | "all_ready"));
+    let begin_one = bool_arg(args, &["begin_ready", "beginReady"]).unwrap_or(false);
+
+    // Preflight transactional & authorization boundary checks BEFORE starting a SQLite SAVEPOINT:
+    // 1. Cross-project `secretary_answer` requires host-admin + human operator capability and
+    //    cannot share a SQLite transaction with local workspace mutations or filesystem writes.
+    let has_sqlite_batch_work = !entries_vec.is_empty()
+        || !supersedes_vec.is_empty()
+        || !decisions_vec.is_empty()
+        || !tasks_vec.is_empty()
+        || !transitions_vec.is_empty()
+        || !validations_vec.is_empty()
+        || withdraw_id.is_some()
+        || !extra_requires.is_empty()
+        || begin_all
+        || begin_one;
+    if let Some(ref sec) = secretary_answer {
+        if !knowledge_on {
+            return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+        }
+        if !ctx.allow_host_admin
+            || ctx.single_workspace_only
+            || ctx.caller != CallerOrigin::HumanOperator
+        {
+            return Err(CliError::Usage(
+                "[fc_authz] Cross-project `secretary_answer` requires a local HumanOperator caller and is not permitted over server RPC or from automated agents"
+                    .into(),
+            ));
+        }
+        if has_sqlite_batch_work || docs_inbox.is_some() || runtime.in_transaction {
+            return Err(CliError::Usage(
+                "[fc_tx] Cannot combine cross-project `secretary_answer` with local mutations, `docs_inbox`, or an outer `fc_code` SAVEPOINT; invoke `secretary_answer` in its own call."
+                    .into(),
+            ));
+        }
+        let project = sec
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::Usage("secretary_answer requires `project`".into()))?;
+        let decision_id = sec
+            .get("decision_id")
+            .or_else(|| sec.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::Usage("secretary_answer requires `decision_id`".into()))?;
+        let answer = sec
+            .get("answer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::Usage("secretary_answer requires `answer`".into()))?;
+        let sec_out = crate::secretary::secretary_answer_decision(
+            &runtime.home,
+            project,
+            decision_id,
+            answer,
+        )?;
+        return Ok(json!({
+            "recorded_entries": [],
+            "superseded_entries": [],
+            "decisions": [],
+            "upserted_tasks": [],
+            "recorded_validations": [],
+            "transitioned_tasks": [],
+            "notes": [],
+            "secretary_answer": sec_out,
+            "frontier": Value::Null,
+        }));
+    }
+
+    // 2. Filesystem `docs_inbox` writes cannot participate in a SQLite SAVEPOINT rollback
+    //    (reject combining `docs_inbox` with SQLite mutations or an outer `fc_code` SAVEPOINT).
+    if let Some(ref inbox_val) = docs_inbox {
+        if has_sqlite_batch_work || runtime.in_transaction {
+            return Err(CliError::Usage(
+                "[fc_tx] Cannot combine filesystem `docs_inbox` writes with SQLite mutations or an outer `fc_code` SAVEPOINT; invoke `docs_inbox` in its own standalone `fc_batch` call."
+                    .into(),
+            ));
+        }
+        let inbox_op = SkillOp::from_mcp_call("fc_docs_inbox_write", inbox_val)?
+            .ok_or_else(|| CliError::Usage("invalid docs_inbox payload".into()))?;
+        let out = execute_local_op(runtime, ctx, inbox_op)?.into_json();
+        return Ok(json!({
+            "recorded_entries": [],
+            "superseded_entries": [],
+            "decisions": [],
+            "upserted_tasks": [],
+            "recorded_validations": [],
+            "transitioned_tasks": [],
+            "notes": [],
+            "docs_inbox": out,
+            "frontier": Value::Null,
+        }));
+    }
+
+    // 3. Parse EVERY batch item into typed `SkillOp` ONCE before preflight & transaction so
+    //    store-target classification and execution can never disagree on field aliases.
+    let mut parsed_entries: Vec<SkillOp> = Vec::with_capacity(entries_vec.len());
+    for item in &entries_vec {
+        let op = SkillOp::from_mcp_call("fc_kb_record", item)?
+            .ok_or_else(|| CliError::Usage("invalid batch entry item".into()))?;
+        parsed_entries.push(op);
+    }
+    let mut parsed_supersedes: Vec<SkillOp> = Vec::with_capacity(supersedes_vec.len());
+    for item in &supersedes_vec {
+        let op = SkillOp::from_mcp_call("fc_kb_supersede", item)?
+            .ok_or_else(|| CliError::Usage("invalid batch supersede item".into()))?;
+        parsed_supersedes.push(op);
+    }
+    let mut parsed_tasks: Vec<SkillOp> = Vec::with_capacity(tasks_vec.len());
+    for item in &tasks_vec {
+        let op = SkillOp::from_mcp_call("fc_task_upsert", item)?
+            .ok_or_else(|| CliError::Usage("invalid batch task item".into()))?;
+        parsed_tasks.push(op);
+    }
+    let mut parsed_transitions: Vec<SkillOp> = Vec::with_capacity(transitions_vec.len());
+    for item in &transitions_vec {
+        let op = SkillOp::from_mcp_call("fc_task_transition", item)?
+            .ok_or_else(|| CliError::Usage("invalid batch transition item".into()))?;
+        parsed_transitions.push(op);
+    }
+
+    // 4. Enforce single-SQLite-store atomicity on project workspaces directly over parsed ops.
+    if !runtime.config.workspace.is_global_user() {
+        let mut user_store_ops = 0usize;
+        let mut project_store_ops = 0usize;
+        let user_ro = runtime.open_user_store_read_only();
+
+        for op in &parsed_entries {
+            if let SkillOp::KbRecord { scope, .. } = op
+                && runtime.parse_scope(scope.as_deref()).kind == fc_core::ScopeKind::User
+            {
+                user_store_ops += 1;
+            } else {
+                project_store_ops += 1;
+            }
+        }
+        for op in &parsed_supersedes {
+            let tid = if let SkillOp::KbSupersede { id, .. } = op {
+                id.as_str()
+            } else {
+                ""
+            };
+            let in_local = !tid.is_empty() && runtime.store.get_entry(tid)?.is_some();
+            let in_user = !ctx.single_workspace_only
+                && !tid.is_empty()
+                && !in_local
+                && user_ro
+                    .as_ref()
+                    .and_then(|us| us.get_entry(tid).ok().flatten())
+                    .is_some();
+            if in_user {
+                user_store_ops += 1;
+            } else {
+                project_store_ops += 1;
+            }
+        }
+        if let Some(ref wid) = withdraw_id {
+            let in_local = runtime.store.get_entry(wid)?.is_some();
+            let in_user = !ctx.single_workspace_only
+                && !in_local
+                && user_ro
+                    .as_ref()
+                    .and_then(|us| us.get_entry(wid).ok().flatten())
+                    .is_some();
+            if in_user {
+                user_store_ops += 1;
+            } else {
+                project_store_ops += 1;
+            }
+        }
+        project_store_ops += decisions_vec.len()
+            + parsed_tasks.len()
+            + parsed_transitions.len()
+            + validations_vec.len()
+            + extra_requires.len()
+            + usize::from(begin_all || begin_one);
+
+        if user_store_ops > 0 && project_store_ops > 0 {
+            return Err(CliError::Usage(
+                "[fc_tx] Mixed-store atomic batch rejected: cannot mix global user-store mutations (`scope='user'` or global supersede/withdraw) with project-store mutations in one transactional `fc_batch`. Split global and project writes into separate calls."
+                    .into(),
+            ));
+        }
+        if user_store_ops > 1 || (user_store_ops > 0 && runtime.in_transaction) {
+            return Err(CliError::Usage(
+                "[fc_tx] Cannot combine multiple cross-connection global user-store mutations inside a single project `fc_batch` or outer `fc_code` SAVEPOINT; run one global mutation per call (or run directly in GlobalUser)."
+                    .into(),
+            ));
+        }
+
+        // Single standalone global user-store op from a project workspace: execute directly
+        // outside `runtime.store`'s savepoint so `in_transaction` doesn't falsely block it.
+        if user_store_ops == 1 && project_store_ops == 0 {
+            let mut recorded_entries = Vec::new();
+            let mut notes = Vec::new();
+            let mut superseded_entries = Vec::new();
+            let mut withdrawn_entry: Option<Value> = None;
+            if let Some(op) = parsed_entries.into_iter().next() {
+                let res = execute_local_op(runtime, ctx, op)?.into_json();
+                if let Some(n) = res.get("note").and_then(Value::as_str) {
+                    notes.push(n.to_string());
+                }
+                if let Some(ent_val) = res.get("entry")
+                    && let Ok(ent) = serde_json::from_value::<Entry>(ent_val.clone())
+                {
+                    recorded_entries.push(ent);
+                }
+            } else if let Some(op) = parsed_supersedes.into_iter().next() {
+                let res = execute_local_op(runtime, ctx, op)?.into_json();
+                if let Some(n) = res.get("note").and_then(Value::as_str) {
+                    notes.push(n.to_string());
+                }
+                superseded_entries.push(res);
+            } else if let Some(wid) = withdraw_id {
+                let res =
+                    execute_local_op(runtime, ctx, SkillOp::KbWithdraw { id: wid })?.into_json();
+                withdrawn_entry = Some(res);
+            }
+            let mut resp = json!({
+                "recorded_entries": recorded_entries,
+                "superseded_entries": superseded_entries,
+                "decisions": [],
+                "upserted_tasks": [],
+                "recorded_validations": [],
+                "transitioned_tasks": [],
+                "notes": notes,
+                "frontier": Value::Null,
+            });
+            if let Some(w) = withdrawn_entry
+                && let Some(obj) = resp.as_object_mut()
+            {
+                obj.insert("withdrawn".to_string(), w);
+            }
+            return Ok(resp);
+        }
+    }
+
+    // Wrap all project-store mutations inside one named SQLite SAVEPOINT so partial failures roll back atomically.
+    let savepoint = runtime.store.begin_named_savepoint()?;
+    let prev_defer = runtime.defer_projection_sync;
+    let prev_in_tx = runtime.in_transaction;
+    runtime.defer_projection_sync = true;
+    runtime.in_transaction = true;
+
+    let tx_outcome: Result<Value, CliError> = (|| {
+        let mut recorded_entries = Vec::new();
+        let mut notes = Vec::new();
+        let mut superseded_entries = Vec::new();
+        let mut decision_results = Vec::new();
+        let mut upserted_tasks = Vec::new();
+        let mut transitioned_tasks = Vec::new();
+        let mut withdrawn_entry: Option<Value> = None;
+
+        for op in parsed_entries {
+            let res = execute_local_op(runtime, ctx, op)?.into_json();
+            if let Some(n) = res.get("note").and_then(Value::as_str) {
+                notes.push(n.to_string());
+            }
+            if let Some(ent_val) = res.get("entry")
+                && let Ok(ent) = serde_json::from_value::<Entry>(ent_val.clone())
+            {
+                recorded_entries.push(ent);
+            }
+        }
+
+        for op in parsed_supersedes {
+            let res = execute_local_op(runtime, ctx, op)?.into_json();
+            if let Some(n) = res.get("note").and_then(Value::as_str) {
+                notes.push(n.to_string());
+            }
+            superseded_entries.push(res);
+        }
+
+        if let Some(ref wid) = withdraw_id {
+            let res = execute_local_op(runtime, ctx, SkillOp::KbWithdraw { id: wid.clone() })?
+                .into_json();
+            withdrawn_entry = Some(res);
+        }
+
+        for op in parsed_tasks {
+            let res = execute_local_op(runtime, ctx, op)?.into_json();
+            upserted_tasks.push(res);
+        }
+
+        for item in &decisions_vec {
+            let res = apply_decision_from_json_with_ctx(runtime, item, ctx)?;
+            decision_results.push(res);
+        }
+
+        for (target_id, deps) in extra_requires {
+            if consumed_extra_targets.contains(&target_id) {
+                continue;
+            }
+            if tasks_on && runtime.store.get_task(&target_id)?.is_some() {
+                let _ = runtime.upsert_task_command(TaskUpsertParams {
+                    id: Some(target_id),
+                    requires: deps,
+                    ..TaskUpsertParams::default()
+                })?;
+            } else if knowledge_on && let Some(mut ent) = runtime.store.get_entry(&target_id)? {
+                for dep in deps {
+                    let link = runtime.resolve_task_link(LinkRelation::Requires, &dep)?;
+                    if !ent.links.iter().any(|l| {
+                        l.relation == link.relation
+                            && l.target_kind == link.target_kind
+                            && l.target_ref == link.target_ref
+                    }) {
+                        ent.links.push(link);
+                    }
+                }
+                ent.updated_at = fc_core::next_timestamp_after([ent.updated_at.as_str()]);
+                runtime.store.put_entry(&ent)?;
+            }
+        }
+
+        let mut recorded_validations = Vec::new();
+        for item in &validations_vec {
+            let mut resolved_item = item.clone();
+            if let Some(raw_tid) = str_arg(item, &["task_id", "taskId"]) {
+                let r = resolve_batch_symbolic_ref(&raw_tid, &ref_map);
+                let bare = strip_link_prefix(&r).to_string();
+                if let Some(obj) = resolved_item.as_object_mut() {
+                    obj.insert("task_id".to_string(), Value::String(bare));
+                }
+            }
+            let run = runtime.record_validation_run_from_json(&resolved_item)?;
+            recorded_validations.push(run);
+        }
+
+        for op in parsed_transitions {
+            let res = execute_local_op(runtime, ctx, op)?.into_json();
+            transitioned_tasks.push(res);
+        }
+
+        let begun = if tasks_on && (begin_all || begin_one) {
+            let req_id = if begin_all { "all_ready" } else { "next_ready" };
+            Some(runtime.begin_task_compound_for_stream(
+                req_id,
+                str_arg(args, &["owner"]).as_deref(),
+                None,
+                None,
+                None,
+                None,
+                batch_stream.as_deref(),
+                batch_orient,
+            )?)
+        } else {
+            None
+        };
+
+        let mut resp = json!({
+            "recorded_entries": recorded_entries,
+            "superseded_entries": superseded_entries,
+            "decisions": decision_results,
+            "upserted_tasks": upserted_tasks,
+            "recorded_validations": recorded_validations,
+            "transitioned_tasks": transitioned_tasks,
+            "notes": notes,
+        });
+        if let Some(w) = withdrawn_entry
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("withdrawn".to_string(), w);
+        }
+        if let Some(b) = begun
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("begun".to_string(), b);
+        }
+        Ok(resp)
+    })();
+
+    runtime.defer_projection_sync = prev_defer;
+    runtime.in_transaction = prev_in_tx;
+
+    let mut resp = match tx_outcome {
+        Ok(val) => {
+            runtime.store.release_named_savepoint(&savepoint)?;
+            val
+        }
+        Err(err) => {
+            let _ = runtime.store.rollback_named_savepoint(&savepoint);
+            return Err(err);
+        }
+    };
+
+    let proj_warn = runtime.sync_projection_committed_warning();
+    let frontier = if tasks_on {
+        runtime
+            .frontier_status_json_for_stream(batch_stream.as_deref(), batch_orient, None)
+            .map_or(Value::Null, |(_, v)| v)
+    } else {
+        Value::Null
+    };
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("frontier".to_string(), frontier);
+        if let Some(w) = proj_warn {
+            obj.insert("projection_warning".to_string(), Value::String(w.clone()));
+            if let Some(arr) = obj.get_mut("notes").and_then(Value::as_array_mut) {
+                arr.push(Value::String(w));
+            }
+        }
+    }
+
+    Ok(resp)
+}
+
+fn resolve_batch_symbolic_ref(
+    raw: &str,
+    ref_map: &std::collections::BTreeMap<String, (&'static str, String)>,
+) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let low = prefix.to_ascii_lowercase();
+        if low == "ref" {
+            if let Some((kind_p, real_id)) = ref_map.get(rest.trim()) {
+                return format!("{kind_p}:{real_id}");
+            }
+            return rest.trim().to_string();
+        }
+        if matches!(
+            low.as_str(),
+            "task" | "entry" | "decision" | "fact" | "rule"
+        ) && let Some((kind_p, real_id)) = ref_map.get(rest.trim())
+        {
+            return format!("{kind_p}:{real_id}");
+        }
+        return trimmed.to_string();
+    }
+    let key = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    if let Some((kind_p, real_id)) = ref_map.get(key) {
+        return format!("{kind_p}:{real_id}");
+    }
+    trimmed.to_string()
+}
+
+fn strip_link_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "task" | "entry" | "decision" | "fact" | "rule"
+        )
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+fn str_arg(args: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn bool_arg(args: &Value, keys: &[&str]) -> Option<bool> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = v.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => return Some(true),
+                    "false" | "0" | "no" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn str_array_arg(args: &Value, keys: &[&str]) -> Vec<String> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if let Some(arr) = v.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            if let Some(s) = v.as_str() {
+                return s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn sha256_hex_str(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn parse_cli_link(raw: &str) -> Option<Link> {
@@ -1382,13 +3041,28 @@ fn parse_cli_link(raw: &str) -> Option<Link> {
 }
 
 // ---------------------------------------------------------------------------
-// RemoteMcpBackend: Origin-Bound Streamable HTTP + OAuth 2.1 Adapter
+// RemoteSpaceAdapter: Typed HTTPS `/v1/space` + OAuth 2.1 Storage Adapter
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceOpRequest {
+    pub op: SkillOp,
+    #[serde(default)]
+    pub caller: Option<CallerOrigin>,
+    #[serde(default = "default_true")]
+    pub enforce_layer_gates: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredRemoteOAuthBundle {
     pub origin: String,
     pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
     pub token_endpoint: String,
     pub access_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1396,46 +3070,68 @@ pub struct StoredRemoteOAuthBundle {
     pub expires_at: i64,
 }
 
-pub struct RemoteMcpBackend {
+pub struct RemoteSpaceAdapter {
     home: FireclickHome,
-    mcp_url: String,
+    base_url: String,
+    space_op_url: String,
+    space_info_url: String,
     origin_key: String,
     descriptor: BackendDescriptor,
+    descriptor_refreshed: bool,
     client: reqwest::Client,
-    session_id: Option<String>,
-    next_rpc_id: u64,
 }
 
-impl RemoteMcpBackend {
+impl RemoteSpaceAdapter {
     pub fn new(
         home: FireclickHome,
         raw_url: &str,
-        layers: Vec<Layer>,
-        vault_enabled: bool,
+        fallback_layers: Vec<Layer>,
+        fallback_docs_enabled: bool,
         timeout: Duration,
     ) -> Result<Self, CliError> {
-        let (canonical_mcp_url, origin_key) = validate_and_normalize_remote_mcp_url(raw_url)?;
+        let (base_url, origin_key) = validate_and_normalize_remote_base_url(raw_url)?;
+        let space_op_url = format!("{base_url}/v1/space");
+        let space_info_url = format!("{base_url}/v1/space/info");
         let client = fc_ai::build_http_client(Duration::from_secs(10).min(timeout), timeout);
         let descriptor = BackendDescriptor {
             mode: BackendMode::Remote,
-            target: canonical_mcp_url.clone(),
-            layers,
-            vault_enabled,
+            target: base_url.clone(),
+            space_kind: WorkspaceKind::Project,
+            project_id: String::new(),
+            layers: fallback_layers,
+            docs_enabled: fallback_docs_enabled,
+            projection_format: ProjectionFormat::None,
+            projection_dir: ".fireclick".to_string(),
         };
         Ok(Self {
             home,
-            mcp_url: canonical_mcp_url,
+            base_url,
+            space_op_url,
+            space_info_url,
             origin_key,
             descriptor,
+            descriptor_refreshed: false,
             client,
-            session_id: None,
-            next_rpc_id: 1,
         })
     }
 
+    pub fn refresh_descriptor(&mut self) -> Result<&BackendDescriptor, CliError> {
+        let val = self.get_json(&self.space_info_url)?;
+        if let Ok(mut remote_desc) = serde_json::from_value::<BackendDescriptor>(val) {
+            remote_desc.mode = BackendMode::Remote;
+            remote_desc.target.clone_from(&self.base_url);
+            self.descriptor = remote_desc;
+            self.descriptor_refreshed = true;
+        }
+        Ok(&self.descriptor)
+    }
+
     fn resolve_access_token(&self, force_refresh: bool) -> Result<Option<String>, CliError> {
-        // 1. Explicit environment bearer token (`FIRECLICK_MCP_BEARER_TOKEN`)
-        if let Ok(tok) = std::env::var("FIRECLICK_MCP_BEARER_TOKEN") {
+        // 1. Explicit environment bearer token (`FIRECLICK_MCP_BEARER_TOKEN`) — strictly disabled
+        //    inside a running `fireclick serve` process so server credentials can never leak outbound.
+        if !is_serve_process_active()
+            && let Ok(tok) = std::env::var("FIRECLICK_MCP_BEARER_TOKEN")
+        {
             let trimmed = tok.trim();
             if !trimmed.is_empty() {
                 return Ok(Some(trimmed.to_string()));
@@ -1481,11 +3177,31 @@ impl RemoteMcpBackend {
         refresh_token: &str,
         prev_source: SecretSource,
     ) -> Result<StoredRemoteOAuthBundle, CliError> {
-        let form = url::form_urlencoded::Serializer::new(String::new())
+        // Serialize concurrent refresh attempts per origin across client processes so two
+        // processes never race and burn each other's single-use rotating refresh token.
+        let _lock = acquire_oauth_refresh_lock(&self.home, &self.origin_key);
+        let allow_keychain = std::env::var("FIRECLICK_NO_KEYCHAIN").ok().as_deref() != Some("1");
+        let oauth_key = origin_secret_account("remote_oauth", &self.origin_key);
+        if let Ok(Some(latest_sec)) =
+            resolve_secret_with_options(&oauth_key, &self.home, None, &|_| None, allow_keychain)
+            && let Ok(latest) = serde_json::from_str::<StoredRemoteOAuthBundle>(latest_sec.expose())
+            && latest.access_token != bundle.access_token
+            && (latest.expires_at == 0 || unix_now() + 60 < latest.expires_at)
+        {
+            return Ok(latest);
+        }
+
+        let mut form_ser = url::form_urlencoded::Serializer::new(String::new());
+        form_ser
             .append_pair("grant_type", "refresh_token")
             .append_pair("refresh_token", refresh_token)
-            .append_pair("client_id", &bundle.client_id)
-            .finish();
+            .append_pair("client_id", &bundle.client_id);
+        if let Some(ref csec) = bundle.client_secret
+            && !csec.trim().is_empty()
+        {
+            form_ser.append_pair("client_secret", csec);
+        }
+        let form = form_ser.finish();
 
         let req = self
             .client
@@ -1512,7 +3228,7 @@ impl RemoteMcpBackend {
                 let rest = e.strip_prefix("send:").unwrap_or(&e);
                 CliError::Usage(format!(
                     "Remote backend OAuth token refresh failed ({}): {rest}; run `fireclick auth login --remote {}` or pass `--backend local` to use local store.",
-                    bundle.token_endpoint, self.mcp_url
+                    bundle.token_endpoint, self.base_url
                 ))
             }
         })?;
@@ -1531,6 +3247,7 @@ impl RemoteMcpBackend {
         let updated = StoredRemoteOAuthBundle {
             origin: self.origin_key.clone(),
             client_id: bundle.client_id.clone(),
+            client_secret: bundle.client_secret.clone(),
             token_endpoint: bundle.token_endpoint.clone(),
             access_token,
             refresh_token: next_refresh,
@@ -1538,48 +3255,17 @@ impl RemoteMcpBackend {
         };
         let serialized = serde_json::to_string(&updated)?;
         let prefer_keychain = prev_source == SecretSource::Keychain;
-        let oauth_key = origin_secret_account("remote_oauth", &self.origin_key);
-        let _ = store_secret_with_options(&self.home, &oauth_key, &serialized, prefer_keychain);
+        store_secret_with_options(&self.home, &oauth_key, &serialized, prefer_keychain)?;
         Ok(updated)
     }
 
-    fn ensure_initialized(&mut self) -> Result<(), CliError> {
-        if self.session_id.is_some() {
-            return Ok(());
-        }
-        let init_id = self.next_id();
-        let init_payload = json!({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "fireclick-cli",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        });
-        let (_, sid_opt) = self.post_rpc(&init_payload)?;
-        self.session_id = sid_opt.or_else(|| Some("stateless".to_string()));
-        Ok(())
-    }
-
-    fn next_id(&mut self) -> u64 {
-        let id = self.next_rpc_id;
-        self.next_rpc_id = self.next_rpc_id.saturating_add(1);
-        id
-    }
-
-    fn post_rpc(&self, payload: &Value) -> Result<(Value, Option<String>), CliError> {
+    fn get_json(&self, url: &str) -> Result<Value, CliError> {
         let token_opt = self.resolve_access_token(false)?;
-        match self.post_rpc_once(payload, token_opt.as_deref()) {
+        match self.send_json_once(url, None, token_opt.as_deref()) {
             Err(RemoteHttpErr::Unauthorized) => {
-                // Single transparent refresh retry when an OAuth refresh_token is stored.
                 if let Ok(Some(refreshed_tok)) = self.resolve_access_token(true) {
                     return self
-                        .post_rpc_once(payload, Some(&refreshed_tok))
+                        .send_json_once(url, None, Some(&refreshed_tok))
                         .map_err(|e| self.map_remote_err(e));
                 }
                 Err(self.map_remote_err(RemoteHttpErr::Unauthorized))
@@ -1589,142 +3275,130 @@ impl RemoteMcpBackend {
         }
     }
 
-    fn post_rpc_once(
+    fn post_json(&self, url: &str, payload: &Value) -> Result<Value, CliError> {
+        let token_opt = self.resolve_access_token(false)?;
+        match self.send_json_once(url, Some(payload), token_opt.as_deref()) {
+            Err(RemoteHttpErr::Unauthorized) => {
+                if let Ok(Some(refreshed_tok)) = self.resolve_access_token(true) {
+                    return self
+                        .send_json_once(url, Some(payload), Some(&refreshed_tok))
+                        .map_err(|e| self.map_remote_err(e));
+                }
+                Err(self.map_remote_err(RemoteHttpErr::Unauthorized))
+            }
+            Err(other) => Err(self.map_remote_err(other)),
+            Ok(ok) => Ok(ok),
+        }
+    }
+
+    fn send_json_once(
         &self,
-        payload: &Value,
+        url: &str,
+        body_opt: Option<&Value>,
         bearer: Option<&str>,
-    ) -> Result<(Value, Option<String>), RemoteHttpErr> {
-        let body_bytes =
-            serde_json::to_vec(payload).map_err(|e| RemoteHttpErr::Other(e.to_string()))?;
-        let mut req = self
-            .client
-            .post(&self.mcp_url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("X-Fireclick-Client", "cli");
+    ) -> Result<Value, RemoteHttpErr> {
+        let mut req = if let Some(payload) = body_opt {
+            let body_bytes =
+                serde_json::to_vec(payload).map_err(|e| RemoteHttpErr::Other(e.to_string()))?;
+            self.client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body_bytes)
+        } else {
+            self.client.get(url)
+        };
+        req = req.header("Accept", "application/json");
         if let Some(tok) = bearer {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
-        if let Some(ref sid) = self.session_id
-            && sid != "stateless"
-        {
-            req = req.header("Mcp-Session-Id", sid);
-        }
-        req = req.body(body_bytes);
 
-        let res: Result<(Value, Option<String>), RemoteHttpErr> = fc_ai::block_on_io(async move {
+        fc_ai::block_on_io(async move {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(RemoteHttpErr::Unreachable(e.to_string()))),
             };
             let status = resp.status().as_u16();
-            if status == 401 || status == 403 {
+            if status == 401 {
                 return Ok(Err(RemoteHttpErr::Unauthorized));
             }
-            if !(200..300).contains(&status) {
-                return Ok(Err(RemoteHttpErr::Other(format!("HTTP status {status}"))));
+            if status == 403 {
+                let text = resp.text().await.unwrap_or_default();
+                return Ok(Err(RemoteHttpErr::Forbidden(text)));
             }
-            let sid_hdr = resp
-                .headers()
-                .get("mcp-session-id")
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string);
+            if !(200..300).contains(&status) {
+                let text = resp.text().await.unwrap_or_default();
+                if let Ok(err_json) = serde_json::from_str::<Value>(&text)
+                    && let Some(msg) = err_json.get("error").and_then(Value::as_str)
+                {
+                    return Ok(Err(RemoteHttpErr::Other(msg.to_string())));
+                }
+                return Ok(Err(RemoteHttpErr::Other(format!(
+                    "HTTP status {status}: {text}"
+                ))));
+            }
             match resp.json::<Value>().await {
-                Ok(json_val) => Ok(Ok((json_val, sid_hdr))),
+                Ok(json_val) => Ok(Ok(json_val)),
                 Err(e) => Ok(Err(RemoteHttpErr::Other(format!(
-                    "invalid JSON-RPC response: {e}"
+                    "invalid JSON response: {e}"
                 )))),
             }
         })
-        .unwrap_or_else(|e| Err(RemoteHttpErr::Unreachable(e)));
-        res
+        .unwrap_or_else(|e| Err(RemoteHttpErr::Unreachable(e)))
     }
 
     fn map_remote_err(&self, err: RemoteHttpErr) -> CliError {
         match err {
             RemoteHttpErr::Unauthorized => CliError::Usage(format!(
                 "Remote backend unauthorized ({}): run `fireclick auth login --remote {}` (or set `FIRECLICK_MCP_BEARER_TOKEN`), or pass `--backend local` to use local store.",
-                self.mcp_url, self.mcp_url
+                self.base_url, self.base_url
+            )),
+            RemoteHttpErr::Forbidden(detail) => CliError::Usage(format!(
+                "Remote backend forbidden ({}): {detail} — re-authenticate with `fireclick auth login --remote {}` to obtain `space` adapter scope.",
+                self.base_url, self.base_url
             )),
             RemoteHttpErr::Unreachable(cause) => CliError::Usage(format!(
                 "Remote backend unreachable ({}): {cause}; pass `--backend local` to use local store.",
-                self.mcp_url
+                self.base_url
             )),
-            RemoteHttpErr::Other(cause) => CliError::Usage(format!(
-                "Remote backend error ({}): {cause}; pass `--backend local` to use local store.",
-                self.mcp_url
-            )),
+            RemoteHttpErr::Other(cause) => {
+                CliError::Usage(format!("Remote backend error ({}): {cause}", self.base_url))
+            }
         }
     }
 }
 
 enum RemoteHttpErr {
     Unauthorized,
+    Forbidden(String),
     Unreachable(String),
     Other(String),
 }
 
-impl SkillBackend for RemoteMcpBackend {
+impl SpaceAdapter for RemoteSpaceAdapter {
     fn descriptor(&self) -> &BackendDescriptor {
         &self.descriptor
     }
 
-    fn execute(&mut self, _ctx: &ExecutionContext, op: SkillOp) -> Result<SkillOut, CliError> {
-        self.ensure_initialized()?;
-        let (tool_name, args_val) = op.to_mcp_call();
-        let rpc_id = self.next_id();
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": args_val,
-            }
-        });
-        let (resp_json, sid_opt) = self.post_rpc(&req)?;
-        if self.session_id.as_deref() == Some("stateless")
-            && let Some(sid) = sid_opt
-        {
-            self.session_id = Some(sid);
-        }
-
-        if let Some(err_obj) = resp_json.get("error") {
-            let msg = err_obj["message"]
-                .as_str()
-                .unwrap_or("remote JSON-RPC error");
-            return Err(CliError::Usage(format!(
-                "Remote tool `{tool_name}` failed: {msg}"
-            )));
-        }
-
-        let result = resp_json.get("result").ok_or_else(|| {
-            CliError::Usage(format!(
-                "Remote tool `{tool_name}` returned missing `result` envelope"
-            ))
+    fn execute(&mut self, ctx: &ExecutionContext, op: SkillOp) -> Result<SkillOut, CliError> {
+        let req_body = serde_json::to_value(SpaceOpRequest {
+            op,
+            caller: Some(ctx.caller),
+            enforce_layer_gates: ctx.enforce_layer_gates,
         })?;
-        if result["isError"].as_bool().unwrap_or(false) {
-            let err_text = result["content"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|c| c["text"].as_str())
-                .unwrap_or("remote tool execution error");
-            return Err(CliError::Usage(err_text.to_string()));
+        let resp_json = self.post_json(&self.space_op_url, &req_body)?;
+        if resp_json.get("ok").and_then(Value::as_bool) == Some(false) {
+            let msg = resp_json
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("remote space operation failed");
+            return Err(CliError::Usage(msg.to_string()));
         }
-
-        let payload = if let Some(sc) = result.get("structuredContent") {
-            sc.clone()
-        } else if let Some(txt) = result["content"]
-            .as_array()
-            .and_then(|arr| arr.last())
-            .and_then(|c| c["text"].as_str())
-        {
-            serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({ "text": txt }))
-        } else {
-            Value::Null
-        };
-
-        let mut out = SkillOut::from_mcp_response(&tool_name, payload)?;
+        let out_val = resp_json.get("out").cloned().ok_or_else(|| {
+            CliError::Usage("Remote /v1/space response missing `out` field".into())
+        })?;
+        let mut out: SkillOut = serde_json::from_value(out_val).map_err(|e| {
+            CliError::Usage(format!("Remote /v1/space returned malformed SkillOut: {e}"))
+        })?;
         if let SkillOut::Doctor(ref mut doc) = out
             && let Some(obj) = doc.as_object_mut()
         {
@@ -1732,7 +3406,7 @@ impl SkillBackend for RemoteMcpBackend {
                 "backend".to_string(),
                 json!({
                     "mode": "remote",
-                    "target": self.mcp_url,
+                    "target": self.base_url,
                     "origin": self.origin_key,
                 }),
             );
@@ -1741,14 +3415,14 @@ impl SkillBackend for RemoteMcpBackend {
     }
 }
 
-/// Validates a remote MCP endpoint URL (enforcing `https://` for all external hosts and permitting
-/// `http://` exclusively for RFC 8252 loopback `127.0.0.1`, `localhost`, `[::1]`), returning
-/// `(canonical_mcp_url, normalized_origin_key)`.
-pub fn validate_and_normalize_remote_mcp_url(raw: &str) -> Result<(String, String), CliError> {
-    let trimmed = raw.trim();
-    let mut parsed = url::Url::parse(trimmed).map_err(|e| {
+/// Validates a remote Fireclick server URL (enforcing `https://` for all external hosts and
+/// permitting `http://` exclusively for RFC 8252 loopback `127.0.0.1`, `localhost`, `[::1]`),
+/// returning `(normalized_base_url, normalized_origin_key)`.
+pub fn validate_and_normalize_remote_base_url(raw: &str) -> Result<(String, String), CliError> {
+    let cleaned = normalize_remote_base_url(raw);
+    let parsed = url::Url::parse(&cleaned).map_err(|e| {
         CliError::Usage(format!(
-            "invalid remote MCP URL '{trimmed}': {e} (expected `https://host/mcp` or loopback `http://127.0.0.1:<port>/mcp`)"
+            "invalid remote URL '{raw}': {e} (expected `https://host` or loopback `http://127.0.0.1:<port>`)"
         ))
     })?;
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -1756,24 +3430,22 @@ pub fn validate_and_normalize_remote_mcp_url(raw: &str) -> Result<(String, Strin
     let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
     if scheme != "https" && !(scheme == "http" && is_loopback) {
         return Err(CliError::Usage(format!(
-            "insecure remote MCP URL '{trimmed}': `https://` is required for all non-loopback remote endpoints"
+            "insecure remote URL '{raw}': `https://` is required for all non-loopback remote endpoints"
         )));
-    }
-    if parsed.path().is_empty() || parsed.path() == "/" {
-        parsed.set_path("/mcp");
     }
     let origin_key = match parsed.port() {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
     };
-    Ok((parsed.to_string(), origin_key))
+    let base_url = parsed.as_str().trim_end_matches('/').to_string();
+    Ok((base_url, origin_key))
 }
 
 pub fn remote_auth_status(home: &FireclickHome, raw_url: &str) -> Result<Value, CliError> {
-    let (mcp_url, origin_key) = validate_and_normalize_remote_mcp_url(raw_url)?;
+    let (base_url, origin_key) = validate_and_normalize_remote_base_url(raw_url)?;
     if std::env::var("FIRECLICK_MCP_BEARER_TOKEN").is_ok_and(|s| !s.trim().is_empty()) {
         return Ok(json!({
-            "url": mcp_url,
+            "url": base_url,
             "origin": origin_key,
             "configured": true,
             "kind": "bearer",
@@ -1786,7 +3458,7 @@ pub fn remote_auth_status(home: &FireclickHome, raw_url: &str) -> Result<Value, 
         resolve_secret_with_options(&bearer_key, home, None, &|_| None, allow_keychain)?
     {
         return Ok(json!({
-            "url": mcp_url,
+            "url": base_url,
             "origin": origin_key,
             "configured": true,
             "kind": "bearer",
@@ -1799,7 +3471,7 @@ pub fn remote_auth_status(home: &FireclickHome, raw_url: &str) -> Result<Value, 
         && let Ok(bundle) = serde_json::from_str::<StoredRemoteOAuthBundle>(sec.expose())
     {
         return Ok(json!({
-            "url": mcp_url,
+            "url": base_url,
             "origin": origin_key,
             "configured": true,
             "kind": "oauth2",
@@ -1811,21 +3483,26 @@ pub fn remote_auth_status(home: &FireclickHome, raw_url: &str) -> Result<Value, 
         }));
     }
     Ok(json!({
-        "url": mcp_url,
+        "url": base_url,
         "origin": origin_key,
         "configured": false,
     }))
 }
 
-/// Interactive RFC 8252 Loopback OAuth 2.1 + PKCE + Dynamic Client Registration login flow
-/// (`fireclick auth login --remote <url>`).
+/// Interactive RFC 8252 Loopback OAuth 2.1 + PKCE login flow (`fireclick auth login --remote <url>`).
+/// Supplying a server-issued `--enrollment-token` (RFC 7591 Initial Access Token) or a
+/// pre-provisioned confidential `--client-id` + `--client-secret` authorizes `space` scope.
+#[allow(clippy::too_many_arguments)]
 pub fn run_remote_oauth_login(
     home: &FireclickHome,
     raw_url: &str,
     bearer_token: Option<&str>,
+    enrollment_token: Option<&str>,
+    preprovisioned_client_id: Option<&str>,
+    preprovisioned_client_secret: Option<&str>,
     file_only: bool,
 ) -> Result<Value, CliError> {
-    let (mcp_url, origin_key) = validate_and_normalize_remote_mcp_url(raw_url)?;
+    let (base_url, origin_key) = validate_and_normalize_remote_base_url(raw_url)?;
 
     if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
         let bearer_key = origin_secret_account("remote_bearer", &origin_key);
@@ -1834,7 +3511,7 @@ pub fn run_remote_oauth_login(
             "authenticated": true,
             "kind": "bearer",
             "origin": origin_key,
-            "url": mcp_url,
+            "url": base_url,
             "source": format!("{src:?}").to_ascii_lowercase(),
         }));
     }
@@ -1900,39 +3577,54 @@ pub fn run_remote_oauth_login(
     let local_port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{local_port}/callback");
 
-    // 3. Dynamically register public CLI client.
-    let reg_body = serde_json::to_vec(&json!({
-        "client_name": "fireclick-cli",
-        "redirect_uris": [&redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
-    }))?;
-    let reg_req = client
-        .post(registration_endpoint)
-        .header("Content-Type", "application/json")
-        .body(reg_body);
-    let reg_json: Value = fc_ai::block_on_io(async move {
-        let r = reg_req
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| format!("send:{e}"))?;
-        r.json::<Value>().await.map_err(|e| format!("json:{e}"))
-    })
-    .map_err(|e| {
-        if let Some(rest) = e.strip_prefix("json:") {
-            CliError::Usage(format!("invalid registration response JSON: {rest}"))
-        } else {
-            let rest = e.strip_prefix("send:").unwrap_or(&e);
-            CliError::Usage(format!("OAuth dynamic client registration failed: {rest}"))
-        }
-    })?;
-    let client_id = reg_json["client_id"]
-        .as_str()
+    // 3. Use pre-provisioned confidential Space client if supplied, otherwise dynamically register.
+    let (client_id, client_secret) = if let Some(cid) = preprovisioned_client_id
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| CliError::Usage("OAuth registration missing `client_id`".into()))?
-        .to_string();
+    {
+        let csec = preprovisioned_client_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        (cid.to_string(), csec)
+    } else {
+        let reg_body = serde_json::to_vec(&json!({
+            "client_name": "fireclick-cli",
+            "redirect_uris": [&redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }))?;
+        let mut reg_req = client
+            .post(registration_endpoint)
+            .header("Content-Type", "application/json")
+            .body(reg_body);
+        if let Some(enroll_tok) = enrollment_token.map(str::trim).filter(|s| !s.is_empty()) {
+            reg_req = reg_req.header("Authorization", format!("Bearer {enroll_tok}"));
+        }
+        let reg_json: Value = fc_ai::block_on_io(async move {
+            let r = reg_req
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| format!("send:{e}"))?;
+            r.json::<Value>().await.map_err(|e| format!("json:{e}"))
+        })
+        .map_err(|e| {
+            if let Some(rest) = e.strip_prefix("json:") {
+                CliError::Usage(format!("invalid registration response JSON: {rest}"))
+            } else {
+                let rest = e.strip_prefix("send:").unwrap_or(&e);
+                CliError::Usage(format!("OAuth dynamic client registration failed: {rest}"))
+            }
+        })?;
+        let cid = reg_json["client_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CliError::Usage("OAuth registration missing `client_id`".into()))?
+            .to_string();
+        (cid, None)
+    };
 
     // 4. Generate PKCE S256 verifier + challenge + state.
     let verifier = random_url_safe(32)?;
@@ -1946,7 +3638,7 @@ pub fn run_remote_oauth_login(
         .append_pair("response_type", "code")
         .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", "mcp offline_access")
+        .append_pair("scope", "mcp space offline_access")
         .append_pair("state", &state)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
@@ -2009,13 +3701,17 @@ pub fn run_remote_oauth_login(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfireclick authorized! You may close this tab.\n",
     );
 
-    let form = url::form_urlencoded::Serializer::new(String::new())
+    let mut form_ser = url::form_urlencoded::Serializer::new(String::new());
+    form_ser
         .append_pair("grant_type", "authorization_code")
         .append_pair("code", &code)
         .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("code_verifier", &verifier)
-        .finish();
+        .append_pair("code_verifier", &verifier);
+    if let Some(ref csec) = client_secret {
+        form_ser.append_pair("client_secret", csec);
+    }
+    let form = form_ser.finish();
     let tok_req = client
         .post(&token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -2047,6 +3743,7 @@ pub fn run_remote_oauth_login(
     let bundle = StoredRemoteOAuthBundle {
         origin: origin_key.clone(),
         client_id: client_id.clone(),
+        client_secret,
         token_endpoint,
         access_token,
         refresh_token,
@@ -2060,7 +3757,7 @@ pub fn run_remote_oauth_login(
         "authenticated": true,
         "kind": "oauth2",
         "origin": origin_key,
-        "url": mcp_url,
+        "url": base_url,
         "client_id": client_id,
         "expires_at": bundle.expires_at,
         "source": format!("{src:?}").to_ascii_lowercase(),
@@ -2073,6 +3770,54 @@ fn origin_secret_account(prefix: &str, origin_key: &str) -> String {
         fc_core::sanitize_slug(origin_key),
         fc_core::short_sha256_hex(origin_key)
     )
+}
+
+struct RefreshLockGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for RefreshLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_oauth_refresh_lock(home: &FireclickHome, origin_key: &str) -> Option<RefreshLockGuard> {
+    let locks_dir = home.as_path().join("locks");
+    let _ = std::fs::create_dir_all(&locks_dir);
+    let lock_path = locks_dir.join(format!(
+        "oauth-refresh-{}.lock",
+        fc_core::short_sha256_hex(origin_key)
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Some(RefreshLockGuard { path: lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(30))
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn open_system_browser(url: &str) {
@@ -2112,16 +3857,18 @@ mod tests {
     #[test]
     fn remote_url_validator_enforces_https_except_on_rfc8252_loopback() {
         let (https_url, https_origin) =
-            validate_and_normalize_remote_mcp_url("https://memory.example.com").expect("valid");
-        assert_eq!(https_url, "https://memory.example.com/mcp");
+            validate_and_normalize_remote_base_url("https://memory.example.com/mcp")
+                .expect("valid");
+        assert_eq!(https_url, "https://memory.example.com");
         assert_eq!(https_origin, "https://memory.example.com");
 
         let (loop_url, loop_origin) =
-            validate_and_normalize_remote_mcp_url("http://127.0.0.1:8789/mcp").expect("loopback");
-        assert_eq!(loop_url, "http://127.0.0.1:8789/mcp");
+            validate_and_normalize_remote_base_url("http://127.0.0.1:8789/v1/space")
+                .expect("loopback");
+        assert_eq!(loop_url, "http://127.0.0.1:8789");
         assert_eq!(loop_origin, "http://127.0.0.1:8789");
 
-        let plain_ext = validate_and_normalize_remote_mcp_url("http://memory.example.com/mcp");
+        let plain_ext = validate_and_normalize_remote_base_url("http://memory.example.com/mcp");
         assert!(
             plain_ext.is_err(),
             "Plain HTTP external host must be rejected"

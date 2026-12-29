@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
@@ -10,7 +10,8 @@ use fc_core::{
 };
 use serde_json::{Value, json};
 
-use crate::mcp::invoke_mcp_tool;
+use crate::backend::ExecutionContext;
+use crate::mcp::invoke_mcp_tool_with_ctx;
 use crate::runtime::{AppRuntime, CliError};
 
 const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
@@ -250,24 +251,48 @@ struct ActiveCodeState {
 
 thread_local! {
     static ACTIVE_CODE_STATE: RefCell<Option<ActiveCodeState>> = const { RefCell::new(None) };
+    static ACTIVE_CODE_CTX: Cell<ExecutionContext> = const { Cell::new(ExecutionContext::agent()) };
+}
+
+fn invoke_mcp_tool(rt: &mut AppRuntime, tool_name: &str, args: &Value) -> Result<Value, CliError> {
+    let ctx = ACTIVE_CODE_CTX.with(Cell::get);
+    invoke_mcp_tool_with_ctx(rt, &ctx, tool_name, args)
+}
+
+fn require_host_admin_in_code(capability: &str) -> Result<(), CliError> {
+    let ctx = ACTIVE_CODE_CTX.with(Cell::get);
+    if ctx.single_workspace_only || !ctx.allow_host_admin {
+        return Err(CliError::Usage(format!(
+            "[fc_authz] `{capability}` is not permitted in single-workspace /v1/space Code Mode"
+        )));
+    }
+    Ok(())
 }
 
 struct RuntimeLeaseGuard<'a> {
     caller_slot: &'a mut AppRuntime,
+    prev_ctx: ExecutionContext,
 }
 
 impl<'a> RuntimeLeaseGuard<'a> {
-    fn enter(caller_slot: &'a mut AppRuntime) -> Result<Self, CliError> {
+    fn enter(caller_slot: &'a mut AppRuntime, ctx: ExecutionContext) -> Result<Self, CliError> {
         let placeholder = AppRuntime {
             home: caller_slot.home.clone(),
             config: caller_slot.config.clone(),
             store: KnowledgeStore::open_in_memory()?,
             sessions: SessionArchive::open_in_memory()?,
             embed_warning: None,
-            defer_jsonl_sync: true,
+            defer_projection_sync: true,
+            in_transaction: true,
+            suppress_global_memory: caller_slot.suppress_global_memory || ctx.single_workspace_only,
         };
         let mut live = std::mem::replace(caller_slot, placeholder);
-        live.defer_jsonl_sync = true;
+        live.defer_projection_sync = true;
+        live.in_transaction = true;
+        if ctx.single_workspace_only {
+            live.suppress_global_memory = true;
+        }
+        let prev_ctx = ACTIVE_CODE_CTX.with(|cell| cell.replace(ctx));
         ACTIVE_CODE_STATE.with(|cell| {
             *cell.borrow_mut() = Some(ActiveCodeState {
                 runtime: live,
@@ -276,7 +301,10 @@ impl<'a> RuntimeLeaseGuard<'a> {
                 restricted_server_taint: None,
             });
         });
-        Ok(Self { caller_slot })
+        Ok(Self {
+            caller_slot,
+            prev_ctx,
+        })
     }
 
     #[allow(clippy::unused_self)]
@@ -293,9 +321,11 @@ impl<'a> RuntimeLeaseGuard<'a> {
 
 impl Drop for RuntimeLeaseGuard<'_> {
     fn drop(&mut self) {
+        ACTIVE_CODE_CTX.with(|cell| cell.set(self.prev_ctx));
         ACTIVE_CODE_STATE.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
-                st.runtime.defer_jsonl_sync = false;
+                st.runtime.defer_projection_sync = false;
+                st.runtime.in_transaction = false;
                 *self.caller_slot = st.runtime;
             }
         });
@@ -451,6 +481,14 @@ fn build_code_mode_tool_schemas_with_servers(
 /// `SAVEPOINT`. On any uncaught JS error or domain-gate failure, rolls back all SQLite mutations
 /// made during the script and leaves `.fireclick/entries.jsonl` untouched.
 pub fn execute_code_mode(runtime: &mut AppRuntime, raw_code: &str) -> Result<Value, CliError> {
+    execute_code_mode_with_ctx(runtime, &ExecutionContext::agent(), raw_code)
+}
+
+pub fn execute_code_mode_with_ctx(
+    runtime: &mut AppRuntime,
+    ctx: &ExecutionContext,
+    raw_code: &str,
+) -> Result<Value, CliError> {
     let prepared = prepare_user_script(raw_code);
     if prepared.trim().is_empty() {
         return Err(CliError::Usage("`code` cannot be empty".to_string()));
@@ -459,7 +497,7 @@ pub fn execute_code_mode(runtime: &mut AppRuntime, raw_code: &str) -> Result<Val
     let savepoint = runtime.store.begin_named_savepoint()?;
 
     let exec_outcome: Result<(Value, Vec<String>, bool), String> = (|| {
-        let guard = RuntimeLeaseGuard::enter(runtime).map_err(|e| e.to_string())?;
+        let guard = RuntimeLeaseGuard::enter(runtime, *ctx).map_err(|e| e.to_string())?;
 
         let mut context = Context::default();
         let mut limits = RuntimeLimits::default();
@@ -510,23 +548,29 @@ pub fn execute_code_mode(runtime: &mut AppRuntime, raw_code: &str) -> Result<Val
     })();
 
     match exec_outcome {
-        Ok((result_json, logs, mutated)) => {
+        Ok((result_json, mut logs, mutated)) => {
             runtime.store.release_named_savepoint(&savepoint)?;
-            if mutated {
-                let _ = runtime.sync_jsonl_after_write();
-            }
-            if logs.is_empty() {
-                Ok(json!({
-                    "ok": true,
-                    "result": result_json,
-                }))
+            let proj_warn = if mutated {
+                runtime.sync_projection_committed_warning()
             } else {
-                Ok(json!({
-                    "ok": true,
-                    "result": result_json,
-                    "logs": logs,
-                }))
+                None
+            };
+            if let Some(ref w) = proj_warn {
+                logs.push(w.clone());
             }
+            let mut out = json!({
+                "ok": true,
+                "result": result_json,
+            });
+            if let Some(obj) = out.as_object_mut() {
+                if !logs.is_empty() {
+                    obj.insert("logs".to_string(), json!(logs));
+                }
+                if let Some(w) = proj_warn {
+                    obj.insert("projection_warning".to_string(), Value::String(w));
+                }
+            }
+            Ok(out)
         }
         Err(err_msg) => {
             let _ = runtime.store.rollback_named_savepoint(&savepoint);
@@ -872,6 +916,7 @@ fn host_kb_query(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 
 fn host_projects_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
+        require_host_admin_in_code("fc.projects.list")?;
         let reg = rt.load_registry_with_backfill();
         let current_id = rt.config.workspace.project_id.clone();
         let projects: Vec<Value> = reg
@@ -965,6 +1010,17 @@ fn host_kb_supersede(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     })
 }
 
+fn require_layer_in_code(rt: &AppRuntime, layer: Layer) -> Result<(), CliError> {
+    let ctx = ACTIVE_CODE_CTX.with(Cell::get);
+    if ctx.enforce_layer_gates && !rt.config.layers.contains(&layer) {
+        return Err(CliError::Usage(format!(
+            "Layer '{}' is disabled",
+            layer.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn host_kb_withdraw(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let first = arg_to_json(args, 0, context)?;
     let id = match first {
@@ -980,9 +1036,7 @@ fn host_kb_withdraw(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         return Err(js_err("fc.kb.withdraw requires entry `id` string"));
     }
     with_runtime_call(true, context, |rt| {
-        let entry = rt.store.withdraw_entry(id.trim())?;
-        let _ = rt.store.materialize_stale_tasks();
-        Ok(json!({ "entry": entry }))
+        invoke_mcp_tool(rt, "fc_kb_withdraw", &json!({ "id": id.trim() }))
     })
 }
 
@@ -1278,6 +1332,7 @@ fn host_tasks_validate_output(
 
 fn host_tasks_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let tasks = rt.store.list_all_tasks()?;
         Ok(serde_json::to_value(tasks)?)
     })
@@ -1286,6 +1341,7 @@ fn host_tasks_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsR
 fn host_leases_acquire(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let payload = arg_to_json(args, 0, context)?;
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let task_id = payload.get("task_id").and_then(Value::as_str);
         let owner = payload
             .get("owner")
@@ -1335,6 +1391,7 @@ fn host_leases_release(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => String::new(),
     };
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let released = rt.store.release_workstream_lease(target.trim())?;
         Ok(json!({ "released": released }))
     })
@@ -1382,6 +1439,7 @@ fn host_leases_fence(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             .into());
     };
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let lease = rt
             .store
             .verify_and_advance_lease_fence(&token)
@@ -1392,6 +1450,7 @@ fn host_leases_fence(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 
 fn host_leases_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let leases = rt.store.list_active_workstream_leases()?;
         Ok(serde_json::to_value(leases)?)
     })
@@ -1540,6 +1599,12 @@ fn call_bridged_stdio_mcp(
 }
 
 fn load_bridged_mcp_tools_cached(rt: &AppRuntime, filter_server: Option<&str>) -> Vec<Value> {
+    // Enforce restricted host-admin boundary directly inside the shared bridge loader so NO
+    // discovery alias (`fc.catalog.search`, `fc.search`, `fc.mcp.list`) can spawn stdio bridges
+    // or disclose host bridge metadata under single-workspace /v1/space execution (R3-H3).
+    if require_host_admin_in_code("fc.mcp.list").is_err() {
+        return Vec::new();
+    }
     let servers = rt.bridged_mcp_servers_config();
     let mut all_tools = Vec::new();
     for (srv_name, srv_cfg) in &servers {
@@ -1673,6 +1738,10 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
             q_tokens.iter().filter(|t| low.contains(t.as_str())).count()
         };
 
+        if kind_filter.as_deref() == Some("mcp") {
+            require_host_admin_in_code("fc.catalog.search({ kind: 'mcp' })")?;
+        }
+
         if kind_filter.as_deref().is_none_or(|k| k == "mcp") {
             for t in load_bridged_mcp_tools_cached(rt, None) {
                 let srv = t.get("server").and_then(Value::as_str).unwrap_or("");
@@ -1785,6 +1854,7 @@ fn host_mcp_list(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let first = arg_to_json(args, 0, context)?;
     let filter = first.as_str().map(ToString::to_string);
     with_runtime_call(false, context, |rt| {
+        require_host_admin_in_code("fc.mcp.list")?;
         Ok(Value::Array(load_bridged_mcp_tools_cached(
             rt,
             filter.as_deref(),
@@ -1793,6 +1863,9 @@ fn host_mcp_list(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 }
 
 fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.mcp.call") {
+        return Err(js_err(e.to_string()));
+    }
     let server = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")
@@ -1924,6 +1997,9 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 }
 
 fn host_mcp_effects(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.mcp.effects") {
+        return Err(js_err(e.to_string()));
+    }
     with_runtime_call(false, context, |rt| {
         let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
         let _ = ledger.recover_crashed_intents();
@@ -1933,6 +2009,9 @@ fn host_mcp_effects(_: &JsValue, _args: &[JsValue], context: &mut Context) -> Js
 }
 
 fn host_mcp_reconcile(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.mcp.reconcile") {
+        return Err(js_err(e.to_string()));
+    }
     let op_id = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")
@@ -2032,6 +2111,10 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     const MAX_PARALLEL_CALLS: usize = 16;
     const DEFAULT_CONCURRENCY: usize = 4;
     const MAX_CONCURRENCY: usize = 8;
+
+    if let Err(e) = require_host_admin_in_code("fc.mcp.parallel") {
+        return Err(js_err(e.to_string()));
+    }
 
     let raw_calls = arg_to_json(args, 0, context)?;
     let opts = arg_to_json(args, 1, context)?;
@@ -3178,7 +3261,9 @@ mod tests {
             store,
             sessions,
             embed_warning: None,
-            defer_jsonl_sync: false,
+            defer_projection_sync: false,
+            in_transaction: false,
+            suppress_global_memory: false,
         };
         (tmp, rt)
     }

@@ -481,6 +481,76 @@ impl DbConn {
     pub fn prepare<'a>(&'a self, sql: &'a str) -> DbResult<DbStatement<'a>> {
         Ok(DbStatement { conn: self, sql })
     }
+
+    /// Acquires an exclusive SQLite write transaction upfront via `BEGIN IMMEDIATE;` so concurrent
+    /// connections serialize cleanly under `busy_timeout` instead of hitting `SQLITE_BUSY_SNAPSHOT`.
+    /// When already inside an outer transaction (e.g. a batch savepoint), transparently falls back
+    /// to a nested `SAVEPOINT` so callers can compose safely.
+    pub fn immediate_transaction(&self) -> DbResult<ImmediateTxGuard<'_>> {
+        ImmediateTxGuard::begin(self)
+    }
+}
+
+pub struct ImmediateTxGuard<'a> {
+    conn: &'a DbConn,
+    savepoint_name: Option<String>,
+    committed: bool,
+}
+
+impl<'a> ImmediateTxGuard<'a> {
+    fn begin(conn: &'a DbConn) -> DbResult<Self> {
+        match conn.execute_batch("BEGIN IMMEDIATE;") {
+            Ok(()) => Ok(Self {
+                conn,
+                savepoint_name: None,
+                committed: false,
+            }),
+            Err(err) if err.to_string().contains("within a transaction") => {
+                let id = NEXT_TX_SP_ID.fetch_add(1, Ordering::Relaxed);
+                let name = format!("fc_imm_sp_{id}");
+                conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+                Ok(Self {
+                    conn,
+                    savepoint_name: Some(name),
+                    committed: false,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn commit(mut self) -> DbResult<()> {
+        if let Some(ref name) = self.savepoint_name {
+            self.conn
+                .execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+        } else {
+            self.conn.execute_batch("COMMIT;")?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Deref for ImmediateTxGuard<'_> {
+    type Target = DbConn;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
+}
+
+impl Drop for ImmediateTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(ref name) = self.savepoint_name {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                ));
+            } else {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            }
+        }
+    }
 }
 
 pub struct DbTransaction<'a> {

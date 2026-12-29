@@ -6,13 +6,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{VaultConfig, sanitize_slug, short_sha256_hex};
+use crate::config::{DocsConfig, sanitize_slug, short_sha256_hex};
+use crate::docs::{DocsWriteMode, write_doc_note_guarded};
 use crate::error::{CoreError, CoreResult};
 use crate::redact::redact_secrets;
 use crate::sessions::{NewSession, SessionArchive, TurnInput};
 use crate::store::{KnowledgeStore, NewEntry};
 use crate::types::{Authority, EntryKind, EntryStatus, ScopeKind, ScopeRef};
-use crate::vault::{VaultWriteMode, write_vault_note_guarded};
 
 const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap against zip bombs
 
@@ -21,7 +21,7 @@ pub struct ClaudeImportOptions<'a> {
     pub project_id: String,
     pub scope: ScopeRef,
     pub dry_run: bool,
-    pub export_project_docs_to_vault: Option<(&'a Path, &'a VaultConfig)>,
+    pub export_project_docs: Option<(&'a Path, &'a DocsConfig, Option<&'a str>)>,
 }
 
 impl ClaudeImportOptions<'_> {
@@ -34,7 +34,7 @@ impl ClaudeImportOptions<'_> {
             },
             project_id: pid,
             dry_run: false,
-            export_project_docs_to_vault: None,
+            export_project_docs: None,
         }
     }
 }
@@ -483,7 +483,7 @@ fn ingest_projects_json(
         }
 
         if let Some(docs) = proj.get("docs").and_then(Value::as_array)
-            && let Some((vault_root, vault_cfg)) = opts.export_project_docs_to_vault
+            && let Some((docs_root, docs_cfg, proj_dir)) = opts.export_project_docs
         {
             for doc in docs {
                 let doc_name = doc
@@ -506,7 +506,7 @@ fn ingest_projects_json(
                         .unwrap_or("document");
                     let rel_target = format!(
                         "{}/claude-projects/{slug}/{}.md",
-                        vault_cfg.inbox_dir.trim_matches('/'),
+                        docs_cfg.inbox_dir.trim_matches('/'),
                         sanitize_slug(doc_stem)
                     );
                     let md_payload = format!(
@@ -514,12 +514,13 @@ fn ingest_projects_json(
                         doc_name.replace('"', "\\\""),
                         doc_name
                     );
-                    write_vault_note_guarded(
-                        vault_root,
-                        vault_cfg,
+                    write_doc_note_guarded(
+                        docs_root,
+                        docs_cfg,
+                        proj_dir,
                         &rel_target,
                         &md_payload,
-                        VaultWriteMode::CreateNew,
+                        DocsWriteMode::CreateNew,
                     )?;
                 }
                 report.project_docs_exported += 1;
@@ -1610,8 +1611,8 @@ mod tests {
     fn imports_claude_zip_conversations_memories_and_projects_idempotently() -> CoreResult<()> {
         let tmp = TempDir::new()?;
         let zip_path = tmp.path().join("claude-export.zip");
-        let vault_dir = tmp.path().join("vault");
-        fs::create_dir_all(vault_dir.join("_inbox"))?;
+        let docs_dir = tmp.path().join("docs");
+        fs::create_dir_all(docs_dir.join("_inbox"))?;
 
         {
             use std::io::Write;
@@ -1689,9 +1690,9 @@ mod tests {
 
         let mut store = KnowledgeStore::open_in_memory()?;
         let archive = SessionArchive::open_in_memory()?;
-        let vault_cfg = VaultConfig::default();
-        let mut import_opts = ClaudeImportOptions::new("notes-vault");
-        import_opts.export_project_docs_to_vault = Some((&vault_dir, &vault_cfg));
+        let docs_cfg = DocsConfig::default();
+        let mut import_opts = ClaudeImportOptions::new("notes-docs");
+        import_opts.export_project_docs = Some((&docs_dir, &docs_cfg, None));
 
         let r1 = import_claude_export(&zip_path, &mut store, &archive, &import_opts)?;
         assert_eq!(r1.conversations_imported, 1);
@@ -1700,19 +1701,19 @@ mod tests {
         assert_eq!(r1.projects_imported, 1);
         assert_eq!(r1.project_docs_exported, 1);
         assert!(
-            vault_dir
+            docs_dir
                 .join("_inbox/claude-projects/book-manuscript/chapter-outline.md")
                 .is_file()
         );
 
         // Search imported Claude conversation in L2
-        let ctx = SessionQueryContext::same_project("notes-vault");
+        let ctx = SessionQueryContext::same_project("notes-docs");
         let hits = archive.search_sessions(&ctx, "maltose sweet potatoes", 5)?;
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.session_id == "claude-conv-abc-123"));
 
         // Re-running import is idempotent for L2 and L1
-        import_opts.export_project_docs_to_vault = None;
+        import_opts.export_project_docs = None;
         let r2 = import_claude_export(&zip_path, &mut store, &archive, &import_opts)?;
         assert_eq!(r2.conversations_imported, 0);
         assert_eq!(r2.conversations_unchanged, 1);

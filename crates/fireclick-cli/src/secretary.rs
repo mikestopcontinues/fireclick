@@ -122,6 +122,14 @@ pub fn build_secretary_report(
         if !ws_path.is_dir() {
             continue;
         }
+        // Respect `[mounts]` / remote backend selection so remote-mounted workspaces do not
+        // surface stale local databases in Secretary reports.
+        if let Ok(cfg) =
+            fc_core::ResolvedConfig::load_for_home(&ws_path, home, &|k| std::env::var(k).ok())
+            && cfg.backend.mode == fc_core::BackendMode::Remote
+        {
+            continue;
+        }
         let db_path = home.stores_dir().join(&proj.project_id).join("store.db");
         if !db_path.is_file() {
             continue;
@@ -227,6 +235,17 @@ pub fn secretary_answer_decision(
             entry.workspace_root.display()
         )));
     }
+    if let Ok(cfg) =
+        fc_core::ResolvedConfig::load_for_home(&ws_path, home, &|k| std::env::var(k).ok())
+        && cfg.backend.mode == fc_core::BackendMode::Remote
+    {
+        return Err(CliError::Usage(format!(
+            "project '{}' is mounted to remote backend ({}); run `fireclick --cwd {} decide answer {decision_id} ...` to route through the authoritative remote Space adapter.",
+            entry.slug,
+            cfg.backend.url.as_deref().unwrap_or("<remote>"),
+            ws_path.display()
+        )));
+    }
     let runtime = AppRuntime::open(&ws_path)?;
     let resolved = runtime.store.answer_decision(
         decision_id,
@@ -234,8 +253,8 @@ pub fn secretary_answer_decision(
         answer,
         Some(Authority::HumanDecided),
     )?;
-    let _ = runtime.sync_jsonl_after_write();
-    Ok(json!({
+    let proj_warn = runtime.sync_projection_committed_warning();
+    let mut out = json!({
         "ok": true,
         "project": entry.slug,
         "project_id": entry.project_id,
@@ -243,7 +262,13 @@ pub fn secretary_answer_decision(
         "title": resolved.title,
         "answer": answer,
         "open_decision": resolved.open_decision,
-    }))
+    });
+    if let Some(w) = proj_warn
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("projection_warning".to_string(), Value::String(w));
+    }
+    Ok(out)
 }
 
 pub fn format_secretary_human(rep: &SecretaryReport) -> String {

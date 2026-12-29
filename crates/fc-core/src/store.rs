@@ -142,11 +142,38 @@ impl Drop for StoreSavepoint<'_> {
     }
 }
 
-pub(crate) fn next_timestamp_rfc3339() -> String {
-    let now_us = jiff::Timestamp::now().as_microsecond();
+pub fn next_timestamp_rfc3339() -> String {
+    next_timestamp_after(std::iter::empty::<&str>())
+}
+
+/// Returns an RFC 3339 timestamp guaranteed to be >= current wall clock, strictly > every
+/// previously emitted wall-clock timestamp in this process, AND strictly > every persisted
+/// RFC 3339 timestamp passed in `min_after` (preventing version regression when mutating records
+/// imported with future clock skew without letting one record's skew poison unrelated workspaces
+/// or overflow `jiff::Timestamp::MAX` — R5-H4 + R6-H2).
+pub fn next_timestamp_after<'a>(min_after: impl IntoIterator<Item = &'a str>) -> String {
+    let max_ts_ns: i128 = jiff::Timestamp::MAX.as_nanosecond();
+    let max_wall_us: i64 = (jiff::Timestamp::MAX.as_second() - 1) * 1_000_000;
+
+    let mut floor_ns: Option<i128> = None;
+    for raw in min_after {
+        if let Ok(ts) = raw.trim().parse::<jiff::Timestamp>() {
+            let ns = ts.as_nanosecond();
+            floor_ns = Some(floor_ns.map_or(ns, |cur| cur.max(ns)));
+        }
+    }
+
+    // Advance the process-global monotonic wall clock independently of per-record `min_after`
+    // so a single future-skewed record (up to `jiff::Timestamp::MAX`) can never poison
+    // unrelated workspaces or corrupt `LAST_TIMESTAMP_MICROS`.
+    let now_us = jiff::Timestamp::now().as_microsecond().min(max_wall_us);
     let mut prev = LAST_TIMESTAMP_MICROS.load(Ordering::Relaxed);
-    let chosen = loop {
-        let candidate = if now_us > prev { now_us } else { prev + 1 };
+    let wall_us = loop {
+        let candidate = if now_us > prev {
+            now_us
+        } else {
+            prev.saturating_add(1).min(max_wall_us)
+        };
         match LAST_TIMESTAMP_MICROS.compare_exchange_weak(
             prev,
             candidate,
@@ -157,17 +184,41 @@ pub(crate) fn next_timestamp_rfc3339() -> String {
             Err(actual) => prev = actual,
         }
     };
-    jiff::Timestamp::from_microsecond(chosen)
-        .unwrap_or_else(|_| jiff::Timestamp::now())
+    let wall_ns = i128::from(wall_us) * 1_000;
+
+    let chosen_ns = match floor_ns {
+        None => wall_ns,
+        Some(f_ns) => {
+            // Prefer stepping to the next whole microsecond strictly greater than `f_ns` for clean
+            // RFC 3339 microsecond formatting; near `jiff::Timestamp::MAX`, fall back to +1ns
+            // precision, saturating at `jiff::Timestamp::MAX` (never regressing to `now()`).
+            let next_us_ns = f_ns
+                .div_euclid(1_000)
+                .saturating_add(1)
+                .saturating_mul(1_000);
+            let min_ns = if next_us_ns <= max_ts_ns {
+                next_us_ns
+            } else {
+                f_ns.saturating_add(1).min(max_ts_ns)
+            };
+            wall_ns.max(min_ns).min(max_ts_ns)
+        }
+    };
+
+    jiff::Timestamp::from_nanosecond(chosen_ns)
+        .unwrap_or(jiff::Timestamp::MAX)
         .to_string()
 }
 
+pub fn compare_timestamps_rfc3339(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let ta = a.trim().parse::<jiff::Timestamp>().ok()?;
+    let tb = b.trim().parse::<jiff::Timestamp>().ok()?;
+    Some(ta.cmp(&tb))
+}
+
 pub(crate) fn timestamp_is_after(candidate: &str, baseline: &str) -> bool {
-    if let (Ok(ca), Ok(ba)) = (
-        candidate.parse::<jiff::Timestamp>(),
-        baseline.parse::<jiff::Timestamp>(),
-    ) {
-        return ca > ba;
+    if let Some(ord) = compare_timestamps_rfc3339(candidate, baseline) {
+        return ord == std::cmp::Ordering::Greater;
     }
     candidate > baseline
 }
@@ -455,6 +506,10 @@ impl KnowledgeStore {
         StoreSavepoint::new(&self.conn)
     }
 
+    pub fn begin_immediate(&self) -> DbResult<crate::db::ImmediateTxGuard<'_>> {
+        self.conn.immediate_transaction()
+    }
+
     pub fn begin_named_savepoint(&self) -> CoreResult<String> {
         let id = NEXT_SAVEPOINT_ID.fetch_add(1, Ordering::Relaxed);
         let name = format!("fc_outer_sp_{id}");
@@ -478,10 +533,10 @@ impl KnowledgeStore {
     fn init_schema(&self) -> CoreResult<()> {
         self.conn.execute_batch(
             r"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -552,6 +607,7 @@ impl KnowledgeStore {
                 waiting_on TEXT,
                 recheck_note TEXT,
                 rechecked_at TEXT,
+                rechecked_premises_json TEXT,
                 verified_by TEXT,
                 soft_claim_paths_json TEXT NOT NULL DEFAULT '[]',
                 links_json TEXT NOT NULL DEFAULT '[]',
@@ -592,7 +648,12 @@ impl KnowledgeStore {
             CREATE INDEX IF NOT EXISTS idx_active_sessions_last_seen
                 ON active_sessions(last_seen_at);
 
-            CREATE TABLE IF NOT EXISTS vault_files (
+            DROP TABLE IF EXISTS vault_embeddings;
+            DROP TABLE IF EXISTS vault_chunks_fts;
+            DROP TABLE IF EXISTS vault_chunks;
+            DROP TABLE IF EXISTS vault_files;
+
+            CREATE TABLE IF NOT EXISTS docs_files (
                 rel_path TEXT PRIMARY KEY,
                 file_sha256 TEXT NOT NULL,
                 title TEXT NOT NULL,
@@ -602,19 +663,19 @@ impl KnowledgeStore {
                 indexed_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS vault_chunks (
+            CREATE TABLE IF NOT EXISTS docs_chunks (
                 chunk_id TEXT PRIMARY KEY,
-                rel_path TEXT NOT NULL REFERENCES vault_files(rel_path) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL REFERENCES docs_files(rel_path) ON DELETE CASCADE,
                 chunk_index INTEGER NOT NULL,
                 heading_path TEXT NOT NULL,
                 body TEXT NOT NULL,
                 content_hash TEXT NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_vault_chunks_rel_path
-                ON vault_chunks(rel_path, chunk_index);
+            CREATE INDEX IF NOT EXISTS idx_docs_chunks_rel_path
+                ON docs_chunks(rel_path, chunk_index);
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts5(
+            CREATE VIRTUAL TABLE IF NOT EXISTS docs_chunks_fts USING fts5(
                 chunk_id UNINDEXED,
                 rel_path,
                 heading_path,
@@ -623,8 +684,8 @@ impl KnowledgeStore {
                 tokenize='porter unicode61'
             );
 
-            CREATE TABLE IF NOT EXISTS vault_embeddings (
-                chunk_id TEXT NOT NULL REFERENCES vault_chunks(chunk_id) ON DELETE CASCADE,
+            CREATE TABLE IF NOT EXISTS docs_embeddings (
+                chunk_id TEXT NOT NULL REFERENCES docs_chunks(chunk_id) ON DELETE CASCADE,
                 model_id TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 content_hash TEXT NOT NULL DEFAULT '',
@@ -676,6 +737,10 @@ impl KnowledgeStore {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN not_before_utc TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN rechecked_premises_json TEXT",
+            [],
+        );
         Ok(())
     }
 
@@ -875,21 +940,31 @@ impl KnowledgeStore {
     pub fn record_entry(&self, input: NewEntry) -> CoreResult<Entry> {
         validate_authority_quote(input.authority, input.source_quote.as_deref())?;
 
-        let ts = next_timestamp_rfc3339();
         let title = redact_secrets(input.title.trim());
-        let body = redact_secrets(input.body.trim());
+        let body = redact_secrets(input.body.trim_matches(['\r', '\n']));
         let source_quote = input
             .source_quote
             .map(|q| redact_secrets(q.trim()))
             .filter(|q| !q.is_empty());
 
-        let id = match input
+        let (id, created_at, updated_at) = if let Some(explicit) = input
             .id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            Some(explicit) => explicit,
-            None => generate_entry_id(input.kind, &title, &ts),
+            let existing = self.get_entry(&explicit)?;
+            let ts = match existing {
+                Some(ref prev) => {
+                    next_timestamp_after([prev.updated_at.as_str(), prev.created_at.as_str()])
+                }
+                None => next_timestamp_rfc3339(),
+            };
+            let created = existing.map_or_else(|| ts.clone(), |prev| prev.created_at);
+            (explicit, created, ts)
+        } else {
+            let ts = next_timestamp_rfc3339();
+            let generated = generate_entry_id(input.kind, &title, &ts);
+            (generated, ts.clone(), ts)
         };
 
         let entry = Entry {
@@ -908,8 +983,8 @@ impl KnowledgeStore {
             links: input.links,
             supersedes_id: None,
             open_decision: input.open_decision,
-            created_at: ts.clone(),
-            updated_at: ts,
+            created_at,
+            updated_at,
         };
 
         self.put_entry(&entry)?;
@@ -967,14 +1042,26 @@ impl KnowledgeStore {
 
         validate_authority_quote(effective_authority, effective_quote.as_deref())?;
 
-        let ts = next_timestamp_rfc3339();
         let title = redact_secrets(overrides.title.trim());
-        let body = redact_secrets(overrides.body.trim());
-        let new_id = match overrides
+        let body = redact_secrets(overrides.body.trim_matches(['\r', '\n']));
+        let explicit_id = overrides
             .id
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let existing_target = match explicit_id.as_deref() {
+            Some(eid) if eid != old.id => self.get_entry(eid)?,
+            _ => None,
+        };
+        let ts = next_timestamp_after(
+            [old.updated_at.as_str(), old.created_at.as_str()]
+                .into_iter()
+                .chain(
+                    existing_target
+                        .iter()
+                        .flat_map(|e| [e.updated_at.as_str(), e.created_at.as_str()]),
+                ),
+        );
+        let new_id = match explicit_id {
             Some(explicit) => explicit,
             None => generate_entry_id(effective_kind, &title, &ts),
         };
@@ -984,6 +1071,11 @@ impl KnowledgeStore {
         superseded_old.open_decision = false;
         superseded_old.updated_at.clone_from(&ts);
 
+        let supersedes_id = if new_id == old.id {
+            old.supersedes_id.clone()
+        } else {
+            Some(old.id.clone())
+        };
         let new_entry = Entry {
             id: new_id,
             scope: effective_scope,
@@ -998,18 +1090,59 @@ impl KnowledgeStore {
             tags: overrides.tags.unwrap_or_else(|| old.tags.clone()),
             anchors: overrides.anchors.unwrap_or_else(|| old.anchors.clone()),
             links: overrides.links.unwrap_or_else(|| old.links.clone()),
-            supersedes_id: Some(old.id.clone()),
-            open_decision: overrides.open_decision.unwrap_or(false),
+            supersedes_id,
+            open_decision: overrides.open_decision.unwrap_or(old.open_decision),
             created_at: ts.clone(),
             updated_at: ts,
         };
 
         let tx = self.savepoint()?;
-        upsert_entry_in_tx(&tx, &superseded_old, false)?;
+        if new_entry.id != superseded_old.id {
+            upsert_entry_in_tx(&tx, &superseded_old, false)?;
+        }
         upsert_entry_in_tx(&tx, &new_entry, true)?;
         tx.commit()?;
 
         Ok(new_entry)
+    }
+
+    /// Updates an active entry in-place from a verified human projection edit, promoting authority
+    /// to `HumanStated` while preserving `id`, `supersedes_id`, `open_decision`, links, and anchors.
+    pub fn apply_human_projection_edit(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        source_quote: &str,
+    ) -> CoreResult<Entry> {
+        let mut entry = self
+            .get_entry(id)?
+            .ok_or_else(|| CoreError::EntryNotFound(id.to_string()))?;
+        let clean_title = redact_secrets(title.trim());
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "projected entry title cannot be empty".to_string(),
+            ));
+        }
+        let clean_body = redact_secrets(body.trim_matches(['\r', '\n']));
+        let clean_quote = redact_secrets(source_quote.trim());
+        let effective_quote = if clean_quote.is_empty() {
+            clean_title.clone()
+        } else {
+            clean_quote
+        };
+        validate_authority_quote(Authority::HumanStated, Some(&effective_quote))?;
+
+        entry.title = clean_title;
+        entry.body = clean_body;
+        entry.authority = Authority::HumanStated;
+        entry.source_quote = Some(effective_quote);
+        entry.updated_at = next_timestamp_after([entry.updated_at.as_str()]);
+
+        let tx = self.savepoint()?;
+        upsert_entry_in_tx(&tx, &entry, true)?;
+        tx.commit()?;
+        Ok(entry)
     }
 
     pub fn withdraw_entry(&self, id: &str) -> CoreResult<Entry> {
@@ -1018,7 +1151,7 @@ impl KnowledgeStore {
             .ok_or_else(|| CoreError::EntryNotFound(id.to_string()))?;
         entry.status = EntryStatus::Withdrawn;
         entry.open_decision = false;
-        entry.updated_at = next_timestamp_rfc3339();
+        entry.updated_at = next_timestamp_after([entry.updated_at.as_str()]);
 
         let tx = self.savepoint()?;
         upsert_entry_in_tx(&tx, &entry, false)?;
@@ -1179,7 +1312,7 @@ impl KnowledgeStore {
         if !redacted_body.is_empty() {
             entry.body = redacted_body;
         }
-        entry.updated_at = next_timestamp_rfc3339();
+        entry.updated_at = next_timestamp_after([entry.updated_at.as_str()]);
 
         let tx = self.savepoint()?;
         upsert_entry_in_tx(&tx, &entry, true)?;
@@ -1228,7 +1361,7 @@ impl KnowledgeStore {
                 }
             }
         }
-        entry.updated_at = next_timestamp_rfc3339();
+        entry.updated_at = next_timestamp_after([entry.updated_at.as_str()]);
 
         let tx = self.savepoint()?;
         upsert_entry_in_tx(&tx, &entry, false)?;
@@ -1480,9 +1613,8 @@ impl KnowledgeStore {
             }
 
             if changed {
-                if newly_drifted {
-                    entry.updated_at = next_timestamp_rfc3339();
-                }
+                let _ = newly_drifted;
+                entry.updated_at = next_timestamp_after([entry.updated_at.as_str()]);
                 modified_entries.push(entry);
             }
         }

@@ -922,11 +922,11 @@ impl InspectorSource for RuntimeInspectorSource {
 }
 
 pub struct RemoteInspectorSource {
-    backend: std::cell::RefCell<crate::backend::RemoteMcpBackend>,
+    backend: std::cell::RefCell<crate::backend::RemoteSpaceAdapter>,
 }
 
 impl RemoteInspectorSource {
-    pub fn new(backend: crate::backend::RemoteMcpBackend) -> Self {
+    pub fn new(backend: crate::backend::RemoteSpaceAdapter) -> Self {
         Self {
             backend: std::cell::RefCell::new(backend),
         }
@@ -935,7 +935,7 @@ impl RemoteInspectorSource {
 
 impl InspectorSource for RemoteInspectorSource {
     fn reload(&mut self) -> Result<InspectorData, CliError> {
-        use crate::backend::{ExecutionContext, SkillBackend};
+        use crate::backend::{ExecutionContext, SpaceAdapter};
         use crate::ops::SkillOp;
 
         let mut rb = self.backend.borrow_mut();
@@ -1016,6 +1016,8 @@ impl InspectorSource for RemoteInspectorSource {
                     scan_dir: None,
                     stall_hours: None,
                     live: false,
+                    all: false,
+                    fix: false,
                     session_id: None,
                     remotes: Vec::new(),
                 },
@@ -1060,7 +1062,7 @@ impl InspectorSource for RemoteInspectorSource {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SessionSearchHit>, CliError> {
-        use crate::backend::{ExecutionContext, SkillBackend};
+        use crate::backend::{ExecutionContext, SpaceAdapter};
         use crate::ops::SkillOp;
 
         let mut rb = self.backend.borrow_mut();
@@ -1088,7 +1090,7 @@ impl InspectorSource for RemoteInspectorSource {
         session_id: &str,
         max_turns: usize,
     ) -> Result<Vec<ArchivedTurn>, CliError> {
-        use crate::backend::{ExecutionContext, SkillBackend};
+        use crate::backend::{ExecutionContext, SpaceAdapter};
         use crate::ops::SkillOp;
 
         let mut rb = self.backend.borrow_mut();

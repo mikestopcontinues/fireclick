@@ -59,8 +59,17 @@ pub enum SkillOp {
         scan_dir: Option<String>,
         stall_hours: Option<u64>,
         live: bool,
+        all: bool,
+        fix: bool,
         session_id: Option<String>,
         remotes: Vec<String>,
+    },
+    Search {
+        payload: Value,
+    },
+    SpaceInfo,
+    Sync {
+        pull_models: bool,
     },
     KbBrief {
         query: String,
@@ -71,6 +80,10 @@ pub enum SkillOp {
         max_tokens: usize,
         stream: Option<String>,
         holder: Option<String>,
+        audience: Option<String>,
+    },
+    KbCheck {
+        fix: bool,
     },
     KbQuery {
         query: String,
@@ -235,20 +248,28 @@ pub enum SkillOp {
         harness: String,
         title: Option<String>,
         turns: Vec<TurnInput>,
+        #[serde(default)]
+        from_turn: Option<usize>,
+        #[serde(default)]
+        delivery_id: Option<String>,
     },
-    VaultSearch {
+    DocsIndex {
+        pull_models: bool,
+        sync_projection: bool,
+    },
+    DocsSearch {
         query: String,
         folder: Option<String>,
         tags: Vec<String>,
         limit: usize,
         include_memories: bool,
     },
-    VaultRead {
+    DocsRead {
         path: String,
         heading: Option<String>,
         max_chars: Option<usize>,
     },
-    VaultInboxWrite {
+    DocsInboxWrite {
         title: String,
         content: String,
         append: bool,
@@ -261,6 +282,8 @@ impl SkillOp {
             self,
             Self::Doctor { .. }
                 | Self::Status { .. }
+                | Self::Search { .. }
+                | Self::SpaceInfo
                 | Self::KbBrief { .. }
                 | Self::KbQuery { .. }
                 | Self::KbRef { .. }
@@ -271,8 +294,8 @@ impl SkillOp {
                 | Self::SessionsList { .. }
                 | Self::SessionsSearch { .. }
                 | Self::SessionsRead { .. }
-                | Self::VaultSearch { .. }
-                | Self::VaultRead { .. }
+                | Self::DocsSearch { .. }
+                | Self::DocsRead { .. }
         )
     }
 
@@ -303,6 +326,8 @@ impl SkillOp {
                 scan_dir,
                 stall_hours,
                 live,
+                all,
+                fix,
                 session_id,
                 remotes,
             } => {
@@ -316,11 +341,26 @@ impl SkillOp {
                     m.insert("stall_hours".to_string(), json!(sh));
                 }
                 m.insert("live".to_string(), Value::Bool(*live));
+                if *all {
+                    m.insert("all".to_string(), Value::Bool(true));
+                }
+                if *fix {
+                    m.insert("fix".to_string(), Value::Bool(true));
+                }
                 insert_opt_str(&mut m, "session_id", session_id.as_deref());
                 if !remotes.is_empty() {
                     m.insert("remotes".to_string(), json!(remotes));
                 }
                 ("fc_status".to_string(), Value::Object(m))
+            }
+            Self::Search { payload } => ("fc_search".to_string(), payload.clone()),
+            Self::SpaceInfo => ("fc_space_info".to_string(), Value::Object(Map::new())),
+            Self::Sync { pull_models } => {
+                let mut m = Map::new();
+                if *pull_models {
+                    m.insert("pull_models".to_string(), Value::Bool(true));
+                }
+                ("fc_sync".to_string(), Value::Object(m))
             }
             Self::KbBrief {
                 query,
@@ -331,6 +371,7 @@ impl SkillOp {
                 max_tokens,
                 stream,
                 holder,
+                audience,
             } => {
                 let mut m = Map::new();
                 m.insert("query".to_string(), Value::String(query.clone()));
@@ -343,7 +384,15 @@ impl SkillOp {
                 m.insert("max_tokens".to_string(), json!(max_tokens));
                 insert_opt_str(&mut m, "stream", stream.as_deref());
                 insert_opt_str(&mut m, "holder", holder.as_deref());
+                insert_opt_str(&mut m, "audience", audience.as_deref());
                 ("fc_kb_brief".to_string(), Value::Object(m))
+            }
+            Self::KbCheck { fix } => {
+                let mut m = Map::new();
+                if *fix {
+                    m.insert("fix".to_string(), Value::Bool(true));
+                }
+                ("fc_kb_check".to_string(), Value::Object(m))
             }
             Self::KbQuery {
                 query,
@@ -697,6 +746,8 @@ impl SkillOp {
                 harness,
                 title,
                 turns,
+                from_turn,
+                delivery_id,
             } => {
                 let mut m = Map::new();
                 m.insert("session_id".to_string(), Value::String(session_id.clone()));
@@ -706,9 +757,26 @@ impl SkillOp {
                     "turns".to_string(),
                     serde_json::to_value(turns).unwrap_or_else(|_| json!([])),
                 );
+                if let Some(ft) = from_turn {
+                    m.insert("from_turn".to_string(), json!(ft));
+                }
+                insert_opt_str(&mut m, "delivery_id", delivery_id.as_deref());
                 ("fc_sessions_ingest".to_string(), Value::Object(m))
             }
-            Self::VaultSearch {
+            Self::DocsIndex {
+                pull_models,
+                sync_projection,
+            } => {
+                let mut m = Map::new();
+                if *pull_models {
+                    m.insert("pull_models".to_string(), Value::Bool(true));
+                }
+                if *sync_projection {
+                    m.insert("sync_projection".to_string(), Value::Bool(true));
+                }
+                ("fc_docs_index".to_string(), Value::Object(m))
+            }
+            Self::DocsSearch {
                 query,
                 folder,
                 tags,
@@ -726,9 +794,9 @@ impl SkillOp {
                     "include_memories".to_string(),
                     Value::Bool(*include_memories),
                 );
-                ("fc_vault_search".to_string(), Value::Object(m))
+                ("fc_docs_search".to_string(), Value::Object(m))
             }
-            Self::VaultRead {
+            Self::DocsRead {
                 path,
                 heading,
                 max_chars,
@@ -739,14 +807,14 @@ impl SkillOp {
                 if let Some(mc) = max_chars {
                     m.insert("max_chars".to_string(), json!(mc));
                 }
-                ("fc_vault_read".to_string(), Value::Object(m))
+                ("fc_docs_read".to_string(), Value::Object(m))
             }
-            Self::VaultInboxWrite {
+            Self::DocsInboxWrite {
                 title,
                 content,
                 append,
             } => (
-                "fc_vault_inbox_write".to_string(),
+                "fc_docs_inbox_write".to_string(),
                 json!({
                     "title": title,
                     "content": content,
@@ -774,8 +842,17 @@ impl SkillOp {
                 stall_hours: usize_arg(args, &["stall_hours", "stallHours"])
                     .and_then(|n| u64::try_from(n).ok()),
                 live: bool_arg(args, &["live"]).unwrap_or(false),
+                all: bool_arg(args, &["all"]).unwrap_or(false),
+                fix: bool_arg(args, &["fix"]).unwrap_or(false),
                 session_id: str_arg(args, &["session_id", "sessionId"]),
                 remotes: str_array_arg(args, &["remotes", "remote_urls", "remoteUrls"]),
+            })),
+            "fc_search" => Ok(Some(Self::Search {
+                payload: args.clone(),
+            })),
+            "fc_space_info" => Ok(Some(Self::SpaceInfo)),
+            "fc_sync" => Ok(Some(Self::Sync {
+                pull_models: bool_arg(args, &["pull_models", "pullModels"]).unwrap_or(false),
             })),
             "fc_kb_brief" => Ok(Some(Self::KbBrief {
                 query: str_arg_keep_empty(args, &["query", "prompt"]).unwrap_or_default(),
@@ -786,6 +863,10 @@ impl SkillOp {
                 max_tokens: usize_arg(args, &["max_tokens", "maxTokens"]).unwrap_or(1200),
                 stream: str_arg(args, &["stream"]),
                 holder: str_arg(args, &["holder", "lease_holder", "leaseHolder"]),
+                audience: str_arg(args, &["audience"]),
+            })),
+            "fc_kb_check" => Ok(Some(Self::KbCheck {
+                fix: bool_arg(args, &["fix"]).unwrap_or(false),
             })),
             "fc_kb_query" => Ok(Some(Self::KbQuery {
                 query: str_arg_keep_empty(args, &["query", "q", "doc", "ref"]).unwrap_or_default(),
@@ -1022,14 +1103,23 @@ impl SkillOp {
                     .get("turns")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
+                let from_turn = usize_arg(args, &["from_turn", "fromTurn"]);
+                let delivery_id = str_arg(args, &["delivery_id", "deliveryId"]);
                 Ok(Some(Self::SessionsIngest {
                     session_id,
                     harness,
                     title,
                     turns,
+                    from_turn,
+                    delivery_id,
                 }))
             }
-            "fc_vault_search" => Ok(Some(Self::VaultSearch {
+            "fc_docs_index" => Ok(Some(Self::DocsIndex {
+                pull_models: bool_arg(args, &["pull_models", "pullModels"]).unwrap_or(false),
+                sync_projection: bool_arg(args, &["sync_projection", "syncProjection"])
+                    .unwrap_or(false),
+            })),
+            "fc_docs_search" => Ok(Some(Self::DocsSearch {
                 query: str_arg_keep_empty(args, &["query"])
                     .ok_or_else(|| CliError::Usage("missing 'query'".into()))?,
                 folder: str_arg(args, &["folder", "folder_prefix", "dir"]),
@@ -1038,13 +1128,13 @@ impl SkillOp {
                 include_memories: bool_arg(args, &["include_memories", "include_l1"])
                     .unwrap_or(true),
             })),
-            "fc_vault_read" => Ok(Some(Self::VaultRead {
+            "fc_docs_read" => Ok(Some(Self::DocsRead {
                 path: str_arg(args, &["path", "rel_path", "file"])
                     .ok_or_else(|| CliError::Usage("missing 'path'".into()))?,
                 heading: str_arg(args, &["heading", "section"]),
                 max_chars: usize_arg(args, &["max_chars", "maxChars"]),
             })),
-            "fc_vault_inbox_write" => Ok(Some(Self::VaultInboxWrite {
+            "fc_docs_inbox_write" => Ok(Some(Self::DocsInboxWrite {
                 title: str_arg(args, &["title", "path", "file"])
                     .ok_or_else(|| CliError::Usage("missing 'title' or 'path'".into()))?,
                 content: str_arg_keep_empty(args, &["content", "body", "markdown"])
@@ -1063,7 +1153,11 @@ impl SkillOp {
 pub enum SkillOut {
     Doctor(Value),
     Status(Value),
+    Search(Value),
+    SpaceInfo(Value),
+    Sync(Value),
     KbBrief(Value),
+    KbCheck(Value),
     KbQuery(Value),
     KbRef(Value),
     KbRecord(Value),
@@ -1083,9 +1177,10 @@ pub enum SkillOut {
     SessionsSearch(Value),
     SessionsRead(Value),
     SessionsIngest(Value),
-    VaultSearch(Value),
-    VaultRead(Value),
-    VaultInboxWrite(Value),
+    DocsIndex(Value),
+    DocsSearch(Value),
+    DocsRead(Value),
+    DocsInboxWrite(Value),
 }
 
 impl SkillOut {
@@ -1093,7 +1188,11 @@ impl SkillOut {
         match self {
             Self::Doctor(v)
             | Self::Status(v)
+            | Self::Search(v)
+            | Self::SpaceInfo(v)
+            | Self::Sync(v)
             | Self::KbBrief(v)
+            | Self::KbCheck(v)
             | Self::KbQuery(v)
             | Self::KbRef(v)
             | Self::KbRecord(v)
@@ -1113,9 +1212,10 @@ impl SkillOut {
             | Self::SessionsSearch(v)
             | Self::SessionsRead(v)
             | Self::SessionsIngest(v)
-            | Self::VaultSearch(v)
-            | Self::VaultRead(v)
-            | Self::VaultInboxWrite(v) => v,
+            | Self::DocsIndex(v)
+            | Self::DocsSearch(v)
+            | Self::DocsRead(v)
+            | Self::DocsInboxWrite(v) => v,
         }
     }
 
@@ -1123,7 +1223,11 @@ impl SkillOut {
         match self {
             Self::Doctor(v)
             | Self::Status(v)
+            | Self::Search(v)
+            | Self::SpaceInfo(v)
+            | Self::Sync(v)
             | Self::KbBrief(v)
+            | Self::KbCheck(v)
             | Self::KbQuery(v)
             | Self::KbRef(v)
             | Self::KbRecord(v)
@@ -1143,9 +1247,10 @@ impl SkillOut {
             | Self::SessionsSearch(v)
             | Self::SessionsRead(v)
             | Self::SessionsIngest(v)
-            | Self::VaultSearch(v)
-            | Self::VaultRead(v)
-            | Self::VaultInboxWrite(v) => v,
+            | Self::DocsIndex(v)
+            | Self::DocsSearch(v)
+            | Self::DocsRead(v)
+            | Self::DocsInboxWrite(v) => v,
         }
     }
 
@@ -1153,7 +1258,11 @@ impl SkillOut {
         match tool_name {
             "fc_doctor" => Ok(Self::Doctor(val)),
             "fc_status" => Ok(Self::Status(val)),
+            "fc_search" => Ok(Self::Search(val)),
+            "fc_space_info" => Ok(Self::SpaceInfo(val)),
+            "fc_sync" => Ok(Self::Sync(val)),
             "fc_kb_brief" => Ok(Self::KbBrief(val)),
+            "fc_kb_check" => Ok(Self::KbCheck(val)),
             "fc_kb_query" => Ok(Self::KbQuery(val)),
             "fc_kb_ref" => Ok(Self::KbRef(val)),
             "fc_kb_record" => Ok(Self::KbRecord(val)),
@@ -1173,9 +1282,10 @@ impl SkillOut {
             "fc_sessions_search" => Ok(Self::SessionsSearch(val)),
             "fc_sessions_read" => Ok(Self::SessionsRead(val)),
             "fc_sessions_ingest" => Ok(Self::SessionsIngest(val)),
-            "fc_vault_search" => Ok(Self::VaultSearch(val)),
-            "fc_vault_read" => Ok(Self::VaultRead(val)),
-            "fc_vault_inbox_write" => Ok(Self::VaultInboxWrite(val)),
+            "fc_docs_index" => Ok(Self::DocsIndex(val)),
+            "fc_docs_search" => Ok(Self::DocsSearch(val)),
+            "fc_docs_read" => Ok(Self::DocsRead(val)),
+            "fc_docs_inbox_write" => Ok(Self::DocsInboxWrite(val)),
             other => Err(CliError::Usage(format!(
                 "cannot decode SkillOut for unknown tool '{other}'"
             ))),
@@ -1186,6 +1296,11 @@ impl SkillOut {
         match self {
             Self::Doctor(doc) => render_doctor_human_str(doc),
             Self::Status(val) => render_status_human_str(val),
+            Self::Search(val)
+            | Self::SpaceInfo(val)
+            | Self::Sync(val)
+            | Self::KbCheck(val)
+            | Self::DocsIndex(val) => format!("{}\n", pretty_json(val)),
             Self::KbBrief(val) => val["brief"]
                 .as_str()
                 .or_else(|| val["subagent_brief"].as_str())
@@ -1228,17 +1343,20 @@ impl SkillOut {
                 if let Some(note) = val.get("note").and_then(Value::as_str) {
                     out.push_str(&format!("Note: {note}\n"));
                 }
-                out
+                append_projection_warning(out, val)
             }
             Self::KbSupersede(val) => {
                 let old_id = val["superseded_id"].as_str().unwrap_or("");
                 let new_id = val["entry"]["id"].as_str().unwrap_or("");
                 let title = val["entry"]["title"].as_str().unwrap_or("");
-                format!("Superseded {old_id} -> {new_id} ({title})\n")
+                append_projection_warning(
+                    format!("Superseded {old_id} -> {new_id} ({title})\n"),
+                    val,
+                )
             }
             Self::KbWithdraw(val) => {
                 let id = val["entry"]["id"].as_str().unwrap_or("");
-                format!("Withdrew {id}\n")
+                append_projection_warning(format!("Withdrew {id}\n"), val)
             }
             Self::Decide(val) => {
                 if let Some(decisions) = val.get("decisions").and_then(Value::as_array) {
@@ -1259,10 +1377,12 @@ impl SkillOut {
                     let id = dec["id"].as_str().unwrap_or("");
                     let title = dec["title"].as_str().unwrap_or("");
                     let open = dec["open_decision"].as_bool().unwrap_or(false);
-                    if open {
-                        return format!("Opened decision {id} — {title}\n");
-                    }
-                    return format!("Answered decision {id} — {title}\n");
+                    let base = if open {
+                        format!("Opened decision {id} — {title}\n")
+                    } else {
+                        format!("Answered decision {id} — {title}\n")
+                    };
+                    return append_projection_warning(base, val);
                 }
                 format!("{}\n", pretty_json(val))
             }
@@ -1270,7 +1390,7 @@ impl SkillOut {
                 let st = val["task"]["status"].as_str().unwrap_or("open");
                 let id = val["task"]["id"].as_str().unwrap_or("");
                 let title = val["task"]["title"].as_str().unwrap_or("");
-                format!("Task [{st}] {id} — {title}\n")
+                append_projection_warning(format!("Task [{st}] {id} — {title}\n"), val)
             }
             Self::TaskTransition(val) => {
                 let task = &val["task"];
@@ -1280,7 +1400,7 @@ impl SkillOut {
                 let id = task["id"].as_str().unwrap_or("");
                 let title = task["title"].as_str().unwrap_or("");
                 let st = task["status"].as_str().unwrap_or("");
-                match st {
+                let base = match st {
                     "in_progress" => format!("Started task {id} — {title}\n"),
                     "blocked" => {
                         let wo = task["waiting_on"].as_str();
@@ -1289,14 +1409,15 @@ impl SkillOut {
                     "done" => format!("Completed task {id} — {title}\n"),
                     "canceled" => format!("Canceled task {id}\n"),
                     _ => format!("Rechecked task {id} — status is now {st}\n"),
-                }
+                };
+                append_projection_warning(base, val)
             }
             Self::TaskClaim(val) => {
                 let id = val["task"]["id"].as_str().unwrap_or("");
                 let claims: Vec<&str> = val["task"]["soft_claim_paths"]
                     .as_array()
                     .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
-                format!("Claimed {claims:?} on task {id}\n")
+                append_projection_warning(format!("Claimed {claims:?} on task {id}\n"), val)
             }
             Self::TaskList(val) => {
                 let Some(tasks) = val["tasks"].as_array() else {
@@ -1423,10 +1544,10 @@ impl SkillOut {
                 val["session"]["session_id"].as_str().unwrap_or(""),
                 val["session"]["turn_count"].as_u64().unwrap_or(0),
             ),
-            Self::VaultSearch(out) => {
+            Self::DocsSearch(out) => {
                 let mut buf = String::new();
-                if let Some(hits) = out["vault_hits"].as_array() {
-                    buf.push_str(&format!("Vault hits ({}):\n", hits.len()));
+                if let Some(hits) = out["docs_hits"].as_array() {
+                    buf.push_str(&format!("Document hits ({}):\n", hits.len()));
                     for h in hits {
                         buf.push_str(&format!(
                             "- [{}] {} (score {:.4})\n  {}\n",
@@ -1451,7 +1572,7 @@ impl SkillOut {
                 }
                 buf
             }
-            Self::VaultRead(view) => format!(
+            Self::DocsRead(view) => format!(
                 "# {} ({})\nTags: {} | Outgoing: {} | Backlinks: {}\n\n{}\n",
                 view["title"].as_str().unwrap_or(""),
                 view["rel_path"].as_str().unwrap_or(""),
@@ -1460,7 +1581,7 @@ impl SkillOut {
                 view["backlinks"],
                 view["content"].as_str().unwrap_or(""),
             ),
-            Self::VaultInboxWrite(out) => format!(
+            Self::DocsInboxWrite(out) => format!(
                 "Wrote {} ({} bytes, {}).\n",
                 out["rel_path"].as_str().unwrap_or(""),
                 out["bytes_written"].as_u64().unwrap_or(0),
@@ -1472,6 +1593,18 @@ impl SkillOut {
 
 fn pretty_json(val: &Value) -> String {
     serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+}
+
+fn append_projection_warning(mut out: String, val: &Value) -> String {
+    if let Some(warn) = val.get("projection_warning").and_then(Value::as_str)
+        && !warn.trim().is_empty()
+    {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("Warning (projection): {warn}\n"));
+    }
+    out
 }
 
 fn render_doctor_human_str(doc: &Value) -> String {
@@ -1494,11 +1627,9 @@ fn render_doctor_human_str(doc: &Value) -> String {
     }
     out.push_str(&format!("Layers: {}\n", doc["layers"]));
     out.push_str(&format!(
-        "Git JSONL sync: {} ({})\n",
-        doc["git_entries"],
-        doc["workspace"]["entries_jsonl_path"]
-            .as_str()
-            .unwrap_or("")
+        "Projection: {} (dir: {})\n",
+        doc["projection"]["format"].as_str().unwrap_or("none"),
+        doc["projection"]["dir"].as_str().unwrap_or(".fireclick")
     ));
     out.push_str(&format!(
         "macOS FoundationModels: {}\n",
@@ -1641,14 +1772,14 @@ fn render_status_human_str(val: &Value) -> String {
 
     if val["knowledge_only"].as_bool() == Some(true) {
         out.push_str(&format!(
-            "\nActive entries: {} (facts={}, decisions={}, rules={}) | Archived sessions: {} ({} turns) | Vault: {}\n",
+            "\nActive entries: {} (facts={}, decisions={}, rules={}) | Archived sessions: {} ({} turns) | Docs: {}\n",
             val["active_entries_count"].as_u64().unwrap_or(0),
             val["entries_by_kind"]["fact"].as_u64().unwrap_or(0),
             val["entries_by_kind"]["decision"].as_u64().unwrap_or(0),
             val["entries_by_kind"]["rule"].as_u64().unwrap_or(0),
             val["archived_sessions"].as_u64().unwrap_or(0),
             val["archived_turns"].as_u64().unwrap_or(0),
-            if val["vault_enabled"].as_bool() == Some(true) {
+            if val["docs_enabled"].as_bool() == Some(true) {
                 "enabled"
             } else {
                 "disabled"
@@ -1770,9 +1901,16 @@ mod tests {
                 scan_dir: None,
                 stall_hours: Some(24),
                 live: false,
+                all: false,
+                fix: false,
                 session_id: Some("sess-1".into()),
                 remotes: vec!["https://hub.example.com/mcp".into()],
             },
+            SkillOp::Search {
+                payload: json!({ "target": "kb", "query": "proration" }),
+            },
+            SkillOp::SpaceInfo,
+            SkillOp::Sync { pull_models: false },
             SkillOp::KbBrief {
                 query: "proration".into(),
                 files: vec!["src/money.ts".into()],
@@ -1782,7 +1920,9 @@ mod tests {
                 max_tokens: 900,
                 stream: None,
                 holder: None,
+                audience: Some("coding".into()),
             },
+            SkillOp::KbCheck { fix: true },
             SkillOp::KbQuery {
                 query: "BigInt".into(),
                 mode: None,
@@ -1953,27 +2093,33 @@ mod tests {
                     signal_class: "prompt".into(),
                     timestamp: None,
                 }],
+                from_turn: Some(0),
+                delivery_id: Some("deliv-1".into()),
             },
-            SkillOp::VaultSearch {
+            SkillOp::DocsIndex {
+                pull_models: false,
+                sync_projection: true,
+            },
+            SkillOp::DocsSearch {
                 query: "sourdough".into(),
                 folder: Some("recipes".into()),
                 tags: vec!["bread".into()],
                 limit: 5,
                 include_memories: true,
             },
-            SkillOp::VaultRead {
+            SkillOp::DocsRead {
                 path: "recipes/sourdough.md".into(),
                 heading: Some("Bulk Fermentation".into()),
                 max_chars: Some(4000),
             },
-            SkillOp::VaultInboxWrite {
+            SkillOp::DocsInboxWrite {
                 title: "weekly-bake".into(),
                 content: "# Weekly Bake\n".into(),
                 append: false,
             },
         ];
 
-        assert_eq!(samples.len(), 25);
+        assert_eq!(samples.len(), 30);
         for op in samples {
             let (tool_name, args) = op.to_mcp_call();
             let decoded = SkillOp::from_mcp_call(&tool_name, &args).expect("valid parse");

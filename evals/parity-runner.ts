@@ -2516,7 +2516,7 @@ async function runSingleSession(opts: {
     ...(existsSync(stagedBinPath) ? { FIRECLICK_BIN: stagedBinPath } : {}),
     FIRECLICK_SYNC_STOP: "1",
     FIRECLICK_EVAL_SANDBOX: "1",
-    FIRECLICK_GIT_ENTRIES: "1",
+    FIRECLICK_PROJECTION: "jsonl",
     ...(opts.streamOverride !== undefined ? { FIRECLICK_STREAM: opts.streamOverride } : {}),
     ...(opts.peerId !== undefined ? { FIRECLICK_OWNER: `peer-${opts.peerId}` } : {}),
     NO_COLOR: "1",

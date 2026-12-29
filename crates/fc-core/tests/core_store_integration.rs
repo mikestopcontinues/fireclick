@@ -114,19 +114,20 @@ fn worktrees_of_same_repo_share_canonical_store_dir() -> TestResult {
 fn non_git_directory_defaults_to_all_layers_and_no_jsonl() -> TestResult {
     let tmp = TempDir::new()?;
     let home_dir = tmp.path().join("home-as");
-    let plain_vault = tmp.path().join("notes-vault");
-    std::fs::create_dir_all(&plain_vault)?;
+    let plain_dir = tmp.path().join("notes-folder");
+    std::fs::create_dir_all(&plain_dir)?;
 
     let home = FireclickHome::from_path(&home_dir);
-    let cfg = ResolvedConfig::load_for_home(&plain_vault, &home, &|_| None)?;
+    let cfg = ResolvedConfig::load_for_home(&plain_dir, &home, &|_| None)?;
 
     assert!(!cfg.workspace.is_git_repo);
+    assert!(cfg.workspace.is_global_user());
     assert!(cfg.is_unconfigured);
     assert_eq!(
         cfg.layers,
         vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow]
     );
-    assert!(!cfg.git_entries);
+    assert_eq!(cfg.projection.format, fc_core::ProjectionFormat::None);
     assert_eq!(cfg.llm.mode, LlmMode::Auto);
     assert_eq!(cfg.llm.decision_provider, "auto");
     assert_eq!(cfg.llm.decision_model, "gemini-decision-2");
@@ -135,28 +136,32 @@ fn non_git_directory_defaults_to_all_layers_and_no_jsonl() -> TestResult {
     assert!(cfg.guardrails.enforce_blocks);
     assert!((cfg.guardrails.semantic_diff_threshold - 0.85).abs() < 1e-9);
 
-    // Explicit opt-out to knowledge-only still works in any folder via `.fireclick/config.toml`.
-    std::fs::create_dir_all(plain_vault.join(".fireclick"))?;
+    // Explicit `.fireclick/config.toml` turns a non-Git folder into a dedicated Project workspace.
+    std::fs::create_dir_all(plain_dir.join(".fireclick"))?;
     std::fs::write(
-        plain_vault.join(".fireclick/config.toml"),
+        plain_dir.join(".fireclick/config.toml"),
         "layers = [\"knowledge\"]\n",
     )?;
-    let opt_out_cfg = ResolvedConfig::load_for_home(&plain_vault, &home, &|_| None)?;
+    let opt_out_cfg = ResolvedConfig::load_for_home(&plain_dir, &home, &|_| None)?;
+    assert!(!opt_out_cfg.workspace.is_global_user());
     assert_eq!(opt_out_cfg.layers, vec![Layer::Knowledge]);
 
-    // Unconfigured Git repo defaults to zero working-tree footprint (`git_entries = false`)
-    // until `.fireclick/entries.jsonl` exists or `git_entries = true` is explicitly configured.
+    // Unconfigured Git repo defaults to zero working-tree footprint (`projection.format = none`)
+    // until `.fireclick/entries.jsonl` exists or `[projection]` is explicitly configured.
     let git_repo = tmp.path().join("clean-git-repo");
     init_git_repo(&git_repo)?;
     let git_cfg = ResolvedConfig::load_for_home(&git_repo, &home, &|_| None)?;
     assert!(git_cfg.workspace.is_git_repo);
-    assert!(!git_cfg.git_entries_default);
-    assert!(!git_cfg.git_entries);
+    assert_eq!(git_cfg.default_projection, fc_core::ProjectionFormat::None);
+    assert_eq!(git_cfg.projection.format, fc_core::ProjectionFormat::None);
 
     std::fs::create_dir_all(git_repo.join(".fireclick"))?;
     std::fs::write(git_repo.join(".fireclick/entries.jsonl"), "")?;
     let opted_in_cfg = ResolvedConfig::load_for_home(&git_repo, &home, &|_| None)?;
-    assert!(opted_in_cfg.git_entries);
+    assert_eq!(
+        opted_in_cfg.projection.format,
+        fc_core::ProjectionFormat::Jsonl
+    );
 
     Ok(())
 }
@@ -175,7 +180,7 @@ fn layered_toml_config_and_env_overrides_precedence() -> TestResult {
         home_dir.join("config.toml"),
         r#"
 default_layers = ["knowledge", "tasks"]
-git_entries_default = true
+default_projection = "jsonl"
 
 [llm]
 mode = "async"
@@ -211,7 +216,8 @@ exclude_tags = ["frontend"]
     std::fs::write(
         repo.join(".fireclick/config.local.toml"),
         r#"
-git_entries = false
+[projection]
+format = "none"
 
 [llm]
 decision_model = "google/gemini-decision-1"
@@ -239,7 +245,7 @@ decision_model = "google/gemini-decision-1"
         cfg.layers,
         vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow]
     );
-    assert!(!cfg.git_entries);
+    assert_eq!(cfg.projection.format, fc_core::ProjectionFormat::None);
     assert_eq!(cfg.verify_cmd.as_deref(), Some("cargo test"));
     assert_eq!(cfg.llm.mode, LlmMode::Offline);
     assert_eq!(cfg.llm.decision_provider, "openrouter-jev");

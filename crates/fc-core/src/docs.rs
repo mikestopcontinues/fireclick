@@ -1,29 +1,27 @@
-use fs_err as fs;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::db::OptionalRowExt as _;
-use crate::fc_params as params;
+use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    VaultConfig, sanitize_slug, sanitize_vault_dir_prefix, sanitize_vault_rel_path,
-    short_sha256_hex,
+    DocsConfig, paths_overlap_dir, sanitize_docs_dir_prefix, sanitize_docs_rel_path, sanitize_slug,
 };
+use crate::db::OptionalRowExt as _;
 use crate::error::{CoreError, CoreResult};
+use crate::fc_params as params;
 use crate::redact::redact_secrets;
 use crate::store::{
-    BriefRequest, KnowledgeStore, SupersedeEntry, cosine_similarity, decode_f32_le, encode_f32_le,
-    fts_sanitize_tokens, next_timestamp_rfc3339,
+    KnowledgeStore, cosine_similarity, decode_f32_le, encode_f32_le, fts_sanitize_tokens,
+    next_timestamp_rfc3339,
 };
-use crate::types::{Authority, Entry, EntryKind, EntryStatus, Layer};
 
 const MAX_CHUNK_CHARS: usize = 2_800;
 const MAX_EMBED_TEXT_CHARS: usize = 1_100;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultIndexReport {
+pub struct DocsIndexReport {
     pub total_markdown_files: usize,
     pub indexed_files: usize,
     pub unchanged_files: usize,
@@ -32,7 +30,7 @@ pub struct VaultIndexReport {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultStats {
+pub struct DocsStats {
     pub file_count: usize,
     pub chunk_count: usize,
     pub embedded_chunk_count: usize,
@@ -40,7 +38,7 @@ pub struct VaultStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultChunkToEmbed {
+pub struct DocsChunkToEmbed {
     pub chunk_id: String,
     pub rel_path: String,
     pub heading_path: String,
@@ -49,7 +47,7 @@ pub struct VaultChunkToEmbed {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct VaultHybridQuery {
+pub struct DocsHybridQuery {
     pub query: String,
     pub query_embedding: Option<Vec<f32>>,
     pub folder_prefix: Option<String>,
@@ -58,7 +56,7 @@ pub struct VaultHybridQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ScoredVaultChunk {
+pub struct ScoredDocsChunk {
     pub chunk_id: String,
     pub rel_path: String,
     pub title: String,
@@ -71,7 +69,7 @@ pub struct ScoredVaultChunk {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultNoteView {
+pub struct DocsNoteView {
     pub rel_path: String,
     pub title: String,
     pub heading: Option<String>,
@@ -84,29 +82,20 @@ pub struct VaultNoteView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VaultWriteMode {
+pub enum DocsWriteMode {
     CreateNew,
     Append,
-    OverwriteAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultWriteOutcome {
+pub struct DocsWriteOutcome {
     pub rel_path: String,
     pub bytes_written: usize,
-    pub mode: VaultWriteMode,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentMemoryRenderReport {
-    pub human_edits_imported: usize,
-    pub human_withdrawals_imported: usize,
-    pub entries_rendered: usize,
-    pub agent_dir: String,
+    pub mode: DocsWriteMode,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedMarkdownNote {
+struct ParsedMarkdownDoc {
     title: String,
     tags: Vec<String>,
     links: Vec<String>,
@@ -121,31 +110,38 @@ struct ParsedSectionChunk {
 }
 
 impl KnowledgeStore {
-    /// Non-destructively scans and indexes Markdown notes under `vault_root` into SQLite.
-    /// Never modifies any file inside `vault_root`.
-    pub fn index_vault_directory(
+    /// Non-destructively scans and indexes Markdown documents under `docs_root` into SQLite.
+    /// Never modifies any file inside `docs_root`. Skips hidden dot directories, `cfg.exclude_dirs`,
+    /// and any optional `extra_exclude_dir` (such as an active `[projection].dir`).
+    pub fn index_docs_directory(
         &self,
-        vault_root: &Path,
-        cfg: &VaultConfig,
-    ) -> CoreResult<VaultIndexReport> {
-        let canonical_root = fs::canonicalize(vault_root).map_err(|e| {
+        docs_root: &Path,
+        cfg: &DocsConfig,
+        extra_exclude_dir: Option<&str>,
+    ) -> CoreResult<DocsIndexReport> {
+        let canonical_root = fs::canonicalize(docs_root).map_err(|e| {
             CoreError::InvalidArgument(format!(
-                "vault root '{}' is not accessible: {e}",
-                vault_root.display()
+                "docs root '{}' is not accessible: {e}",
+                docs_root.display()
             ))
         })?;
         if !canonical_root.is_dir() {
             return Err(CoreError::InvalidArgument(format!(
-                "vault root '{}' is not a directory",
-                canonical_root.display()
+                "docs root '{}' is not a directory",
+                docs_root.display()
             )));
         }
 
-        let exclude_prefixes: Vec<String> = cfg
+        let mut exclude_prefixes: Vec<String> = cfg
             .exclude_dirs
             .iter()
-            .filter_map(|d| sanitize_vault_dir_prefix(d))
+            .filter_map(|d| sanitize_docs_dir_prefix(d))
             .collect();
+        if let Some(extra) = extra_exclude_dir.and_then(sanitize_docs_dir_prefix)
+            && !exclude_prefixes.contains(&extra)
+        {
+            exclude_prefixes.push(extra);
+        }
 
         let mut discovered_paths = Vec::new();
         collect_markdown_files(
@@ -156,11 +152,11 @@ impl KnowledgeStore {
         )?;
         discovered_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let existing_hashes = self.load_existing_vault_file_hashes()?;
+        let existing_hashes = self.load_existing_docs_file_hashes()?;
         let mut seen_rel_paths = BTreeSet::new();
-        let mut report = VaultIndexReport {
+        let mut report = DocsIndexReport {
             total_markdown_files: discovered_paths.len(),
-            ..VaultIndexReport::default()
+            ..DocsIndexReport::default()
         };
 
         let tx = self.conn.unchecked_transaction()?;
@@ -183,22 +179,22 @@ impl KnowledgeStore {
                 continue;
             };
 
-            let parsed = parse_markdown_note(rel_path, &raw_text);
+            let parsed = parse_markdown_doc(rel_path, &raw_text);
             let tags_json = serde_json::to_string(&parsed.tags)?;
             let links_json = serde_json::to_string(&parsed.links)?;
             let tags_text = parsed.tags.join(" ");
             let byte_len = i64::try_from(raw_text.len()).unwrap_or(0);
 
             tx.execute(
-                "DELETE FROM vault_chunks_fts WHERE rel_path = ?1",
+                "DELETE FROM docs_chunks_fts WHERE rel_path = ?1",
                 params![rel_path],
             )?;
             tx.execute(
-                "DELETE FROM vault_chunks WHERE rel_path = ?1",
+                "DELETE FROM docs_chunks WHERE rel_path = ?1",
                 params![rel_path],
             )?;
             tx.execute(
-                "INSERT INTO vault_files (
+                "INSERT INTO docs_files (
                     rel_path, file_sha256, title, tags_json, links_json, byte_len, indexed_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                 ON CONFLICT(rel_path) DO UPDATE SET
@@ -220,11 +216,11 @@ impl KnowledgeStore {
             )?;
 
             for (idx, chunk) in parsed.chunks.iter().enumerate() {
-                let chunk_id = format!("vault:{rel_path}#{idx}");
+                let chunk_id = format!("doc:{rel_path}#{idx}");
                 let idx_i64 = i64::try_from(idx).unwrap_or(0);
                 let redacted_body = redact_secrets(&chunk.body);
                 tx.execute(
-                    "INSERT INTO vault_chunks (
+                    "INSERT INTO docs_chunks (
                         chunk_id, rel_path, chunk_index, heading_path, body, content_hash
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
@@ -237,7 +233,7 @@ impl KnowledgeStore {
                     ],
                 )?;
                 tx.execute(
-                    "INSERT INTO vault_chunks_fts (
+                    "INSERT INTO docs_chunks_fts (
                         chunk_id, rel_path, heading_path, body, tags_text
                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
@@ -256,11 +252,11 @@ impl KnowledgeStore {
         for old_path in existing_hashes.keys() {
             if !seen_rel_paths.contains(old_path) {
                 tx.execute(
-                    "DELETE FROM vault_chunks_fts WHERE rel_path = ?1",
+                    "DELETE FROM docs_chunks_fts WHERE rel_path = ?1",
                     params![old_path],
                 )?;
                 tx.execute(
-                    "DELETE FROM vault_files WHERE rel_path = ?1",
+                    "DELETE FROM docs_files WHERE rel_path = ?1",
                     params![old_path],
                 )?;
                 report.removed_files += 1;
@@ -268,17 +264,17 @@ impl KnowledgeStore {
         }
 
         let total_chunks: i64 =
-            tx.query_row("SELECT COUNT(*) FROM vault_chunks", [], |r| r.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM docs_chunks", [], |r| r.get(0))?;
         report.total_chunks = usize::try_from(total_chunks).unwrap_or(0);
         tx.commit()?;
 
         Ok(report)
     }
 
-    fn load_existing_vault_file_hashes(&self) -> CoreResult<HashMap<String, String>> {
+    fn load_existing_docs_file_hashes(&self) -> CoreResult<HashMap<String, String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT rel_path, file_sha256 FROM vault_files")?;
+            .prepare("SELECT rel_path, file_sha256 FROM docs_files")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)))?;
         let mut out = HashMap::new();
         for row in rows {
@@ -288,16 +284,16 @@ impl KnowledgeStore {
         Ok(out)
     }
 
-    pub fn list_vault_chunks_missing_embeddings(
+    pub fn list_docs_chunks_missing_embeddings(
         &self,
         model_id: &str,
-    ) -> CoreResult<Vec<VaultChunkToEmbed>> {
+    ) -> CoreResult<Vec<DocsChunkToEmbed>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.chunk_id, c.rel_path, c.heading_path, c.body, c.content_hash
-             FROM vault_chunks c
-             LEFT JOIN vault_embeddings ve
-               ON ve.chunk_id = c.chunk_id AND ve.model_id = ?1
-             WHERE ve.chunk_id IS NULL OR ve.content_hash != c.content_hash
+             FROM docs_chunks c
+             LEFT JOIN docs_embeddings de
+               ON de.chunk_id = c.chunk_id AND de.model_id = ?1
+             WHERE de.chunk_id IS NULL OR de.content_hash != c.content_hash
              ORDER BY c.rel_path ASC, c.chunk_index ASC",
         )?;
         let rows = stmt.query_map(params![model_id], |r| {
@@ -308,7 +304,7 @@ impl KnowledgeStore {
             let content_hash: String = r.get(4)?;
             let combined = format!("{rel_path} — {heading_path}\n{body}");
             let embed_text = truncate_chars(&combined, MAX_EMBED_TEXT_CHARS);
-            Ok(VaultChunkToEmbed {
+            Ok(DocsChunkToEmbed {
                 chunk_id,
                 rel_path,
                 heading_path,
@@ -324,7 +320,7 @@ impl KnowledgeStore {
         Ok(out)
     }
 
-    pub fn upsert_vault_embeddings_batch(
+    pub fn upsert_docs_embeddings_batch(
         &self,
         model_id: &str,
         items: &[(String, String, Vec<f32>)],
@@ -342,7 +338,7 @@ impl KnowledgeStore {
             let dim = i64::try_from(vec.len()).unwrap_or(0);
             let blob = encode_f32_le(vec);
             tx.execute(
-                "INSERT INTO vault_embeddings (
+                "INSERT INTO docs_embeddings (
                     chunk_id, model_id, dim, content_hash, vec_blob, updated_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 ON CONFLICT(chunk_id, model_id) DO UPDATE SET
@@ -358,21 +354,21 @@ impl KnowledgeStore {
         Ok(written)
     }
 
-    pub fn vault_stats(&self) -> CoreResult<VaultStats> {
+    pub fn docs_stats(&self) -> CoreResult<DocsStats> {
         let file_count: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM vault_files", [], |r| r.get(0))?;
+            .query_row("SELECT COUNT(*) FROM docs_files", [], |r| r.get(0))?;
         let chunk_count: i64 =
             self.conn
-                .query_row("SELECT COUNT(*) FROM vault_chunks", [], |r| r.get(0))?;
+                .query_row("SELECT COUNT(*) FROM docs_chunks", [], |r| r.get(0))?;
         let embedded_chunk_count: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT chunk_id) FROM vault_embeddings",
+            "SELECT COUNT(DISTINCT chunk_id) FROM docs_embeddings",
             [],
             |r| r.get(0),
         )?;
 
         let mut folders = BTreeMap::new();
-        let mut stmt = self.conn.prepare("SELECT rel_path FROM vault_files")?;
+        let mut stmt = self.conn.prepare("SELECT rel_path FROM docs_files")?;
         let rows = stmt.query_map([], |r| r.get::<String>(0))?;
         for row in rows {
             let rel = row?;
@@ -382,7 +378,7 @@ impl KnowledgeStore {
             *folders.entry(top).or_insert(0usize) += 1;
         }
 
-        Ok(VaultStats {
+        Ok(DocsStats {
             file_count: usize::try_from(file_count).unwrap_or(0),
             chunk_count: usize::try_from(chunk_count).unwrap_or(0),
             embedded_chunk_count: usize::try_from(embedded_chunk_count).unwrap_or(0),
@@ -390,14 +386,11 @@ impl KnowledgeStore {
         })
     }
 
-    pub fn query_vault_hybrid(
-        &self,
-        query: &VaultHybridQuery,
-    ) -> CoreResult<Vec<ScoredVaultChunk>> {
+    pub fn query_docs_hybrid(&self, query: &DocsHybridQuery) -> CoreResult<Vec<ScoredDocsChunk>> {
         let folder_filter = query
             .folder_prefix
             .as_deref()
-            .and_then(sanitize_vault_dir_prefix);
+            .and_then(sanitize_docs_dir_prefix);
         let required_tags: Vec<String> = query
             .tags
             .iter()
@@ -405,9 +398,9 @@ impl KnowledgeStore {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let fts_ranks = self.query_vault_fts_ranks(&query.query)?;
+        let fts_ranks = self.query_docs_fts_ranks(&query.query)?;
         let vec_scores = match query.query_embedding.as_deref() {
-            Some(q_vec) if !q_vec.is_empty() => self.compute_vault_vector_similarities(q_vec)?,
+            Some(q_vec) if !q_vec.is_empty() => self.compute_docs_vector_similarities(q_vec)?,
             _ => HashMap::new(),
         };
 
@@ -431,8 +424,8 @@ impl KnowledgeStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT c.chunk_id, c.rel_path, f.title, c.heading_path, c.body, f.tags_json
-             FROM vault_chunks c
-             JOIN vault_files f ON f.rel_path = c.rel_path",
+             FROM docs_chunks c
+             JOIN docs_files f ON f.rel_path = c.rel_path",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -474,14 +467,18 @@ impl KnowledgeStore {
             let rrf_fts = fts_rank.map_or(0.0, |r| 1.0 / (60.0 + (r + 1) as f64));
             let rrf_vec = vec_rank.map_or(0.0, |r| 1.0 / (60.0 + (r + 1) as f64))
                 + vec_sim.map_or(0.0, |s| s.max(0.0) * 0.02);
-            let index_boost = if rel_path.ends_with("/_index.md") || rel_path == "_index.md" {
+            let index_boost = if rel_path.ends_with("/_index.md")
+                || rel_path == "_index.md"
+                || rel_path.ends_with("/index.md")
+                || rel_path == "index.md"
+            {
                 0.002
             } else {
                 0.0
             };
             let score = rrf_fts + rrf_vec + index_boost;
 
-            scored.push(ScoredVaultChunk {
+            scored.push(ScoredDocsChunk {
                 chunk_id,
                 rel_path,
                 title,
@@ -505,7 +502,7 @@ impl KnowledgeStore {
         Ok(scored)
     }
 
-    fn query_vault_fts_ranks(&self, raw_query: &str) -> CoreResult<HashMap<String, usize>> {
+    fn query_docs_fts_ranks(&self, raw_query: &str) -> CoreResult<HashMap<String, usize>> {
         let tokens = fts_sanitize_tokens(raw_query);
         if tokens.is_empty() {
             return Ok(HashMap::new());
@@ -518,9 +515,9 @@ impl KnowledgeStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT chunk_id
-             FROM vault_chunks_fts
-             WHERE vault_chunks_fts MATCH ?1
-             ORDER BY bm25(vault_chunks_fts, 2.5, 2.5, 1.0, 2.0) ASC, chunk_id ASC
+             FROM docs_chunks_fts
+             WHERE docs_chunks_fts MATCH ?1
+             ORDER BY bm25(docs_chunks_fts, 2.5, 2.5, 1.0, 2.0) ASC, chunk_id ASC
              LIMIT 250",
         )?;
         let rows = stmt.query_map(params![match_expr], |r| r.get::<String>(0))?;
@@ -531,7 +528,7 @@ impl KnowledgeStore {
         Ok(ranks)
     }
 
-    fn compute_vault_vector_similarities(
+    fn compute_docs_vector_similarities(
         &self,
         query_vec: &[f32],
     ) -> CoreResult<HashMap<String, f64>> {
@@ -540,7 +537,7 @@ impl KnowledgeStore {
         } else {
             let fallback: Option<String> = self
                 .conn
-                .query_row("SELECT model_id FROM vault_embeddings LIMIT 1", [], |r| {
+                .query_row("SELECT model_id FROM docs_embeddings LIMIT 1", [], |r| {
                     r.get(0)
                 })
                 .optional()?;
@@ -552,7 +549,7 @@ impl KnowledgeStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT chunk_id, dim, vec_blob
-             FROM vault_embeddings
+             FROM docs_embeddings
              WHERE model_id = ?1",
         )?;
         let mut rows = stmt.query(params![model_id])?;
@@ -570,32 +567,32 @@ impl KnowledgeStore {
         Ok(sims)
     }
 
-    /// Safely reads a Markdown note (or a specific heading section) inside `vault_root`,
-    /// resolving indexed tags, outgoing `[[wikilinks]]`, and incoming backlinks.
-    pub fn read_vault_note(
+    /// Safely reads a Markdown document (or a specific heading section) inside `docs_root`,
+    /// resolving indexed tags, outgoing links, and incoming backlinks.
+    pub fn read_docs_note(
         &self,
-        vault_root: &Path,
+        docs_root: &Path,
         rel_path: &str,
         heading: Option<&str>,
         max_chars: Option<usize>,
-    ) -> CoreResult<VaultNoteView> {
-        let clean_rel = sanitize_vault_rel_path(rel_path).ok_or_else(|| {
-            CoreError::InvalidArgument(format!("invalid or forbidden vault path '{rel_path}'"))
+    ) -> CoreResult<DocsNoteView> {
+        let clean_rel = sanitize_docs_rel_path(rel_path).ok_or_else(|| {
+            CoreError::InvalidArgument(format!("invalid or forbidden document path '{rel_path}'"))
         })?;
-        let canonical_root = fs::canonicalize(vault_root)?;
+        let canonical_root = fs::canonicalize(docs_root)?;
         let target = canonical_root.join(&clean_rel);
         let canonical_target = fs::canonicalize(&target).map_err(|_| {
-            CoreError::EntryNotFound(format!("vault note '{clean_rel}' does not exist"))
+            CoreError::EntryNotFound(format!("document '{clean_rel}' does not exist"))
         })?;
         if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
             return Err(CoreError::PermissionDenied(format!(
-                "vault note '{clean_rel}' escapes vault root"
+                "document '{clean_rel}' escapes workspace root"
             )));
         }
 
         let raw = fs::read_to_string(&canonical_target)?;
         let redacted = redact_secrets(&raw);
-        let parsed = parse_markdown_note(&clean_rel, &redacted);
+        let parsed = parse_markdown_doc(&clean_rel, &redacted);
 
         let selected = match heading.map(str::trim).filter(|h| !h.is_empty()) {
             Some(target_heading) => {
@@ -616,9 +613,9 @@ impl KnowledgeStore {
             selected
         };
 
-        let backlinks = self.find_vault_backlinks(&clean_rel)?;
+        let backlinks = self.find_docs_backlinks(&clean_rel)?;
 
-        Ok(VaultNoteView {
+        Ok(DocsNoteView {
             rel_path: clean_rel,
             title: parsed.title,
             heading: heading
@@ -632,7 +629,7 @@ impl KnowledgeStore {
         })
     }
 
-    fn find_vault_backlinks(&self, target_rel_path: &str) -> CoreResult<Vec<String>> {
+    fn find_docs_backlinks(&self, target_rel_path: &str) -> CoreResult<Vec<String>> {
         let no_ext = target_rel_path
             .strip_suffix(".md")
             .unwrap_or(target_rel_path);
@@ -643,7 +640,7 @@ impl KnowledgeStore {
 
         let mut stmt = self
             .conn
-            .prepare("SELECT rel_path, links_json FROM vault_files WHERE rel_path != ?1")?;
+            .prepare("SELECT rel_path, links_json FROM docs_files WHERE rel_path != ?1")?;
         let rows = stmt.query_map(params![target_rel_path], |r| {
             Ok((r.get::<String>(0)?, r.get::<String>(1)?))
         })?;
@@ -655,7 +652,8 @@ impl KnowledgeStore {
             let matches = links.iter().any(|lnk| {
                 let clean = lnk.strip_suffix(".md").unwrap_or(lnk.as_str());
                 clean.eq_ignore_ascii_case(no_ext)
-                    || (file_stem != "_index" && clean.eq_ignore_ascii_case(file_stem))
+                    || (!matches!(file_stem, "_index" | "index")
+                        && clean.eq_ignore_ascii_case(file_stem))
             });
             if matches {
                 backlinks.push(source_path);
@@ -664,309 +662,322 @@ impl KnowledgeStore {
         backlinks.sort();
         Ok(backlinks)
     }
-
-    /// Synchronizes human edits made in Obsidian under `<agent_dir>/entries/*.md` back into SQLite,
-    /// promoting modified entries to `Authority::HumanStated` (or withdrawing entries marked `status: withdrawn`),
-    /// and then renders `_index.md`, `l0-brief.md`, `memory.base`, and `entries/*.md` inside `<agent_dir>/`.
-    pub fn render_agent_memory_dir(
-        &mut self,
-        vault_root: &Path,
-        cfg: &VaultConfig,
-        max_brief_tokens: usize,
-    ) -> CoreResult<AgentMemoryRenderReport> {
-        let agent_dir = sanitize_vault_dir_prefix(&cfg.agent_dir).ok_or_else(|| {
-            CoreError::Config(format!("invalid vault agent_dir '{}'", cfg.agent_dir))
-        })?;
-        if !cfg.is_writable_rel_path(&format!("{agent_dir}/_index.md")) {
-            return Err(CoreError::PermissionDenied(format!(
-                "agent_dir '{agent_dir}' is not listed in vault.writable_dirs"
-            )));
-        }
-
-        let mut report = self.sync_agent_memory_human_edits(vault_root, &agent_dir)?;
-        report.agent_dir.clone_from(&agent_dir);
-
-        let entries_rel_dir = format!("{agent_dir}/entries");
-        let full_entries_dir = vault_root.join(&entries_rel_dir);
-        fs::create_dir_all(&full_entries_dir)?;
-
-        let active_entries = self.list_active_entries()?;
-        let mut slug_counts: HashMap<String, usize> = HashMap::new();
-        for entry in &active_entries {
-            *slug_counts.entry(sanitize_slug(&entry.title)).or_insert(0) += 1;
-        }
-
-        let mut expected_files = BTreeSet::new();
-        let mut rendered_links: Vec<(String, String)> = Vec::new();
-
-        for entry in &active_entries {
-            let base_slug = sanitize_slug(&entry.title);
-            let stem = if slug_counts.get(&base_slug).copied().unwrap_or(0) == 1
-                && !matches!(base_slug.as_str(), "_index" | "l0-brief" | "memory")
-            {
-                base_slug
-            } else {
-                format!("{base_slug}-{}", &short_sha256_hex(&entry.id)[..8])
-            };
-            let slug = format!("{stem}.md");
-            let rel_file = format!("{entries_rel_dir}/{slug}");
-            expected_files.insert(slug);
-            rendered_links.push((
-                format!("{entries_rel_dir}/{stem}"),
-                entry.title.replace('|', "/"),
-            ));
-
-            let rendered = format_agent_entry_markdown(entry);
-            write_vault_note_guarded(
-                vault_root,
-                cfg,
-                &rel_file,
-                &rendered,
-                VaultWriteMode::OverwriteAgent,
-            )?;
-            report.entries_rendered += 1;
-        }
-
-        // Remove stale rendered entry files that are no longer active.
-        if let Ok(read_dir) = fs::read_dir(&full_entries_dir) {
-            for item in read_dir.flatten() {
-                let name = item.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                if Path::new(name_str)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                    && !expected_files.contains(name_str)
-                {
-                    let _ = fs::remove_file(item.path());
-                }
-            }
-        }
-
-        let brief_md = self.render_brief(&BriefRequest {
-            prompt: String::new(),
-            touched_files: Vec::new(),
-            enabled_layers: vec![Layer::Knowledge],
-            max_tokens: max_brief_tokens.max(400),
-            reranked_ids: None,
-            session_archive_summary: None,
-            include_onboarding_notice: false,
-        })?;
-        let demoted_brief = brief_md
-            .lines()
-            .map(|line| {
-                if let Some(rest) = line.strip_prefix("# ") {
-                    format!("## {rest}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        write_vault_note_guarded(
-            vault_root,
-            cfg,
-            &format!("{agent_dir}/l0-brief.md"),
-            &format!(
-                "# Core Memory Brief\n\nCopy or sync this L0 kernel into Gemini Saved Info alongside your Remote MCP connector.\n\n{demoted_brief}\n"
-            ),
-            VaultWriteMode::OverwriteAgent,
-        )?;
-
-        let base_yaml = format!(
-            "filters:\n  and:\n    - file.inFolder(\"{agent_dir}/entries\")\nviews:\n  - type: table\n    name: Active Memories\n    order:\n      - file.name\n      - kind\n      - authority\n      - status\n      - tags\n      - updated\n"
-        );
-        write_vault_note_guarded(
-            vault_root,
-            cfg,
-            &format!("{agent_dir}/memory.base"),
-            &base_yaml,
-            VaultWriteMode::OverwriteAgent,
-        )?;
-
-        rendered_links.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut entry_bullets = String::new();
-        for (link_target, label) in &rendered_links {
-            entry_bullets.push_str(&format!("- [[{link_target}|{label}]]\n"));
-        }
-
-        let index_md = format!(
-            "---\ntags:\n  - project\nstatus: active\n---\n\n# Agent Memory\n\n## Overview\n\nAgent-managed structured memory synced with `fireclick`. Edit any entry in `entries/` directly in Obsidian to override it with human authority, or set `status: withdrawn` in its frontmatter to retire it.\n\n## Reading Path\n\n- [[{agent_dir}/l0-brief|Core Memory Brief]] — compact L0 profile for Gemini Saved Info\n- `{agent_dir}/memory.base` — filterable Obsidian Base of all active L1 facts, decisions, and rules (`{}` active)\n\n## Entries\n\n{entry_bullets}",
-            report.entries_rendered
-        );
-        write_vault_note_guarded(
-            vault_root,
-            cfg,
-            &format!("{agent_dir}/_index.md"),
-            &index_md,
-            VaultWriteMode::OverwriteAgent,
-        )?;
-
-        Ok(report)
-    }
-
-    fn sync_agent_memory_human_edits(
-        &mut self,
-        vault_root: &Path,
-        agent_dir: &str,
-    ) -> CoreResult<AgentMemoryRenderReport> {
-        let mut report = AgentMemoryRenderReport::default();
-        let entries_dir = vault_root.join(agent_dir).join("entries");
-        if !entries_dir.is_dir() {
-            return Ok(report);
-        }
-
-        let Ok(read_dir) = fs::read_dir(&entries_dir) else {
-            return Ok(report);
-        };
-        for item in read_dir.flatten() {
-            let path = item.path();
-            if !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Some(fm) = parse_agent_entry_frontmatter(&raw) else {
-                continue;
-            };
-            let Ok(Some(existing)) = self.get_entry(&fm.entry_id) else {
-                continue;
-            };
-            if existing.status != EntryStatus::Active {
-                continue;
-            }
-            if fm.status.eq_ignore_ascii_case("withdrawn") {
-                let _ = self.withdraw_entry(&existing.id)?;
-                report.human_withdrawals_imported += 1;
-                continue;
-            }
-
-            let actual_body_sha = sha256_hex_bytes(fm.prose_body.trim().as_bytes());
-            if !fm.rendered_sha256.is_empty() && actual_body_sha != fm.rendered_sha256 {
-                let new_title = fm.h1_title.unwrap_or_else(|| existing.title.clone());
-                let new_body = fm.prose_body.trim().to_string();
-                if !new_body.is_empty() {
-                    let quote = truncate_chars(&new_body, 200);
-                    let _ = self.supersede_entry(
-                        &existing.id,
-                        SupersedeEntry {
-                            id: Some(existing.id.clone()),
-                            title: new_title,
-                            body: new_body,
-                            authority: Some(Authority::HumanStated),
-                            source_quote: Some(quote),
-                            ..SupersedeEntry::default()
-                        },
-                    )?;
-                    report.human_edits_imported += 1;
-                }
-            }
-        }
-
-        Ok(report)
-    }
 }
 
-/// Writes or appends a file inside `vault_root`, hard-refusing any path outside `cfg.writable_dirs`
-/// (e.g., `_agent/` and `_inbox/`).
-pub fn write_vault_note_guarded(
-    vault_root: &Path,
-    cfg: &VaultConfig,
+/// Strictly writes or appends an agent inbox note confined to `cfg.inbox_dir` (never outside
+/// `inbox_dir`, and never overlapping `forbidden_projection_dir`).
+pub fn write_doc_inbox_guarded(
+    docs_root: &Path,
+    cfg: &DocsConfig,
+    forbidden_projection_dir: Option<&str>,
+    title_or_rel: &str,
+    content: &str,
+    append: bool,
+) -> CoreResult<DocsWriteOutcome> {
+    let raw = title_or_rel.trim();
+    if raw.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "docs inbox write requires a non-empty 'title' or 'path'".to_string(),
+        ));
+    }
+
+    let inbox_prefix = sanitize_docs_dir_prefix(&cfg.inbox_dir)
+        .ok_or_else(|| CoreError::Config(format!("invalid docs.inbox_dir '{}'", cfg.inbox_dir)))?;
+
+    let target_rel = if raw.contains('/') || raw.contains('\\') {
+        let Some(clean) = sanitize_docs_rel_path(raw) else {
+            return Err(CoreError::PermissionDenied(format!(
+                "docs inbox write rejected: invalid or hidden path '{raw}'"
+            )));
+        };
+        let with_ext = if clean.to_ascii_lowercase().ends_with(".md") {
+            clean
+        } else {
+            format!("{clean}.md")
+        };
+        if !with_ext.starts_with(&format!("{inbox_prefix}/")) {
+            return Err(CoreError::PermissionDenied(format!(
+                "docs inbox write rejected: '{with_ext}' must reside inside '{inbox_prefix}/'"
+            )));
+        }
+        with_ext
+    } else {
+        let stem = raw
+            .strip_suffix(".md")
+            .or_else(|| raw.strip_suffix(".MD"))
+            .unwrap_or(raw);
+        let slug = sanitize_slug(stem);
+        format!("{inbox_prefix}/{slug}.md")
+    };
+
+    let mode = if append {
+        DocsWriteMode::Append
+    } else {
+        DocsWriteMode::CreateNew
+    };
+    write_doc_note_guarded(
+        docs_root,
+        cfg,
+        forbidden_projection_dir,
+        &target_rel,
+        content,
+        mode,
+    )
+}
+
+/// Writes or appends a file inside `docs_root`, hard-refusing any path outside `cfg.writable_dirs`,
+/// any path overlapping an active `[projection].dir`, any dot-segment/traversal, or any symlink
+/// escaping `docs_root`.
+pub fn write_doc_note_guarded(
+    docs_root: &Path,
+    cfg: &DocsConfig,
+    forbidden_projection_dir: Option<&str>,
     rel_path: &str,
     content: &str,
-    mode: VaultWriteMode,
-) -> CoreResult<VaultWriteOutcome> {
-    let clean_rel = sanitize_vault_rel_path(rel_path).ok_or_else(|| {
+    mode: DocsWriteMode,
+) -> CoreResult<DocsWriteOutcome> {
+    let clean_rel = sanitize_docs_rel_path(rel_path).ok_or_else(|| {
         CoreError::PermissionDenied(format!(
-            "vault write rejected: invalid or hidden path '{rel_path}'"
+            "docs write rejected: invalid or hidden path '{rel_path}'"
         ))
     })?;
 
+    if let Some(proj_dir) = forbidden_projection_dir
+        && !proj_dir.trim().is_empty()
+        && paths_overlap_dir(&clean_rel, proj_dir)
+    {
+        return Err(CoreError::PermissionDenied(format!(
+            "docs write rejected: '{clean_rel}' targets the managed projection directory '{proj_dir}'"
+        )));
+    }
+
     if !cfg.is_writable_rel_path(&clean_rel) {
         return Err(CoreError::PermissionDenied(format!(
-            "vault write rejected: '{clean_rel}' is human-owned (agent writes are restricted to {:?})",
+            "docs write rejected: '{clean_rel}' is human-owned (agent writes are restricted to {:?})",
             cfg.writable_dirs
         )));
     }
 
-    if mode == VaultWriteMode::OverwriteAgent {
-        let Some(agent_prefix) = sanitize_vault_dir_prefix(&cfg.agent_dir) else {
-            return Err(CoreError::Config("invalid vault.agent_dir".to_string()));
-        };
-        if !clean_rel.starts_with(&format!("{agent_prefix}/")) {
-            return Err(CoreError::PermissionDenied(format!(
-                "vault overwrite rejected outside agent_dir '{agent_prefix}': '{clean_rel}'"
-            )));
-        }
-    }
+    let canonical_root = fs::canonicalize(docs_root)?;
+    let canonical_proj_dir = forbidden_projection_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| resolve_or_normalize_under_root(&canonical_root, d));
 
-    let canonical_root = fs::canonicalize(vault_root)?;
-    let mut final_rel = clean_rel;
-
-    if mode == VaultWriteMode::CreateNew && canonical_root.join(&final_rel).exists() {
-        let stem = final_rel
-            .strip_suffix(".md")
-            .unwrap_or(final_rel.as_str())
-            .to_string();
-        for suffix in 2..=999 {
-            let candidate = format!("{stem}-{suffix}.md");
-            if !canonical_root.join(&candidate).exists() {
-                final_rel = candidate;
-                break;
+    let validate_target_path = |candidate_rel: &str| -> CoreResult<PathBuf> {
+        reject_symlinks_under_root(&canonical_root, candidate_rel)?;
+        let full = canonical_root.join(candidate_rel);
+        if let Some(ref proj_resolved) = canonical_proj_dir {
+            let cand_resolved = resolve_or_normalize_under_root(&canonical_root, candidate_rel);
+            if paths_overlap_resolved(&cand_resolved, proj_resolved) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "docs write rejected: '{candidate_rel}' resolves inside managed projection directory"
+                )));
             }
         }
-    }
-
-    let full_target = canonical_root.join(&final_rel);
-    if let Some(parent) = full_target.parent() {
-        fs::create_dir_all(parent)?;
-        let canonical_parent = fs::canonicalize(parent)?;
-        if !canonical_parent.starts_with(&canonical_root) {
-            return Err(CoreError::PermissionDenied(format!(
-                "vault write target '{final_rel}' escapes vault root via symlink"
-            )));
-        }
-    }
-
-    let redacted = redact_secrets(content);
-    let payload = match mode {
-        VaultWriteMode::Append if full_target.is_file() => {
-            let mut existing = fs::read_to_string(&full_target)?;
-            if !existing.ends_with('\n') {
-                existing.push('\n');
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+            // Re-verify no symlink was introduced in parent hierarchy after directory creation.
+            reject_symlinks_under_root(&canonical_root, candidate_rel)?;
+            let canonical_parent = fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "docs write target '{candidate_rel}' escapes workspace root via symlink"
+                )));
             }
-            existing.push('\n');
-            existing.push_str(redacted.trim_end());
-            existing.push('\n');
-            existing
-        }
-        VaultWriteMode::Append | VaultWriteMode::CreateNew | VaultWriteMode::OverwriteAgent => {
-            let mut out = redacted;
-            if !out.ends_with('\n') {
-                out.push('\n');
+            if let Some(ref proj_resolved) = canonical_proj_dir
+                && paths_overlap_resolved(&canonical_parent, proj_resolved)
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "docs write target '{candidate_rel}' aliases managed projection directory"
+                )));
             }
-            out
         }
+        Ok(full)
     };
 
-    fs::write(&full_target, payload.as_bytes())?;
+    let redacted = redact_secrets(content);
 
-    Ok(VaultWriteOutcome {
-        rel_path: final_rel,
-        bytes_written: payload.len(),
-        mode,
-    })
+    match mode {
+        DocsWriteMode::CreateNew => {
+            use std::io::Write as _;
+            let mut body_out = redacted;
+            if !body_out.ends_with('\n') {
+                body_out.push('\n');
+            }
+            let stem = clean_rel
+                .strip_suffix(".md")
+                .unwrap_or(clean_rel.as_str())
+                .to_string();
+            for attempt in 1..=999usize {
+                let candidate_rel = if attempt == 1 {
+                    clean_rel.clone()
+                } else {
+                    format!("{stem}-{attempt}.md")
+                };
+                let full_target = validate_target_path(&candidate_rel)?;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&full_target)
+                {
+                    Ok(mut file) => {
+                        if let Err(io_err) = file
+                            .write_all(body_out.as_bytes())
+                            .and_then(|()| file.sync_all())
+                        {
+                            drop(file);
+                            let _ = std::fs::remove_file(&full_target);
+                            return Err(CoreError::Io(io_err));
+                        }
+                        return Ok(DocsWriteOutcome {
+                            rel_path: candidate_rel,
+                            bytes_written: body_out.len(),
+                            mode,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(CoreError::Io(e)),
+                }
+            }
+            Err(CoreError::InvalidArgument(format!(
+                "docs inbox filename namespace exhausted for '{clean_rel}' (attempts 1..=999 exist)"
+            )))
+        }
+        DocsWriteMode::Append => {
+            use std::io::Write as _;
+            let full_target = validate_target_path(&clean_rel)?;
+            // Refuse symlink at final target component before reading or appending.
+            if let Ok(meta) = std::fs::symlink_metadata(&full_target)
+                && meta.file_type().is_symlink()
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "docs append rejected: target '{clean_rel}' is a symlink"
+                )));
+            }
+            let exists_nonempty =
+                full_target.is_file() && std::fs::metadata(&full_target).is_ok_and(|m| m.len() > 0);
+            let mut chunk = String::new();
+            if exists_nonempty {
+                chunk.push('\n');
+            }
+            chunk.push_str(redacted.trim_end());
+            chunk.push('\n');
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                // O_NOFOLLOW atomically refuses following a final-component symlink.
+                #[cfg(target_os = "macos")]
+                const O_NOFOLLOW: i32 = 0x0100;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                const O_NOFOLLOW: i32 = 0x0002_0000;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                const O_NOFOLLOW: i32 = 0x0001_0000;
+                #[cfg(any(
+                    target_os = "macos",
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "linux", target_arch = "aarch64"),
+                ))]
+                opts.custom_flags(O_NOFOLLOW);
+            }
+            let mut file = opts.open(&full_target).map_err(|e| {
+                if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
+                    CoreError::PermissionDenied(format!(
+                        "docs append rejected: target '{clean_rel}' is a symlink"
+                    ))
+                } else {
+                    CoreError::Io(e)
+                }
+            })?;
+            file.write_all(chunk.as_bytes())?;
+            file.sync_all()?;
+
+            Ok(DocsWriteOutcome {
+                rel_path: clean_rel,
+                bytes_written: chunk.len(),
+                mode,
+            })
+        }
+    }
+}
+
+fn reject_symlinks_under_root(canonical_root: &Path, rel_path: &str) -> CoreResult<()> {
+    let mut cur = canonical_root.to_path_buf();
+    for seg in rel_path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            return Err(CoreError::PermissionDenied(format!(
+                "path traversal segment '..' rejected in '{rel_path}'"
+            )));
+        }
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::PermissionDenied(format!(
+                "refusing symlink component '{}' inside docs write path '{rel_path}'",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_or_normalize_under_root(canonical_root: &Path, rel: &str) -> PathBuf {
+    let full = canonical_root.join(rel);
+    if let Ok(canon) = fs::canonicalize(&full) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(full.as_path());
+    while let Some(p) = cursor {
+        if let Ok(canon) = fs::canonicalize(p) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if let Some(name) = p.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        cursor = p.parent();
+    }
+    full
+}
+
+fn paths_overlap_resolved(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty()
+        && !nb.is_empty()
+        && (na == nb || na.starts_with(&format!("{nb}/")) || nb.starts_with(&format!("{na}/")))
 }
 
 fn collect_markdown_files(
     canonical_root: &Path,
     dir: &Path,
     exclude_prefixes: &[String],
+    out: &mut Vec<(String, PathBuf)>,
+) -> CoreResult<()> {
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(canonical_root.to_path_buf());
+    collect_markdown_files_inner(canonical_root, dir, exclude_prefixes, &mut visited, out)
+}
+
+fn collect_markdown_files_inner(
+    canonical_root: &Path,
+    dir: &Path,
+    exclude_prefixes: &[String],
+    visited_dirs: &mut std::collections::BTreeSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> CoreResult<()> {
     let entries = fs::read_dir(dir)?;
@@ -980,6 +991,10 @@ fn collect_markdown_files(
             continue;
         }
         let path = entry.path();
+        // Skip symlinks during indexing so directory cycles or out-of-root aliases never loop or leak.
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
         let Ok(canonical_child) = fs::canonicalize(&path) else {
             continue;
         };
@@ -992,13 +1007,22 @@ fn collect_markdown_files(
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if exclude_prefixes
             .iter()
-            .any(|ex| rel_str == *ex || rel_str.starts_with(&format!("{ex}/")))
+            .any(|ex| paths_overlap_dir(&rel_str, ex))
         {
             continue;
         }
 
         if canonical_child.is_dir() {
-            collect_markdown_files(canonical_root, &canonical_child, exclude_prefixes, out)?;
+            if !visited_dirs.insert(canonical_child.clone()) {
+                continue;
+            }
+            collect_markdown_files_inner(
+                canonical_root,
+                &canonical_child,
+                exclude_prefixes,
+                visited_dirs,
+                out,
+            )?;
         } else if canonical_child.is_file()
             && canonical_child
                 .extension()
@@ -1010,10 +1034,10 @@ fn collect_markdown_files(
     Ok(())
 }
 
-fn parse_markdown_note(rel_path: &str, raw: &str) -> ParsedMarkdownNote {
+fn parse_markdown_doc(rel_path: &str, raw: &str) -> ParsedMarkdownDoc {
     let (frontmatter, body_after_fm) = split_yaml_frontmatter(raw);
     let tags = frontmatter.map_or_else(Vec::new, parse_frontmatter_tags);
-    let links = extract_wikilinks(body_after_fm);
+    let links = extract_markdown_links(body_after_fm);
 
     let fallback_title = Path::new(rel_path)
         .file_stem()
@@ -1107,7 +1131,7 @@ fn parse_markdown_note(rel_path: &str, raw: &str) -> ParsedMarkdownNote {
         }
     }
 
-    ParsedMarkdownNote {
+    ParsedMarkdownDoc {
         title,
         tags,
         links,
@@ -1175,7 +1199,9 @@ fn parse_frontmatter_tags(fm: &str) -> Vec<String> {
     tags
 }
 
-fn extract_wikilinks(body: &str) -> Vec<String> {
+/// Extracts both standard Markdown relative links `[label](path.md)` and bracketed wiki-style
+/// cross-links `[[target|label]]` outside fenced code blocks.
+fn extract_markdown_links(body: &str) -> Vec<String> {
     let mut links = Vec::new();
     let mut in_fence = false;
 
@@ -1189,14 +1215,45 @@ fn extract_wikilinks(body: &str) -> Vec<String> {
             continue;
         }
 
+        // Standard Markdown `[label](target)` links
         let mut rest = line;
-        while let Some(open) = rest.find("[[") {
-            let after_open = &rest[open + 2..];
+        while let Some(mid) = rest.find("](") {
+            let after_mid = &rest[mid + 2..];
+            let Some(close) = after_mid.find(')') else {
+                break;
+            };
+            let raw_target = after_mid[..close].trim();
+            rest = &after_mid[close + 1..];
+            if raw_target.is_empty()
+                || raw_target.starts_with("http://")
+                || raw_target.starts_with("https://")
+                || raw_target.starts_with("mailto:")
+                || raw_target.starts_with('#')
+            {
+                continue;
+            }
+            let target_no_anchor = raw_target
+                .split_once('#')
+                .map_or(raw_target, |(p, _)| p)
+                .trim()
+                .trim_start_matches("./");
+            if !target_no_anchor.is_empty() {
+                let normalized = target_no_anchor.replace('\\', "/");
+                if !links.contains(&normalized) {
+                    links.push(normalized);
+                }
+            }
+        }
+
+        // Bracketed cross-links `[[target|label]]`
+        let mut w_rest = line;
+        while let Some(open) = w_rest.find("[[") {
+            let after_open = &w_rest[open + 2..];
             let Some(close) = after_open.find("]]") else {
                 break;
             };
             let raw_inner = &after_open[..close];
-            rest = &after_open[close + 2..];
+            w_rest = &after_open[close + 2..];
 
             let before_alias = raw_inner.split_once("\\|").map_or(raw_inner, |(l, _)| l);
             let before_pipe = before_alias
@@ -1312,86 +1369,6 @@ fn extract_heading_section(markdown: &str, target_heading: &str) -> Option<Strin
     capturing_level.map(|_| collected.join("\n").trim().to_string())
 }
 
-struct AgentEntryFrontmatter {
-    entry_id: String,
-    status: String,
-    rendered_sha256: String,
-    h1_title: Option<String>,
-    prose_body: String,
-}
-
-fn format_agent_entry_markdown(entry: &Entry) -> String {
-    let body_trimmed = entry.body.trim();
-    let body_sha = sha256_hex_bytes(body_trimmed.as_bytes());
-    let mut fm = format!(
-        "---\nentry_id: \"{}\"\nkind: {}\nauthority: {}\nstatus: {}\nupdated: \"{}\"\nrendered_sha256: \"{}\"\n",
-        entry.id.replace('"', "\\\""),
-        entry.kind.as_str(),
-        entry.authority.as_str(),
-        entry.status.as_str(),
-        entry.updated_at,
-        body_sha,
-    );
-    if !entry.tags.is_empty() {
-        fm.push_str("tags:\n");
-        for t in &entry.tags {
-            fm.push_str(&format!("  - {}\n", t.to_ascii_lowercase()));
-        }
-    }
-    fm.push_str("---\n\n");
-    fm.push_str(&format!("# {}\n\n{body_trimmed}\n", entry.title.trim()));
-    if let Some(ref quote) = entry.source_quote
-        && entry.kind != EntryKind::Decision
-    {
-        fm.push_str(&format!("\n> {}\n", quote.replace('\n', "\n> ")));
-    }
-    fm
-}
-
-fn parse_agent_entry_frontmatter(raw: &str) -> Option<AgentEntryFrontmatter> {
-    let (Some(fm), after) = split_yaml_frontmatter(raw) else {
-        return None;
-    };
-    let mut entry_id = None;
-    let mut status = "active".to_string();
-    let mut rendered_sha256 = String::new();
-
-    for line in fm.lines() {
-        let trimmed = line.trim();
-        if let Some(v) = trimmed.strip_prefix("entry_id:") {
-            entry_id = Some(v.trim().trim_matches('"').to_string());
-        } else if let Some(v) = trimmed.strip_prefix("status:") {
-            status = v.trim().trim_matches('"').to_string();
-        } else if let Some(v) = trimmed.strip_prefix("rendered_sha256:") {
-            rendered_sha256 = v.trim().trim_matches('"').to_string();
-        }
-    }
-
-    let entry_id = entry_id.filter(|s| !s.is_empty())?;
-    let mut h1_title = None;
-    let mut body_lines = Vec::new();
-    for line in after.lines() {
-        if h1_title.is_none()
-            && let Some((1, heading)) = parse_atx_heading(line.trim_start())
-        {
-            h1_title = Some(heading.to_string());
-            continue;
-        }
-        if line.trim_start().starts_with("> ") {
-            continue;
-        }
-        body_lines.push(line);
-    }
-
-    Some(AgentEntryFrontmatter {
-        entry_id,
-        status,
-        rendered_sha256,
-        h1_title,
-        prose_body: body_lines.join("\n").trim().to_string(),
-    })
-}
-
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1422,137 +1399,149 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::NewEntry;
-    use crate::types::{ScopeKind, ScopeRef};
     use tempfile::TempDir;
 
     #[test]
-    fn indexes_vault_markdown_resolves_backlinks_and_enforces_write_boundaries() -> CoreResult<()> {
+    fn indexes_markdown_docs_excludes_projection_dir_and_confines_inbox_writes() -> CoreResult<()> {
         let tmp = TempDir::new()?;
         let root = tmp.path();
         fs::create_dir_all(root.join("recipes"))?;
         fs::create_dir_all(root.join("health"))?;
         fs::create_dir_all(root.join("_inbox"))?;
+        fs::create_dir_all(root.join("_agent/entries"))?;
         fs::create_dir_all(root.join("_templates"))?;
-        fs::create_dir_all(root.join(".obsidian"))?;
+        fs::create_dir_all(root.join(".hidden"))?;
 
         fs::write(
             root.join("recipes/sweet-potato-cookies.md"),
-            "---\ntags:\n  - recipe\n  - baking\n---\n\n# Sweet Potato Cookies\n\n## Ingredients\n\nRolled oats and roasted sweet potato puree.\n\n## Notes\n\nPairs well with [[health/nutrition\\|Nutrition Strategy]].\n",
+            "---\ntags:\n  - recipe\n  - baking\n---\n\n# Sweet Potato Cookies\n\n## Ingredients\n\nRolled oats and roasted sweet potato puree.\n\n## Notes\n\nPairs well with [Nutrition Strategy](health/nutrition.md).\n",
         )?;
         fs::write(
             root.join("health/nutrition.md"),
             "---\ntags: [health]\n---\n\n# Nutrition Strategy\n\nWhole-food meals and fermented staples.\n",
         )?;
-        fs::write(root.join("_templates/$project.md"), "# Ignored Template\n")?;
-        fs::write(root.join(".obsidian/secret.md"), "# Ignored Hidden\n")?;
+        fs::write(
+            root.join("_agent/entries/projected.md"),
+            "# Projected Entry\n",
+        )?;
+        fs::write(root.join("_templates/template.md"), "# Ignored Template\n")?;
+        fs::write(root.join(".hidden/secret.md"), "# Ignored Hidden\n")?;
 
         let store = KnowledgeStore::open_in_memory()?;
-        let cfg = VaultConfig::default();
-        let report = store.index_vault_directory(root, &cfg)?;
+        let cfg = DocsConfig::default();
+        let report = store.index_docs_directory(root, &cfg, Some("_agent"))?;
         assert_eq!(report.total_markdown_files, 2);
         assert_eq!(report.indexed_files, 2);
         assert_eq!(report.total_chunks, 3);
 
-        // Re-index unchanged vault in O(1)
-        let second = store.index_vault_directory(root, &cfg)?;
+        let second = store.index_docs_directory(root, &cfg, Some("_agent"))?;
         assert_eq!(second.unchanged_files, 2);
         assert_eq!(second.indexed_files, 0);
 
-        // Hybrid FTS search
-        let hits = store.query_vault_hybrid(&VaultHybridQuery {
+        let hits = store.query_docs_hybrid(&DocsHybridQuery {
             query: "sweet potato oats".to_string(),
             limit: 5,
-            ..VaultHybridQuery::default()
+            ..DocsHybridQuery::default()
         })?;
         assert!(!hits.is_empty());
         assert_eq!(hits[0].rel_path, "recipes/sweet-potato-cookies.md");
 
-        // Backlinks resolved across table-escaped wikilinks
-        let nutrition = store.read_vault_note(root, "health/nutrition.md", None, None)?;
+        let nutrition = store.read_docs_note(root, "health/nutrition.md", None, None)?;
         assert_eq!(
             nutrition.backlinks,
             vec!["recipes/sweet-potato-cookies.md".to_string()]
         );
 
-        // Guarded write blocks human folders (`recipes/`, `health/`, `_notes/`)
-        let blocked = write_vault_note_guarded(
+        // Guarded write blocks human folders
+        let blocked = write_doc_note_guarded(
             root,
             &cfg,
+            Some("_agent"),
             "recipes/hacked.md",
             "# Nope",
-            VaultWriteMode::CreateNew,
+            DocsWriteMode::CreateNew,
         );
         assert!(matches!(blocked, Err(CoreError::PermissionDenied(_))));
 
-        // Guarded write allows `_inbox/` and avoids clobbering existing files
-        let first_inbox = write_vault_note_guarded(
+        // Inbox write strictly refuses writing into the projection dir (`_agent/entries/...`)
+        let blocked_proj = write_doc_inbox_guarded(
             root,
             &cfg,
-            "_inbox/capture.md",
-            "# Idea 1",
-            VaultWriteMode::CreateNew,
-        )?;
+            Some("_agent"),
+            "_agent/entries/forged.md",
+            "# Forged",
+            false,
+        );
+        assert!(matches!(blocked_proj, Err(CoreError::PermissionDenied(_))));
+
+        // Guarded inbox write allows `_inbox/` and avoids clobbering existing files
+        let first_inbox =
+            write_doc_inbox_guarded(root, &cfg, Some("_agent"), "capture", "# Idea 1", false)?;
         assert_eq!(first_inbox.rel_path, "_inbox/capture.md");
-        let second_inbox = write_vault_note_guarded(
-            root,
-            &cfg,
-            "_inbox/capture.md",
-            "# Idea 2",
-            VaultWriteMode::CreateNew,
-        )?;
+        let second_inbox =
+            write_doc_inbox_guarded(root, &cfg, Some("_agent"), "capture", "# Idea 2", false)?;
         assert_eq!(second_inbox.rel_path, "_inbox/capture-2.md");
 
-        Ok(())
-    }
-
-    #[test]
-    fn renders_agent_dir_and_promotes_human_obsidian_edits() -> CoreResult<()> {
-        let tmp = TempDir::new()?;
-        let root = tmp.path();
-        let mut store = KnowledgeStore::open_in_memory()?;
-        let cfg = VaultConfig::default();
-
-        let mut entry = NewEntry::new(
-            ScopeRef {
-                kind: ScopeKind::User,
-                id: "personal".to_string(),
-            },
-            EntryKind::Fact,
-            Authority::AgentObserved,
-            "Coffee Roast Preference",
-            "Prefers medium roast beans.",
+        // Case-insensitive projection overlap is rejected even if configured writable.
+        let mut permissive_cfg = DocsConfig::default();
+        permissive_cfg.writable_dirs.push("_Agent".to_string());
+        let ci_blocked = write_doc_note_guarded(
+            root,
+            &permissive_cfg,
+            Some("_agent"),
+            "_Agent/forged.md",
+            "# Forged",
+            DocsWriteMode::CreateNew,
         );
-        entry.tags = vec!["preferences".to_string()];
-        let created = store.record_entry(entry)?;
+        assert!(matches!(ci_blocked, Err(CoreError::PermissionDenied(_))));
 
-        let render1 = store.render_agent_memory_dir(root, &cfg, 800)?;
-        assert_eq!(render1.entries_rendered, 1);
-        assert!(root.join("_agent/_index.md").is_file());
-        assert!(root.join("_agent/memory.base").is_file());
-        assert!(root.join("_agent/l0-brief.md").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
 
-        // Simulate human editing the rendered note in Obsidian
-        let entries_dir = root.join("_agent/entries");
-        let entry_file = fs::read_dir(&entries_dir)?
-            .flatten()
-            .next()
-            .map(|e| e.path())
-            .ok_or_else(|| CoreError::EntryNotFound("missing rendered file".to_string()))?;
-        let edited = fs::read_to_string(&entry_file)?.replace(
-            "Prefers medium roast beans.",
-            "Prefers washed Ethiopian light roast.",
-        );
-        fs::write(&entry_file, edited)?;
+            // Directory symlink aliasing managed projection directory must be rejected.
+            symlink(root.join("_agent"), root.join("_inbox/alias-agent"))?;
+            let dir_sym_blocked = write_doc_inbox_guarded(
+                root,
+                &cfg,
+                Some("_agent"),
+                "_inbox/alias-agent/forged.md",
+                "# Forged",
+                false,
+            );
+            assert!(matches!(
+                dir_sym_blocked,
+                Err(CoreError::PermissionDenied(_))
+            ));
 
-        let render2 = store.render_agent_memory_dir(root, &cfg, 800)?;
-        assert_eq!(render2.human_edits_imported, 1);
+            // Final-component symlink pointing outside workspace must be rejected on Append.
+            let outside_dir = TempDir::new()?;
+            let outside_file = outside_dir.path().join("external.md");
+            fs::write(&outside_file, "initial external content\n")?;
+            symlink(&outside_file, root.join("_inbox/escape-link.md"))?;
+            let file_sym_blocked = write_doc_inbox_guarded(
+                root,
+                &cfg,
+                Some("_agent"),
+                "_inbox/escape-link.md",
+                "appended payload",
+                true,
+            );
+            assert!(matches!(
+                file_sym_blocked,
+                Err(CoreError::PermissionDenied(_))
+            ));
+            assert_eq!(
+                fs::read_to_string(&outside_file)?,
+                "initial external content\n"
+            );
 
-        let updated = store
-            .get_entry(&created.id)?
-            .ok_or_else(|| CoreError::EntryNotFound(created.id.clone()))?;
-        assert_eq!(updated.authority, Authority::HumanStated);
-        assert_eq!(updated.body, "Prefers washed Ethiopian light roast.");
+            // R2-M5: Directory symlink pointing to workspace ancestor must terminate cleanly without looping.
+            symlink(root, root.join("recipes/loop-back"))?;
+            let cycle_rep = store.index_docs_directory(root, &cfg, Some("_agent"))?;
+            assert_eq!(cycle_rep.total_markdown_files, 4);
+        }
+
         Ok(())
     }
 }

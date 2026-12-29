@@ -1,6 +1,9 @@
 layers = ["knowledge", "tasks", "workflow"]
-git_entries = true
 verify_cmd = "cargo test --workspace"
+
+[projection]
+format = "jsonl"
+dir = ".fireclick"
 
 [embeddings]
 provider = "candle"

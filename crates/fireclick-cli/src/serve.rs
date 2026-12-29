@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::mcp::dispatch_mcp_payload;
+use crate::backend::{ExecutionContext, SpaceOpRequest, descriptor_for_runtime, execute_local_op};
+use crate::mcp::dispatch_consumer_mcp_payload;
+use crate::ops::CallerOrigin;
+use crate::registry::{AccessProfile, authorize_op};
 use crate::runtime::{AppRuntime, CliError, resolve_effective_cwd};
 
 const ACCESS_TOKEN_TTL_SECS: i64 = 86_400 * 7; // 7 days (refreshable up to 90 days)
@@ -65,11 +68,11 @@ pub struct ServeArgs {
     pub oidc_allowed_sub: Option<String>,
 
     /// Environment variable holding an optional static admin bearer token.
-    #[arg(long, default_value = "FIRECLICK_MCP_BEARER_TOKEN")]
+    #[arg(long, default_value = "FIRECLICK_SERVE_BEARER_TOKEN")]
     pub bearer_token_env: String,
 
     /// Path to a `0600` file holding an optional static admin bearer token.
-    #[arg(long, env = "FIRECLICK_MCP_BEARER_TOKEN_FILE")]
+    #[arg(long, env = "FIRECLICK_SERVE_BEARER_TOKEN_FILE")]
     pub bearer_token_file: Option<PathBuf>,
 
     /// Optional pre-provisioned confidential OAuth client ID (for clients like Gemini manual OAuth entry).
@@ -84,15 +87,35 @@ pub struct ServeArgs {
     #[arg(long, env = "FIRECLICK_OAUTH_CLIENT_SECRET_FILE")]
     pub oauth_client_secret_file: Option<PathBuf>,
 
+    /// Optional pre-provisioned confidential OAuth client ID authorized for `/v1/space` loopback CLI access.
+    #[arg(long, env = "FIRECLICK_SPACE_OAUTH_CLIENT_ID")]
+    pub space_oauth_client_id: Option<String>,
+
+    /// Environment variable holding the pre-provisioned Space OAuth client secret.
+    #[arg(long, default_value = "FIRECLICK_SPACE_OAUTH_CLIENT_SECRET")]
+    pub space_oauth_client_secret_env: String,
+
+    /// Path to a `0600` file holding the pre-provisioned Space OAuth client secret.
+    #[arg(long, env = "FIRECLICK_SPACE_OAUTH_CLIENT_SECRET_FILE")]
+    pub space_oauth_client_secret_file: Option<PathBuf>,
+
+    /// Environment variable holding an optional RFC 7591 enrollment token authorizing `space` scope during DCR.
+    #[arg(long, default_value = "FIRECLICK_SPACE_ENROLLMENT_TOKEN")]
+    pub space_enrollment_token_env: String,
+
+    /// Path to a `0600` file holding an optional RFC 7591 enrollment token authorizing `space` scope during DCR.
+    #[arg(long, env = "FIRECLICK_SPACE_ENROLLMENT_TOKEN_FILE")]
+    pub space_enrollment_token_file: Option<PathBuf>,
+
     /// Additional allowed OAuth redirect URI or HTTPS prefix (Gemini callbacks are enabled by default).
     #[arg(long = "allow-redirect-uri")]
     pub allow_redirect_uris: Vec<String>,
 
-    /// Enable Markdown vault tools (`fc_vault_search`, `fc_vault_read`, `fc_vault_inbox_write`).
+    /// Enable Markdown document tools (`fc_search` target `docs`, `fc_docs_read`, `docs_inbox`).
     #[arg(long, default_value_t = true)]
-    pub enable_vault: bool,
+    pub enable_docs: bool,
 
-    /// Run a non-destructive Markdown vault index pass on startup before accepting requests.
+    /// Run a non-destructive Markdown document index pass on startup before accepting requests.
     #[arg(long)]
     pub index_on_start: bool,
 
@@ -127,6 +150,7 @@ pub struct ServerState {
     public_base_url: String,
     oidc: Option<OidcUpstreamConfig>,
     static_bearer_sha256: Option<String>,
+    space_enrollment_sha256: Option<String>,
     allowed_redirect_uris: Vec<String>,
     insecure_no_auth: bool,
 }
@@ -142,6 +166,7 @@ struct PendingFlowRow {
     client_state: String,
     client_code_challenge: String,
     upstream_code_verifier: String,
+    scopes: String,
     expires_at: i64,
 }
 
@@ -151,7 +176,20 @@ struct AuthCodeRow {
     redirect_uri: String,
     code_challenge: String,
     subject: String,
+    scopes: String,
     expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct AuthGrant {
+    scopes: String,
+    is_admin: bool,
+}
+
+impl AuthGrant {
+    fn has_scope(&self, required: &str) -> bool {
+        self.scopes.split_whitespace().any(|s| s == required)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,18 +201,42 @@ struct OidcDiscoveryDoc {
 }
 
 pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Result<(), CliError> {
+    crate::backend::mark_serve_process_active();
     let cwd = resolve_effective_cwd(explicit_cwd, None);
     let bind_addr: SocketAddr = args
         .bind
         .parse()
         .map_err(|e| CliError::Usage(format!("invalid --bind address '{}': {e}", args.bind)))?;
 
-    let mut runtime = AppRuntime::open(&cwd)?;
-    if args.enable_vault {
-        runtime.config.vault.enabled = true;
+    // R2-H1 & R2-M7: Refuse binding `fireclick serve` to `GlobalUser` or a remote-mounted
+    // workspace BEFORE opening any local runtime.
+    let home = fc_core::FireclickHome::resolve()?;
+    let pre_cfg = fc_core::ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
+    if pre_cfg.workspace.is_global_user() {
+        return Err(CliError::Usage(format!(
+            "refusing to start `fireclick serve` on GlobalUser (`{}`): create `.fireclick/config.toml` in a dedicated project or personal document workspace first so consumer /mcp and /v1/space never bind to global coding preferences.",
+            cwd.display()
+        )));
+    }
+    if pre_cfg.backend.mode == fc_core::BackendMode::Remote {
+        return Err(CliError::Usage(format!(
+            "refusing to start `fireclick serve` on remote-mounted workspace `{}` ({}): `serve` must run on the authoritative local host.",
+            cwd.display(),
+            pre_cfg.backend.url.as_deref().unwrap_or("<remote>")
+        )));
+    }
+
+    // R6-H9: Construct `AppRuntime` directly from the already-validated `pre_cfg` snapshot so a
+    // concurrent marker removal between validation and opening can never silently bind `GlobalUser`.
+    let mut runtime = AppRuntime::open_from_resolved_config(home, pre_cfg)?;
+    // Enforce strict single-workspace isolation on the server runtime itself so NO brief renderer,
+    // query, or nested Code Mode call can ever disclose host-local GlobalUser memory (R3-H1).
+    runtime.suppress_global_memory = true;
+    if args.enable_docs {
+        runtime.config.docs.enabled = true;
     }
     if args.index_on_start {
-        let _ = runtime.vault_index_command(false, false)?;
+        let _ = runtime.docs_index_command(false, false)?;
     }
 
     let public_base_url = args
@@ -187,6 +249,11 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
     let static_bearer_sha256 =
         resolve_secret_from_file_or_env(args.bearer_token_file.as_deref(), &args.bearer_token_env)?
             .map(|tok| sha256_hex(tok.as_bytes()));
+    let space_enrollment_sha256 = resolve_secret_from_file_or_env(
+        args.space_enrollment_token_file.as_deref(),
+        &args.space_enrollment_token_env,
+    )?
+    .map(|tok| sha256_hex(tok.as_bytes()));
 
     let oidc = resolve_oidc_config(args)?;
 
@@ -229,7 +296,37 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
             ))
         })?;
         let secret_hash = sha256_hex(secret.as_bytes());
-        oauth_store.upsert_static_client(static_cid, &secret_hash, &allowed_redirect_uris)?;
+        oauth_store.upsert_static_client(
+            static_cid,
+            &secret_hash,
+            &allowed_redirect_uris,
+            false,
+        )?;
+    }
+
+    if let Some(space_cid) = args
+        .space_oauth_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let secret = resolve_secret_from_file_or_env(
+            args.space_oauth_client_secret_file.as_deref(),
+            &args.space_oauth_client_secret_env,
+        )?
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "--space-oauth-client-id '{}' requires --space-oauth-client-secret-file or {}",
+                space_cid, args.space_oauth_client_secret_env
+            ))
+        })?;
+        let secret_hash = sha256_hex(secret.as_bytes());
+        let loopback_only = vec![
+            "http://127.0.0.1/".to_string(),
+            "http://localhost/".to_string(),
+            "http://[::1]/".to_string(),
+        ];
+        oauth_store.upsert_static_client(space_cid, &secret_hash, &loopback_only, true)?;
     }
 
     let state = ServerState {
@@ -239,6 +336,7 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
         public_base_url: public_base_url.clone(),
         oidc,
         static_bearer_sha256,
+        space_enrollment_sha256,
         allowed_redirect_uris,
         insecure_no_auth: args.insecure_no_auth,
     };
@@ -288,6 +386,8 @@ pub fn build_router(state: ServerState) -> Router {
                 .get(handle_mcp_get)
                 .delete(handle_mcp_delete),
         )
+        .route("/v1/space/info", get(handle_space_info))
+        .route("/v1/space", post(handle_space_op))
         .layer(RequestBodyLimitLayer::new(4 * 1024 * 1024))
         .with_state(state)
 }
@@ -324,7 +424,7 @@ async fn handle_protected_resource_metadata(State(state): State<ServerState>) ->
             "resource": format!("{base}/mcp"),
             "authorization_servers": [base],
             "bearer_methods_supported": ["header"],
-            "scopes_supported": ["mcp", "offline_access"],
+            "scopes_supported": ["mcp", "space", "offline_access"],
         }),
     )
 }
@@ -342,13 +442,17 @@ async fn handle_auth_server_metadata(State(state): State<ServerState>) -> impl I
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
-            "scopes_supported": ["mcp", "offline_access", "openid", "profile"],
+            "scopes_supported": ["mcp", "space", "offline_access", "openid", "profile"],
             "authorization_response_iss_parameter_supported": true,
         }),
     )
 }
 
-async fn handle_oauth_register(State(state): State<ServerState>, body: Bytes) -> Response {
+async fn handle_oauth_register(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -425,6 +529,32 @@ async fn handle_oauth_register(State(state): State<ServerState>, body: Bytes) ->
     };
     let secret_hash = client_secret.as_deref().map(|s| sha256_hex(s.as_bytes()));
     let now = unix_now();
+    // R2-H2: `space` scope eligibility is strictly server-controlled via an RFC 7591
+    // Initial Access Token (`Authorization: Bearer <enrollment_or_admin_token>`) + loopback-only
+    // redirect URIs. Self-declared `client_name` / metadata alone NEVER elevates privilege.
+    let provided_reg_bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            raw.strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_valid_enrollment_bearer = provided_reg_bearer.is_some_and(|tok| {
+        let h = sha256_hex(tok.as_bytes());
+        state
+            .space_enrollment_sha256
+            .as_deref()
+            .is_some_and(|expected| constant_time_eq(h.as_bytes(), expected.as_bytes()))
+            || state
+                .static_bearer_sha256
+                .as_deref()
+                .is_some_and(|expected| constant_time_eq(h.as_bytes(), expected.as_bytes()))
+    });
+    let allow_space_scope = has_valid_enrollment_bearer
+        && !redirect_uris.is_empty()
+        && redirect_uris.iter().all(|u| is_loopback_redirect_uri(u));
 
     {
         let Ok(store) = state.oauth.lock() else {
@@ -440,6 +570,7 @@ async fn handle_oauth_register(State(state): State<ServerState>, body: Bytes) ->
                 secret_hash.as_deref(),
                 &redirect_uris,
                 client_name.as_deref(),
+                allow_space_scope,
                 now,
             )
             .is_err()
@@ -545,8 +676,9 @@ async fn handle_oauth_authorize(
         );
     }
 
-    // Validate dynamic/static client registration; require PKCE code_challenge unless client is registered confidential.
-    {
+    // Validate dynamic/static client registration; reject unregistered clients and require PKCE
+    // code_challenge unless the client is registered confidential (and always when requesting `space`).
+    let client_allows_space = {
         let Ok(store) = state.oauth.lock() else {
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -554,6 +686,31 @@ async fn handle_oauth_authorize(
                 "lock error",
             );
         };
+        match store.client_allows_redirect(client_id, redirect_uri) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                log_rejected_redirect_uri("oauth/authorize(client_mismatch)", redirect_uri);
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_redirect_uri",
+                    "redirect_uri does not match registered client",
+                );
+            }
+            Ok(None) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_client",
+                    "unknown client_id; register via /oauth/register first",
+                );
+            }
+            Err(_) => {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "db error",
+                );
+            }
+        }
         if code_challenge.is_empty() {
             match store.client_has_secret(client_id) {
                 Ok(true) => {}
@@ -573,15 +730,8 @@ async fn handle_oauth_authorize(
                 }
             }
         }
-        match store.client_allows_redirect(client_id, redirect_uri) {
-            Ok(Some(false)) => {
-                log_rejected_redirect_uri("oauth/authorize(client_mismatch)", redirect_uri);
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_redirect_uri",
-                    "redirect_uri does not match registered client",
-                );
-            }
+        match store.client_allows_space_scope(client_id) {
+            Ok(v) => v,
             Err(_) => {
                 return oauth_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -589,9 +739,8 @@ async fn handle_oauth_authorize(
                     "db error",
                 );
             }
-            Ok(Some(true) | None) => {}
         }
-    }
+    };
 
     let (Ok(flow_id), Ok(upstream_state), Ok(upstream_verifier)) = (
         random_token_url_safe(24),
@@ -606,6 +755,12 @@ async fn handle_oauth_authorize(
     };
     let upstream_challenge = pkce_s256_challenge(&upstream_verifier);
     let expires_at = unix_now() + PENDING_FLOW_TTL_SECS;
+    let granted_scopes = resolve_granted_oauth_scope(
+        params.get("scope").map(String::as_str),
+        redirect_uri,
+        client_allows_space,
+        !code_challenge.is_empty(),
+    );
 
     {
         let Ok(store) = state.oauth.lock() else {
@@ -624,6 +779,7 @@ async fn handle_oauth_authorize(
                 code_challenge,
                 &upstream_state,
                 &upstream_verifier,
+                &granted_scopes,
                 expires_at,
             )
             .is_err()
@@ -760,6 +916,7 @@ async fn handle_oauth_callback(
                 &flow.redirect_uri,
                 &flow.client_code_challenge,
                 &subject,
+                &flow.scopes,
                 code_exp,
             )
             .is_err()
@@ -849,8 +1006,21 @@ async fn handle_oauth_token(
                 .map_or("", str::trim);
             let redirect_uri = params.get("redirect_uri").map_or("", String::as_str);
 
+            let (Ok(access_token), Ok(refresh_token)) =
+                (random_token_url_safe(32), random_token_url_safe(32))
+            else {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "RNG failure",
+                );
+            };
+            let now = unix_now();
             let code_hash = sha256_hex(code.as_bytes());
-            let (row, has_confidential_secret, secret_valid) = {
+            let access_hash = sha256_hex(access_token.as_bytes());
+            let refresh_hash = sha256_hex(refresh_token.as_bytes());
+
+            let exchange_res = {
                 let Ok(store) = state.oauth.lock() else {
                     return oauth_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -858,84 +1028,30 @@ async fn handle_oauth_token(
                         "lock error",
                     );
                 };
-                let r = match store.consume_auth_code(&code_hash) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
-                        return oauth_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "invalid or used code",
-                        );
-                    }
-                    Err(_) => {
-                        return oauth_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "server_error",
-                            "db error",
-                        );
-                    }
-                };
-                let has_sec = store.client_has_secret(&r.client_id).unwrap_or(false);
-                let sec_ok = store
-                    .verify_client_secret(&r.client_id, client_secret.as_deref())
-                    .unwrap_or(false);
-                (r, has_sec, sec_ok)
+                store.exchange_auth_code_atomic(
+                    &code_hash,
+                    &client_id,
+                    client_secret.as_deref(),
+                    redirect_uri,
+                    verifier,
+                    &access_hash,
+                    &refresh_hash,
+                    now,
+                )
             };
-
-            if !secret_valid {
-                return oauth_error(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_client",
-                    "invalid client_secret",
-                );
+            match exchange_res {
+                Ok(scopes) => json_no_store_response(
+                    StatusCode::OK,
+                    &json!({
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "expires_in": ACCESS_TOKEN_TTL_SECS,
+                        "refresh_token": refresh_token,
+                        "scope": scopes,
+                    }),
+                ),
+                Err((status, err_code, desc)) => oauth_error(status, err_code, desc),
             }
-            if row.expires_at < unix_now() {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "authorization code expired",
-                );
-            }
-            if !client_id.is_empty() && row.client_id != client_id {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "client_id mismatch",
-                );
-            }
-            if !redirect_uri.is_empty() && row.redirect_uri != redirect_uri {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "redirect_uri mismatch",
-                );
-            }
-
-            if !row.code_challenge.is_empty() {
-                if verifier.is_empty() {
-                    return oauth_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "missing code_verifier",
-                    );
-                }
-                let computed_challenge = pkce_s256_challenge(verifier);
-                if !constant_time_eq(computed_challenge.as_bytes(), row.code_challenge.as_bytes()) {
-                    return oauth_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_grant",
-                        "PKCE verification failed",
-                    );
-                }
-            } else if !has_confidential_secret || client_id.is_empty() {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "missing code_verifier",
-                );
-            }
-
-            issue_token_pair(&state, &row.client_id, &row.subject)
         }
         "refresh_token" => {
             let Some(refresh_tok) = params
@@ -949,8 +1065,21 @@ async fn handle_oauth_token(
                     "missing refresh_token",
                 );
             };
+            let (Ok(access_token), Ok(new_refresh_token)) =
+                (random_token_url_safe(32), random_token_url_safe(32))
+            else {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "RNG failure",
+                );
+            };
+            let now = unix_now();
             let refresh_hash = sha256_hex(refresh_tok.as_bytes());
-            let (verified, secret_valid) = {
+            let access_hash = sha256_hex(access_token.as_bytes());
+            let new_refresh_hash = sha256_hex(new_refresh_token.as_bytes());
+
+            let exchange_res = {
                 let Ok(store) = state.oauth.lock() else {
                     return oauth_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -958,43 +1087,28 @@ async fn handle_oauth_token(
                         "lock error",
                     );
                 };
-                let pair = match store.consume_refresh_token(&refresh_hash, unix_now()) {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => {
-                        return oauth_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "invalid or expired refresh_token",
-                        );
-                    }
-                    Err(_) => {
-                        return oauth_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "server_error",
-                            "db error",
-                        );
-                    }
-                };
-                let sec_ok = store
-                    .verify_client_secret(&pair.0, client_secret.as_deref())
-                    .unwrap_or(false);
-                (pair, sec_ok)
+                store.exchange_refresh_token_atomic(
+                    &refresh_hash,
+                    &client_id,
+                    client_secret.as_deref(),
+                    &access_hash,
+                    &new_refresh_hash,
+                    now,
+                )
             };
-            if !secret_valid {
-                return oauth_error(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_client",
-                    "invalid client_secret",
-                );
+            match exchange_res {
+                Ok(scopes) => json_no_store_response(
+                    StatusCode::OK,
+                    &json!({
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "expires_in": ACCESS_TOKEN_TTL_SECS,
+                        "refresh_token": new_refresh_token,
+                        "scope": scopes,
+                    }),
+                ),
+                Err((status, err_code, desc)) => oauth_error(status, err_code, desc),
             }
-            if !client_id.is_empty() && verified.0 != client_id {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "client_id mismatch",
-                );
-            }
-            issue_token_pair(&state, &verified.0, &verified.1)
         }
         _ => oauth_error(
             StatusCode::BAD_REQUEST,
@@ -1002,69 +1116,6 @@ async fn handle_oauth_token(
             "supported grant_types: authorization_code, refresh_token",
         ),
     }
-}
-
-fn issue_token_pair(state: &ServerState, client_id: &str, subject: &str) -> Response {
-    let (Ok(access_token), Ok(refresh_token)) =
-        (random_token_url_safe(32), random_token_url_safe(32))
-    else {
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "RNG failure",
-        );
-    };
-    let now = unix_now();
-    let access_hash = sha256_hex(access_token.as_bytes());
-    let refresh_hash = sha256_hex(refresh_token.as_bytes());
-
-    {
-        let Ok(store) = state.oauth.lock() else {
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "lock error",
-            );
-        };
-        if store
-            .insert_token(
-                &access_hash,
-                "access",
-                client_id,
-                subject,
-                now + ACCESS_TOKEN_TTL_SECS,
-                now,
-            )
-            .is_err()
-            || store
-                .insert_token(
-                    &refresh_hash,
-                    "refresh",
-                    client_id,
-                    subject,
-                    now + REFRESH_TOKEN_TTL_SECS,
-                    now,
-                )
-                .is_err()
-        {
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "failed to persist tokens",
-            );
-        }
-    }
-
-    json_no_store_response(
-        StatusCode::OK,
-        &json!({
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "expires_in": ACCESS_TOKEN_TTL_SECS,
-            "refresh_token": refresh_token,
-            "scope": "mcp offline_access",
-        }),
-    )
 }
 
 fn sanitize_rpc_label(raw: &str) -> String {
@@ -1124,12 +1175,120 @@ fn rpc_response_has_error(resp: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
+async fn handle_space_info(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    if let Err(challenge) = authorize_request(&state, &headers, "space") {
+        return challenge;
+    }
+    let rt_arc = Arc::clone(&state.runtime);
+    let res = tokio::task::spawn_blocking(move || {
+        let Ok(rt) = rt_arc.lock() else {
+            return Err("runtime mutex poisoned".to_string());
+        };
+        serde_json::to_value(descriptor_for_runtime(&rt)).map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(desc_val)) => json_no_store_response(StatusCode::OK, &desc_val),
+        _ => json_no_store_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": "Internal runtime error" }),
+        ),
+    }
+}
+
+async fn handle_space_op(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let grant = match authorize_request(&state, &headers, "space") {
+        Ok(g) => g,
+        Err(challenge) => return challenge,
+    };
+
+    let started = std::time::Instant::now();
+    let req: SpaceOpRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "fireclick serve: space op=parse_error status=400 is_error=true duration_ms={}",
+                started.elapsed().as_millis()
+            );
+            return json_no_store_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("Invalid SpaceOpRequest JSON: {e}") }),
+            );
+        }
+    };
+
+    let op_label = sanitize_rpc_label(&req.op.to_mcp_call().0);
+    // Derive operator privilege strictly from server grant tier: `/v1/space` is strictly
+    // single-workspace with host-admin disabled, and OAuth `space` tokens can never escalate
+    // to `HumanOperator` or disable layer gates via caller-supplied RPC fields.
+    let exec_ctx = ExecutionContext::space_rpc(
+        grant.is_admin,
+        req.caller.unwrap_or(CallerOrigin::Agent),
+        req.enforce_layer_gates,
+    );
+
+    let rt_arc = Arc::clone(&state.runtime);
+    let dispatch_res = tokio::task::spawn_blocking(move || {
+        let Ok(mut rt) = rt_arc.lock() else {
+            return Err("runtime mutex poisoned".to_string());
+        };
+        // Reconcile any external human edits to workspace projection files before executing
+        // operations so server writes never overwrite live edits or resurrect withdrawals.
+        if let Err(err) = rt.sync_projection_on_open() {
+            return Ok(Err(err.to_string()));
+        }
+        if let Err(err) = authorize_op(
+            AccessProfile::SpaceAdapterRpc,
+            &req.op,
+            &rt.config.layers,
+            rt.docs_is_active(),
+        ) {
+            return Ok(Err(err.to_string()));
+        }
+        match execute_local_op(&mut rt, &exec_ctx, req.op) {
+            Ok(out) => Ok(Ok(out)),
+            Err(err) => Ok(Err(err.to_string())),
+        }
+    })
+    .await;
+
+    let elapsed_ms = started.elapsed().as_millis();
+    match dispatch_res {
+        Ok(Ok(Ok(out))) => {
+            eprintln!(
+                "fireclick serve: space op={op_label} status=200 is_error=false duration_ms={elapsed_ms}"
+            );
+            json_no_store_response(StatusCode::OK, &json!({ "ok": true, "out": out }))
+        }
+        Ok(Ok(Err(msg))) => {
+            eprintln!(
+                "fireclick serve: space op={op_label} status=200 is_error=true duration_ms={elapsed_ms}"
+            );
+            json_no_store_response(StatusCode::OK, &json!({ "ok": false, "error": msg }))
+        }
+        _ => {
+            eprintln!(
+                "fireclick serve: space op={op_label} status=500 is_error=true duration_ms={elapsed_ms}"
+            );
+            json_no_store_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "ok": false, "error": "Internal runtime error" }),
+            )
+        }
+    }
+}
+
 async fn handle_mcp_post(
     State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(challenge) = authorize_mcp_request(&state, &headers) {
+    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
         return challenge;
     }
 
@@ -1163,11 +1322,6 @@ async fn handle_mcp_post(
                 .any(|item| item.get("method").and_then(Value::as_str) == Some("initialize"))
         });
 
-    let is_cli_client = headers
-        .get("x-fireclick-client")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cli"));
-
     let mut session_header_to_set: Option<String> = None;
     if is_init {
         if let Ok(sid) = random_token_url_safe(18) {
@@ -1198,29 +1352,27 @@ async fn handle_mcp_post(
             session_header_to_set = Some(sid);
         }
     } else if let Some(existing_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        if !is_cli_client {
-            let known = state
-                .mcp_sessions
-                .lock()
-                .is_ok_and(|map| map.contains_key(existing_sid));
-            if !known {
-                let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                eprintln!(
-                    "fireclick serve: mcp method={rpc_method} status=404 is_error=true reason=unknown_session duration_ms={}",
-                    started.elapsed().as_millis()
-                );
-                return json_response(
-                    StatusCode::NOT_FOUND,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32001,
-                            "message": "Unknown or expired MCP session; re-initialize to refresh server capabilities and tool list."
-                        }
-                    }),
-                );
-            }
+        let known = state
+            .mcp_sessions
+            .lock()
+            .is_ok_and(|map| map.contains_key(existing_sid));
+        if !known {
+            let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
+            eprintln!(
+                "fireclick serve: mcp method={rpc_method} status=404 is_error=true reason=unknown_session duration_ms={}",
+                started.elapsed().as_millis()
+            );
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": "Unknown or expired MCP session; re-initialize to refresh server capabilities and tool list."
+                    }
+                }),
+            );
         }
         session_header_to_set = Some(existing_sid.to_string());
     }
@@ -1229,54 +1381,72 @@ async fn handle_mcp_post(
         && parsed
             .get("params")
             .and_then(|p| p.get("arguments"))
-            .and_then(|a| a.get("mode"))
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.eq_ignore_ascii_case("brief"));
+            .is_some_and(|a| {
+                a.get("mode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("brief"))
+                    || a.get("target")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("brief"))
+            });
 
-    let should_inject_first_call_brief = !is_cli_client
-        && rpc_method == "tools/call"
+    let eligible_for_first_call_brief = rpc_method == "tools/call"
         && !is_brief_search
         && rpc_tool
             .as_deref()
-            .is_some_and(|t| t != "fc_kb_brief" && crate::registry::is_read_only_tool(t))
-        && session_header_to_set.as_deref().is_some_and(|sid| {
-            if let Ok(mut map) = state.mcp_sessions.lock() {
-                let entry = map.entry(sid.to_string()).or_insert(RemoteSessionState {
-                    created_at: unix_now(),
-                    l0_brief_sent: false,
-                });
-                if !entry.l0_brief_sent {
-                    entry.l0_brief_sent = true;
-                    return true;
-                }
-            }
-            false
-        });
+            .is_some_and(|t| t != "fc_kb_brief" && crate::registry::is_read_only_tool(t));
+    let brief_sid = if eligible_for_first_call_brief {
+        session_header_to_set.clone()
+    } else {
+        None
+    };
 
     let rt_arc = Arc::clone(&state.runtime);
+    let sessions_arc = Arc::clone(&state.mcp_sessions);
     let dispatch_res = tokio::task::spawn_blocking(move || {
         let Ok(mut rt) = rt_arc.lock() else {
             return Err("runtime mutex poisoned");
         };
-        let mut resp = dispatch_mcp_payload(&mut rt, &parsed, false, true);
-        if should_inject_first_call_brief
+        let mut resp = dispatch_consumer_mcp_payload(&mut rt, &parsed);
+        if let Some(sid) = brief_sid
             && let Some(ref mut resp_val) = resp
             && !rpc_response_has_error(Some(resp_val))
-            && let Ok(brief) =
-                rt.run_kb_brief_with_role("", &[], 300, false, false, None, None, None)
-            && !brief.trim().is_empty()
-            && let Some(content_arr) = resp_val
-                .get_mut("result")
-                .and_then(|r| r.get_mut("content"))
-                .and_then(Value::as_array_mut)
         {
-            content_arr.insert(
-                0,
-                json!({
-                    "type": "text",
-                    "text": format!("[standing_brief]\n{}", brief.trim()),
-                }),
-            );
+            let already_sent = sessions_arc
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&sid).map(|st| st.l0_brief_sent))
+                .unwrap_or(true);
+            if !already_sent
+                && let Ok(brief) = rt.run_personal_chat_brief(300)
+                && !brief.trim().is_empty()
+                && let Some(content_arr) = resp_val
+                    .get_mut("result")
+                    .and_then(|r| r.get_mut("content"))
+                    .and_then(Value::as_array_mut)
+            {
+                let should_insert = sessions_arc.lock().is_ok_and(|mut map| {
+                    let entry = map.entry(sid).or_insert(RemoteSessionState {
+                        created_at: unix_now(),
+                        l0_brief_sent: false,
+                    });
+                    if entry.l0_brief_sent {
+                        false
+                    } else {
+                        entry.l0_brief_sent = true;
+                        true
+                    }
+                });
+                if should_insert {
+                    content_arr.insert(
+                        0,
+                        json!({
+                            "type": "text",
+                            "text": format!("[standing_brief]\n{}", brief.trim()),
+                        }),
+                    );
+                }
+            }
         }
         Ok(resp)
     })
@@ -1324,7 +1494,7 @@ async fn handle_mcp_post(
 }
 
 async fn handle_mcp_get(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(challenge) = authorize_mcp_request(&state, &headers) {
+    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
         return challenge;
     }
     // Per MCP Streamable HTTP (2025-03-26 §2.2), servers without standalone push SSE return 405 Method Not Allowed.
@@ -1332,7 +1502,7 @@ async fn handle_mcp_get(State(state): State<ServerState>, headers: HeaderMap) ->
 }
 
 async fn handle_mcp_delete(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(challenge) = authorize_mcp_request(&state, &headers) {
+    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
         return challenge;
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
@@ -1343,9 +1513,16 @@ async fn handle_mcp_delete(State(state): State<ServerState>, headers: HeaderMap)
     StatusCode::OK.into_response()
 }
 
-fn authorize_mcp_request(state: &ServerState, headers: &HeaderMap) -> Result<(), Response> {
+fn authorize_request(
+    state: &ServerState,
+    headers: &HeaderMap,
+    required_scope: &str,
+) -> Result<AuthGrant, Response> {
     if state.insecure_no_auth {
-        return Ok(());
+        return Ok(AuthGrant {
+            scopes: "mcp space offline_access".to_string(),
+            is_admin: true,
+        });
     }
 
     let raw_auth = headers
@@ -1365,18 +1542,75 @@ fn authorize_mcp_request(state: &ServerState, headers: &HeaderMap) -> Result<(),
     if let Some(ref static_hash) = state.static_bearer_sha256
         && constant_time_eq(token_hash.as_bytes(), static_hash.as_bytes())
     {
-        return Ok(());
+        return Ok(AuthGrant {
+            scopes: "mcp space offline_access".to_string(),
+            is_admin: true,
+        });
     }
 
     if let Ok(store) = state.oauth.lock()
-        && store
-            .validate_access_token(&token_hash, unix_now())
-            .unwrap_or(false)
+        && let Ok(Some(scopes)) = store.validate_access_token(&token_hash, unix_now())
     {
-        return Ok(());
+        let grant = AuthGrant {
+            scopes,
+            is_admin: false,
+        };
+        if !grant.has_scope(required_scope) {
+            return Err(forbidden_insufficient_scope(
+                &state.public_base_url,
+                required_scope,
+            ));
+        }
+        return Ok(grant);
     }
 
     Err(unauthorized_mcp_challenge(&state.public_base_url))
+}
+
+fn forbidden_insufficient_scope(public_base_url: &str, required_scope: &str) -> Response {
+    let www_auth = format!(
+        "Bearer error=\"insufficient_scope\", scope=\"{required_scope}\", resource_metadata=\"{public_base_url}/.well-known/oauth-protected-resource\""
+    );
+    let mut resp = json_no_store_response(
+        StatusCode::FORBIDDEN,
+        &json!({
+            "error": "insufficient_scope",
+            "error_description": format!("Bearer token lacks required '{required_scope}' scope"),
+        }),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&www_auth) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, hv);
+    }
+    resp
+}
+
+fn is_loopback_redirect_uri(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+}
+
+fn resolve_granted_oauth_scope(
+    requested: Option<&str>,
+    redirect_uri: &str,
+    client_allows_space: bool,
+    has_pkce_challenge: bool,
+) -> String {
+    let wants_space = requested.is_some_and(|raw| raw.split_whitespace().any(|s| s == "space"));
+    if wants_space
+        && client_allows_space
+        && has_pkce_challenge
+        && is_loopback_redirect_uri(redirect_uri)
+    {
+        "mcp space offline_access".to_string()
+    } else {
+        "mcp offline_access".to_string()
+    }
 }
 
 fn unauthorized_mcp_challenge(public_base_url: &str) -> Response {
@@ -1415,6 +1649,7 @@ impl OAuthStore {
                  client_secret_sha256 TEXT,
                  redirect_uris_json TEXT NOT NULL,
                  client_name TEXT,
+                 allow_space_scope INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS oauth_pending_flows (
@@ -1425,6 +1660,7 @@ impl OAuthStore {
                  client_code_challenge TEXT NOT NULL,
                  upstream_state TEXT NOT NULL UNIQUE,
                  upstream_code_verifier TEXT NOT NULL,
+                 scopes TEXT NOT NULL DEFAULT 'mcp offline_access',
                  expires_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS oauth_auth_codes (
@@ -1433,6 +1669,7 @@ impl OAuthStore {
                  redirect_uri TEXT NOT NULL,
                  code_challenge TEXT NOT NULL,
                  subject TEXT NOT NULL,
+                 scopes TEXT NOT NULL DEFAULT 'mcp offline_access',
                  expires_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS oauth_tokens (
@@ -1440,11 +1677,16 @@ impl OAuthStore {
                  kind TEXT NOT NULL,
                  client_id TEXT NOT NULL,
                  subject TEXT NOT NULL,
+                 scopes TEXT NOT NULL DEFAULT 'mcp offline_access',
                  expires_at INTEGER NOT NULL,
                  created_at INTEGER NOT NULL
              );",
         )
         .map_err(fc_core::CoreError::from)?;
+        ensure_allow_space_scope_column(&conn).map_err(fc_core::CoreError::from)?;
+        for table in ["oauth_pending_flows", "oauth_auth_codes", "oauth_tokens"] {
+            ensure_scopes_column(&conn, table).map_err(fc_core::CoreError::from)?;
+        }
         Ok(Self { conn })
     }
 
@@ -1453,16 +1695,23 @@ impl OAuthStore {
         client_id: &str,
         secret_sha256: &str,
         redirect_uris: &[String],
+        allow_space_scope: bool,
     ) -> Result<(), fc_core::CoreError> {
         let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".to_string());
+        let allow_space: i64 = i64::from(
+            allow_space_scope
+                && !redirect_uris.is_empty()
+                && redirect_uris.iter().all(|u| is_loopback_redirect_uri(u)),
+        );
         self.conn
             .execute(
-                "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, created_at)
-                 VALUES (?1, ?2, ?3, 'static', ?4)
+                "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, created_at)
+                 VALUES (?1, ?2, ?3, 'static', ?4, ?5)
                  ON CONFLICT(client_id) DO UPDATE SET
                    client_secret_sha256 = excluded.client_secret_sha256,
-                   redirect_uris_json = excluded.redirect_uris_json",
-                params![client_id, secret_sha256, uris_json, unix_now()],
+                   redirect_uris_json = excluded.redirect_uris_json,
+                   allow_space_scope = excluded.allow_space_scope",
+                params![client_id, secret_sha256, uris_json, allow_space, unix_now()],
             )
             .map_err(fc_core::CoreError::from)?;
         Ok(())
@@ -1474,13 +1723,15 @@ impl OAuthStore {
         secret_sha256: Option<&str>,
         redirect_uris: &[String],
         client_name: Option<&str>,
+        allow_space_scope: bool,
         now: i64,
     ) -> Result<(), DbError> {
         let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".to_string());
+        let allow_space_i64: i64 = i64::from(allow_space_scope);
         self.conn.execute(
-            "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![client_id, secret_sha256, uris_json, client_name, now],
+            "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![client_id, secret_sha256, uris_json, client_name, allow_space_i64, now],
         )?;
         // Cap dynamic public clients table size against unauthenticated registration spam without evicting confidential clients.
         let count: i64 = self.conn.query_row(
@@ -1518,6 +1769,18 @@ impl OAuthStore {
         }))
     }
 
+    fn client_allows_space_scope(&self, client_id: &str) -> Result<bool, DbError> {
+        let flag: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT allow_space_scope FROM oauth_clients WHERE client_id = ?1",
+                params![client_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(flag == Some(1))
+    }
+
     fn client_has_secret(&self, client_id: &str) -> Result<bool, DbError> {
         let stored: Option<Option<String>> = self
             .conn
@@ -1544,8 +1807,8 @@ impl OAuthStore {
             )
             .optional()?;
         match stored {
-            None => Ok(provided_secret.is_none()),
-            Some(None) => Ok(true),
+            None => Ok(false),
+            Some(None) => Ok(provided_secret.is_none()),
             Some(Some(expected_hash)) => {
                 let Some(sec) = provided_secret else {
                     return Ok(false);
@@ -1569,6 +1832,7 @@ impl OAuthStore {
         client_code_challenge: &str,
         upstream_state: &str,
         upstream_code_verifier: &str,
+        scopes: &str,
         expires_at: i64,
     ) -> Result<(), DbError> {
         let _ = self.conn.execute(
@@ -1578,8 +1842,8 @@ impl OAuthStore {
         self.conn.execute(
             "INSERT INTO oauth_pending_flows (
                 flow_id, client_id, redirect_uri, client_state,
-                client_code_challenge, upstream_state, upstream_code_verifier, expires_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                client_code_challenge, upstream_state, upstream_code_verifier, scopes, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 flow_id,
                 client_id,
@@ -1588,6 +1852,7 @@ impl OAuthStore {
                 client_code_challenge,
                 upstream_state,
                 upstream_code_verifier,
+                scopes,
                 expires_at
             ],
         )?;
@@ -1598,12 +1863,12 @@ impl OAuthStore {
         &self,
         upstream_state: &str,
     ) -> Result<Option<PendingFlowRow>, DbError> {
-        let row = self
-            .conn
+        self.conn
             .query_row(
-                "SELECT client_id, redirect_uri, client_state, client_code_challenge,
-                        upstream_code_verifier, expires_at
-                 FROM oauth_pending_flows WHERE upstream_state = ?1",
+                "DELETE FROM oauth_pending_flows
+                 WHERE upstream_state = ?1
+                 RETURNING client_id, redirect_uri, client_state, client_code_challenge,
+                           upstream_code_verifier, scopes, expires_at",
                 params![upstream_state],
                 |r| {
                     Ok(PendingFlowRow {
@@ -1612,20 +1877,15 @@ impl OAuthStore {
                         client_state: r.get(2)?,
                         client_code_challenge: r.get(3)?,
                         upstream_code_verifier: r.get(4)?,
-                        expires_at: r.get(5)?,
+                        scopes: r.get(5)?,
+                        expires_at: r.get(6)?,
                     })
                 },
             )
-            .optional()?;
-        if row.is_some() {
-            let _ = self.conn.execute(
-                "DELETE FROM oauth_pending_flows WHERE upstream_state = ?1",
-                params![upstream_state],
-            );
-        }
-        Ok(row)
+            .optional()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_auth_code(
         &self,
         code_sha256: &str,
@@ -1633,6 +1893,7 @@ impl OAuthStore {
         redirect_uri: &str,
         code_challenge: &str,
         subject: &str,
+        scopes: &str,
         expires_at: i64,
     ) -> Result<(), DbError> {
         let _ = self.conn.execute(
@@ -1641,26 +1902,353 @@ impl OAuthStore {
         );
         self.conn.execute(
             "INSERT INTO oauth_auth_codes (
-                code_sha256, client_id, redirect_uri, code_challenge, subject, expires_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                code_sha256, client_id, redirect_uri, code_challenge, subject, scopes, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 code_sha256,
                 client_id,
                 redirect_uri,
                 code_challenge,
                 subject,
+                scopes,
                 expires_at
             ],
         )?;
         Ok(())
     }
 
-    fn consume_auth_code(&self, code_sha256: &str) -> Result<Option<AuthCodeRow>, DbError> {
-        let row = self
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_auth_code_atomic(
+        &self,
+        code_sha256: &str,
+        req_client_id: &str,
+        client_secret: Option<&str>,
+        redirect_uri: &str,
+        verifier: &str,
+        access_hash: &str,
+        refresh_hash: &str,
+        now: i64,
+    ) -> Result<String, (StatusCode, &'static str, &'static str)> {
+        if self.conn.execute("SAVEPOINT oauth_exch_code", []).is_err() {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "db error",
+            ));
+        }
+        let outcome: Result<String, (StatusCode, &'static str, &'static str)> = (|| {
+            let row = self
+                .conn
+                .query_row(
+                    "SELECT client_id, redirect_uri, code_challenge, subject, scopes, expires_at
+                     FROM oauth_auth_codes WHERE code_sha256 = ?1",
+                    params![code_sha256],
+                    |r| {
+                        Ok(AuthCodeRow {
+                            client_id: r.get(0)?,
+                            redirect_uri: r.get(1)?,
+                            code_challenge: r.get(2)?,
+                            subject: r.get(3)?,
+                            scopes: r.get(4)?,
+                            expires_at: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "db error",
+                    )
+                })?
+                .ok_or((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid or used code",
+                ))?;
+
+            let has_sec = self.client_has_secret(&row.client_id).map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "db error",
+                )
+            })?;
+            let sec_ok = self
+                .verify_client_secret(&row.client_id, client_secret)
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "db error",
+                    )
+                })?;
+            if !sec_ok {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_client",
+                    "invalid client_secret",
+                ));
+            }
+            if row.expires_at < now {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "authorization code expired",
+                ));
+            }
+            if !req_client_id.is_empty() && row.client_id != req_client_id {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "client_id mismatch",
+                ));
+            }
+            if !redirect_uri.is_empty() && row.redirect_uri != redirect_uri {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "redirect_uri mismatch",
+                ));
+            }
+            if !row.code_challenge.is_empty() {
+                if verifier.is_empty() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "missing code_verifier",
+                    ));
+                }
+                let computed = pkce_s256_challenge(verifier);
+                if !constant_time_eq(computed.as_bytes(), row.code_challenge.as_bytes()) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "PKCE verification failed",
+                    ));
+                }
+            } else if !has_sec || req_client_id.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing code_verifier",
+                ));
+            }
+
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM oauth_auth_codes WHERE code_sha256 = ?1",
+                    params![code_sha256],
+                )
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "db error",
+                    )
+                })?;
+            if deleted != 1 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid or used code",
+                ));
+            }
+            self.insert_token_pair(
+                access_hash,
+                refresh_hash,
+                &row.client_id,
+                &row.subject,
+                &row.scopes,
+                now + ACCESS_TOKEN_TTL_SECS,
+                now + REFRESH_TOKEN_TTL_SECS,
+                now,
+            )
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "failed to persist tokens",
+                )
+            })?;
+            Ok(row.scopes)
+        })();
+        match outcome {
+            Ok(scopes) => {
+                if self
+                    .conn
+                    .execute("RELEASE SAVEPOINT oauth_exch_code", [])
+                    .is_err()
+                {
+                    let _ = self
+                        .conn
+                        .execute("ROLLBACK TO SAVEPOINT oauth_exch_code", []);
+                    let _ = self.conn.execute("RELEASE SAVEPOINT oauth_exch_code", []);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "failed to commit token exchange",
+                    ));
+                }
+                Ok(scopes)
+            }
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute("ROLLBACK TO SAVEPOINT oauth_exch_code", []);
+                let _ = self.conn.execute("RELEASE SAVEPOINT oauth_exch_code", []);
+                Err(e)
+            }
+        }
+    }
+
+    fn exchange_refresh_token_atomic(
+        &self,
+        refresh_sha256: &str,
+        req_client_id: &str,
+        client_secret: Option<&str>,
+        access_hash: &str,
+        new_refresh_hash: &str,
+        now: i64,
+    ) -> Result<String, (StatusCode, &'static str, &'static str)> {
+        if self
             .conn
+            .execute("SAVEPOINT oauth_exch_refresh", [])
+            .is_err()
+        {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "db error",
+            ));
+        }
+        let outcome: Result<String, (StatusCode, &'static str, &'static str)> = (|| {
+            let (cid, subject, scopes): (String, String, String) = self
+                .conn
+                .query_row(
+                    "SELECT client_id, subject, scopes FROM oauth_tokens
+                     WHERE token_sha256 = ?1 AND kind = 'refresh' AND expires_at >= ?2",
+                    params![refresh_sha256, now],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "db error",
+                    )
+                })?
+                .ok_or((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid or expired refresh_token",
+                ))?;
+
+            let sec_ok = self
+                .verify_client_secret(&cid, client_secret)
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "db error",
+                    )
+                })?;
+            if !sec_ok {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_client",
+                    "invalid client_secret",
+                ));
+            }
+            if !req_client_id.is_empty() && cid != req_client_id {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "client_id mismatch",
+                ));
+            }
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM oauth_tokens WHERE token_sha256 = ?1 AND kind = 'refresh'",
+                    params![refresh_sha256],
+                )
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "db error",
+                    )
+                })?;
+            if deleted != 1 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid or expired refresh_token",
+                ));
+            }
+            self.insert_token_pair(
+                access_hash,
+                new_refresh_hash,
+                &cid,
+                &subject,
+                &scopes,
+                now + ACCESS_TOKEN_TTL_SECS,
+                now + REFRESH_TOKEN_TTL_SECS,
+                now,
+            )
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "failed to persist tokens",
+                )
+            })?;
+            Ok(scopes)
+        })();
+        match outcome {
+            Ok(scopes) => {
+                if self
+                    .conn
+                    .execute("RELEASE SAVEPOINT oauth_exch_refresh", [])
+                    .is_err()
+                {
+                    let _ = self
+                        .conn
+                        .execute("ROLLBACK TO SAVEPOINT oauth_exch_refresh", []);
+                    let _ = self
+                        .conn
+                        .execute("RELEASE SAVEPOINT oauth_exch_refresh", []);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "failed to commit refresh exchange",
+                    ));
+                }
+                Ok(scopes)
+            }
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute("ROLLBACK TO SAVEPOINT oauth_exch_refresh", []);
+                let _ = self
+                    .conn
+                    .execute("RELEASE SAVEPOINT oauth_exch_refresh", []);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn consume_auth_code(&self, code_sha256: &str) -> Result<Option<AuthCodeRow>, DbError> {
+        self.conn
             .query_row(
-                "SELECT client_id, redirect_uri, code_challenge, subject, expires_at
-                 FROM oauth_auth_codes WHERE code_sha256 = ?1",
+                "DELETE FROM oauth_auth_codes
+                 WHERE code_sha256 = ?1
+                 RETURNING client_id, redirect_uri, code_challenge, subject, scopes, expires_at",
                 params![code_sha256],
                 |r| {
                     Ok(AuthCodeRow {
@@ -1668,76 +2256,134 @@ impl OAuthStore {
                         redirect_uri: r.get(1)?,
                         code_challenge: r.get(2)?,
                         subject: r.get(3)?,
-                        expires_at: r.get(4)?,
+                        scopes: r.get(4)?,
+                        expires_at: r.get(5)?,
                     })
                 },
             )
-            .optional()?;
-        if row.is_some() {
-            let _ = self.conn.execute(
-                "DELETE FROM oauth_auth_codes WHERE code_sha256 = ?1",
-                params![code_sha256],
-            );
-        }
-        Ok(row)
+            .optional()
     }
 
-    fn insert_token(
+    #[allow(clippy::too_many_arguments)]
+    fn insert_token_pair(
         &self,
-        token_sha256: &str,
-        kind: &str,
+        access_hash: &str,
+        refresh_hash: &str,
         client_id: &str,
         subject: &str,
-        expires_at: i64,
+        scopes: &str,
+        access_expires_at: i64,
+        refresh_expires_at: i64,
         now: i64,
     ) -> Result<(), DbError> {
-        let _ = self.conn.execute(
-            "DELETE FROM oauth_tokens WHERE expires_at < ?1",
-            params![now],
-        );
-        self.conn.execute(
-            "INSERT INTO oauth_tokens (token_sha256, kind, client_id, subject, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![token_sha256, kind, client_id, subject, expires_at, now],
-        )?;
-        Ok(())
+        self.conn.execute("SAVEPOINT oauth_issue_pair", [])?;
+        let res = (|| -> Result<(), DbError> {
+            let _ = self.conn.execute(
+                "DELETE FROM oauth_tokens WHERE expires_at < ?1",
+                params![now],
+            );
+            self.conn.execute(
+                "INSERT INTO oauth_tokens (token_sha256, kind, client_id, subject, scopes, expires_at, created_at)
+                 VALUES (?1, 'access', ?2, ?3, ?4, ?5, ?6)",
+                params![access_hash, client_id, subject, scopes, access_expires_at, now],
+            )?;
+            self.conn.execute(
+                "INSERT INTO oauth_tokens (token_sha256, kind, client_id, subject, scopes, expires_at, created_at)
+                 VALUES (?1, 'refresh', ?2, ?3, ?4, ?5, ?6)",
+                params![refresh_hash, client_id, subject, scopes, refresh_expires_at, now],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute("RELEASE SAVEPOINT oauth_issue_pair", [])?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute("ROLLBACK TO SAVEPOINT oauth_issue_pair", []);
+                let _ = self.conn.execute("RELEASE SAVEPOINT oauth_issue_pair", []);
+                Err(err)
+            }
+        }
     }
 
-    fn validate_access_token(&self, token_sha256: &str, now: i64) -> Result<bool, DbError> {
-        let found: Option<i64> = self
+    fn validate_access_token(
+        &self,
+        token_sha256: &str,
+        now: i64,
+    ) -> Result<Option<String>, DbError> {
+        let found: Option<String> = self
             .conn
             .query_row(
-                "SELECT expires_at FROM oauth_tokens
+                "SELECT scopes FROM oauth_tokens
                  WHERE token_sha256 = ?1 AND kind = 'access' AND expires_at >= ?2",
                 params![token_sha256, now],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(found.is_some())
+        Ok(found)
     }
 
+    #[cfg(test)]
     fn consume_refresh_token(
         &self,
         token_sha256: &str,
         now: i64,
-    ) -> Result<Option<(String, String)>, DbError> {
-        let row: Option<(String, String)> = self
-            .conn
+    ) -> Result<Option<(String, String, String)>, DbError> {
+        self.conn
             .query_row(
-                "SELECT client_id, subject FROM oauth_tokens
-                 WHERE token_sha256 = ?1 AND kind = 'refresh' AND expires_at >= ?2",
+                "DELETE FROM oauth_tokens
+                 WHERE token_sha256 = ?1 AND kind = 'refresh' AND expires_at >= ?2
+                 RETURNING client_id, subject, scopes",
                 params![token_sha256, now],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()?;
-        if row.is_some() {
-            let _ = self.conn.execute(
-                "DELETE FROM oauth_tokens WHERE token_sha256 = ?1 AND kind = 'refresh'",
-                params![token_sha256],
-            );
-        }
-        Ok(row)
+            .optional()
     }
+}
+
+fn ensure_allow_space_scope_column(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(oauth_clients)")?;
+    let mut has_col = false;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col_name: String = row.get(1)?;
+        if col_name == "allow_space_scope" {
+            has_col = true;
+            break;
+        }
+    }
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE oauth_clients ADD COLUMN allow_space_scope INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_scopes_column(conn: &Connection, table: &str) -> Result<(), DbError> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma_sql)?;
+    let mut has_scopes = false;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col_name: String = row.get(1)?;
+        if col_name == "scopes" {
+            has_scopes = true;
+            break;
+        }
+    }
+    if !has_scopes {
+        let alter_sql = format!(
+            "ALTER TABLE {table} ADD COLUMN scopes TEXT NOT NULL DEFAULT 'mcp offline_access'"
+        );
+        conn.execute(&alter_sql, [])?;
+    }
+    Ok(())
 }
 
 fn resolve_oidc_config(args: &ServeArgs) -> Result<Option<OidcUpstreamConfig>, CliError> {
@@ -2026,10 +2672,10 @@ fn is_redirect_uri_allowed(candidate: &str, allowlist: &[String]) -> bool {
         }
         if is_loopback_http
             && matches!(
-                (allowed.as_str(), host),
-                ("http://127.0.0.1/", "127.0.0.1")
-                    | ("http://localhost/", "localhost")
-                    | ("http://[::1]/", "[::1]")
+                (allowed.trim_end_matches('/'), host),
+                ("http://127.0.0.1", "127.0.0.1")
+                    | ("http://localhost", "localhost")
+                    | ("http://[::1]", "[::1]")
             )
         {
             return true;
@@ -2275,6 +2921,11 @@ mod tests {
         let tmp = TempDir::new()?;
         let home_dir = tmp.path().join("home");
         let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(vault_dir.join(".fireclick"))?;
+        fs::write(
+            vault_dir.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\", \"tasks\"]\n[docs]\nenabled = true\ninbox_dir = \"_inbox\"\nwritable_dirs = [\"_inbox\"]\n",
+        )?;
         fs::create_dir_all(vault_dir.join("recipes"))?;
         fs::create_dir_all(vault_dir.join("_inbox"))?;
         let long_notes =
@@ -2289,7 +2940,8 @@ mod tests {
         let fc_home = FireclickHome::from_path(&home_dir);
         let mut cfg = ResolvedConfig::load_for_home(&vault_dir, &fc_home, &|_| None)?;
         cfg.embeddings.provider = "deterministic".to_string();
-        cfg.vault.enabled = true;
+        cfg.docs.enabled = true;
+        cfg.layers = vec![fc_core::Layer::Knowledge, fc_core::Layer::Tasks];
 
         let store = fc_core::KnowledgeStore::open(&cfg.workspace.store_db_path)?;
         let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
@@ -2299,14 +2951,31 @@ mod tests {
             store,
             sessions,
             embed_warning: None,
-            defer_jsonl_sync: false,
+            defer_projection_sync: false,
+            in_transaction: false,
+            suppress_global_memory: true,
         };
-        let _ = rt.vault_index_command(false, false)?;
+        let _ = rt.docs_index_command(false, false)?;
 
         let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mcp_addr = mcp_listener.local_addr()?;
         let public_base = format!("http://{mcp_addr}");
         let oauth_store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let space_enroll_tok = "server-space-enrollment-secret-42";
+        // Pre-provision a static confidential Space OAuth client using the exact loopback list
+        // registered by `run_serve_command` (`R3-M1`).
+        let static_cid = "fireclick-mac-preprovisioned";
+        let static_secret = "preprovisioned-client-secret-xyz";
+        oauth_store.upsert_static_client(
+            static_cid,
+            &sha256_hex(static_secret.as_bytes()),
+            &[
+                "http://127.0.0.1/".to_string(),
+                "http://localhost/".to_string(),
+                "http://[::1]/".to_string(),
+            ],
+            true,
+        )?;
 
         let state = ServerState {
             runtime: Arc::new(Mutex::new(rt)),
@@ -2324,6 +2993,7 @@ mod tests {
                 userinfo_endpoint: format!("http://{oidc_addr}/api/oidc/userinfo"),
             }),
             static_bearer_sha256: None,
+            space_enrollment_sha256: Some(sha256_hex(space_enroll_tok.as_bytes())),
             allowed_redirect_uris: default_gemini_redirect_uris(),
             insecure_no_auth: false,
         };
@@ -2474,9 +3144,9 @@ mod tests {
         assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
         let instructions = init_json["result"]["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains("Markdown notes vault")
+            instructions.contains("indexed Markdown documents")
                 && instructions.contains("fc_search")
-                && instructions.contains("fc_vault_read")
+                && instructions.contains("fc_docs_read")
                 && instructions.contains("fc_batch"),
             "expected 4-tool remote server instructions, got: {instructions}"
         );
@@ -2484,6 +3154,189 @@ mod tests {
             init_json["result"]["capabilities"]["tools"]["listChanged"],
             false
         );
+
+        // Consumer OAuth token ("mcp offline_access") MUST get 403 Forbidden on /v1/space and /v1/space/info
+        let forbidden_info = http
+            .get(format!("{public_base}/v1/space/info"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await?;
+        assert_eq!(forbidden_info.status().as_u16(), 403);
+        let forbidden_op = http
+            .post(format!("{public_base}/v1/space"))
+            .header("Authorization", &auth_hdr)
+            .header("Content-Type", "application/json")
+            .body(r#"{"op":{"type":"space_info"}}"#)
+            .send()
+            .await?;
+        assert_eq!(forbidden_op.status().as_u16(), 403);
+
+        // Loopback CLI OAuth flow WITH server-controlled RFC 7591 enrollment token receives
+        // `space` scope and succeeds on /v1/space.
+        let cli_reg = http
+            .post(format!("{public_base}/oauth/register"))
+            .header("Authorization", format!("Bearer {space_enroll_tok}"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"client_name":"fireclick-cli","redirect_uris":["http://127.0.0.1:43210/callback"],"token_endpoint_auth_method":"none"}"#)
+            .send()
+            .await?;
+        assert_eq!(cli_reg.status().as_u16(), 201);
+        let cli_reg_json: Value = cli_reg.json().await?;
+        let cli_cid = cli_reg_json["client_id"].as_str().unwrap_or("").to_string();
+        let cli_verifier = "cli-loopback-pkce-verifier-0123456789abcdef0123456789";
+        let cli_challenge = pkce_s256_challenge(cli_verifier);
+        let cli_auth_resp = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/authorize?response_type=code&client_id={cli_cid}&redirect_uri={}&scope=mcp%20space%20offline_access&state=cli-s1&code_challenge={cli_challenge}&code_challenge_method=S256",
+                "http%3A%2F%2F127.0.0.1%3A43210%2Fcallback"
+            ))
+            .send()
+            .await?;
+        assert_eq!(cli_auth_resp.status().as_u16(), 307);
+        let cli_up_state = url::Url::parse(
+            cli_auth_resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )?
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map_or_default(|(_, v)| v.into_owned());
+        let cli_cb = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/callback?code=up-cli-1&state={cli_up_state}"
+            ))
+            .send()
+            .await?;
+        let cli_code = url::Url::parse(
+            cli_cb
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )?
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map_or_default(|(_, v)| v.into_owned());
+        let cli_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", &cli_code)
+            .append_pair("client_id", &cli_cid)
+            .append_pair("redirect_uri", "http://127.0.0.1:43210/callback")
+            .append_pair("code_verifier", cli_verifier)
+            .finish();
+        let cli_tok_json: Value = http
+            .post(format!("{public_base}/oauth/token"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(cli_form.into_bytes())
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(cli_tok_json["scope"], "mcp space offline_access");
+        let cli_access = cli_tok_json["access_token"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let space_info_resp = http
+            .get(format!("{public_base}/v1/space/info"))
+            .header("Authorization", format!("Bearer {cli_access}"))
+            .send()
+            .await?;
+        assert_eq!(space_info_resp.status().as_u16(), 200);
+        let space_info_json: Value = space_info_resp.json().await?;
+        assert_eq!(space_info_json["docs_enabled"], true);
+
+        // H3: Unregistered client_id MUST be rejected on /oauth/authorize (400 invalid_client),
+        // and non-CLI loopback apps MUST NOT receive `space` scope!
+        let unreg_auth = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/authorize?response_type=code&client_id=unregistered-cid&redirect_uri={}&scope=mcp%20space&code_challenge={cli_challenge}&code_challenge_method=S256",
+                "http%3A%2F%2F127.0.0.1%3A43210%2Fcallback"
+            ))
+            .send()
+            .await?;
+        assert_eq!(
+            unreg_auth.status().as_u16(),
+            400,
+            "unregistered client_id must be rejected on /oauth/authorize"
+        );
+        // R2-H2: Unauthenticated DCR declaring IDENTICAL `client_name: "fireclick-cli"` +
+        // loopback redirect MUST NOT receive `space` scope (client metadata cannot elevate tier!).
+        let other_loop_reg: Value = http
+            .post(format!("{public_base}/oauth/register"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"client_name":"fireclick-cli","redirect_uris":["http://127.0.0.1:43211/callback"],"token_endpoint_auth_method":"none"}"#)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let other_cid = other_loop_reg["client_id"].as_str().unwrap_or("");
+        let other_auth = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/authorize?response_type=code&client_id={other_cid}&redirect_uri={}&scope=mcp%20space%20offline_access&state=o1&code_challenge={cli_challenge}&code_challenge_method=S256",
+                "http%3A%2F%2F127.0.0.1%3A43211%2Fcallback"
+            ))
+            .send()
+            .await?;
+        let other_up_state = url::Url::parse(
+            other_auth
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )?
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map_or_default(|(_, v)| v.into_owned());
+        let other_cb = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/callback?code=up-other-1&state={other_up_state}"
+            ))
+            .send()
+            .await?;
+        let other_code = url::Url::parse(
+            other_cb
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )?
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map_or_default(|(_, v)| v.into_owned());
+        let other_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", &other_code)
+            .append_pair("client_id", other_cid)
+            .append_pair("redirect_uri", "http://127.0.0.1:43211/callback")
+            .append_pair("code_verifier", cli_verifier)
+            .finish();
+        let other_tok: Value = http
+            .post(format!("{public_base}/oauth/token"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(other_form.into_bytes())
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(
+            other_tok["scope"], "mcp offline_access",
+            "non-CLI loopback app must NOT be granted space scope: {other_tok}"
+        );
+        let other_space_resp = http
+            .get(format!("{public_base}/v1/space/info"))
+            .header(
+                "Authorization",
+                format!(
+                    "Bearer {}",
+                    other_tok["access_token"].as_str().unwrap_or("")
+                ),
+            )
+            .send()
+            .await?;
+        assert_eq!(other_space_resp.status().as_u16(), 403);
 
         // Stale / unrecognized Mcp-Session-Id MUST return HTTP 404 per MCP Streamable HTTP spec
         // so clients re-initialize and refresh tools/list after a server restart or upgrade.
@@ -2528,8 +3381,8 @@ mod tests {
         let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(
             tool_names,
-            vec!["fc_search", "fc_vault_read", "fc_batch", "fc_status"],
-            "remote personal vault tools/list must expose the curated 4-tool surface"
+            vec!["fc_search", "fc_docs_read", "fc_batch", "fc_status"],
+            "remote personal docs tools/list must expose the curated 4-tool surface"
         );
         for tool in tools {
             let tname = tool["name"].as_str().unwrap_or("<unnamed>");
@@ -2553,8 +3406,8 @@ mod tests {
         assert_eq!(search_tool["annotations"]["destructiveHint"], false);
         let read_tool = tools
             .iter()
-            .find(|t| t["name"] == "fc_vault_read")
-            .ok_or("missing fc_vault_read")?;
+            .find(|t| t["name"] == "fc_docs_read")
+            .ok_or("missing fc_docs_read")?;
         assert_eq!(read_tool["annotations"]["readOnlyHint"], true);
         assert_eq!(read_tool["annotations"]["destructiveHint"], false);
         let batch_tool = tools
@@ -2570,7 +3423,49 @@ mod tests {
         assert_eq!(status_tool["annotations"]["readOnlyHint"], true);
         assert_eq!(status_tool["annotations"]["destructiveHint"], false);
 
-        // tools/call `fc_search` defaults to searching the pinned vault + memories (proving /tmp rootUri rebind was ignored!)
+        // Post-normalization authz on consumer /mcp MUST reject fc_code, fc_doctor, fc_status(secretary), and fc_batch(withdraw_id)
+        for (bad_id, bad_body) in [
+            (
+                30,
+                r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"fc_code","arguments":{"code":"return 1;"}}}"#,
+            ),
+            (
+                31,
+                r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"fc_doctor","arguments":{}}}"#,
+            ),
+            (
+                32,
+                r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"fc_status","arguments":{"mode":"secretary"}}}"#,
+            ),
+            (
+                33,
+                r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"fc_batch","arguments":{"withdraw_id":"any-id"}}}"#,
+            ),
+        ] {
+            let rej_resp: Value = http
+                .post(format!("{public_base}/mcp"))
+                .header("Authorization", &auth_hdr)
+                .header("Content-Type", "application/json")
+                .header("Mcp-Session-Id", &session_id)
+                .body(bad_body)
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(
+                rej_resp["result"]["isError"], true,
+                "consumer /mcp must deny privileged op id={bad_id}, got: {rej_resp}"
+            );
+            let err_txt = rej_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                err_txt.contains("[fc_authz]"),
+                "expected [fc_authz] error for id={bad_id}, got: {err_txt}"
+            );
+        }
+
+        // tools/call `fc_search` defaults to searching indexed docs + memories (proving /tmp rootUri rebind was ignored!)
         let call_resp = http
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
@@ -2580,14 +3475,27 @@ mod tests {
             .send()
             .await?;
         let call_json: Value = call_resp.json().await?;
+        let all_content_text: String =
+            call_json["result"]["content"]
+                .as_array()
+                .map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+        assert!(
+            !all_content_text.contains("fc_code") && !all_content_text.contains("git worktree"),
+            "consumer standing_brief must never inject coding-agent contract text"
+        );
 
-        // Large (>4 KB) remote vault reads must never be truncated by local `fc_code` CAS compression
+        // Large (>4 KB) remote document reads must never be truncated by local `fc_code` CAS compression
         let read_resp = http
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
             .header("Content-Type", "application/json")
             .header("Mcp-Session-Id", &session_id)
-            .body(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_vault_read","arguments":{"path":"recipes/sourdough.md"}}}"#)
+            .body(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_docs_read","arguments":{"path":"recipes/sourdough.md"}}}"#)
             .send()
             .await?;
         let read_json: Value = read_resp.json().await?;
@@ -2602,17 +3510,17 @@ mod tests {
             .unwrap_or("");
         assert!(
             full_body.len() > 5_000,
-            "expected full >5 KB vault note body, got {} bytes",
+            "expected full >5 KB document body, got {} bytes",
             full_body.len()
         );
 
-        let search_excerpt = call_json["result"]["structuredContent"]["vault_hits"][0]["rel_path"]
+        let search_excerpt = call_json["result"]["structuredContent"]["docs_hits"][0]["rel_path"]
             .as_str()
             .unwrap_or("")
             .to_string();
         assert_eq!(search_excerpt, "recipes/sourdough.md");
 
-        // fc_batch writes both a structured memory entry and an _inbox note; fc_status succeeds on knowledge-only vault
+        // fc_batch writes both a structured memory entry and an _inbox note; fc_status succeeds on knowledge+tasks space
         let batch_resp = http
             .post(format!("{public_base}/mcp"))
             .header("Authorization", &auth_hdr)
@@ -2629,7 +3537,7 @@ mod tests {
             .header("Authorization", &auth_hdr)
             .header("Content-Type", "application/json")
             .header("Mcp-Session-Id", &session_id)
-            .body(r##"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fc_batch","arguments":{"vault_inbox":{"title":"bake-log","content":"# Bake Log\n78% hydration.\n"}}}}"##)
+            .body(r##"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fc_batch","arguments":{"docs_inbox":{"title":"bake-log","content":"# Bake Log\n78% hydration.\n"}}}}"##)
             .send()
             .await?;
         let inbox_json: Value = inbox_resp.json().await?;
@@ -2666,6 +3574,102 @@ mod tests {
             after_del_resp.status().as_u16(),
             404,
             "terminated session must return HTTP 404 Not Found"
+        );
+
+        // R3-M1: Complete a real pre-provisioned Space OAuth client login through /oauth/authorize ->
+        // ephemeral loopback callback -> /oauth/token (authorization_code with client_secret + PKCE) ->
+        // /oauth/token (refresh_token) -> /v1/space/info!
+        let pre_verifier = "preprovisioned-pkce-verifier-0123456789abcdef0123456789";
+        let pre_challenge = pkce_s256_challenge(pre_verifier);
+        let ephemeral_cb = "http://127.0.0.1:49152/callback";
+        let pre_auth_url = format!(
+            "{public_base}/oauth/authorize?response_type=code&client_id={static_cid}&redirect_uri={}&scope=mcp%20space%20offline_access&state=pre-st-1&code_challenge={pre_challenge}&code_challenge_method=S256",
+            url::form_urlencoded::byte_serialize(ephemeral_cb.as_bytes()).collect::<String>()
+        );
+        let pre_auth_resp = no_redir_client.get(&pre_auth_url).send().await?;
+        assert_eq!(
+            pre_auth_resp.status().as_u16(),
+            307,
+            "R3-M1: pre-provisioned client with ephemeral loopback /callback must be accepted on /oauth/authorize"
+        );
+        let pre_up_state = url::Url::parse(
+            pre_auth_resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )?
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map_or_default(|(_, v)| v.into_owned());
+        let pre_cb_resp = no_redir_client
+            .get(format!(
+                "{public_base}/oauth/callback?code=up-pre-1&state={pre_up_state}"
+            ))
+            .send()
+            .await?;
+        assert_eq!(pre_cb_resp.status().as_u16(), 307);
+        let pre_code = url::Url::parse(
+            pre_cb_resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )?
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map_or_default(|(_, v)| v.into_owned());
+        let pre_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", &pre_code)
+            .append_pair("client_id", static_cid)
+            .append_pair("client_secret", static_secret)
+            .append_pair("redirect_uri", ephemeral_cb)
+            .append_pair("code_verifier", pre_verifier)
+            .finish();
+        let pre_tok_resp = http
+            .post(format!("{public_base}/oauth/token"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(pre_form.into_bytes())
+            .send()
+            .await?;
+        assert_eq!(pre_tok_resp.status().as_u16(), 200);
+        let pre_tok_json: Value = pre_tok_resp.json().await?;
+        let pre_access = pre_tok_json["access_token"].as_str().unwrap_or("");
+        let pre_refresh = pre_tok_json["refresh_token"].as_str().unwrap_or("");
+        assert!(!pre_access.is_empty() && !pre_refresh.is_empty());
+        assert!(
+            pre_tok_json["scope"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|s| s == "space"),
+            "pre-provisioned client must obtain space scope: {pre_tok_json}"
+        );
+        let ref_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", pre_refresh)
+            .append_pair("client_id", static_cid)
+            .append_pair("client_secret", static_secret)
+            .finish();
+        let ref_resp = http
+            .post(format!("{public_base}/oauth/token"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(ref_form.into_bytes())
+            .send()
+            .await?;
+        assert_eq!(ref_resp.status().as_u16(), 200);
+        let ref_json: Value = ref_resp.json().await?;
+        let rotated_access = ref_json["access_token"].as_str().unwrap_or("");
+        let space_info_resp = http
+            .get(format!("{public_base}/v1/space/info"))
+            .header("Authorization", format!("Bearer {rotated_access}"))
+            .send()
+            .await?;
+        assert_eq!(
+            space_info_resp.status().as_u16(),
+            200,
+            "rotated pre-provisioned space token must authenticate against /v1/space/info"
         );
 
         Ok(())
@@ -2729,7 +3733,12 @@ mod tests {
         let tmp = TempDir::new()?;
         let store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
         let secret = "confidential-hex-secret-123456";
-        store.upsert_static_client("gemini-memory", &sha256_hex(secret.as_bytes()), &allowlist)?;
+        store.upsert_static_client(
+            "gemini-memory",
+            &sha256_hex(secret.as_bytes()),
+            &allowlist,
+            false,
+        )?;
 
         assert!(store.client_has_secret("gemini-memory")?);
         assert!(!store.client_has_secret("unknown-client")?);
@@ -2737,6 +3746,14 @@ mod tests {
         assert!(!store.verify_client_secret("gemini-memory", Some("wrong"))?);
         assert!(!store.verify_client_secret("gemini-memory", None)?);
         assert!(!store.verify_client_secret("unknown-client", Some("bogus"))?);
+        assert!(
+            !store.verify_client_secret("unknown-client", None)?,
+            "unknown client_id without a secret must be rejected"
+        );
+        assert!(
+            !store.client_allows_space_scope("gemini-memory")?,
+            "static client with non-loopback Gemini redirects must never receive allow_space_scope"
+        );
         assert_eq!(
             store.client_allows_redirect(
                 "gemini-memory",
@@ -2747,6 +3764,123 @@ mod tests {
         assert_eq!(
             store.client_allows_redirect("gemini-memory", "https://evil.example.com/cb")?,
             Some(false)
+        );
+
+        // Populated pre-v0.7.0 schema (missing `scopes` & `allow_space_scope`) migrates cleanly twice.
+        let legacy_path = tmp.path().join("legacy-oauth.db");
+        {
+            let raw = Connection::open(&legacy_path)?;
+            raw.execute_batch(
+                "CREATE TABLE oauth_clients (
+                     client_id TEXT PRIMARY KEY,
+                     client_secret_sha256 TEXT,
+                     redirect_uris_json TEXT NOT NULL,
+                     client_name TEXT,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE oauth_pending_flows (
+                     flow_id TEXT PRIMARY KEY,
+                     client_id TEXT NOT NULL,
+                     redirect_uri TEXT NOT NULL,
+                     client_state TEXT NOT NULL,
+                     client_code_challenge TEXT NOT NULL,
+                     upstream_state TEXT NOT NULL UNIQUE,
+                     upstream_code_verifier TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE oauth_auth_codes (
+                     code_sha256 TEXT PRIMARY KEY,
+                     client_id TEXT NOT NULL,
+                     redirect_uri TEXT NOT NULL,
+                     code_challenge TEXT NOT NULL,
+                     subject TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE oauth_tokens (
+                     token_sha256 TEXT PRIMARY KEY,
+                     kind TEXT NOT NULL,
+                     client_id TEXT NOT NULL,
+                     subject TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO oauth_clients VALUES ('legacy-c1', NULL, '[\"http://127.0.0.1:9999/cb\"]', 'Legacy', 1);
+                 INSERT INTO oauth_tokens VALUES ('legacy-tok-hash', 'access', 'legacy-c1', 'mike', 9999999999, 1);",
+            )?;
+        }
+        let migrated1 = OAuthStore::open(&legacy_path)?;
+        assert_eq!(
+            migrated1.validate_access_token("legacy-tok-hash", 10)?,
+            Some("mcp offline_access".to_string())
+        );
+        assert!(!migrated1.client_allows_space_scope("legacy-c1")?);
+        drop(migrated1);
+        // Second open is strictly idempotent.
+        let migrated2 = OAuthStore::open(&legacy_path)?;
+        assert_eq!(
+            migrated2.validate_access_token("legacy-tok-hash", 10)?,
+            Some("mcp offline_access".to_string())
+        );
+
+        // Atomic single-use auth-code and refresh-token consumption + transactional pair issuance.
+        migrated2.insert_auth_code(
+            "code-h1",
+            "legacy-c1",
+            "http://127.0.0.1:9999/cb",
+            "chall",
+            "mike",
+            "mcp offline_access",
+            9_999_999_999,
+        )?;
+        assert!(migrated2.consume_auth_code("code-h1")?.is_some());
+        assert!(
+            migrated2.consume_auth_code("code-h1")?.is_none(),
+            "auth code must be consumed atomically on first use"
+        );
+        migrated2.insert_token_pair(
+            "acc-h1",
+            "ref-h1",
+            "legacy-c1",
+            "mike",
+            "mcp offline_access",
+            9_999_999_999,
+            9_999_999_999,
+            100,
+        )?;
+        assert!(migrated2.consume_refresh_token("ref-h1", 101)?.is_some());
+        assert!(
+            migrated2.consume_refresh_token("ref-h1", 101)?.is_none(),
+            "refresh token must be consumed atomically on first use"
+        );
+
+        // Unregistered client_id is rejected on /oauth/authorize and non-CLI loopback apps never get `space`.
+        assert_eq!(
+            resolve_granted_oauth_scope(
+                Some("mcp space offline_access"),
+                "http://127.0.0.1:1234/cb",
+                false,
+                true,
+            ),
+            "mcp offline_access"
+        );
+        assert_eq!(
+            resolve_granted_oauth_scope(
+                Some("mcp space offline_access"),
+                "http://127.0.0.1:1234/cb",
+                true,
+                false,
+            ),
+            "mcp offline_access",
+            "space scope must require PKCE challenge"
+        );
+        assert_eq!(
+            resolve_granted_oauth_scope(
+                Some("mcp space offline_access"),
+                "http://127.0.0.1:1234/cb",
+                true,
+                true,
+            ),
+            "mcp space offline_access"
         );
 
         Ok(())

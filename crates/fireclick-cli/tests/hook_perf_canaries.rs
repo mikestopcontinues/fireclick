@@ -138,7 +138,7 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
     // Disable background LLM extraction so Stop measures pure synchronous L2 ingestion + consolidation.
     fs::write(
         repo.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = false\n\n[llm]\nmode = \"off\"\n\n[embeddings]\nprovider = \"deterministic\"\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"none\"\n\n[llm]\nmode = \"off\"\n\n[embeddings]\nprovider = \"deterministic\"\n",
     )?;
     git_commit_all(&repo, "init canary repo")?;
 

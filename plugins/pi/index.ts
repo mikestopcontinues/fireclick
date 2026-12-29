@@ -1193,12 +1193,15 @@ function buildToolDefinitions(
   );
   const core4SearchTool = def(
     "fc_search",
-    "Search KB & Sessions",
-    "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`) and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`).",
+    "Search KB, Docs & Sessions",
+    "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `docs` (indexed workspace Markdown documents), and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`).",
     {
       type: "object",
       properties: {
-        target: { type: "string", enum: ["kb", "sessions", "vault"] },
+        target: {
+          type: "string",
+          enum: ["kb", "docs", "sessions", "ref", "brief", "session_read"],
+        },
         query: { type: "string" },
         mode: {
           type: "string",
@@ -1209,6 +1212,9 @@ function buildToolDefinitions(
         scope: { type: "string" },
         project: { type: "string" },
         file: { type: "string" },
+        path: { type: "string" },
+        heading: { type: "string" },
+        folder: { type: "string" },
         role: { type: "string", enum: ["director", "worker", "critic"] },
         lens: { type: "string", enum: ["code", "research", "security", "skeptic", "verifier"] },
         task_id: { type: "string" },
@@ -1219,10 +1225,11 @@ function buildToolDefinitions(
         to_seq: { type: "integer" },
         sort_by: { type: "string", enum: ["relevance", "newest"] },
         max_tokens: { type: "integer" },
+        max_chars: { type: "integer" },
         limit: { type: "integer" },
       },
     },
-    "Search KB, global/sibling memory, #anchor playbooks, or L2 session history",
+    "Search KB, workspace docs, global/sibling memory, #anchor playbooks, or L2 session history",
   );
   const batchProps = isRecord(batchTool.parameters["properties"])
     ? batchTool.parameters["properties"]
@@ -1280,9 +1287,18 @@ function buildToolDefinitions(
             answer: { type: "string" },
           },
         },
+        docs_inbox: {
+          type: "object",
+          required: ["title", "content"],
+          properties: {
+            title: { type: "string" },
+            content: { type: "string" },
+            append: { type: "boolean" },
+          },
+        },
       },
     },
-    "Atomically record/supersede entries, decide, or upsert/transition tasks",
+    "Atomically record/supersede entries, decide, write docs_inbox, or upsert/transition tasks",
   );
 
   if (arch === "code-hot3" || arch === "hot3-code") {
@@ -2353,14 +2369,18 @@ export function createFireclickPiExtension(
       return { content: baseBlocks };
     });
 
+    let agentEndSeq = 0;
     pi.on("agent_end", async (event, ctx) => {
       lastAgentEndMs = Date.now();
+      agentEndSeq += 1;
       const meta = extractSessionMeta(ctx, fallbackSessionId);
       const lastAssistant = extractLastAssistantMessage(event.messages);
       const effCwd = resolveEffectiveCwd(ctx.cwd);
       const payload = JSON.stringify({
         hook_event_name: "agent_end",
         hookEventName: "Stop",
+        event_id: `pi-agent-end-${agentEndSeq}-${lastAgentEndMs}`,
+        messages_mode: "incremental",
         cwd: effCwd,
         session_id: meta.sessionId,
         ...(meta.model !== undefined ? { model: meta.model } : {}),

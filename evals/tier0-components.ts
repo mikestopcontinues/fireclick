@@ -1352,7 +1352,7 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
   try {
     mkdirSync(join(workDir, "src"), { recursive: true });
     mkdirSync(join(workDir, ".fireclick"), { recursive: true });
-    writeFileSync(join(workDir, ".fireclick/config.toml"), "git_entries = true\n");
+    writeFileSync(join(workDir, ".fireclick/config.toml"), '[projection]\nformat = "jsonl"\n');
     writeFileSync(
       join(workDir, "src/limiter.ts"),
       "export function computeWindow(rps: number): number {\n  return rps * 60;\n}\n",
@@ -1841,7 +1841,7 @@ function runTruthMaintenanceSuite(binPath: string): TruthMaintenanceCheckResult[
           mkdirSync(join(repoA, ".fireclick"), { recursive: true });
           writeFileSync(
             join(repoA, ".fireclick/config.toml"),
-            'git_entries = true\n[llm]\nmode = "off"\n[embeddings]\nprovider = "deterministic"\n',
+            '[projection]\nformat = "jsonl"\n[llm]\nmode = "off"\n[embeddings]\nprovider = "deterministic"\n',
           );
           writeFileSync(join(repoA, "README.md"), "# Alpha\n");
           gitCommitAll(repoA, "init alpha");

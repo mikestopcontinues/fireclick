@@ -125,7 +125,7 @@ pub fn run_ui_command_with_overrides(
             InspectorApp::from_runtime(cwd, lb.runtime, args.tab, args.filter)?
         }
         crate::backend::AnyBackend::Remote(rb) => {
-            let mut src = model::RemoteInspectorSource::new(rb);
+            let mut src = model::RemoteInspectorSource::new(*rb);
             let data = src.reload()?;
             InspectorApp::with_source(Box::new(src), data, args.tab, args.filter)?
         }

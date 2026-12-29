@@ -72,6 +72,10 @@ impl FireclickHome {
         self.user_store_dir().join("store.db")
     }
 
+    pub fn user_sessions_db_path(&self) -> PathBuf {
+        self.user_store_dir().join("sessions.db")
+    }
+
     pub fn registry_path(&self) -> PathBuf {
         self.path.join("registry.json")
     }
@@ -89,8 +93,29 @@ impl FireclickHome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    #[default]
+    Project,
+    GlobalUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkspaceMountConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<Layer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceResolution {
+    pub kind: WorkspaceKind,
     pub workspace_root: PathBuf,
     pub git_common_dir: Option<PathBuf>,
     pub is_git_repo: bool,
@@ -106,15 +131,29 @@ pub struct WorkspaceResolution {
 }
 
 impl WorkspaceResolution {
+    pub fn is_global_user(&self) -> bool {
+        self.kind == WorkspaceKind::GlobalUser
+    }
+
     pub fn resolve(cwd: &Path, home: &FireclickHome) -> Self {
+        Self::resolve_with_mounts(cwd, home, &BTreeMap::new(), &|k| std::env::var(k).ok())
+    }
+
+    pub fn resolve_with_mounts(
+        cwd: &Path,
+        home: &FireclickHome,
+        mounts: &BTreeMap<String, WorkspaceMountConfig>,
+        env_fn: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         if let Some((toplevel, common_dir)) = resolve_git_roots(cwd) {
             let slug = derive_git_slug(&common_dir, &toplevel);
-            let hash = short_sha256_hex(&common_dir.to_string_lossy());
+            let hash = short_sha256_hex(&crate::sessions::canonical_workspace_key(&common_dir));
             let project_id = format!("{slug}-{hash}");
             let store_dir = home.stores_dir().join(&project_id);
             let repo_cfg_dir = toplevel.join(".fireclick");
 
             return Self {
+                kind: WorkspaceKind::Project,
                 entries_jsonl_path: repo_cfg_dir.join("entries.jsonl"),
                 repo_config_path: repo_cfg_dir.join("config.toml"),
                 repo_local_config_path: repo_cfg_dir.join("config.local.toml"),
@@ -131,26 +170,58 @@ impl WorkspaceResolution {
         }
 
         let canonical_root = fs_err::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let raw_name = canonical_root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("folder");
-        let slug = sanitize_slug(raw_name);
-        let hash = short_sha256_hex(&canonical_root.to_string_lossy());
-        let project_id = format!("{slug}-{hash}");
-        let store_dir = home.stores_dir().join(&project_id);
         let cfg_dir = canonical_root.join(".fireclick");
+        let has_explicit_project_marker =
+            cfg_dir.join("config.toml").is_file() || cfg_dir.join("entries.jsonl").is_file();
+        let matched_mount = find_matching_mount_with_root(&canonical_root, mounts, env_fn);
 
+        if has_explicit_project_marker || matched_mount.is_some() {
+            let resolved_root = if has_explicit_project_marker {
+                canonical_root
+            } else if let Some((mount_root, _)) = matched_mount {
+                mount_root
+            } else {
+                canonical_root
+            };
+            let resolved_cfg_dir = resolved_root.join(".fireclick");
+            let raw_name = resolved_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("folder");
+            let slug = sanitize_slug(raw_name);
+            let hash = short_sha256_hex(&crate::sessions::canonical_workspace_key(&resolved_root));
+            let project_id = format!("{slug}-{hash}");
+            let store_dir = home.stores_dir().join(&project_id);
+
+            return Self {
+                kind: WorkspaceKind::Project,
+                entries_jsonl_path: resolved_cfg_dir.join("entries.jsonl"),
+                repo_config_path: resolved_cfg_dir.join("config.toml"),
+                repo_local_config_path: resolved_cfg_dir.join("config.local.toml"),
+                workspace_root: resolved_root,
+                git_common_dir: None,
+                is_git_repo: false,
+                project_id,
+                store_db_path: store_dir.join("store.db"),
+                sessions_db_path: store_dir.join("sessions.db"),
+                store_dir,
+                user_store_db_path: home.user_store_db_path(),
+                user_config_path: home.config_path(),
+            };
+        }
+
+        let store_dir = home.user_store_dir();
         Self {
+            kind: WorkspaceKind::GlobalUser,
             entries_jsonl_path: cfg_dir.join("entries.jsonl"),
             repo_config_path: cfg_dir.join("config.toml"),
             repo_local_config_path: cfg_dir.join("config.local.toml"),
             workspace_root: canonical_root,
             git_common_dir: None,
             is_git_repo: false,
-            project_id,
-            store_db_path: store_dir.join("store.db"),
-            sessions_db_path: store_dir.join("sessions.db"),
+            project_id: "user".to_string(),
+            store_db_path: home.user_store_db_path(),
+            sessions_db_path: home.user_sessions_db_path(),
             store_dir,
             user_store_db_path: home.user_store_db_path(),
             user_config_path: home.config_path(),
@@ -158,30 +229,228 @@ impl WorkspaceResolution {
     }
 }
 
-fn resolve_git_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+pub fn normalize_remote_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/v1/space") {
+        trimmed[..trimmed.len() - "/v1/space".len()]
+            .trim_end_matches('/')
+            .to_string()
+    } else if lower.ends_with("/mcp") {
+        trimmed[..trimmed.len() - "/mcp".len()]
+            .trim_end_matches('/')
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn expand_mount_path(raw_key: &str, env_fn: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if raw_key.is_empty() || raw_key.chars().all(char::is_whitespace) {
+        return None;
+    }
+    // Preserve significant leading/trailing whitespace in quoted mount table keys (R6-H7).
+    let expanded = if let Some(rest) = raw_key
+        .strip_prefix("~/")
+        .or_else(|| raw_key.strip_prefix("~\\"))
+    {
+        let home = env_fn("HOME").or_else(|| env_fn("USERPROFILE"))?;
+        PathBuf::from(home.trim_end_matches(['\r', '\n'])).join(rest)
+    } else if raw_key == "~" {
+        let home = env_fn("HOME").or_else(|| env_fn("USERPROFILE"))?;
+        PathBuf::from(home.trim_end_matches(['\r', '\n']))
+    } else {
+        PathBuf::from(raw_key)
+    };
+    Some(fs_err::canonicalize(&expanded).unwrap_or(expanded))
+}
+
+pub fn expand_mount_roots(
+    mounts: &BTreeMap<String, WorkspaceMountConfig>,
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(mounts.len());
+    for raw_key in mounts.keys() {
+        if let Some(p) = expand_mount_path(raw_key, env_fn)
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Reads expanded `[mounts]` roots directly from `home.config_path()` without invoking Git
+/// subprocesses (R9-C4 + R9-M2).
+pub fn load_expanded_mount_roots(
+    home: &FireclickHome,
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let path = home.config_path();
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs_err::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = toml::from_str::<PartialConfigFile>(&raw) else {
+        return Vec::new();
+    };
+    expand_mount_roots(&parsed.mounts, env_fn)
+}
+
+/// Single authoritative, zero-subprocess nearest workspace boundary walk shared by BOTH
+/// [`resolve_physical_workspace_root_fast`] and [`is_path_owned_by_workspace`] (R9-C4 + R10-C4).
+///
+/// Walks ancestors strictly innermost-first so a nested `[mounts]` entry, nested Git repo /
+/// linked worktree (`.git`), or nested `.fireclick/config.toml` / `entries.jsonl` project
+/// ALWAYS takes precedence over an enclosing parent workspace — ensuring attachment normalization,
+/// routing, and operand containment enforce the EXACT SAME boundaries!
+fn find_nearest_workspace_boundary(
+    canon: &Path,
+    expanded_mount_roots: &[PathBuf],
+    stop_exclusive: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut probe = PathBuf::with_capacity(canon.as_os_str().len() + 24);
+    for anc in canon.ancestors() {
+        if let Some(stop) = stop_exclusive
+            && (anc == stop || !anc.starts_with(stop))
+        {
+            break;
+        }
+        if anc.file_name().is_some_and(|n| n == ".git") {
+            continue;
+        }
+        if expanded_mount_roots.iter().any(|m| m.as_path() == anc) {
+            return Some(anc.to_path_buf());
+        }
+        probe.clear();
+        probe.push(anc);
+        probe.push(".git");
+        if probe.exists() {
+            return Some(anc.to_path_buf());
+        }
+        probe.pop();
+        probe.push(".fireclick");
+        if probe.is_dir() {
+            probe.push("config.toml");
+            if probe.is_file() {
+                return Some(anc.to_path_buf());
+            }
+            probe.pop();
+            probe.push("entries.jsonl");
+            if probe.is_file() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+/// Single authoritative, zero-subprocess physical workspace root resolver shared by routing,
+/// multi-workspace normalization, and containment checks (R8-M4 + R9-C4 + R9-M2 + R10-C4).
+pub fn resolve_physical_workspace_root_fast(
+    dir: &Path,
+    expanded_mount_roots: &[PathBuf],
+) -> PathBuf {
+    let canon = fs_err::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    find_nearest_workspace_boundary(&canon, expanded_mount_roots, None).unwrap_or(canon)
+}
+
+/// Authoritative zero-subprocess workspace ownership predicate (R9-C4 + R10-C4).
+///
+/// Returns `true` iff `resolved` lies physically inside `canon_ws` AND no ancestor strictly
+/// between `resolved` and `canon_ws` is a distinct workspace boundary (nested Git repo, nested
+/// linked Git worktree, nested `.fireclick` project, or more-specific nested `[mounts]` root).
+pub fn is_path_owned_by_workspace(
+    resolved: &Path,
+    canon_ws: &Path,
+    expanded_mount_roots: &[PathBuf],
+) -> bool {
+    if !resolved.starts_with(canon_ws) {
+        return false;
+    }
+    if resolved == canon_ws {
+        return true;
+    }
+    find_nearest_workspace_boundary(resolved, expanded_mount_roots, Some(canon_ws)).is_none()
+}
+
+fn find_matching_mount_with_root<'a>(
+    workspace_root: &Path,
+    mounts: &'a BTreeMap<String, WorkspaceMountConfig>,
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> Option<(PathBuf, &'a WorkspaceMountConfig)> {
+    let canon_ws =
+        fs_err::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut best: Option<(usize, PathBuf, &'a WorkspaceMountConfig)> = None;
+    for (raw_key, cfg) in mounts {
+        let Some(mount_path) = expand_mount_path(raw_key, env_fn) else {
+            continue;
+        };
+        if canon_ws == mount_path || canon_ws.starts_with(&mount_path) {
+            let specificity = mount_path.as_os_str().len();
+            if best.as_ref().is_none_or(|(prev, _, _)| specificity > *prev) {
+                best = Some((specificity, mount_path, cfg));
+            }
+        }
+    }
+    best.map(|(_, path, cfg)| (path, cfg))
+}
+
+fn find_matching_mount<'a>(
+    workspace_root: &Path,
+    mounts: &'a BTreeMap<String, WorkspaceMountConfig>,
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> Option<&'a WorkspaceMountConfig> {
+    find_matching_mount_with_root(workspace_root, mounts, env_fn).map(|(_, cfg)| cfg)
+}
+
+fn parse_single_git_path_output(raw: &[u8]) -> Option<PathBuf> {
+    // R7-L1: Each `git rev-parse` flag runs as its own invocation so embedded `\n` in Unix
+    // directory names cannot shift subsequent lines, and strip ONLY the platform's exact
+    // single output terminator (`\n` on Unix, `\r\n` or `\n` on Windows) — preserving both
+    // embedded `\n` and literal trailing `\r` on Unix!
+    #[cfg(unix)]
+    let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
+    #[cfg(not(unix))]
+    let stripped = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw);
+    if stripped.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(stripped)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(stripped).ok().map(PathBuf::from)
+    }
+}
+
+fn run_git_rev_parse_path(cwd: &Path, flag: &str) -> Option<PathBuf> {
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
+        .args(["rev-parse", flag])
         .output()
         .ok()?;
-
     if !output.status.success() {
         return None;
     }
+    parse_single_git_path_output(&output.stdout)
+}
 
-    let text = String::from_utf8(output.stdout).ok()?;
-    let mut lines = text.lines();
-    let toplevel_str = lines.next()?.trim();
-    let common_str = lines.next()?.trim();
-    if toplevel_str.is_empty() || common_str.is_empty() {
-        return None;
-    }
+fn resolve_git_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let toplevel_raw = run_git_rev_parse_path(cwd, "--show-toplevel")?;
+    let common_raw = run_git_rev_parse_path(cwd, "--git-common-dir")?;
 
-    let toplevel_raw = PathBuf::from(toplevel_str);
     let toplevel = fs_err::canonicalize(&toplevel_raw).unwrap_or(toplevel_raw);
 
-    let common_raw = PathBuf::from(common_str);
     let common_joined = if common_raw.is_absolute() {
         common_raw
     } else {
@@ -391,37 +660,87 @@ pub struct LensConfig {
     pub exclude_tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionFormat {
+    #[default]
+    None,
+    Jsonl,
+    Markdown,
+}
+
+impl ProjectionFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Jsonl => "jsonl",
+            Self::Markdown => "markdown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some(Self::None),
+            "jsonl" => Some(Self::Jsonl),
+            "markdown" | "md" => Some(Self::Markdown),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultConfig {
+pub struct ProjectionConfig {
+    pub format: ProjectionFormat,
+    pub dir: String,
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            format: ProjectionFormat::None,
+            dir: ".fireclick".to_string(),
+        }
+    }
+}
+
+impl ProjectionConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.format != ProjectionFormat::None
+    }
+
+    pub fn active_dir(&self) -> Option<&str> {
+        self.is_enabled().then_some(self.dir.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocsConfig {
     pub enabled: bool,
-    pub agent_dir: String,
     pub inbox_dir: String,
     pub writable_dirs: Vec<String>,
     pub exclude_dirs: Vec<String>,
 }
 
-impl Default for VaultConfig {
+impl Default for DocsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            agent_dir: "_agent".to_string(),
             inbox_dir: "_inbox".to_string(),
-            writable_dirs: vec!["_agent".to_string(), "_inbox".to_string()],
+            writable_dirs: vec!["_inbox".to_string()],
             exclude_dirs: vec!["_templates".to_string()],
         }
     }
 }
 
-impl VaultConfig {
+impl DocsConfig {
     /// Checks whether `rel_path` is safely inside one of the configured `writable_dirs`
     /// without traversing upwards (`..`) or targeting hidden dot directories.
     pub fn is_writable_rel_path(&self, rel_path: &str) -> bool {
-        let Some(clean) = sanitize_vault_rel_path(rel_path) else {
+        let Some(clean) = sanitize_docs_rel_path(rel_path) else {
             return false;
         };
-        // Require a nested file path inside an allowed top-level/prefix directory.
         for allowed in &self.writable_dirs {
-            let Some(allowed_clean) = sanitize_vault_dir_prefix(allowed) else {
+            let Some(allowed_clean) = sanitize_docs_dir_prefix(allowed) else {
                 continue;
             };
             if clean.starts_with(&format!("{allowed_clean}/")) {
@@ -432,7 +751,7 @@ impl VaultConfig {
     }
 }
 
-pub fn sanitize_vault_dir_prefix(raw: &str) -> Option<String> {
+pub fn sanitize_docs_dir_prefix(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('/').replace('\\', "/");
     if trimmed.is_empty() {
         return None;
@@ -452,7 +771,34 @@ pub fn sanitize_vault_dir_prefix(raw: &str) -> Option<String> {
     }
 }
 
-pub fn sanitize_vault_rel_path(raw: &str) -> Option<String> {
+/// Validates a projection destination directory. Allows `.fireclick` specifically or any safe
+/// non-hidden workspace-relative directory (such as `_agent` or `docs/memory`).
+pub fn sanitize_projection_dir_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/').replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == ".fireclick" {
+        return Some(".fireclick".to_string());
+    }
+    let mut parts = Vec::new();
+    for (idx, seg) in trimmed.split('/').enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('*') {
+            return None;
+        }
+        if seg.starts_with('.') && !(idx == 0 && seg == ".fireclick") {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+pub fn sanitize_docs_rel_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().replace('\\', "/");
     if trimmed.is_empty() || trimmed.starts_with('/') {
         return None;
@@ -472,6 +818,24 @@ pub fn sanitize_vault_rel_path(raw: &str) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+pub fn paths_overlap_dir(path: &str, dir: &str) -> bool {
+    let normalize = |raw: &str| -> String {
+        raw.trim()
+            .replace('\\', "/")
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let a = normalize(path);
+    let b = normalize(dir);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,8 +1021,8 @@ pub struct ResolvedConfig {
     pub workspace: WorkspaceResolution,
     pub default_layers: Vec<Layer>,
     pub layers: Vec<Layer>,
-    pub git_entries_default: bool,
-    pub git_entries: bool,
+    pub default_projection: ProjectionFormat,
+    pub projection: ProjectionConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
     pub verify_cmd_trusted: bool,
@@ -669,9 +1033,11 @@ pub struct ResolvedConfig {
     pub llm: LlmConfig,
     pub embeddings: EmbeddingsConfig,
     pub guardrails: GuardrailsConfig,
-    pub vault: VaultConfig,
+    pub docs: DocsConfig,
     #[serde(default)]
     pub backend: BackendConfig,
+    #[serde(default)]
+    pub mounts: BTreeMap<String, WorkspaceMountConfig>,
     #[serde(default)]
     pub model_routing: ModelRoutingConfig,
     #[serde(default)]
@@ -705,9 +1071,14 @@ struct PartialGuardrailsConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct PartialVaultConfig {
+struct PartialProjectionConfig {
+    format: Option<ProjectionFormat>,
+    dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialDocsConfig {
     enabled: Option<bool>,
-    agent_dir: Option<String>,
     inbox_dir: Option<String>,
     writable_dirs: Option<Vec<String>>,
     exclude_dirs: Option<Vec<String>>,
@@ -749,8 +1120,8 @@ struct PartialMemoryScopeConfig {
 struct PartialConfigFile {
     default_layers: Option<Vec<Layer>>,
     layers: Option<Vec<Layer>>,
-    git_entries_default: Option<bool>,
-    git_entries: Option<bool>,
+    default_projection: Option<ProjectionFormat>,
+    projection: Option<PartialProjectionConfig>,
     verify_cmd: Option<String>,
     api_key_cmd: Option<String>,
     #[serde(default)]
@@ -758,8 +1129,10 @@ struct PartialConfigFile {
     llm: Option<PartialLlmConfig>,
     embeddings: Option<PartialEmbeddingsConfig>,
     guardrails: Option<PartialGuardrailsConfig>,
-    vault: Option<PartialVaultConfig>,
+    docs: Option<PartialDocsConfig>,
     backend: Option<PartialBackendConfig>,
+    #[serde(default)]
+    mounts: BTreeMap<String, WorkspaceMountConfig>,
     model_routing: Option<PartialModelRoutingConfig>,
     portfolio: Option<PartialPortfolioConfig>,
     memory: Option<PartialMemoryScopeConfig>,
@@ -781,17 +1154,27 @@ impl ResolvedConfig {
         home: &FireclickHome,
         env_fn: &dyn Fn(&str) -> Option<String>,
     ) -> CoreResult<Self> {
-        let workspace = WorkspaceResolution::resolve(cwd, home);
+        let user_config_path = home.config_path();
+        let user_exists = user_config_path.is_file();
+        let user_parsed: Option<PartialConfigFile> = if user_exists {
+            let raw = fs_err::read_to_string(&user_config_path)?;
+            Some(toml::from_str(&raw)?)
+        } else {
+            None
+        };
+        let mounts = user_parsed.as_ref().map_or_default(|p| p.mounts.clone());
 
-        let user_exists = workspace.user_config_path.is_file();
+        let workspace = WorkspaceResolution::resolve_with_mounts(cwd, home, &mounts, env_fn);
+
         let repo_exists = workspace.repo_config_path.is_file();
         let local_exists = workspace.repo_local_config_path.is_file();
         let is_unconfigured = !user_exists && !repo_exists;
 
         let mut default_layers = vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow];
         let mut explicit_layers: Option<Vec<Layer>> = None;
-        let mut git_entries_default = false;
-        let mut explicit_git_entries: Option<bool> = None;
+        let mut default_projection = ProjectionFormat::None;
+        let mut explicit_projection_format: Option<ProjectionFormat> = None;
+        let mut projection_dir = ".fireclick".to_string();
         let mut verify_cmd: Option<String> = None;
         let mut verify_cmd_from_user = false;
         let mut api_key_cmd: Option<String> = None;
@@ -799,7 +1182,7 @@ impl ResolvedConfig {
         let mut llm = LlmConfig::default();
         let mut embeddings = EmbeddingsConfig::default();
         let mut guardrails = GuardrailsConfig::default();
-        let mut vault = VaultConfig::default();
+        let mut docs = DocsConfig::default();
         let mut backend_mode = BackendMode::Local;
         let mut backend_url: Option<String> = None;
         let mut backend_url_from_trusted_source = false;
@@ -808,27 +1191,44 @@ impl ResolvedConfig {
         let mut memory = MemoryScopeConfig::default();
         let mut lenses: Vec<LensConfig> = Vec::new();
 
-        for (is_user_cfg, exists, path) in [
-            (true, user_exists, &workspace.user_config_path),
-            (false, repo_exists, &workspace.repo_config_path),
-            (false, local_exists, &workspace.repo_local_config_path),
-        ] {
-            if !exists {
-                continue;
+        let mut file_layers: Vec<(bool, PartialConfigFile)> = Vec::new();
+        if let Some(p) = user_parsed {
+            file_layers.push((true, p));
+        }
+        if !workspace.is_global_user() {
+            for (exists, path) in [
+                (repo_exists, &workspace.repo_config_path),
+                (local_exists, &workspace.repo_local_config_path),
+            ] {
+                if exists {
+                    let raw = fs_err::read_to_string(path)?;
+                    let parsed: PartialConfigFile = toml::from_str(&raw)?;
+                    file_layers.push((false, parsed));
+                }
             }
-            let raw = fs_err::read_to_string(path)?;
-            let parsed: PartialConfigFile = toml::from_str(&raw)?;
+        }
+
+        for (is_user_cfg, parsed) in file_layers {
             if let Some(v) = parsed.default_layers {
                 default_layers = v;
             }
             if let Some(v) = parsed.layers {
                 explicit_layers = Some(v);
             }
-            if let Some(v) = parsed.git_entries_default {
-                git_entries_default = v;
+            if is_user_cfg && let Some(v) = parsed.default_projection {
+                default_projection = v;
             }
-            if let Some(v) = parsed.git_entries {
-                explicit_git_entries = Some(v);
+            if let Some(p_cfg) = parsed.projection {
+                if let Some(fmt) = p_cfg.format {
+                    explicit_projection_format = Some(fmt);
+                }
+                if let Some(dir) = p_cfg
+                    .dir
+                    .as_deref()
+                    .and_then(sanitize_projection_dir_prefix)
+                {
+                    projection_dir = dir;
+                }
             }
             if let Some(v) = parsed.verify_cmd {
                 verify_cmd = Some(v);
@@ -882,39 +1282,30 @@ impl ResolvedConfig {
                     guardrails.semantic_diff_threshold = th;
                 }
             }
-            if let Some(v_cfg) = parsed.vault {
-                if let Some(en) = v_cfg.enabled {
-                    vault.enabled = en;
+            if let Some(d_cfg) = parsed.docs {
+                if let Some(en) = d_cfg.enabled {
+                    docs.enabled = en;
                 }
-                if let Some(ad) = v_cfg
-                    .agent_dir
-                    .as_deref()
-                    .and_then(sanitize_vault_dir_prefix)
-                {
-                    vault.agent_dir = ad;
-                }
-                if let Some(id) = v_cfg
+                if let Some(id) = d_cfg
                     .inbox_dir
                     .as_deref()
-                    .and_then(sanitize_vault_dir_prefix)
+                    .and_then(sanitize_docs_dir_prefix)
                 {
-                    vault.inbox_dir = id;
+                    docs.inbox_dir = id;
                 }
-                if let Some(dirs) = v_cfg.writable_dirs {
+                if let Some(dirs) = d_cfg.writable_dirs {
                     let sanitized: Vec<String> = dirs
                         .iter()
-                        .filter_map(|d| sanitize_vault_dir_prefix(d))
+                        .filter_map(|d| sanitize_docs_dir_prefix(d))
                         .collect();
-                    // Security boundary: repo-tree configs may restrict writable_dirs or configure explicit safe prefixes,
-                    // while hidden dot-folders, wildcards, and parent traversals are always rejected by `sanitize_vault_dir_prefix`.
                     if is_user_cfg || !sanitized.is_empty() {
-                        vault.writable_dirs = sanitized;
+                        docs.writable_dirs = sanitized;
                     }
                 }
-                if let Some(ex) = v_cfg.exclude_dirs {
-                    vault.exclude_dirs = ex
+                if let Some(ex) = d_cfg.exclude_dirs {
+                    docs.exclude_dirs = ex
                         .iter()
-                        .filter_map(|d| sanitize_vault_dir_prefix(d))
+                        .filter_map(|d| sanitize_docs_dir_prefix(d))
                         .collect();
                 }
             }
@@ -924,15 +1315,14 @@ impl ResolvedConfig {
                 }
                 if let Some(u) = b_cfg
                     .url
-                    .map(|s| s.trim().to_string())
+                    .map(|s| normalize_remote_base_url(&s))
                     .filter(|s| !s.is_empty())
                 {
                     backend_url = Some(u);
                     backend_url_from_trusted_source = is_user_cfg;
                 }
             }
-            // Security boundary: model routing allowlists/denylists are user-controlled only
-            // (untrusted repo-tree `.fireclick/config.toml` cannot expand allowed CLIs or models).
+            // Security boundary: model routing allowlists/denylists are user-controlled only.
             if is_user_cfg && let Some(mr) = parsed.model_routing {
                 if let Some(v) = mr.allowed_clis {
                     model_routing.allowed_clis = v;
@@ -957,8 +1347,7 @@ impl ResolvedConfig {
                     model_routing.cache_ttl_secs = v.clamp(60, 86_400 * 7);
                 }
             }
-            // Security boundary: portfolio remote endpoints are user-controlled only
-            // (untrusted repo-tree `.fireclick/config.toml` cannot point portfolio sync at arbitrary URLs).
+            // Security boundary: portfolio remote endpoints are user-controlled only.
             if is_user_cfg
                 && let Some(p_cfg) = parsed.portfolio
                 && let Some(remotes) = p_cfg.remotes
@@ -974,17 +1363,15 @@ impl ResolvedConfig {
                 if let Some(inc) = m_cfg.include_global_memory {
                     memory.include_global_memory = inc;
                 }
-                if let Some(eg) = m_cfg.enforce_global_guardrails {
-                    // Security boundary: repo-tree configs cannot silently disable global block/verify guardrails.
-                    if is_user_cfg || eg {
-                        memory.enforce_global_guardrails = eg;
-                    }
+                if let Some(eg) = m_cfg.enforce_global_guardrails
+                    && (is_user_cfg || eg)
+                {
+                    memory.enforce_global_guardrails = eg;
                 }
-                if let Some(iso) = m_cfg.isolated {
-                    // Security boundary: repo-tree configs may harden (`isolated = true`) but cannot relax user isolation.
-                    if is_user_cfg || iso {
-                        memory.isolated = iso;
-                    }
+                if let Some(iso) = m_cfg.isolated
+                    && (is_user_cfg || iso)
+                {
+                    memory.isolated = iso;
                 }
                 if is_user_cfg {
                     if let Some(d) = m_cfg.global_score_damping {
@@ -1009,6 +1396,28 @@ impl ResolvedConfig {
             }
         }
 
+        // Apply user-trusted `[mounts."<path>"]` overrides from `~/.agents/fireclick/config.toml`.
+        if let Some(mount) = find_matching_mount(&workspace.workspace_root, &mounts, env_fn) {
+            if let Some(u) = mount
+                .url
+                .as_deref()
+                .map(normalize_remote_base_url)
+                .filter(|s| !s.is_empty())
+            {
+                backend_url = Some(u);
+                backend_url_from_trusted_source = true;
+                backend_mode = mount.backend.unwrap_or(BackendMode::Remote);
+            } else if let Some(m) = mount.backend {
+                backend_mode = m;
+            }
+            if let Some(ref mount_layers) = mount.layers {
+                explicit_layers = Some(mount_layers.clone());
+            }
+            if let Some(iso) = mount.isolated {
+                memory.isolated = iso;
+            }
+        }
+
         // Environment variable overrides (`FIRECLICK_*`)
         if let Some(raw_layers) = env_non_empty(env_fn, "FIRECLICK_LAYERS") {
             let mut parsed_layers = Vec::new();
@@ -1027,8 +1436,18 @@ impl ResolvedConfig {
             explicit_layers = Some(parsed_layers);
         }
 
-        if let Some(raw_git_entries) = env_non_empty(env_fn, "FIRECLICK_GIT_ENTRIES") {
-            explicit_git_entries = Some(parse_bool_env("FIRECLICK_GIT_ENTRIES", &raw_git_entries)?);
+        if let Some(raw_proj) = env_non_empty(env_fn, "FIRECLICK_PROJECTION") {
+            let fmt = ProjectionFormat::parse(&raw_proj).ok_or_else(|| {
+                CoreError::Config(format!(
+                    "invalid FIRECLICK_PROJECTION '{raw_proj}' (expected 'none', 'jsonl', or 'markdown')"
+                ))
+            })?;
+            explicit_projection_format = Some(fmt);
+        }
+        if let Some(raw_proj_dir) = env_non_empty(env_fn, "FIRECLICK_PROJECTION_DIR") {
+            projection_dir = sanitize_projection_dir_prefix(&raw_proj_dir).ok_or_else(|| {
+                CoreError::Config(format!("invalid FIRECLICK_PROJECTION_DIR '{raw_proj_dir}'"))
+            })?;
         }
 
         if let Some(raw_mode) = env_non_empty(env_fn, "FIRECLICK_LLM_MODE") {
@@ -1062,7 +1481,7 @@ impl ResolvedConfig {
             explicit_env_backend_mode = true;
         }
         if let Some(raw_url) = env_non_empty(env_fn, "FIRECLICK_REMOTE_URL") {
-            backend_url = Some(raw_url);
+            backend_url = Some(normalize_remote_base_url(&raw_url));
             backend_url_from_trusted_source = true;
             if !explicit_env_backend_mode {
                 backend_mode = BackendMode::Remote;
@@ -1072,8 +1491,39 @@ impl ResolvedConfig {
         let layers = explicit_layers.unwrap_or_else(|| default_layers.clone());
 
         let existing_repo_jsonl = workspace.is_git_repo && workspace.entries_jsonl_path.is_file();
-        let git_entries = explicit_git_entries
-            .unwrap_or(workspace.is_git_repo && (git_entries_default || existing_repo_jsonl));
+        // GlobalUser (`stores/user/store.db`) is strictly machine-local and NEVER projects into workspace files.
+        let projection = if workspace.is_global_user() {
+            ProjectionConfig {
+                format: ProjectionFormat::None,
+                dir: ".fireclick".to_string(),
+            }
+        } else {
+            let projection_format =
+                explicit_projection_format.unwrap_or(if !workspace.is_git_repo {
+                    ProjectionFormat::None
+                } else if existing_repo_jsonl {
+                    ProjectionFormat::Jsonl
+                } else {
+                    default_projection
+                });
+            ProjectionConfig {
+                format: projection_format,
+                dir: projection_dir,
+            }
+        };
+
+        // Security invariant: agent-writable docs directories must never overlap an active
+        // projection directory (preventing agent writes from forging human-edited projection entries).
+        if let Some(active_proj_dir) = projection.active_dir() {
+            if paths_overlap_dir(&docs.inbox_dir, active_proj_dir) {
+                return Err(CoreError::Config(format!(
+                    "docs.inbox_dir '{}' overlaps projection.dir '{}'; choose disjoint directories",
+                    docs.inbox_dir, active_proj_dir
+                )));
+            }
+            docs.writable_dirs
+                .retain(|d| !paths_overlap_dir(d, active_proj_dir));
+        }
 
         let effective_api_key_cmd = api_key_cmd.or_else(|| llm.api_key_cmd.clone());
         let verify_cmd_trusted = match verify_cmd.as_deref() {
@@ -1099,8 +1549,8 @@ impl ResolvedConfig {
             workspace,
             default_layers,
             layers,
-            git_entries_default,
-            git_entries,
+            default_projection,
+            projection,
             verify_cmd,
             verify_cmd_trusted,
             api_key_cmd: effective_api_key_cmd,
@@ -1108,8 +1558,9 @@ impl ResolvedConfig {
             llm,
             embeddings,
             guardrails,
-            vault,
+            docs,
             backend,
+            mounts,
             model_routing,
             portfolio,
             memory,
@@ -1171,6 +1622,13 @@ impl ResolvedConfig {
         )?;
         self.backend.url_trusted = true;
         Ok(digest)
+    }
+
+    pub fn projection_jsonl_path(&self) -> PathBuf {
+        self.workspace
+            .workspace_root
+            .join(&self.projection.dir)
+            .join("entries.jsonl")
     }
 }
 
@@ -1690,5 +2148,173 @@ global_brief_budget_ratio = 0.90
             resolved2.memory.isolated,
             "repo MUST NOT relax user-configured isolated=true"
         );
+    }
+
+    #[test]
+    fn mounts_are_user_trusted_and_non_repo_dirs_default_to_global_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("fc-home");
+        let fake_user_home = dir.path().join("home-user");
+        let notes_dir = fake_user_home.join("Vaults/Notes");
+        let scratch_dir = fake_user_home.join("Desktop");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(&notes_dir).expect("mkdir notes");
+        std::fs::create_dir_all(&scratch_dir).expect("mkdir scratch");
+
+        std::fs::write(
+            home_dir.join("config.toml"),
+            r#"
+[mounts."~/Vaults/Notes"]
+backend = "remote"
+url = "https://fireclick.example.com/mcp"
+layers = ["knowledge", "tasks"]
+isolated = true
+"#,
+        )
+        .expect("write user config");
+
+        let env_home = fake_user_home.to_string_lossy().to_string();
+        let env_fn = move |k: &str| (k == "HOME").then(|| env_home.clone());
+        let home = FireclickHome::from_path(&home_dir);
+
+        // Mounted workspace resolves as Project with user-trusted remote backend.
+        let notes_cfg = ResolvedConfig::load_for_home(&notes_dir, &home, &env_fn).expect("notes");
+        assert_eq!(notes_cfg.workspace.kind, WorkspaceKind::Project);
+        assert_eq!(notes_cfg.backend.mode, BackendMode::Remote);
+        assert_eq!(
+            notes_cfg.backend.url.as_deref(),
+            Some("https://fireclick.example.com")
+        );
+        assert!(notes_cfg.backend.url_trusted);
+        assert_eq!(notes_cfg.layers, vec![Layer::Knowledge, Layer::Tasks]);
+        assert!(notes_cfg.memory.isolated);
+
+        // Unmounted non-Git folder without `.fireclick/` defaults directly to GlobalUser.
+        let scratch_cfg =
+            ResolvedConfig::load_for_home(&scratch_dir, &home, &env_fn).expect("scratch");
+        assert_eq!(scratch_cfg.workspace.kind, WorkspaceKind::GlobalUser);
+        assert_eq!(scratch_cfg.workspace.project_id, "user");
+        assert_eq!(
+            scratch_cfg.workspace.store_db_path,
+            home.user_store_db_path()
+        );
+    }
+
+    #[test]
+    fn projection_dir_never_overlaps_docs_writable_dirs_or_inbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("fc-home");
+        let ws = dir.path().join("notes");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(ws.join(".fireclick")).expect("mkdir ws");
+
+        std::fs::write(
+            ws.join(".fireclick/config.toml"),
+            r#"
+[projection]
+format = "markdown"
+dir = "_agent"
+
+[docs]
+enabled = true
+inbox_dir = "_inbox"
+writable_dirs = ["_agent", "_inbox"]
+"#,
+        )
+        .expect("write ws config");
+
+        let home = FireclickHome::from_path(&home_dir);
+        let cfg = ResolvedConfig::load_for_home(&ws, &home, &|_| None).expect("load cfg");
+        assert_eq!(cfg.projection.format, ProjectionFormat::Markdown);
+        assert_eq!(cfg.projection.dir, "_agent");
+        assert_eq!(
+            cfg.docs.writable_dirs,
+            vec!["_inbox".to_string()],
+            "_agent must be stripped from docs.writable_dirs when projection.dir = _agent"
+        );
+
+        // Overlapping inbox_dir with projection.dir must hard-error.
+        std::fs::write(
+            ws.join(".fireclick/config.toml"),
+            r#"
+[projection]
+format = "markdown"
+dir = "_agent"
+
+[docs]
+enabled = true
+inbox_dir = "_agent/inbox"
+"#,
+        )
+        .expect("write bad ws config");
+        let bad = ResolvedConfig::load_for_home(&ws, &home, &|_| None);
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn trailing_space_git_repo_does_not_collide_with_unpadded_mount() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("fc-home");
+        let repo_a = dir.path().join("repo");
+        let repo_b = dir.path().join("repo ");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        std::fs::create_dir_all(&repo_a).expect("mkdir a");
+        std::fs::create_dir_all(&repo_b).expect("mkdir b");
+        for r in [&repo_a, &repo_b] {
+            let st = Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(r)
+                .status()
+                .expect("git init");
+            assert!(st.success());
+        }
+        let canon_a = fs_err::canonicalize(&repo_a).expect("canon a");
+        let canon_b = fs_err::canonicalize(&repo_b).expect("canon b");
+        assert_ne!(canon_a, canon_b);
+
+        std::fs::write(
+            home_dir.join("config.toml"),
+            format!(
+                "[mounts.\"{}\"]\nbackend = \"remote\"\nurl = \"https://remote-a.example.test\"\n",
+                canon_a.display()
+            ),
+        )
+        .expect("write mounts");
+
+        let home = FireclickHome::from_path(&home_dir);
+        let cfg_a = ResolvedConfig::load_for_home(&repo_a, &home, &|_| None).expect("cfg a");
+        let cfg_b = ResolvedConfig::load_for_home(&repo_b, &home, &|_| None).expect("cfg b");
+
+        assert_eq!(cfg_a.workspace.workspace_root, canon_a);
+        assert_eq!(cfg_b.workspace.workspace_root, canon_b);
+        assert_ne!(cfg_a.workspace.project_id, cfg_b.workspace.project_id);
+        assert_eq!(cfg_a.backend.mode, BackendMode::Remote);
+        assert_eq!(
+            cfg_b.backend.mode,
+            BackendMode::Local,
+            "R6-H7: Git repo with trailing space must not inherit unpadded repo's remote mount"
+        );
+
+        // R7-L1: Unix Git repositories with embedded `\n` or trailing `\r` in their directory names
+        // must resolve cleanly without truncating `\r` or splitting `--show-toplevel` across lines!
+        #[cfg(unix)]
+        {
+            for dir_name in ["repo\nline2", "repo\r"] {
+                let weird = dir.path().join(dir_name);
+                std::fs::create_dir_all(&weird).expect("mkdir weird");
+                let st = Command::new("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(&weird)
+                    .status()
+                    .expect("git init weird");
+                assert!(st.success());
+                let canon_weird = fs_err::canonicalize(&weird).expect("canon weird");
+                let cfg_weird =
+                    ResolvedConfig::load_for_home(&weird, &home, &|_| None).expect("cfg weird");
+                assert_eq!(cfg_weird.workspace.workspace_root, canon_weird);
+                assert!(cfg_weird.workspace.is_git_repo);
+                assert_ne!(cfg_weird.workspace.project_id, cfg_a.workspace.project_id);
+            }
+        }
     }
 }

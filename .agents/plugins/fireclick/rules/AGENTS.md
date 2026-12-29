@@ -4,7 +4,7 @@ This workspace integrates `fireclick` across three composable layers. When calli
 
 ## 1. Three-Layer Memory (`knowledge`)
 - **L0 (Hot Cache):** `SessionStart` and `PreInvocation` automatically push scoped briefs, staged file-touch updates, and anchor-drift notices; `PreToolUse` enforces deterministic `block` and semantic `verify` guardrails before edits.
-- **L1 (Structured SQLite + Opt-In Git `.fireclick/entries.jsonl` / Remote MCP Store):** Query with `fc_search({ target: "kb" | "brief" | "ref", query })` before designing or editing when L0 does not already answer the question. Record durable facts, rules, and decisions (`fc_batch({ entry | supersede | decision })`) with `anchors: ["file:<relpath>"]` or `["symbol:<relpath>#<Name>"]`. Never supersede a `human_decided` entry without explicit human confirmation.
+- **L1 (Structured SQLite + Opt-In Projection / Mounted Remote Space):** Query with `fc_search({ target: "kb" | "docs" | "brief" | "ref", query })` before designing or editing when L0 does not already answer the question. Record durable facts, rules, and decisions (`fc_batch({ entry | supersede | decision })`) with `anchors: ["file:<relpath>"]` or `["symbol:<relpath>#<Name>"]`. Never supersede a `human_decided` entry without explicit human confirmation.
 - **L2 (Redacted Session Archive):** Query **on demand** (`fc_search({ target: "sessions" | "session_read", ... })`) when an entry is flagged as drifted, a scratch file was deleted, or exact earlier error traces/constraints are missing from L0/L1.
 
 ## 2. Dependency-Gated Project Frontier (`tasks`)

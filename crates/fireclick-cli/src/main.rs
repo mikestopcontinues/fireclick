@@ -10,17 +10,19 @@ use fc_ai::{
     is_bge_small_cached,
 };
 use fc_core::{
-    BackendMode, FireclickHome, Layer, LlmMode, ResolvedConfig, SecretSource, export_jsonl,
-    parse_transcript_jsonl, store_secret_with_options, sync_from_jsonl_if_changed,
+    BackendMode, FireclickHome, Layer, LlmMode, ProjectionFormat, ResolvedConfig, SecretSource,
+    export_jsonl, parse_transcript_jsonl, store_secret_with_options,
 };
 use fireclick_cli::backend::{
-    AnyBackend, BackendSelectionOverrides, ExecutionContext, SkillBackend, open_backend,
-    remote_auth_status, run_remote_oauth_login, validate_and_normalize_remote_mcp_url,
+    AnyBackend, BackendSelectionOverrides, ExecutionContext, SpaceAdapter, open_backend,
+    remote_auth_status, run_remote_oauth_login, validate_and_normalize_remote_base_url,
 };
 use fireclick_cli::code_mode::execute_code_mode;
 use fireclick_cli::eval_replay::generate_field_replay_suite;
-use fireclick_cli::hooks::{HookTarget, handle_hook, run_after_stop_worker_file};
-use fireclick_cli::mcp::{invoke_mcp_tool, run_mcp_stdio_with_overrides};
+use fireclick_cli::hooks::{
+    HookTarget, drain_remote_outbox_for_workspace, handle_hook, run_after_stop_worker_file,
+};
+use fireclick_cli::mcp::run_mcp_stdio_with_overrides;
 use fireclick_cli::model_routing::{
     RouteRequest, RoutingAxis, RoutingRole, RoutingTask, available_summary_json,
     cluster_variants_into_bands, format_available_human, format_bands_table, format_route_human,
@@ -157,12 +159,19 @@ enum Commands {
     /// Start the layer-aware JSON-RPC 2.0 MCP server over stdio.
     Mcp,
 
-    /// Start the remote Streamable HTTP + OAuth 2.1 MCP server daemon.
+    /// Start the remote Streamable HTTP (`/mcp`) and Space Adapter (`/v1/space`) OAuth 2.1 daemon.
     Serve(ServeArgs),
 
-    /// Index, search, read, and manage a Markdown notes vault with human/agent ownership guards.
+    /// Synchronize the workspace's configured projection (`jsonl` or `markdown`) with SQLite (bidirectional human-edit import + atomic export).
+    Sync {
+        /// Download local embedding model weights if missing while embedding newly imported entries.
+        #[arg(long)]
+        pull_models: bool,
+    },
+
+    /// Index, search, read, and manage workspace Markdown documents with human/agent ownership guards.
     #[command(subcommand)]
-    Vault(VaultCommand),
+    Docs(DocsCommand),
 
     /// Import external memory exports (such as a Claude.ai account ZIP or memory prompt dump).
     #[command(subcommand)]
@@ -226,7 +235,10 @@ enum Commands {
     Worker {
         /// Path to a pending Stop extraction job JSON file.
         #[arg(long)]
-        after_stop: PathBuf,
+        after_stop: Option<PathBuf>,
+        /// Workspace root whose durable SQLite `remote_l2_outbox` should be drained.
+        #[arg(long)]
+        drain_remote_outbox: Option<PathBuf>,
     },
 }
 
@@ -281,9 +293,9 @@ enum KbCommand {
     },
     /// Consolidate near-duplicate agent entries and flag contradictions (never modifies human_decided entries).
     Consolidate,
-    /// Synchronize `.fireclick/entries.jsonl` with the central SQLite store.
+    /// Synchronize the workspace's configured projection (`jsonl` or `markdown`) with SQLite.
     Sync,
-    /// Export all entries and tasks to `.fireclick/entries.jsonl` (or an explicit path).
+    /// Export all entries and tasks to JSONL at `.fireclick/entries.jsonl` (or an explicit path).
     Export { path: Option<PathBuf> },
     /// Slice an `#anchor` section from a clean-room reference playbook (e.g. `empirical-analysis#false-zeros`).
     Ref {
@@ -729,8 +741,12 @@ enum ConfigCommand {
         repo: bool,
         #[arg(long)]
         layers: Option<String>,
+        /// Projection format: `none`, `jsonl`, or `markdown`.
         #[arg(long)]
-        git_entries: Option<bool>,
+        projection: Option<String>,
+        /// Projection output directory relative to workspace root (default `.fireclick`).
+        #[arg(long)]
+        projection_dir: Option<String>,
     },
     /// Explicitly trust the current repository's `backend.url` remote MCP endpoint in out-of-tree local storage.
     TrustRemote,
@@ -776,14 +792,23 @@ enum AuthCommand {
         #[arg(long)]
         file_only: bool,
     },
-    /// Authenticate against a remote `fireclick serve` MCP endpoint via OAuth 2.1 + PKCE loopback or static bearer token.
+    /// Authenticate against a remote `fireclick serve` endpoint via OAuth 2.1 + PKCE loopback or static bearer token.
     Login {
-        /// Remote MCP endpoint URL (e.g. `https://memory.example.com/mcp`).
+        /// Remote endpoint URL (e.g. `https://fireclick.example.com`).
         #[arg(long)]
         remote: String,
         /// Optional static bearer token to store for this remote origin instead of interactive OAuth 2.1 login.
         #[arg(long)]
         bearer_token: Option<String>,
+        /// Optional server-issued RFC 7591 enrollment token authorizing `space` scope during dynamic registration.
+        #[arg(long, env = "FIRECLICK_SPACE_ENROLLMENT_TOKEN")]
+        enrollment_token: Option<String>,
+        /// Optional pre-provisioned confidential Space OAuth client ID.
+        #[arg(long, env = "FIRECLICK_SPACE_OAUTH_CLIENT_ID")]
+        client_id: Option<String>,
+        /// Optional pre-provisioned confidential Space OAuth client secret.
+        #[arg(long, env = "FIRECLICK_SPACE_OAUTH_CLIENT_SECRET")]
+        client_secret: Option<String>,
         /// Skip OS Keychain and write directly to 0600 credentials file.
         #[arg(long)]
         file_only: bool,
@@ -1024,15 +1049,15 @@ enum FleetCommand {
 }
 
 #[derive(Debug, Subcommand)]
-enum VaultCommand {
-    /// Non-destructively index Markdown files in the vault into SQLite FTS5 + BGE embeddings.
+enum DocsCommand {
+    /// Non-destructively index Markdown documents in the workspace into SQLite FTS5 + BGE embeddings.
     Index {
         #[arg(long)]
-        render_agent: bool,
+        sync_projection: bool,
         #[arg(long)]
         pull_models: bool,
     },
-    /// Hybrid FTS5 + BGE semantic search across vault Markdown notes and L1 memories.
+    /// Hybrid FTS5 + BGE semantic search across workspace Markdown documents and L1 memories.
     Search {
         query: String,
         #[arg(long)]
@@ -1042,9 +1067,9 @@ enum VaultCommand {
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long)]
-        vault_only: bool,
+        docs_only: bool,
     },
-    /// Read a vault Markdown note (or a single heading section) with resolved outgoing links and backlinks.
+    /// Read a workspace Markdown document (or a single heading section) with resolved outgoing links and backlinks.
     Read {
         path: String,
         #[arg(long)]
@@ -1052,7 +1077,7 @@ enum VaultCommand {
         #[arg(long)]
         max_chars: Option<usize>,
     },
-    /// Write or append a note inside `_inbox/` (human-owned folders are hard-blocked).
+    /// Write or append a note inside the configured inbox folder (human-owned folders and managed projection dirs are hard-blocked).
     Inbox {
         title: String,
         #[arg(long)]
@@ -1060,12 +1085,7 @@ enum VaultCommand {
         #[arg(long)]
         append: bool,
     },
-    /// Render active L1 entries and Obsidian Base views into `_agent/` (promoting any human edits made in Obsidian).
-    RenderAgent {
-        #[arg(long, default_value_t = 800)]
-        max_brief_tokens: usize,
-    },
-    /// Show indexed vault file, chunk, embedding, and folder counts.
+    /// Show indexed document file, chunk, embedding, and folder counts.
     Stats,
 }
 
@@ -1253,6 +1273,29 @@ fn ensure_not_forced_remote(
     Ok(())
 }
 
+fn ensure_local_backend(
+    cmd_label: &str,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+) -> Result<(), CliError> {
+    ensure_not_forced_remote(cmd_label, overrides)?;
+    if overrides.mode == Some(BackendMode::Local) {
+        return Ok(());
+    }
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    if let Ok(home) = FireclickHome::resolve()
+        && let Ok(cfg) = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())
+        && cfg.backend.mode == BackendMode::Remote
+    {
+        return Err(CliError::Usage(format!(
+            "`fireclick {cmd_label}` is local-only and cannot run against remote-mounted workspace '{}' ({}); pass `--backend local` only if you explicitly intend to inspect local files.",
+            cfg.workspace.workspace_root.display(),
+            cfg.backend.url.as_deref().unwrap_or("<remote>")
+        )));
+    }
+    Ok(())
+}
+
 fn execute_and_present(
     explicit_cwd: Option<&Path>,
     overrides: &BackendSelectionOverrides,
@@ -1297,11 +1340,15 @@ fn run_command(
         }
         Commands::Mcp => run_mcp_stdio_with_overrides(explicit_cwd, overrides),
         Commands::Serve(serve_args) => run_serve_command(explicit_cwd, &serve_args),
-        Commands::Vault(vault_cmd) => {
-            run_vault_command(vault_cmd, explicit_cwd, overrides, as_json)
-        }
+        Commands::Sync { pull_models } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::Sync { pull_models },
+        ),
+        Commands::Docs(docs_cmd) => run_docs_command(docs_cmd, explicit_cwd, overrides, as_json),
         Commands::Import(import_cmd) => {
-            ensure_not_forced_remote("import", overrides)?;
+            ensure_local_backend("import", explicit_cwd, overrides)?;
             run_import_command(import_cmd, explicit_cwd, as_json)
         }
         Commands::Batch { payload } => {
@@ -1348,15 +1395,11 @@ fn run_command(
             let parsed: Value = serde_json::from_str(args_json.trim())
                 .map_err(|e| CliError::Usage(format!("invalid MCP tool JSON args: {e}")))?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
-            if let Some(op) = SkillOp::from_mcp_call(&tool, &parsed)? {
-                let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
-                let out = backend.execute(&ExecutionContext::agent(), op)?;
-                return print_json(out.as_json());
-            }
-            ensure_not_forced_remote(&format!("mcp-call {tool}"), overrides)?;
-            let mut rt = AppRuntime::open(&cwd)?;
-            let out = invoke_mcp_tool(&mut rt, &tool, &parsed)?;
-            print_json(&out)
+            let op = SkillOp::from_mcp_call(&tool, &parsed)?
+                .ok_or_else(|| CliError::Usage(format!("unknown MCP tool '{tool}'")))?;
+            let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
+            let out = backend.execute(&ExecutionContext::agent(), op)?;
+            print_json(out.as_json())
         }
         Commands::Secretary { all, action } => {
             ensure_not_forced_remote("secretary", overrides)?;
@@ -1389,7 +1432,7 @@ fn run_command(
             }
         }
         Commands::Eval(eval_cmd) => {
-            ensure_not_forced_remote("eval", overrides)?;
+            ensure_local_backend("eval", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let mut rt = AppRuntime::open(&cwd)?;
             match eval_cmd {
@@ -1410,7 +1453,21 @@ fn run_command(
                 }
             }
         }
-        Commands::Worker { after_stop } => run_after_stop_worker_file(&after_stop),
+        Commands::Worker {
+            after_stop,
+            drain_remote_outbox,
+        } => {
+            if let Some(ws_dir) = drain_remote_outbox {
+                drain_remote_outbox_for_workspace(&ws_dir)
+            } else if let Some(job_path) = after_stop {
+                run_after_stop_worker_file(&job_path)
+            } else {
+                Err(CliError::Usage(
+                    "fireclick worker requires --after-stop <path> or --drain-remote-outbox <dir>"
+                        .into(),
+                ))
+            }
+        }
         Commands::Doctor {
             friction,
             limit,
@@ -1464,12 +1521,14 @@ fn run_command(
                 scan_dir: None,
                 stall_hours: None,
                 live: false,
+                all: false,
+                fix: false,
                 session_id: None,
                 remotes: Vec::new(),
             },
         ),
         Commands::Validate => {
-            ensure_not_forced_remote("validate", overrides)?;
+            ensure_local_backend("validate", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let rt = AppRuntime::open(&cwd)?;
             let rep = fireclick_cli::portfolio::validate_workspace_docs(&rt)?;
@@ -1632,6 +1691,7 @@ fn run_kb_command(
                 max_tokens: args.max_tokens,
                 stream: None,
                 holder: None,
+                audience: None,
             },
         ),
         KbCommand::Ref { spec, anchor } => execute_and_present(
@@ -1641,38 +1701,10 @@ fn run_kb_command(
             SkillOp::KbRef { spec, anchor },
         ),
         KbCommand::Check { fix } => {
-            ensure_not_forced_remote("kb check", overrides)?;
-            let cwd = resolve_effective_cwd(explicit_cwd, None);
-            let mut rt = AppRuntime::open(&cwd)?;
-            let summary = rt.run_kb_check(fix)?;
-            if as_json {
-                print_json(&json!({
-                    "clean": summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty(),
-                    "drifted_count": summary.drifted.len(),
-                    "drifted": summary.drifted,
-                    "newly_stale_tasks": summary.newly_stale_tasks,
-                    "refreshed_entries": summary.refreshed_ids,
-                    "consolidation": summary.consolidation,
-                }))?;
-            } else if summary.drifted.is_empty() && summary.newly_stale_tasks.is_empty() {
-                println!("All code anchors and task premises are clean.");
-            } else {
-                for rep in &summary.drifted {
-                    println!(
-                        "Drifted: {} at {} ({:?})",
-                        rep.entry_id,
-                        rep.anchor.display_spec(),
-                        rep.result
-                    );
-                }
-                for tid in &summary.newly_stale_tasks {
-                    println!("Stale task: {tid}");
-                }
-            }
-            Ok(())
+            execute_and_present(explicit_cwd, overrides, as_json, SkillOp::KbCheck { fix })
         }
         KbCommand::Consolidate => {
-            ensure_not_forced_remote("kb consolidate", overrides)?;
+            ensure_local_backend("kb consolidate", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let mut rt = AppRuntime::open(&cwd)?;
             let report = rt.consolidate_agent_entries()?;
@@ -1686,28 +1718,17 @@ fn run_kb_command(
             }
             Ok(())
         }
-        KbCommand::Sync => {
-            ensure_not_forced_remote("kb sync", overrides)?;
-            let cwd = resolve_effective_cwd(explicit_cwd, None);
-            let mut rt = AppRuntime::open(&cwd)?;
-            let report =
-                sync_from_jsonl_if_changed(&rt.store, &rt.config.workspace.entries_jsonl_path)?;
-            let _ = rt.ensure_missing_embeddings(false);
-            if as_json {
-                print_json(&report)?;
-            } else {
-                println!(
-                    "Synced JSONL (changed={}, entries={}, tasks={})",
-                    report.changed, report.entries_upserted, report.tasks_upserted
-                );
-            }
-            Ok(())
-        }
+        KbCommand::Sync => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::Sync { pull_models: false },
+        ),
         KbCommand::Export { path } => {
-            ensure_not_forced_remote("kb export", overrides)?;
+            ensure_local_backend("kb export", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let rt = AppRuntime::open(&cwd)?;
-            let target = path.unwrap_or_else(|| rt.config.workspace.entries_jsonl_path.clone());
+            let target = path.unwrap_or_else(|| rt.config.projection_jsonl_path());
             let report = export_jsonl(&rt.store, &target)?;
             if as_json {
                 print_json(&report)?;
@@ -2005,7 +2026,7 @@ fn run_task_command(
             )
         }
         TaskCommand::Lease(lease_cmd) => {
-            ensure_not_forced_remote("task lease", overrides)?;
+            ensure_local_backend("task lease", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let rt = AppRuntime::open(&cwd)?;
             match lease_cmd {
@@ -2162,13 +2183,15 @@ fn run_sessions_command(
                 SkillOp::SessionsIngest {
                     session_id: sid,
                     harness,
-                    title,
-                    turns,
+                    title: title.as_deref().map(fc_core::redact_secrets),
+                    turns: fc_core::redact_turns(&turns),
+                    from_turn: None,
+                    delivery_id: None,
                 },
             )
         }
         SessionsCommand::IngestDir { dir_path, harness } => {
-            ensure_not_forced_remote("sessions ingest-dir", overrides)?;
+            ensure_local_backend("sessions ingest-dir", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let rt = AppRuntime::open(&cwd)?;
             let count = rt.sessions.ingest_corpus_jsonl_dir(
@@ -2190,7 +2213,7 @@ fn run_sessions_command(
             min_turns,
             rescan,
         } => {
-            ensure_not_forced_remote("sessions distill", overrides)?;
+            ensure_local_backend("sessions distill", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let mut rt = AppRuntime::open(&cwd)?;
             let personal_mode = !mode.trim().eq_ignore_ascii_case("engineering");
@@ -2279,7 +2302,8 @@ fn run_config_command(
         ConfigCommand::Init {
             repo,
             layers,
-            git_entries,
+            projection,
+            projection_dir,
         } => {
             let target_path = if repo || rt.config.workspace.is_git_repo {
                 rt.config.workspace.repo_config_path.clone()
@@ -2292,12 +2316,11 @@ fn run_config_command(
             } else if !target_path.is_file() {
                 set_config_key_in_toml(&target_path, "layers", "knowledge,tasks,workflow")?;
             }
-            if let Some(ge) = git_entries {
-                set_config_key_in_toml(
-                    &target_path,
-                    "git_entries",
-                    if ge { "true" } else { "false" },
-                )?;
+            if let Some(ref fmt) = projection {
+                set_config_key_in_toml(&target_path, "projection.format", fmt)?;
+            }
+            if let Some(ref dir) = projection_dir {
+                set_config_key_in_toml(&target_path, "projection.dir", dir)?;
             }
 
             if as_json {
@@ -2317,7 +2340,7 @@ fn run_config_command(
             let url = rt.config.backend.url.clone().ok_or_else(|| {
                 CliError::Usage("no `backend.url` configured in this workspace".into())
             })?;
-            let _ = validate_and_normalize_remote_mcp_url(&url)?;
+            let _ = validate_and_normalize_remote_base_url(&url)?;
             let digest = rt.config.trust_current_remote_url()?;
             if as_json {
                 print_json(&json!({
@@ -2375,10 +2398,20 @@ fn run_auth_command(
         AuthCommand::Login {
             remote,
             bearer_token,
+            enrollment_token,
+            client_id,
+            client_secret,
             file_only,
         } => {
-            let res =
-                run_remote_oauth_login(&rt.home, &remote, bearer_token.as_deref(), file_only)?;
+            let res = run_remote_oauth_login(
+                &rt.home,
+                &remote,
+                bearer_token.as_deref(),
+                enrollment_token.as_deref(),
+                client_id.as_deref(),
+                client_secret.as_deref(),
+                file_only,
+            )?;
             if as_json {
                 print_json(&res)?;
             } else {
@@ -2726,32 +2759,32 @@ fn run_models_command(
     }
 }
 
-fn run_vault_command(
-    cmd: VaultCommand,
+fn run_docs_command(
+    cmd: DocsCommand,
     explicit_cwd: Option<&Path>,
     overrides: &BackendSelectionOverrides,
     as_json: bool,
 ) -> Result<(), CliError> {
     match cmd {
-        VaultCommand::Search {
+        DocsCommand::Search {
             query,
             folder,
             tags,
             limit,
-            vault_only,
+            docs_only,
         } => execute_and_present(
             explicit_cwd,
             overrides,
             as_json,
-            SkillOp::VaultSearch {
+            SkillOp::DocsSearch {
                 query,
                 folder,
                 tags: expand_csv_items(&tags),
                 limit,
-                include_memories: !vault_only,
+                include_memories: !docs_only,
             },
         ),
-        VaultCommand::Read {
+        DocsCommand::Read {
             path,
             heading,
             max_chars,
@@ -2759,13 +2792,13 @@ fn run_vault_command(
             explicit_cwd,
             overrides,
             as_json,
-            SkillOp::VaultRead {
+            SkillOp::DocsRead {
                 path,
                 heading,
                 max_chars,
             },
         ),
-        VaultCommand::Inbox {
+        DocsCommand::Inbox {
             title,
             content,
             append,
@@ -2773,79 +2806,34 @@ fn run_vault_command(
             explicit_cwd,
             overrides,
             as_json,
-            SkillOp::VaultInboxWrite {
+            SkillOp::DocsInboxWrite {
                 title,
                 content,
                 append,
             },
         ),
-        VaultCommand::Index {
-            render_agent,
+        DocsCommand::Index {
+            sync_projection,
             pull_models,
-        } => {
-            ensure_not_forced_remote("vault index", overrides)?;
-            let cwd = resolve_effective_cwd(explicit_cwd, None);
-            let mut rt = AppRuntime::open(&cwd)?;
-            let out = rt.vault_index_command(pull_models, render_agent)?;
-            if as_json {
-                print_json(&out)?;
-            } else {
-                let idx = &out["index"];
-                println!(
-                    "Indexed vault ({}): {} markdown files ({} updated, {} unchanged, {} removed), {} chunks ({} newly embedded via {}).",
-                    out["workspace_root"].as_str().unwrap_or(""),
-                    idx["total_markdown_files"],
-                    idx["indexed_files"],
-                    idx["unchanged_files"],
-                    idx["removed_files"],
-                    idx["total_chunks"],
-                    out["chunks_embedded"],
-                    out["embed_model"].as_str().unwrap_or("fts5-only"),
-                );
-                if let Some(ar) = out.get("agent_render").filter(|v| !v.is_null()) {
-                    println!(
-                        "Rendered {}/: {} active entries ({} human edits imported, {} withdrawals imported).",
-                        ar["agent_dir"].as_str().unwrap_or("_agent"),
-                        ar["entries_rendered"],
-                        ar["human_edits_imported"],
-                        ar["human_withdrawals_imported"],
-                    );
-                }
-            }
-            Ok(())
-        }
-        VaultCommand::RenderAgent { max_brief_tokens } => {
-            ensure_not_forced_remote("vault render-agent", overrides)?;
-            let cwd = resolve_effective_cwd(explicit_cwd, None);
-            let mut rt = AppRuntime::open(&cwd)?;
-            let ws = rt.config.workspace.workspace_root.clone();
-            let cfg = rt.config.vault.clone();
-            let report = rt
-                .store
-                .render_agent_memory_dir(&ws, &cfg, max_brief_tokens)?;
-            if as_json {
-                print_json(&serde_json::to_value(&report)?)?;
-            } else {
-                println!(
-                    "Rendered {}/: {} active entries ({} human edits imported, {} withdrawals imported).",
-                    report.agent_dir,
-                    report.entries_rendered,
-                    report.human_edits_imported,
-                    report.human_withdrawals_imported,
-                );
-            }
-            Ok(())
-        }
-        VaultCommand::Stats => {
-            ensure_not_forced_remote("vault stats", overrides)?;
+        } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::DocsIndex {
+                pull_models,
+                sync_projection,
+            },
+        ),
+        DocsCommand::Stats => {
+            ensure_local_backend("docs stats", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let rt = AppRuntime::open(&cwd)?;
-            let stats = rt.store.vault_stats()?;
+            let stats = rt.store.docs_stats()?;
             if as_json {
                 print_json(&serde_json::to_value(&stats)?)?;
             } else {
                 println!(
-                    "Vault index: {} files, {} chunks ({} embedded)",
+                    "Docs index: {} files, {} chunks ({} embedded)",
                     stats.file_count, stats.chunk_count, stats.embedded_chunk_count
                 );
                 for (folder, count) in &stats.folders {
@@ -2970,9 +2958,32 @@ fn set_config_key_in_toml(path: &Path, raw_key: &str, raw_val: &str) -> Result<(
             }
             root.insert(canonical_key.to_string(), toml::Value::Array(arr));
         }
-        "git_entries" | "git_entries_default" => {
+        "projection.format" => {
+            let fmt = ProjectionFormat::parse(raw_val).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "invalid projection.format '{raw_val}' (expected 'none', 'jsonl', or 'markdown')"
+                ))
+            })?;
+            upsert_nested_str(&mut root, "projection", "format", fmt.as_str());
+        }
+        "projection.dir" => {
+            let trimmed = raw_val.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Usage("projection.dir cannot be empty".into()));
+            }
+            upsert_nested_str(&mut root, "projection", "dir", trimmed);
+        }
+        "docs.enabled" => {
             let b = parse_cli_bool(raw_val)?;
-            root.insert(canonical_key.to_string(), toml::Value::Boolean(b));
+            let sub = ensure_subtable(&mut root, "docs");
+            sub.insert("enabled".to_string(), toml::Value::Boolean(b));
+        }
+        "docs.inbox_dir" => {
+            let trimmed = raw_val.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Usage("docs.inbox_dir cannot be empty".into()));
+            }
+            upsert_nested_str(&mut root, "docs", "inbox_dir", trimmed);
         }
         "verify_cmd" | "api_key_cmd" => {
             root.insert(
@@ -2989,7 +3000,7 @@ fn set_config_key_in_toml(path: &Path, raw_key: &str, raw_val: &str) -> Result<(
             upsert_nested_str(&mut root, "backend", "mode", m.as_str());
         }
         "backend.url" => {
-            let (norm_url, _) = validate_and_normalize_remote_mcp_url(raw_val)?;
+            let (norm_url, _) = validate_and_normalize_remote_base_url(raw_val)?;
             upsert_nested_str(&mut root, "backend", "url", &norm_url);
         }
         "llm.mode" => {

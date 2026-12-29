@@ -330,7 +330,7 @@ pub struct PruneEmptyReport {
 }
 
 /// Losslessly scans `~/.agents/fireclick/stores/*` (never touching `stores/user`) and identifies
-/// or removes completely empty store directories (`0` entries, `0` tasks, `0` vault files, and `0`
+/// or removes completely empty store directories (`0` entries, `0` tasks, `0` indexed docs, and `0`
 /// archived sessions). Also cleans up dead `registry.json` entries whose store directory no longer
 /// exists on disk.
 pub fn prune_empty_stores(home: &FireclickHome, dry_run: bool) -> CoreResult<PruneEmptyReport> {
@@ -357,11 +357,11 @@ pub fn prune_empty_stores(home: &FireclickHome, dry_run: bool) -> CoreResult<Pru
             }
             scanned_stores += 1;
 
-            let (total_entries, total_tasks, total_vault) =
+            let (total_entries, total_tasks, total_docs) =
                 inspect_store_totals(&dir.join("store.db"));
             let total_sessions = inspect_session_total(&dir.join("sessions.db"));
 
-            if total_entries == 0 && total_tasks == 0 && total_vault == 0 {
+            if total_entries == 0 && total_tasks == 0 && total_docs == 0 {
                 if total_sessions > 0 {
                     skipped_with_sessions += 1;
                     continue;
@@ -419,13 +419,13 @@ fn inspect_store_totals(store_db: &Path) -> (usize, usize, usize) {
         .ok()
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0);
-    let vault = store
+    let docs = store
         .conn
-        .query_row("SELECT COUNT(*) FROM vault_files", [], |r| r.get::<i64>(0))
+        .query_row("SELECT COUNT(*) FROM docs_files", [], |r| r.get::<i64>(0))
         .ok()
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0);
-    (entries, tasks, vault)
+    (entries, tasks, docs)
 }
 
 fn inspect_session_total(sessions_db: &Path) -> usize {

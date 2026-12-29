@@ -19,7 +19,7 @@ Inspect what is actually available on this machine:
 - `macos_foundation_models`: whether Apple's built-in on-device SLM (`FoundationModels`) is ready (`0` MB download, offline).
 - `local_embedder`: whether the pure-Rust `candle` embedding weights (`BAAI/bge-small-en-v1.5`) are cached in `~/.agents/fireclick/models/`.
 - `detected_harnesses`: which CLIs (`claude`, `codex`, `grok`, `pi`) and local model servers (`ollama` `:11434`, `lm-studio` `:1234`) respond.
-- `git_repo`: whether the current directory is inside a Git repository and whether `.fireclick/entries.jsonl` exists.
+- `git_repo`: whether the current directory is inside a Git repository and whether a workspace projection (`[projection]`) is active.
 - `config_paths`: user config (`~/.agents/fireclick/config.toml`) and repo config (`<repo>/.fireclick/config.toml`).
 
 ## 2. Ask Focused Choices Using Native Harness Question UI
@@ -27,12 +27,13 @@ Inspect what is actually available on this machine:
 Use the harness's richest native question mechanism (`AskUserQuestion` in Claude Code, `ask_question` in Antigravity, or a concise numbered list with `(Recommended)` first in Codex, Grok, and Pi). Batch up to **4 questions**:
 
 1. **Active Layers**
-   - `(Recommended) Full stack in Git repos (knowledge + tasks + workflow); knowledge-only in plain notes/vaults`
+   - `(Recommended) Full stack in Git repos (knowledge + tasks + workflow); knowledge + tasks in personal document/notes workspaces`
    - `Knowledge + Tasks (skip workflow orchestration rules)`
    - `Knowledge only (3-layer memory + session archive, no task graph)`
-2. **Git Tracking (`entries.jsonl`)**
-   - `(Recommended) Central machine-local by default (~/.agents/fireclick/stores/<id>/ — zero working-tree files inside un-opted-in repositories; raw L2 session transcripts always stay private)`
-   - `Opt in to Git-tracked .fireclick/entries.jsonl for this repo (git_entries = true — shares L1 knowledge & tasks via Git)`
+2. **Workspace Projection (`[projection]`)**
+   - `(Recommended) None — central machine-local SQLite only (~/.agents/fireclick/stores/<id>/, zero working-tree files; raw L2 session transcripts always stay private)`
+   - `JSONL projection ([projection] format = "jsonl", dir = ".fireclick" — Git-tracked entries.jsonl for team-shared L1 knowledge & tasks)`
+   - `Markdown projection ([projection] format = "markdown", dir = "_agent" — human-editable Markdown notes with bidirectional SHA-256 sync)`
 3. **AI & Decision Model Upgrade (Out-of-Box Offline Baseline Is Always Active)**
    - `(Recommended) Auto non-blocking: built-in local embeddings + OS/fast Decision Engine + detached background harness extraction`
    - `Upgrade with System-1 Decision API (TypeSafe Jev or Google Gemini Decision 1 via OpenRouter/Google for ~250ms semantic guardrails & reranking)`
@@ -61,8 +62,13 @@ Use the harness's richest native question mechanism (`AskUserQuestion` in Claude
 # Default layers enabled across all workspaces (override per folder/repo with `layers = [...]`)
 default_layers = ["knowledge", "tasks", "workflow"]
 
-# Keep repositories clean by default (opt in per repo with `git_entries = true` or `fireclick kb export`)
-git_entries_default = false
+# Keep repositories clean by default (opt in per repo with `[projection] format = "jsonl" | "markdown"`)
+default_projection = "none"
+
+# Optional user-trusted remote workspace mounts (bypasses per-repo config hacks)
+# [mounts."~/Notes"]
+# backend = "remote"
+# url = "https://memory.example.com"
 
 [llm]
 # "auto" (non-blocking default) | "sync" | "async" | "offline" | "off"
@@ -98,8 +104,11 @@ cache_ttl_secs = 14400
 
 ```toml
 layers = ["knowledge", "tasks", "workflow"]
-git_entries = true
 verify_cmd = "cargo test"
+
+[projection]
+format = "jsonl"   # "none" | "jsonl" | "markdown"
+dir = ".fireclick" # e.g. "_agent" for Markdown projection
 
 [[lenses]]
 name = "storage"

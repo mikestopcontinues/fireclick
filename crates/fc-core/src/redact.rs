@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -64,21 +65,23 @@ fn is_plausible_xai_secret(candidate: &str) -> bool {
 
 /// Replaces regex matches only when bounded by non-slug characters (`![A-Za-z0-9_-]`) on both sides
 /// (preventing mid-identifier and hyphen-slug false positives such as `task-*` or `pre-sk-*`) and passing `predicate`.
-fn replace_slug_bounded(
-    input: &str,
+/// Performs zero heap allocations when no bounded match is replaced.
+fn replace_slug_bounded<'a>(
+    input: Cow<'a, str>,
     re: &Regex,
     replacement: &str,
     predicate: impl Fn(&str) -> bool,
-) -> String {
-    let mut out = String::with_capacity(input.len());
+) -> Cow<'a, str> {
+    let s: &str = &input;
+    let mut out: Option<String> = None;
     let mut last_end = 0usize;
 
-    for mat in re.find_iter(input) {
-        let prev_is_slug = input[..mat.start()]
+    for mat in re.find_iter(s) {
+        let prev_is_slug = s[..mat.start()]
             .chars()
             .next_back()
             .is_some_and(is_slug_neighbor_char);
-        let next_is_slug = input[mat.end()..]
+        let next_is_slug = s[mat.end()..]
             .chars()
             .next()
             .is_some_and(is_slug_neighbor_char);
@@ -87,43 +90,50 @@ fn replace_slug_bounded(
             continue;
         }
 
-        out.push_str(&input[last_end..mat.start()]);
-        out.push_str(replacement);
+        let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+        buf.push_str(&s[last_end..mat.start()]);
+        buf.push_str(replacement);
         last_end = mat.end();
     }
 
-    if last_end == 0 {
-        return input.to_string();
+    match out {
+        None => input,
+        Some(mut buf) => {
+            buf.push_str(&s[last_end..]);
+            Cow::Owned(buf)
+        }
     }
-    out.push_str(&input[last_end..]);
-    out
 }
 
-/// Deterministically redacts secret tokens, private keys, and `.env`-style secret assignments.
-pub fn redact_secrets(input: &str) -> String {
+fn apply_regex_cow<'a>(input: Cow<'a, str>, re: &Regex, replacement: &str) -> Cow<'a, str> {
+    match re.replace_all(&input, replacement) {
+        Cow::Borrowed(_) => input,
+        Cow::Owned(s) => Cow::Owned(s),
+    }
+}
+
+/// Zero-allocation-when-clean variant of [`redact_secrets`].
+#[must_use]
+pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
     if input.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let Some(p) = PATTERNS.as_ref() else {
-        return input.to_string();
+        return Cow::Borrowed(input);
     };
 
-    let out = p.pem_block.replace_all(input, "[REDACTED:PRIVATE_KEY]");
-    let out = p.pem_unclosed.replace_all(&out, "[REDACTED:PRIVATE_KEY]");
-    let out = replace_slug_bounded(&out, &p.openrouter, "[REDACTED:OPENROUTER_KEY]", |_| true);
-    let out = replace_slug_bounded(&out, &p.github_classic, "[REDACTED:GITHUB_TOKEN]", |_| true);
-    let out = replace_slug_bounded(&out, &p.github_pat, "[REDACTED:GITHUB_TOKEN]", |_| true);
-    let out = replace_slug_bounded(&out, &p.xai, "[REDACTED:XAI_KEY]", is_plausible_xai_secret);
-    let out = p.aws.replace_all(&out, "[REDACTED:AWS_KEY]");
-    let out = replace_slug_bounded(
-        &out,
-        &p.sk_api,
-        "[REDACTED:API_KEY]",
-        is_plausible_sk_secret,
-    );
-    let out = p.bearer.replace_all(&out, "Bearer [REDACTED:BEARER_TOKEN]");
+    let out = Cow::Borrowed(input);
+    let out = apply_regex_cow(out, &p.pem_block, "[REDACTED:PRIVATE_KEY]");
+    let out = apply_regex_cow(out, &p.pem_unclosed, "[REDACTED:PRIVATE_KEY]");
+    let out = replace_slug_bounded(out, &p.openrouter, "[REDACTED:OPENROUTER_KEY]", |_| true);
+    let out = replace_slug_bounded(out, &p.github_classic, "[REDACTED:GITHUB_TOKEN]", |_| true);
+    let out = replace_slug_bounded(out, &p.github_pat, "[REDACTED:GITHUB_TOKEN]", |_| true);
+    let out = replace_slug_bounded(out, &p.xai, "[REDACTED:XAI_KEY]", is_plausible_xai_secret);
+    let out = apply_regex_cow(out, &p.aws, "[REDACTED:AWS_KEY]");
+    let out = replace_slug_bounded(out, &p.sk_api, "[REDACTED:API_KEY]", is_plausible_sk_secret);
+    let out = apply_regex_cow(out, &p.bearer, "Bearer [REDACTED:BEARER_TOKEN]");
 
-    let out = p.env_assign.replace_all(&out, |caps: &Captures<'_>| {
+    match p.env_assign.replace_all(&out, |caps: &Captures<'_>| {
         let key = caps.get(1).map_or("", |m| m.as_str());
         let eq = caps.get(2).map_or("=", |m| m.as_str());
         let val = caps
@@ -139,7 +149,13 @@ pub fn redact_secrets(input: &str) -> String {
         } else {
             format!("{key}{eq}[REDACTED:ENV_SECRET]")
         }
-    });
+    }) {
+        Cow::Borrowed(_) => out,
+        Cow::Owned(s) => Cow::Owned(s),
+    }
+}
 
-    out.into_owned()
+/// Deterministically redacts secret tokens, private keys, and `.env`-style secret assignments.
+pub fn redact_secrets(input: &str) -> String {
+    redact_secrets_cow(input).into_owned()
 }

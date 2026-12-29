@@ -2,6 +2,27 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.7.0]
+
+### Changed (Core Architecture v2)
+- **Clean Separation of `GlobalUser` vs. Personal Document Workspaces (`fc-core`, `fireclick-cli`):**
+  - Unconfigured non-repo directories (such as `$HOME` or scratch folders without `.fireclick/` or an explicit mount) now resolve lazily to `WorkspaceKind::GlobalUser` (`~/.agents/fireclick/stores/user/store.db`) instead of spawning throwaway stores, with passive `Stop` extraction/archival suppressed in `GlobalUser` and `GlobalUser` excluded from `registry.json`. Empty Git repositories now surface active global user memory in `L0` briefs (`has_nonempty_brief_signal`).
+  - Added user-only `[mounts."<path>"]` configuration in `~/.agents/fireclick/config.toml` (`backend = "remote"`, `url = "https://..."`, auto-trusted as user-authored config), replacing per-workspace `.fireclick/config.local.toml` remote hacks.
+- **Pluggable `ProjectionAdapter` & Obsidian-Free Generic `[docs]` Subsystem (`fc-core::projection`, `fc-core::docs`):**
+  - Replaced legacy `git_entries` / `jsonl.rs` and Obsidian-specific `vault.rs` / `render-agent` with a single declarative `[projection]` adapter (`format = "none" | "jsonl" | "markdown"`, `dir = ".fireclick"` default, overridable e.g. `dir = "_agent"`) and `fireclick sync` (bidirectional SHA-256 human-edit import + atomic export, standard Markdown links, zero vendor files, preserving unrelated files in `dir`).
+  - Renamed `[vault]` / `fireclick vault` / `fc_vault_*` to generic `[docs]` / `fireclick docs` / `fc_docs_*` / `target: "docs"` / `docs_inbox`, with config-time invariant validation forbidding any overlap between `projection.dir` and `docs.inbox_dir`/`docs.writable_dirs` (preventing agent writes from laundering into `human_stated` projection entries). Projection sync runs strictly on authoritative `LocalBackend` hosts, never on `RemoteSpaceAdapter` clients.
+- **Two-Surface `fireclick serve` (`/mcp` vs. `/v1/space`) & Scoped OAuth 2.1 (`serve.rs`, `registry.rs`):**
+  - Split `fireclick serve` into two strictly separated endpoints:
+    - `POST /mcp` (`scope: mcp`, `AccessProfile::ConsumerPersonal`): workspace-locked 4-tool consumer gateway (`fc_search`, `fc_docs_read`, `fc_batch`, `fc_status`) with post-normalization op authorization (`authorize_op` rejecting `fc_code`, `fc_doctor`, cross-project peeks, and privileged sub-ops), removal of the `X-Fireclick-Client: cli` bypass, and a dedicated non-coding `run_personal_chat_brief()` `[standing_brief]`.
+    - `POST /v1/space` & `GET /v1/space/info` (`scope: space`, granted exclusively to RFC 8252 loopback CLI logins or static admin bearer; returns `403 Forbidden` for consumer `mcp`-only tokens): typed `SpaceOpRequest` / `BackendDescriptor` storage-adapter RPC.
+  - Added idempotent SQLite `ALTER TABLE` migration for the `scopes` column across `oauth_pending_flows`, `oauth_auth_codes`, and `oauth_tokens` (preserving scopes across refresh token rotation).
+- **Uniform `SpaceAdapter` Seam, Transactional `fc_batch`, & Hook/MCP/Pi Parity (`backend.rs`, `mcp.rs`, `hooks.rs`, `ops.rs`, `plugins/pi/index.ts`):**
+  - Unified `LocalBackend` and `RemoteSpaceAdapter` behind `SpaceAdapter` across CLI, `mcp-call`, stdio MCP (fixing Antigravity unbound plugin startup via `roots/list` and per-call `cwd`), Pi, hooks, TUI, and `portfolio`, deleting duplicate `serve_remote_proxy_mcp_stream` and circular `backend <-> mcp` imports.
+  - Wrapped `fc_batch` mutations inside an atomic SQLite `SAVEPOINT` (and fixed `KbRecord` when running directly on `GlobalUser` to write on `runtime.store` inside active savepoints).
+  - Fixed remote hook brief digest deduplication (`remote:<digest>` no longer overwritten by local fingerprints), increased remote hook brief budget to `1,200 ms`, skipped stale local SQLite hook side-effects on trusted remote mounts, and logged remote L2 push errors to `<store_dir>/remote-sync.log`.
+
+---
+
 ## [0.6.3]
 
 ### Changed

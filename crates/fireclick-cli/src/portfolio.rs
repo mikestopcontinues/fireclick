@@ -485,7 +485,25 @@ pub fn build_portfolio_report_with_remotes(
 
     let mut seen_project_ids: BTreeSet<String> = BTreeSet::new();
     let mut projects = Vec::new();
+    let mut remote_urls: Vec<String> = Vec::new();
+    let home_opt = fc_core::FireclickHome::resolve().ok();
+
     for root in candidate_roots {
+        // Respect `[mounts]` / remote backend configuration before opening a local `AppRuntime`
+        // so remote-mounted workspaces report their authoritative remote frontier rather than stale local DBs.
+        if let Some(ref home) = home_opt
+            && let Ok(cfg) =
+                fc_core::ResolvedConfig::load_for_home(&root, home, &|k| std::env::var(k).ok())
+            && cfg.backend.mode == fc_core::BackendMode::Remote
+            && cfg.backend.url_trusted
+            && let Some(ref raw_url) = cfg.backend.url
+        {
+            let trimmed = raw_url.trim().to_string();
+            if !trimmed.is_empty() && !remote_urls.contains(&trimmed) {
+                remote_urls.push(trimmed);
+            }
+            continue;
+        }
         let Ok(rt) = AppRuntime::open(&root) else {
             continue;
         };
@@ -633,9 +651,8 @@ pub fn build_portfolio_report_with_remotes(
         });
     }
 
-    // Multi-scope remote portfolio sync: combine user-configured `[portfolio].remotes`
-    // and explicit CLI/MCP `--remote` URLs with strict per-remote failure isolation.
-    let mut remote_urls: Vec<String> = Vec::new();
+    // Multi-scope remote portfolio sync: combine mounted remote workspaces, user-configured
+    // `[portfolio].remotes`, and explicit CLI/MCP `--remote` URLs with strict per-remote failure isolation.
     if let Ok(cfg) = fc_core::ResolvedConfig::load(default_cwd) {
         for raw in cfg.portfolio.remotes {
             let trimmed = raw.trim().to_string();
@@ -653,10 +670,10 @@ pub fn build_portfolio_report_with_remotes(
 
     let mut remote_errors: Vec<PortfolioRemoteError> = Vec::new();
     if !remote_urls.is_empty()
-        && let Ok(home) = fc_core::FireclickHome::resolve()
+        && let Some(ref home) = home_opt
     {
         for url in &remote_urls {
-            match fetch_remote_portfolio_projects(&home, url, stall_hours, check_live) {
+            match fetch_remote_portfolio_projects(home, url, stall_hours, check_live) {
                 Ok(mut remote_projects) => projects.append(&mut remote_projects),
                 Err(err) => remote_errors.push(PortfolioRemoteError {
                     url: url.clone(),
@@ -713,10 +730,10 @@ fn fetch_remote_portfolio_projects(
     stall_hours: u64,
     check_live: bool,
 ) -> Result<Vec<PortfolioProjectSummary>, String> {
-    use crate::backend::{ExecutionContext, RemoteMcpBackend, SkillBackend};
+    use crate::backend::{ExecutionContext, RemoteSpaceAdapter, SpaceAdapter};
     use crate::ops::{CallerOrigin, SkillOp};
 
-    let mut backend = RemoteMcpBackend::new(
+    let mut backend = RemoteSpaceAdapter::new(
         home.clone(),
         raw_url,
         vec![
@@ -728,44 +745,36 @@ fn fetch_remote_portfolio_projects(
         std::time::Duration::from_secs(10),
     )
     .map_err(|e| e.to_string())?;
+    let _ = backend.refresh_descriptor();
+    let desc_project_id = backend.descriptor().project_id.clone();
     let ctx = ExecutionContext {
         caller: CallerOrigin::HumanOperator,
         enforce_layer_gates: false,
+        single_workspace_only: false,
+        allow_host_admin: true,
+        restrict_consumer_ops: false,
     };
 
-    // Prefer remote portfolio mode; fall back to standard frontier status on single-scope servers.
-    let status_out = match backend.execute(
-        &ctx,
-        SkillOp::Status {
-            stream: None,
-            orient: false,
-            task_id: None,
-            mode: Some("portfolio".to_string()),
-            scan_dir: None,
-            stall_hours: Some(stall_hours),
-            live: check_live,
-            session_id: None,
-            remotes: Vec::new(),
-        },
-    ) {
-        Ok(out) => out,
-        Err(_) => backend
-            .execute(
-                &ctx,
-                SkillOp::Status {
-                    stream: None,
-                    orient: false,
-                    task_id: None,
-                    mode: None,
-                    scan_dir: None,
-                    stall_hours: None,
-                    live: false,
-                    session_id: None,
-                    remotes: Vec::new(),
-                },
-            )
-            .map_err(|e| e.to_string())?,
-    };
+    // Query the remote workspace's single-space frontier via `/v1/space` (never initiating
+    // server-side portfolio federation).
+    let status_out = backend
+        .execute(
+            &ctx,
+            SkillOp::Status {
+                stream: None,
+                orient: false,
+                task_id: None,
+                mode: None,
+                scan_dir: None,
+                stall_hours: None,
+                live: false,
+                all: false,
+                fix: false,
+                session_id: None,
+                remotes: Vec::new(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
     let status_json = status_out.as_json();
 
     let source_tag = format!("remote:{raw_url}");
@@ -788,7 +797,9 @@ fn fetch_remote_portfolio_projects(
         .get("project_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| raw_url.to_string(), ToString::to_string);
+        .map(ToString::to_string)
+        .or_else(|| (!desc_project_id.trim().is_empty()).then_some(desc_project_id))
+        .unwrap_or_else(|| raw_url.to_string());
     let waiting_on_you: Vec<String> = status_json
         .get("needs_you")
         .and_then(Value::as_array)
@@ -809,26 +820,46 @@ fn fetch_remote_portfolio_projects(
                 .filter_map(|t| t.get("id").and_then(Value::as_str).map(ToString::to_string))
                 .collect()
         });
-    let in_progress_tasks: Vec<String> = status_json
-        .get("in_progress")
-        .and_then(Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(|t| t.get("id").and_then(Value::as_str).map(ToString::to_string))
-                .collect()
-        });
-    let blocked_on_external: Vec<String> = status_json
-        .get("blocked")
-        .and_then(Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    let id = t.get("id").and_then(Value::as_str)?;
-                    let wait = t.get("waiting_on").and_then(Value::as_str).unwrap_or("");
-                    Some(format!("task:{id} -> {wait}"))
-                })
-                .collect()
-        });
+    let now_secs = jiff::Timestamp::now().as_second();
+    let stall_secs = i64::try_from(stall_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    let mut in_progress_tasks = Vec::new();
+    let mut stalled_in_progress = Vec::new();
+    if let Some(arr) = status_json.get("in_progress").and_then(Value::as_array) {
+        for t in arr {
+            let Some(id) = t.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            in_progress_tasks.push(id.to_string());
+            if let Some(updated_raw) = t.get("updated_at").and_then(Value::as_str)
+                && let Ok(updated_ts) = updated_raw.parse::<jiff::Timestamp>()
+            {
+                let age_secs = now_secs.saturating_sub(updated_ts.as_second());
+                if age_secs >= stall_secs {
+                    let age_hours = age_secs / 3600;
+                    let title = t.get("title").and_then(Value::as_str).unwrap_or("");
+                    stalled_in_progress.push(format!("{id} ({title}, stalled {age_hours}h)"));
+                }
+            }
+        }
+    }
+    let mut blocked_on_external = Vec::new();
+    let mut external_liveness = BTreeMap::new();
+    if let Some(arr) = status_json.get("blocked").and_then(Value::as_array) {
+        for t in arr {
+            let Some(id) = t.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let wait = t.get("waiting_on").and_then(Value::as_str).unwrap_or("");
+            blocked_on_external.push(format!("task:{id} -> {wait}"));
+            if check_live && !wait.trim().is_empty() {
+                external_liveness.insert(
+                    wait.to_string(),
+                    "remote-unchecked (external liveness checks only run on local host)"
+                        .to_string(),
+                );
+            }
+        }
+    }
     let done_count = status_json
         .get("done_count")
         .and_then(Value::as_u64)
@@ -836,6 +867,8 @@ fn fetch_remote_portfolio_projects(
         .unwrap_or(0);
     let (priority_rank, status_bucket) = if !waiting_on_you.is_empty() {
         (1u8, "waiting_on_you")
+    } else if !stalled_in_progress.is_empty() {
+        (2u8, "stalled_in_progress")
     } else if !ready_tasks.is_empty() {
         (3u8, "ready_now")
     } else if !blocked_on_external.is_empty() {
@@ -854,8 +887,8 @@ fn fetch_remote_portfolio_projects(
         status_bucket: status_bucket.to_string(),
         waiting_on_you,
         blocked_on_external,
-        external_liveness: BTreeMap::new(),
-        stalled_in_progress: Vec::new(),
+        external_liveness,
+        stalled_in_progress,
         ready_tasks,
         in_progress_tasks,
         done_count,
@@ -1050,21 +1083,8 @@ mod tests {
         std_listener.set_nonblocking(true)?;
 
         let app = Router::new().route(
-            "/mcp",
-            post(|Json(body): Json<Value>| async move {
-                let id = body.get("id").cloned().unwrap_or(json!(1));
-                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
-                if method == "initialize" {
-                    return Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "protocolVersion": "2025-03-26",
-                            "capabilities": { "tools": {} },
-                            "serverInfo": { "name": "remote-hub", "version": "0.2.0" }
-                        }
-                    }));
-                }
+            "/v1/space",
+            post(|Json(_body): Json<Value>| async move {
                 let payload = json!({
                     "scanned_count": 1,
                     "stall_threshold_hours": 24,
@@ -1089,12 +1109,8 @@ mod tests {
                     }]
                 });
                 Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": payload.to_string() }],
-                        "structuredContent": payload
-                    }
+                    "ok": true,
+                    "out": crate::ops::SkillOut::Status(payload),
                 }))
             }),
         );

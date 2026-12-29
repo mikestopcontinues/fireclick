@@ -200,8 +200,9 @@ fn validation_ledger_enforces_severity_and_triage_invariants() {
     assert!(brief.contains("Research & Evidence Validator Protocol"));
 
     // Atomic fc_batch upsert + validation + transition succeeds cleanly.
-    let res = fireclick_cli::mcp::invoke_batch_json(
+    let res = fireclick_cli::mcp::invoke_mcp_tool(
         &mut rt,
+        "fc_batch",
         &json!({
             "tasks": [{
                 "id": "t-guard",

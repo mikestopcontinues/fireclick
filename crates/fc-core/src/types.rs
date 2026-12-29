@@ -206,6 +206,10 @@ pub struct TaskRecord {
     pub waiting_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recheck_note: Option<String>,
+    /// Per-premise reviewed snapshots (`entry:<id>` -> `updated_at|status|drifted`, `task:<id>` ->
+    /// `updated_at|status`) so JSONL round trips preserve independent premise review state (R7-H4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rechecked_premises: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_by: Option<String>,
     #[serde(default)]

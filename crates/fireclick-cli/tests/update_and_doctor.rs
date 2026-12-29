@@ -118,12 +118,28 @@ impl MockHttpServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0_u8; 4096];
-                        if let Ok(n) = stream.read(&mut buf)
-                            && n > 0
-                        {
-                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = Vec::with_capacity(1024);
+                        let mut chunk = [0_u8; 1024];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&chunk[..n]);
+                                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                        || req_buf.len() >= 16_384
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                Err(_) => break,
+                            }
+                        }
+                        if !req_buf.is_empty() {
+                            let req_str = String::from_utf8_lossy(&req_buf);
                             let path = req_str
                                 .lines()
                                 .next()
@@ -141,6 +157,7 @@ impl MockHttpServer {
                             let _ = stream.write_all(header.as_bytes());
                             let _ = stream.write_all(&body);
                             let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

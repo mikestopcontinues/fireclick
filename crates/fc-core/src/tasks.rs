@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult, LeaseFenceError, TaskGateError};
 use crate::glob::{glob_matches, normalize_rel_path};
 use crate::redact::redact_secrets;
-use crate::store::{KnowledgeStore, next_timestamp_rfc3339, timestamp_is_after};
+use crate::store::{
+    KnowledgeStore, next_timestamp_after, next_timestamp_rfc3339, timestamp_is_after,
+};
 use crate::types::{
     Anchor, Entry, EntryStatus, Link, LinkRelation, ScopeKind, ScopeRef, TargetKind, TaskKind,
     TaskRecord, TaskStatus,
@@ -147,6 +149,32 @@ pub struct FrontierSummary {
     pub done_count: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskRecheckState {
+    pub rechecked_at: Option<String>,
+    pub premises: Option<std::collections::BTreeMap<String, String>>,
+}
+
+fn entry_premise_snapshot(entry: &Entry) -> String {
+    let mut drifted: Vec<String> = entry
+        .anchors
+        .iter()
+        .filter(|a| a.drifted)
+        .map(super::types::Anchor::display_spec)
+        .collect();
+    drifted.sort();
+    format!(
+        "{}|{}|{}",
+        entry.updated_at,
+        entry.status.as_str(),
+        drifted.join(",")
+    )
+}
+
+fn task_premise_snapshot(task: &TaskRecord) -> String {
+    format!("{}|{}", task.updated_at, task.status.as_str())
+}
+
 impl KnowledgeStore {
     pub fn create_task(&self, input: NewTask) -> Result<TaskRecord, TaskGateError> {
         self.create_task_ext(input, None, None, None)
@@ -159,18 +187,32 @@ impl KnowledgeStore {
         stream: Option<String>,
         not_before_utc: Option<String>,
     ) -> Result<TaskRecord, TaskGateError> {
-        let ts = next_timestamp_rfc3339();
         let title = redact_secrets(input.title.trim());
         let spec = redact_secrets(input.spec.trim());
         let done_when = redact_secrets(input.done_when.trim());
 
-        let id = match input
+        let (id, created_at, updated_at) = if let Some(explicit) = input
             .id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            Some(explicit) => explicit,
-            None => generate_task_id(&title, &ts),
+            let existing = self
+                .get_task_with_recheck_ts(&explicit)
+                .map_err(|e| TaskGateError::Storage(e.to_string()))?;
+            let ts = match existing {
+                Some((ref prev, ref prev_rc)) => next_timestamp_after(
+                    [prev.updated_at.as_str(), prev.created_at.as_str()]
+                        .into_iter()
+                        .chain(prev_rc.rechecked_at.as_deref()),
+                ),
+                None => next_timestamp_rfc3339(),
+            };
+            let created = existing.map_or_else(|| ts.clone(), |(prev, _)| prev.created_at);
+            (explicit, created, ts)
+        } else {
+            let ts = next_timestamp_rfc3339();
+            let generated = generate_task_id(&title, &ts);
+            (generated, ts.clone(), ts)
         };
 
         self.validate_no_requires_cycle(&id, &input.links)?;
@@ -195,11 +237,12 @@ impl KnowledgeStore {
                 .filter(|o| !o.is_empty()),
             waiting_on: None,
             recheck_note: None,
+            rechecked_premises: std::collections::BTreeMap::new(),
             verified_by: None,
             soft_claim_paths: input.soft_claim_paths,
             links: input.links,
-            created_at: ts.clone(),
-            updated_at: ts,
+            created_at,
+            updated_at,
         };
 
         self.put_task(&task)?;
@@ -222,19 +265,19 @@ impl KnowledgeStore {
         task_id: &str,
         links: Vec<Link>,
     ) -> Result<TaskRecord, TaskGateError> {
-        let (mut task, rechecked_at) = self
+        let (mut task, recheck_state) = self
             .get_task_with_recheck_ts(task_id)
             .map_err(|e| TaskGateError::Storage(e.to_string()))?
             .ok_or_else(|| TaskGateError::TaskNotFound(task_id.to_string()))?;
 
         self.validate_no_requires_cycle(task_id, &links)?;
         task.links = links;
-        task.updated_at = next_timestamp_rfc3339();
+        task.updated_at = next_timestamp_after([task.updated_at.as_str()]);
 
         let tx = self
             .savepoint()
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
-        upsert_task_in_tx(&tx, &task, rechecked_at.as_deref())
+        upsert_task_in_tx(&tx, &task, Some(&recheck_state))
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
         tx.commit()
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
@@ -253,26 +296,93 @@ impl KnowledgeStore {
             ));
         }
 
-        let (mut task, _) = self
+        let (mut task, existing_recheck) = self
             .get_task_with_recheck_ts(task_id)
             .map_err(|e| TaskGateError::Storage(e.to_string()))?
             .ok_or_else(|| TaskGateError::TaskNotFound(task_id.to_string()))?;
 
-        let ts = next_timestamp_rfc3339();
+        // R6-H6 + R6-M3: Snapshot every upstream `Uses` premise individually by version/status/drift
+        // instead of inflating a single scalar `rechecked_at` to a future-skewed premise's clock!
+        let reviewed_premises = self
+            .collect_upstream_premise_snapshots(&task)
+            .map_err(|e| TaskGateError::Storage(e.to_string()))?;
+        let ts = next_timestamp_after(
+            [task.updated_at.as_str()]
+                .into_iter()
+                .chain(existing_recheck.rechecked_at.as_deref()),
+        );
         task.recheck_note = Some(cleaned);
+        task.rechecked_premises.clone_from(&reviewed_premises);
         if task.status == TaskStatus::Stale {
             task.status = TaskStatus::Open;
         }
         task.updated_at.clone_from(&ts);
 
+        let new_recheck = TaskRecheckState {
+            rechecked_at: Some(ts),
+            premises: Some(reviewed_premises),
+        };
         let tx = self
             .savepoint()
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
-        upsert_task_in_tx(&tx, &task, Some(&ts))
+        upsert_task_in_tx(&tx, &task, Some(&new_recheck))
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
         tx.commit()
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
         Ok(task)
+    }
+
+    fn collect_upstream_premise_snapshots(
+        &self,
+        task: &TaskRecord,
+    ) -> CoreResult<std::collections::BTreeMap<String, String>> {
+        let mut snaps = std::collections::BTreeMap::new();
+        let mut visited: HashSet<(TargetKind, String)> = HashSet::new();
+        visited.insert((TargetKind::Task, task.id.clone()));
+        let mut queue: Vec<Link> = task
+            .links
+            .iter()
+            .filter(|l| l.relation == LinkRelation::Uses)
+            .cloned()
+            .collect();
+
+        while let Some(link) = queue.pop() {
+            if !visited.insert((link.target_kind, link.target_ref.clone())) {
+                continue;
+            }
+            match link.target_kind {
+                TargetKind::Entry => {
+                    let Some(entry) = self.get_entry(&link.target_ref)? else {
+                        continue;
+                    };
+                    snaps.insert(
+                        format!("entry:{}", entry.id),
+                        entry_premise_snapshot(&entry),
+                    );
+                    for child in entry.links {
+                        if child.relation == LinkRelation::Uses {
+                            queue.push(child);
+                        }
+                    }
+                }
+                TargetKind::Task => {
+                    let Some(upstream_task) = self.get_task(&link.target_ref)? else {
+                        continue;
+                    };
+                    snaps.insert(
+                        format!("task:{}", upstream_task.id),
+                        task_premise_snapshot(&upstream_task),
+                    );
+                    for child in upstream_task.links {
+                        if child.relation == LinkRelation::Uses {
+                            queue.push(child);
+                        }
+                    }
+                }
+                TargetKind::File | TargetKind::SessionTurn => {}
+            }
+        }
+        Ok(snaps)
     }
 
     pub fn get_task(&self, id: &str) -> CoreResult<Option<TaskRecord>> {
@@ -282,14 +392,14 @@ impl KnowledgeStore {
     pub(crate) fn get_task_with_recheck_ts(
         &self,
         id: &str,
-    ) -> CoreResult<Option<(TaskRecord, Option<String>)>> {
+    ) -> CoreResult<Option<(TaskRecord, TaskRecheckState)>> {
         let row = self
             .conn
             .query_row(
                 "SELECT id, scope_kind, scope_id, title, spec, done_when, status,
                         owner, waiting_on, recheck_note, rechecked_at, verified_by,
                         soft_claim_paths_json, links_json, created_at, updated_at,
-                        kind, stream, not_before_utc
+                        kind, stream, not_before_utc, rechecked_premises_json
                  FROM tasks
                  WHERE id = ?1",
                 params![id],
@@ -307,12 +417,12 @@ impl KnowledgeStore {
             .collect())
     }
 
-    fn list_all_tasks_with_recheck_ts(&self) -> CoreResult<Vec<(TaskRecord, Option<String>)>> {
+    fn list_all_tasks_with_recheck_ts(&self) -> CoreResult<Vec<(TaskRecord, TaskRecheckState)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, scope_kind, scope_id, title, spec, done_when, status,
                     owner, waiting_on, recheck_note, rechecked_at, verified_by,
                     soft_claim_paths_json, links_json, created_at, updated_at,
-                    kind, stream, not_before_utc
+                    kind, stream, not_before_utc, rechecked_premises_json
              FROM tasks
              ORDER BY id ASC",
         )?;
@@ -373,23 +483,25 @@ impl KnowledgeStore {
     }
 
     /// Computes effective status: `Stale` if stored status is `Stale` OR any `Uses` target `Entry`
-    /// is `Superseded`, `Withdrawn`, or has any drifted anchor (unless rechecked after `entry.updated_at`).
+    /// is `Superseded`, `Withdrawn`, or has any drifted anchor (unless rechecked for its current snapshot).
     pub fn effective_task_status(&self, task: &TaskRecord) -> CoreResult<TaskStatus> {
-        let rechecked_at = self
+        let mut recheck = self
             .get_task_with_recheck_ts(&task.id)?
-            .and_then(|(_, rts)| rts)
-            .or_else(|| {
-                task.recheck_note
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|_| task.updated_at.clone())
-            });
+            .map_or_default(|(_, rc)| rc);
+        if recheck.premises.is_none() && !task.rechecked_premises.is_empty() {
+            recheck.premises = Some(task.rechecked_premises.clone());
+        }
+        if recheck.rechecked_at.is_none()
+            && task
+                .recheck_note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            recheck.rechecked_at = Some(task.updated_at.clone());
+        }
 
-        let reasons = self.upstream_staleness_reasons(
-            task,
-            task.recheck_note.as_deref(),
-            rechecked_at.as_deref(),
-        )?;
+        let reasons =
+            self.upstream_staleness_reasons(task, task.recheck_note.as_deref(), &recheck)?;
 
         if task.status == TaskStatus::Canceled {
             return Ok(TaskStatus::Canceled);
@@ -401,16 +513,21 @@ impl KnowledgeStore {
     }
 
     pub fn task_staleness_reasons(&self, task: &TaskRecord) -> CoreResult<Vec<String>> {
-        let rechecked_at = self
+        let mut recheck = self
             .get_task_with_recheck_ts(&task.id)?
-            .and_then(|(_, rts)| rts)
-            .or_else(|| {
-                task.recheck_note
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|_| task.updated_at.clone())
-            });
-        self.upstream_staleness_reasons(task, task.recheck_note.as_deref(), rechecked_at.as_deref())
+            .map_or_default(|(_, rc)| rc);
+        if recheck.premises.is_none() && !task.rechecked_premises.is_empty() {
+            recheck.premises = Some(task.rechecked_premises.clone());
+        }
+        if recheck.rechecked_at.is_none()
+            && task
+                .recheck_note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            recheck.rechecked_at = Some(task.updated_at.clone());
+        }
+        self.upstream_staleness_reasons(task, task.recheck_note.as_deref(), &recheck)
     }
 
     /// Evaluates a conditional Horizon pre-answered decision (`open_decision == true` with tag `horizon:preanswered`).
@@ -507,7 +624,7 @@ impl KnowledgeStore {
         &self,
         task: &TaskRecord,
         recheck_note: Option<&str>,
-        rechecked_at: Option<&str>,
+        recheck: &TaskRecheckState,
     ) -> CoreResult<Vec<String>> {
         let has_recheck_note = recheck_note.is_some_and(|n| !n.trim().is_empty());
         let mut reasons = Vec::new();
@@ -562,9 +679,18 @@ impl KnowledgeStore {
                     };
 
                     if let Some(reason) = issue {
-                        let rechecked_since = has_recheck_note
-                            && rechecked_at
-                                .is_some_and(|rc_ts| timestamp_is_after(rc_ts, &entry.updated_at));
+                        let rechecked_since = if !has_recheck_note {
+                            false
+                        } else if let Some(ref premises) = recheck.premises {
+                            let key = format!("entry:{}", entry.id);
+                            let cur_snap = entry_premise_snapshot(&entry);
+                            premises.get(&key).is_some_and(|rev| rev == &cur_snap)
+                        } else {
+                            recheck
+                                .rechecked_at
+                                .as_deref()
+                                .is_some_and(|rc_ts| timestamp_is_after(rc_ts, &entry.updated_at))
+                        };
                         if !rechecked_since {
                             reasons.push(reason);
                         }
@@ -581,10 +707,17 @@ impl KnowledgeStore {
                         continue;
                     };
                     if upstream_task.status == TaskStatus::Stale {
-                        let rechecked_since = has_recheck_note
-                            && rechecked_at.is_some_and(|rc_ts| {
+                        let rechecked_since = if !has_recheck_note {
+                            false
+                        } else if let Some(ref premises) = recheck.premises {
+                            let key = format!("task:{}", upstream_task.id);
+                            let cur_snap = task_premise_snapshot(&upstream_task);
+                            premises.get(&key).is_some_and(|rev| rev == &cur_snap)
+                        } else {
+                            recheck.rechecked_at.as_deref().is_some_and(|rc_ts| {
                                 timestamp_is_after(rc_ts, &upstream_task.updated_at)
-                            });
+                            })
+                        };
                         if !rechecked_since {
                             reasons.push(format!("upstream task '{}' is stale", upstream_task.id));
                         }
@@ -607,19 +740,16 @@ impl KnowledgeStore {
         let mut newly_stale = Vec::new();
         let tx = self.savepoint()?;
 
-        for (mut task, rechecked_at) in all {
+        for (mut task, recheck) in all {
             if matches!(task.status, TaskStatus::Canceled | TaskStatus::Stale) {
                 continue;
             }
-            let reasons = self.upstream_staleness_reasons(
-                &task,
-                task.recheck_note.as_deref(),
-                rechecked_at.as_deref(),
-            )?;
+            let reasons =
+                self.upstream_staleness_reasons(&task, task.recheck_note.as_deref(), &recheck)?;
             if !reasons.is_empty() {
                 task.status = TaskStatus::Stale;
-                task.updated_at = next_timestamp_rfc3339();
-                upsert_task_in_tx(&tx, &task, rechecked_at.as_deref())?;
+                task.updated_at = next_timestamp_after([task.updated_at.as_str()]);
+                upsert_task_in_tx(&tx, &task, Some(&recheck))?;
                 newly_stale.push(task.id);
             }
         }
@@ -635,7 +765,7 @@ impl KnowledgeStore {
         to_status: TaskStatus,
         opts: TransitionOptions,
     ) -> Result<TaskRecord, TaskGateError> {
-        let (mut task, existing_rechecked_at) = self
+        let (mut task, existing_recheck) = self
             .get_task_with_recheck_ts(task_id)
             .map_err(|e| TaskGateError::Storage(e.to_string()))?
             .ok_or_else(|| TaskGateError::TaskNotFound(task_id.to_string()))?;
@@ -644,30 +774,44 @@ impl KnowledgeStore {
             self.verify_and_advance_lease_fence(fence)?;
         }
 
-        let ts = next_timestamp_rfc3339();
-        let is_forced = opts
-            .force
-            .as_deref()
-            .is_some_and(|reason| !reason.trim().is_empty());
-
         let fresh_recheck_note = opts
             .recheck_note
             .as_deref()
             .map(|n| redact_secrets(n.trim()))
             .filter(|n| !n.is_empty());
 
+        let ts = next_timestamp_after(
+            [task.updated_at.as_str()]
+                .into_iter()
+                .chain(existing_recheck.rechecked_at.as_deref()),
+        );
+        let is_forced = opts
+            .force
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty());
+
         let candidate_recheck_note = fresh_recheck_note
             .clone()
             .or_else(|| task.recheck_note.clone());
-        let candidate_rechecked_at = if fresh_recheck_note.is_some() {
-            Some(ts.clone())
+        let candidate_recheck = if fresh_recheck_note.is_some() {
+            let reviewed_premises = self
+                .collect_upstream_premise_snapshots(&task)
+                .map_err(|e| TaskGateError::Storage(e.to_string()))?;
+            TaskRecheckState {
+                rechecked_at: Some(ts.clone()),
+                premises: Some(reviewed_premises),
+            }
         } else {
-            existing_rechecked_at.or_else(|| {
-                task.recheck_note
+            let mut prev = existing_recheck;
+            if prev.rechecked_at.is_none()
+                && task
+                    .recheck_note
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|_| task.updated_at.clone())
-            })
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                prev.rechecked_at = Some(task.updated_at.clone());
+            }
+            prev
         };
 
         if !is_forced {
@@ -736,7 +880,7 @@ impl KnowledgeStore {
                     .upstream_staleness_reasons(
                         &task,
                         candidate_recheck_note.as_deref(),
-                        candidate_rechecked_at.as_deref(),
+                        &candidate_recheck,
                     )
                     .map_err(|e| TaskGateError::Storage(e.to_string()))?;
 
@@ -835,6 +979,9 @@ impl KnowledgeStore {
         }
 
         task.recheck_note = candidate_recheck_note;
+        if let Some(ref premises) = candidate_recheck.premises {
+            task.rechecked_premises.clone_from(premises);
+        }
 
         if let Some(vb) = opts.verified_by {
             let cleaned = redact_secrets(vb.trim());
@@ -852,7 +999,7 @@ impl KnowledgeStore {
         let tx = self
             .savepoint()
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
-        upsert_task_in_tx(&tx, &task, candidate_rechecked_at.as_deref())
+        upsert_task_in_tx(&tx, &task, Some(&candidate_recheck))
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
         if to_status != TaskStatus::InProgress {
             let _ = tx.execute(
@@ -1264,7 +1411,7 @@ impl KnowledgeStore {
             "SELECT id, scope_kind, scope_id, title, spec, done_when, status,
                     owner, waiting_on, recheck_note, rechecked_at, verified_by,
                     soft_claim_paths_json, links_json, created_at, updated_at,
-                    kind, stream, not_before_utc
+                    kind, stream, not_before_utc, rechecked_premises_json
              FROM tasks
              WHERE status = 'in_progress'
              ORDER BY id ASC",
@@ -1681,7 +1828,7 @@ fn find_path_to(
 pub(crate) fn upsert_task_in_tx(
     tx: &DbConn,
     task: &TaskRecord,
-    explicit_rechecked_at: Option<&str>,
+    explicit_recheck: Option<&TaskRecheckState>,
 ) -> CoreResult<()> {
     let title = redact_secrets(&task.title);
     let spec = redact_secrets(&task.spec);
@@ -1690,30 +1837,46 @@ pub(crate) fn upsert_task_in_tx(
     let recheck_note = task.recheck_note.as_deref().map(redact_secrets);
     let verified_by = task.verified_by.as_deref().map(redact_secrets);
 
-    let prior: Option<(Option<String>, Option<String>)> = tx
+    let prior: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT recheck_note, rechecked_at FROM tasks WHERE id = ?1",
+            "SELECT recheck_note, rechecked_at, rechecked_premises_json FROM tasks WHERE id = ?1",
             params![task.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
 
-    let effective_rechecked_at: Option<String> = if let Some(exp) = explicit_rechecked_at {
-        Some(exp.to_string())
-    } else if let Some(ref note) = recheck_note {
-        if note.trim().is_empty() {
-            None
-        } else {
-            match prior {
-                Some((Some(ref old_note), Some(ref old_ts))) if old_note == note => {
-                    Some(old_ts.clone())
+    let (effective_rechecked_at, effective_premises_json): (Option<String>, Option<String>) =
+        if let Some(exp) = explicit_recheck {
+            let p_json = exp
+                .premises
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            (exp.rechecked_at.clone(), p_json)
+        } else if let Some(ref note) = recheck_note {
+            if note.trim().is_empty() {
+                (None, None)
+            } else {
+                // R7-H4: Persist `task.rechecked_premises` directly when present (e.g. JSONL
+                // round-trip into a fresh store!) instead of dropping it to a scalar fallback.
+                let task_premises_json = (!task.rechecked_premises.is_empty())
+                    .then(|| serde_json::to_string(&task.rechecked_premises))
+                    .transpose()?;
+                match prior {
+                    Some((Some(ref old_note), Some(ref old_ts), ref old_prem))
+                        if old_note == note =>
+                    {
+                        (
+                            Some(old_ts.clone()),
+                            task_premises_json.or_else(|| old_prem.clone()),
+                        )
+                    }
+                    _ => (Some(task.updated_at.clone()), task_premises_json),
                 }
-                _ => Some(task.updated_at.clone()),
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            (None, None)
+        };
 
     let claims_json = serde_json::to_string(&task.soft_claim_paths)?;
     let links_json = serde_json::to_string(&task.links)?;
@@ -1723,12 +1886,12 @@ pub(crate) fn upsert_task_in_tx(
             id, scope_kind, scope_id, title, spec, done_when, status,
             owner, waiting_on, recheck_note, rechecked_at, verified_by,
             soft_claim_paths_json, links_json, created_at, updated_at,
-            kind, stream, not_before_utc
+            kind, stream, not_before_utc, rechecked_premises_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19
+            ?17, ?18, ?19, ?20
         )
         ON CONFLICT(id) DO UPDATE SET
             scope_kind = excluded.scope_kind,
@@ -1748,7 +1911,8 @@ pub(crate) fn upsert_task_in_tx(
             updated_at = excluded.updated_at,
             kind = excluded.kind,
             stream = excluded.stream,
-            not_before_utc = excluded.not_before_utc",
+            not_before_utc = excluded.not_before_utc,
+            rechecked_premises_json = excluded.rechecked_premises_json",
         params![
             task.id,
             task.scope.kind.as_str(),
@@ -1769,13 +1933,14 @@ pub(crate) fn upsert_task_in_tx(
             task.kind.map(TaskKind::as_str),
             task.stream,
             task.not_before_utc,
+            effective_premises_json,
         ],
     )?;
 
     Ok(())
 }
 
-fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, Option<String>)> {
+fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, TaskRecheckState)> {
     let scope_kind_raw: String = row.get(1)?;
     let scope_id: String = row.get(2)?;
     let status_raw: String = row.get(6)?;
@@ -1789,6 +1954,10 @@ fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, Option<String>
     let kind_raw: Option<String> = row.get(16)?;
     let stream: Option<String> = row.get(17)?;
     let not_before_utc: Option<String> = row.get(18)?;
+    let premises_raw: Option<String> = row.get(19)?;
+    let premises = premises_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<std::collections::BTreeMap<String, String>>(s).ok());
 
     let record = TaskRecord {
         id: row.get(0)?,
@@ -1806,6 +1975,7 @@ fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, Option<String>
         owner: row.get(7)?,
         waiting_on: row.get(8)?,
         recheck_note: row.get(9)?,
+        rechecked_premises: premises.clone().unwrap_or_default(),
         verified_by: row.get(11)?,
         soft_claim_paths,
         links,
@@ -1813,7 +1983,13 @@ fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, Option<String>
         updated_at: row.get(15)?,
     };
 
-    Ok((record, rechecked_at))
+    Ok((
+        record,
+        TaskRecheckState {
+            rechecked_at,
+            premises,
+        },
+    ))
 }
 
 fn generate_task_id(title: &str, ts: &str) -> String {

@@ -280,9 +280,261 @@ pub struct IncrementalIngestResult {
     pub session: Option<SessionMetadata>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteOutboxRow {
+    pub seq: i64,
+    pub delivery_id: String,
+    pub workspace_root: String,
+    pub destination_url: String,
+    pub session_id: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub from_turn: usize,
+    pub to_turn: usize,
+    pub turns: Vec<TurnInput>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Lossless canonical string identifier for a workspace root used to partition `remote_l2_outbox`
+/// rows across linked Git worktrees sharing one `sessions.db` (R4-H6 + R5-M11).
+/// - Valid UTF-8 paths (not colliding with the binary-escape prefix) are returned verbatim with
+///   ALL significant leading/trailing whitespace preserved (never trimmed!).
+/// - Non-UTF-8 OS paths (and paths starting with the escape prefix) are encoded injectively as
+///   `fc-ospath-hex:<hex>` so distinct filesystem paths can NEVER collide!
+#[must_use]
+pub fn canonical_workspace_key(workspace_root: &Path) -> String {
+    const HEX_PREFIX: &str = "fc-ospath-hex:";
+    let resolved =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = resolved.as_os_str().as_bytes();
+        if let Ok(utf8) = std::str::from_utf8(raw)
+            && !utf8.starts_with(HEX_PREFIX)
+        {
+            return utf8.to_string();
+        }
+        let mut out = String::with_capacity(HEX_PREFIX.len() + raw.len() * 2);
+        out.push_str(HEX_PREFIX);
+        for &b in raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        if let Some(utf8) = resolved.to_str()
+            && !utf8.starts_with(HEX_PREFIX)
+        {
+            return utf8.to_string();
+        }
+        let mut out = String::from(HEX_PREFIX);
+        for unit in resolved.as_os_str().encode_wide() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{unit:04x}");
+        }
+        out
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        if let Some(utf8) = resolved.to_str()
+            && !utf8.starts_with(HEX_PREFIX)
+        {
+            return utf8.to_string();
+        }
+        let mut out = String::from(HEX_PREFIX);
+        for b in resolved.as_os_str().to_string_lossy().as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteOutboxClaim {
+    Job(Box<RemoteOutboxRow>),
+    Busy,
+    Empty,
+}
+
+struct OutboxHeadRow {
+    seq: i64,
+    delivery_id: String,
+    workspace_root: String,
+    destination_url: String,
+    session_id: String,
+    harness: String,
+    title: Option<String>,
+    from_turn: i64,
+    to_turn: i64,
+    turns_json: String,
+    status: String,
+    quarantine_reason: Option<String>,
+    claim_owner: Option<String>,
+    claim_lease_until: i64,
+    attempts: i64,
+    last_error: Option<String>,
+}
+
 pub struct SessionArchive {
     conn: Connection,
     db_path: Option<PathBuf>,
+}
+
+fn sanitize_transfer_role(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "user" | "assistant" | "system" | "tool" | "tool_result" | "developer" => norm,
+        _ => "unknown".to_string(),
+    }
+}
+
+fn sanitize_transfer_signal_class(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" => String::new(),
+        "work" | "chat" | "meta" | "eval" | "ambient" | "monitor" | "system" | "noise" => norm,
+        _ => "work".to_string(),
+    }
+}
+
+fn sanitize_transfer_timestamp(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
+        return Some(ts.to_string());
+    }
+    if let Ok(dt) = trimmed.parse::<jiff::civil::DateTime>() {
+        return Some(dt.to_string());
+    }
+    if let Ok(d) = trimmed.parse::<jiff::civil::Date>() {
+        return Some(d.to_string());
+    }
+    None
+}
+
+/// Returns a completely redacted transfer-safe copy of a `TurnInput`, scrubbing secrets from
+/// content, tool name, and file paths while constraining role, signal class, and timestamp so no
+/// arbitrary metadata can smuggle unredacted text across disk or network boundaries (R3-H7).
+#[must_use]
+pub fn redact_turn_input(turn: &TurnInput) -> TurnInput {
+    TurnInput {
+        role: sanitize_transfer_role(&turn.role),
+        content: redact_secrets(&turn.content),
+        tool_name: turn.tool_name.as_deref().map(redact_secrets),
+        file_paths: turn.file_paths.iter().map(|p| redact_secrets(p)).collect(),
+        signal_class: sanitize_transfer_signal_class(&turn.signal_class),
+        timestamp: sanitize_transfer_timestamp(turn.timestamp.as_deref()),
+    }
+}
+
+/// Returns redacted transfer-safe copies of all `TurnInput` records.
+#[must_use]
+pub fn redact_turns(turns: &[TurnInput]) -> Vec<TurnInput> {
+    turns.iter().map(redact_turn_input).collect()
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> CoreResult<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> CoreResult<()> {
+        self.conn.execute_batch("COMMIT;")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineStopCommitMode {
+    /// Append all incoming turns after the current stored count.
+    Incremental,
+    /// Incoming turns represent a cumulative conversation snapshot: compute the exact suffix
+    /// `&turns[live_existing..]` INSIDE `BEGIN IMMEDIATE` (R8-M2).
+    Cumulative,
+    /// `MessagesAuto`: inside `BEGIN IMMEDIATE`, if `live_existing > 0` and incoming turns match
+    /// the stored prefix from turn 0, slice `&turns[live_existing..]` (or no-op if already covered
+    /// by a concurrent/prior cumulative Stop — R8-M2).
+    AutoPrefixSlice { confirmed_cumulative: bool },
+}
+
+impl SessionArchive {
+    fn resolve_inline_turns_in_tx(
+        &self,
+        session_id: &str,
+        redacted_turns: &[TurnInput],
+        mode: InlineStopCommitMode,
+    ) -> CoreResult<Option<(usize, usize, Vec<TurnInput>)>> {
+        let live_existing = self.session_turn_count(session_id)?;
+        let to_append: &[TurnInput] = match mode {
+            InlineStopCommitMode::Incremental => redacted_turns,
+            InlineStopCommitMode::Cumulative => {
+                if redacted_turns.len() <= live_existing {
+                    return Ok(None);
+                }
+                &redacted_turns[live_existing..]
+            }
+            InlineStopCommitMode::AutoPrefixSlice {
+                confirmed_cumulative,
+            } => {
+                if live_existing == 0 {
+                    redacted_turns
+                } else if self
+                    .turns_match_stored_prefix(session_id, redacted_turns)
+                    .unwrap_or(false)
+                {
+                    if redacted_turns.len() > live_existing {
+                        &redacted_turns[live_existing..]
+                    } else if confirmed_cumulative
+                        || redacted_turns.len() < live_existing
+                        || redacted_turns.len() > 2
+                    {
+                        return Ok(None);
+                    } else {
+                        redacted_turns
+                    }
+                } else {
+                    redacted_turns
+                }
+            }
+        };
+        if to_append.is_empty() {
+            return Ok(None);
+        }
+        let from_turn = live_existing;
+        let to_turn = from_turn + to_append.len().saturating_sub(1);
+        Ok(Some((from_turn, to_turn, to_append.to_vec())))
+    }
 }
 
 impl SessionArchive {
@@ -380,114 +632,858 @@ impl SessionArchive {
     /// cursor in O(1) seek time, atomically committing newly parsed turns and the advanced cursor inside
     /// a single SQLite savepoint. Handles unchanged files (0 bytes read), partial trailing lines without
     /// advancing past incomplete writes, and file truncation or inode replacement without duplicating turns.
+    /// Returned `ingested_turns` are always secret-redacted.
     pub fn ingest_transcript_incremental(
         &self,
         meta: NewSession,
         transcript_path: &Path,
     ) -> CoreResult<IncrementalIngestResult> {
+        self.ingest_transcript_incremental_with_hook(meta, transcript_path, |_, _, _| Ok(()))
+    }
+
+    /// Same as [`Self::ingest_transcript_incremental`], except invokes `before_commit` with the
+    /// secret-redacted delta `(from_turn, to_turn, redacted_turns)` inside the `BEGIN IMMEDIATE`
+    /// transaction BEFORE advancing `session_tail_cursors`. Revalidates the cursor and turn count
+    /// inside `BEGIN IMMEDIATE` and retries on concurrent advancement so two racing Stop hooks
+    /// NEVER duplicate turns or desynchronize the outbox (R4-H5).
+    pub fn ingest_transcript_incremental_with_hook<F>(
+        &self,
+        meta: NewSession,
+        transcript_path: &Path,
+        before_commit: F,
+    ) -> CoreResult<IncrementalIngestResult>
+    where
+        F: FnMut(usize, usize, &[TurnInput]) -> CoreResult<()>,
+    {
+        self.ingest_transcript_incremental_with_barrier(meta, transcript_path, || {}, before_commit)
+    }
+
+    /// Barrier-instrumented incremental transcript ingest for deterministic concurrency verification.
+    /// `after_snapshot` runs immediately after reading `(prev_cursor, existing_turns, delta)` and
+    /// immediately before acquiring `BEGIN IMMEDIATE`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn ingest_transcript_incremental_with_barrier<B, F>(
+        &self,
+        meta: NewSession,
+        transcript_path: &Path,
+        mut after_snapshot: B,
+        mut before_commit: F,
+    ) -> CoreResult<IncrementalIngestResult>
+    where
+        B: FnMut(),
+        F: FnMut(usize, usize, &[TurnInput]) -> CoreResult<()>,
+    {
+        const MAX_CONCURRENT_RETRIES: usize = 16;
         let path_key = canonical_transcript_key(transcript_path);
-        let prev_cursor = self.get_tail_cursor(&meta.session_id, transcript_path)?;
-        let existing_turns = self.session_turn_count(&meta.session_id)?;
+        let mut barrier_fired = false;
 
-        let file_meta = fs_err::metadata(transcript_path)?;
-        let file_len = file_meta.len();
-        let fingerprint = transcript_inode_fingerprint(&file_meta);
+        for _attempt in 0..MAX_CONCURRENT_RETRIES {
+            let prev_cursor = self.get_tail_cursor(&meta.session_id, transcript_path)?;
+            let existing_turns = self.session_turn_count(&meta.session_id)?;
 
-        // Fast-path: identical inode and byte offset -> zero file reads, zero JSON parsing, zero SQL writes.
-        if let Some(ref cur) = prev_cursor
-            && cur.inode_fingerprint == fingerprint
-            && cur.byte_offset == file_len
-        {
+            let file_meta = fs_err::metadata(transcript_path)?;
+            let file_len = file_meta.len();
+            let fingerprint = transcript_inode_fingerprint(&file_meta);
+
+            // Fast-path: identical inode and byte offset -> zero file reads, zero SQL writes.
+            if let Some(ref cur) = prev_cursor
+                && cur.inode_fingerprint == fingerprint
+                && cur.byte_offset == file_len
+            {
+                return Ok(IncrementalIngestResult {
+                    ingested_turns: Vec::new(),
+                    from_turn: existing_turns,
+                    to_turn: existing_turns,
+                    bytes_read: 0,
+                    cursor: cur.clone(),
+                    was_reset: false,
+                    session: None,
+                });
+            }
+
+            let delta = read_transcript_delta(
+                transcript_path,
+                file_len,
+                &fingerprint,
+                prev_cursor.as_ref(),
+            )?;
+
+            if !barrier_fired {
+                barrier_fired = true;
+                after_snapshot();
+            }
+
+            let tx = ImmediateTx::begin(&self.conn)?;
+            // R4-H5: Revalidate authoritative cursor & turn count INSIDE `BEGIN IMMEDIATE`.
+            let live_cursor = self.get_tail_cursor(&meta.session_id, transcript_path)?;
+            let live_existing = self.session_turn_count(&meta.session_id)?;
+            if live_cursor != prev_cursor || live_existing != existing_turns {
+                drop(tx);
+                continue;
+            }
+
+            let raw_new_turns: Vec<TurnInput> =
+                if delta.was_reset || (live_cursor.is_none() && live_existing > 0) {
+                    if delta.parsed_turns.len() > live_existing {
+                        delta.parsed_turns[live_existing..].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    delta.parsed_turns
+                };
+            let new_turns = redact_turns(&raw_new_turns);
+
+            let from_turn = live_existing;
+            let new_turn_seq = live_existing + new_turns.len();
+            let to_turn = if new_turns.is_empty() {
+                live_existing
+            } else {
+                new_turn_seq.saturating_sub(1)
+            };
+            let ts = next_timestamp_rfc3339();
+            let updated_cursor = TranscriptTailCursor {
+                session_id: meta.session_id.clone(),
+                transcript_path: path_key,
+                byte_offset: delta.new_byte_offset,
+                inode_fingerprint: fingerprint,
+                turn_seq: new_turn_seq,
+                updated_at: ts,
+            };
+
+            // Enforce exact `Some(from_turn)` starting index so concurrent writers can never shift indices.
+            let session_meta = if new_turns.is_empty() {
+                None
+            } else {
+                Some(self.ingest_session_idempotent(
+                    meta.clone(),
+                    &new_turns,
+                    None,
+                    Some(from_turn),
+                )?)
+            };
+            self.conn.execute(
+                "INSERT INTO session_tail_cursors (
+                    session_id, transcript_path, byte_offset, inode_fingerprint, turn_seq, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(session_id, transcript_path) DO UPDATE SET
+                    byte_offset = excluded.byte_offset,
+                    inode_fingerprint = excluded.inode_fingerprint,
+                    turn_seq = excluded.turn_seq,
+                    updated_at = excluded.updated_at",
+                params![
+                    updated_cursor.session_id,
+                    updated_cursor.transcript_path,
+                    i64::try_from(updated_cursor.byte_offset).unwrap_or(i64::MAX),
+                    updated_cursor.inode_fingerprint,
+                    i64::try_from(updated_cursor.turn_seq).unwrap_or(i64::MAX),
+                    updated_cursor.updated_at,
+                ],
+            )?;
+            if !new_turns.is_empty() {
+                before_commit(from_turn, to_turn, &new_turns)?;
+            }
+            tx.commit()?;
+
             return Ok(IncrementalIngestResult {
-                ingested_turns: Vec::new(),
-                from_turn: existing_turns,
-                to_turn: existing_turns,
-                bytes_read: 0,
-                cursor: cur.clone(),
-                was_reset: false,
-                session: None,
+                ingested_turns: new_turns,
+                from_turn,
+                to_turn,
+                bytes_read: delta.bytes_read,
+                cursor: updated_cursor,
+                was_reset: delta.was_reset,
+                session: session_meta,
             });
         }
 
-        let delta = read_transcript_delta(
-            transcript_path,
-            file_len,
-            &fingerprint,
-            prev_cursor.as_ref(),
-        )?;
+        Err(CoreError::InvalidArgument(format!(
+            "exceeded concurrent retry limit while ingesting transcript for session '{}'",
+            meta.session_id
+        )))
+    }
 
-        let new_turns: Vec<TurnInput> =
-            if delta.was_reset || (prev_cursor.is_none() && existing_turns > 0) {
-                if delta.parsed_turns.len() > existing_turns {
-                    delta.parsed_turns[existing_turns..].to_vec()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                delta.parsed_turns
+    /// Returns `true` when `candidate` (redacted) matches the stored archived turns starting at
+    /// index `0` for `session_id` (used to distinguish cumulative transcripts from incremental
+    /// turn batches in inline Stop hooks — R4-M2).
+    pub fn turns_match_stored_prefix(
+        &self,
+        session_id: &str,
+        candidate: &[TurnInput],
+    ) -> CoreResult<bool> {
+        let existing_count = self.session_turn_count(session_id)?;
+        if existing_count == 0 || candidate.is_empty() {
+            return Ok(false);
+        }
+        let check_len = existing_count.min(candidate.len());
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_index, role, inline_content, blob_sha256
+             FROM session_turns
+             WHERE session_id = ?1 AND turn_index >= 0 AND turn_index < ?2
+             ORDER BY turn_index ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, i64::try_from(check_len).unwrap_or(i64::MAX)],
+            |r| {
+                Ok((
+                    r.get::<i64>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<Option<String>>(2)?,
+                    r.get::<Option<String>>(3)?,
+                ))
+            },
+        )?;
+        let mut matched = 0usize;
+        for row in rows {
+            let (idx_i64, ex_role, ex_inline, ex_blob_sha) = row?;
+            let Ok(idx) = usize::try_from(idx_i64) else {
+                return Ok(false);
             };
+            if idx != matched || idx >= check_len {
+                return Ok(false);
+            }
+            let ex_content = if let Some(c) = ex_inline {
+                c
+            } else if let Some(sha) = ex_blob_sha {
+                let gz: Vec<u8> = self.conn.query_row(
+                    "SELECT gzip_bytes FROM session_blobs WHERE sha256 = ?1",
+                    params![sha],
+                    |r| r.get(0),
+                )?;
+                gzip_decompress(&gz)?
+            } else {
+                String::new()
+            };
+            let cand = redact_turn_input(&candidate[idx]);
+            if ex_role != cand.role || ex_content != cand.content {
+                return Ok(false);
+            }
+            matched += 1;
+        }
+        Ok(matched == check_len)
+    }
 
-        let from_turn = existing_turns;
-        let new_turn_seq = existing_turns + new_turns.len();
-        let to_turn = if new_turns.is_empty() {
-            existing_turns
-        } else {
-            new_turn_seq.saturating_sub(1)
-        };
-        let ts = next_timestamp_rfc3339();
-        let updated_cursor = TranscriptTailCursor {
-            session_id: meta.session_id.clone(),
-            transcript_path: path_key,
-            byte_offset: delta.new_byte_offset,
-            inode_fingerprint: fingerprint,
-            turn_seq: new_turn_seq,
-            updated_at: ts,
-        };
+    /// Atomically ingests newly appended transcript turns, advances `session_tail_cursors`, AND
+    /// inserts a redacted, workspace+destination-bound pending row into `remote_l2_outbox` inside
+    /// ONE single `BEGIN IMMEDIATE` transaction (R3-H10 + R4-H5 + R4-H6).
+    pub fn ingest_transcript_incremental_with_remote_outbox(
+        &self,
+        meta: NewSession,
+        transcript_path: &Path,
+        workspace_root: &str,
+        destination_url: &str,
+    ) -> CoreResult<IncrementalIngestResult> {
+        self.ingest_transcript_incremental_with_remote_outbox_barrier(
+            meta,
+            transcript_path,
+            workspace_root,
+            destination_url,
+            || {},
+        )
+    }
 
-        let sp = crate::store::StoreSavepoint::new(&self.conn)?;
-        let session_meta = if new_turns.is_empty() {
-            None
-        } else {
-            Some(self.ingest_session(meta, &new_turns)?)
-        };
-        sp.execute(
-            "INSERT INTO session_tail_cursors (
-                session_id, transcript_path, byte_offset, inode_fingerprint, turn_seq, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(session_id, transcript_path) DO UPDATE SET
-                byte_offset = excluded.byte_offset,
-                inode_fingerprint = excluded.inode_fingerprint,
-                turn_seq = excluded.turn_seq,
-                updated_at = excluded.updated_at",
-            params![
-                updated_cursor.session_id,
-                updated_cursor.transcript_path,
-                i64::try_from(updated_cursor.byte_offset).unwrap_or(i64::MAX),
-                updated_cursor.inode_fingerprint,
-                i64::try_from(updated_cursor.turn_seq).unwrap_or(i64::MAX),
-                updated_cursor.updated_at,
-            ],
-        )?;
-        sp.commit()?;
+    /// Barrier-instrumented variant of [`Self::ingest_transcript_incremental_with_remote_outbox`].
+    pub fn ingest_transcript_incremental_with_remote_outbox_barrier<B>(
+        &self,
+        meta: NewSession,
+        transcript_path: &Path,
+        workspace_root: &str,
+        destination_url: &str,
+        after_snapshot: B,
+    ) -> CoreResult<IncrementalIngestResult>
+    where
+        B: FnMut(),
+    {
+        let norm_dest = crate::config::normalize_remote_base_url(destination_url);
+        let ws_key = workspace_root.to_string();
+        let session_id = meta.session_id.clone();
+        let harness = meta.harness.clone();
+        let title = meta.title.as_deref().map(redact_secrets);
+        self.ingest_transcript_incremental_with_barrier(
+            meta,
+            transcript_path,
+            after_snapshot,
+            |from_turn, to_turn, redacted_turns| {
+                let _ = self.insert_remote_outbox_in_tx(
+                    &ws_key,
+                    &norm_dest,
+                    &session_id,
+                    &harness,
+                    title.as_deref(),
+                    from_turn,
+                    to_turn,
+                    redacted_turns,
+                    None,
+                )?;
+                Ok(())
+            },
+        )
+    }
 
-        Ok(IncrementalIngestResult {
-            ingested_turns: new_turns,
+    /// Atomically ingests inline turns into `sessions.db` AND inserts a redacted,
+    /// workspace+destination-bound pending row into `remote_l2_outbox` inside ONE `BEGIN IMMEDIATE`
+    /// transaction (R3-H8, R3-H10, R4-H6).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn ingest_session_with_remote_outbox(
+        &self,
+        meta: NewSession,
+        turns: &[TurnInput],
+        workspace_root: &str,
+        destination_url: &str,
+    ) -> CoreResult<Option<(usize, usize, String)>> {
+        self.ingest_inline_stop_with_remote_outbox(
+            meta,
+            turns,
+            workspace_root,
+            destination_url,
+            None,
+            InlineStopCommitMode::Incremental,
+        )
+    }
+
+    /// Atomically claims an optional `event_key` in `inline_stop_events`, computes any cumulative
+    /// suffix against live stored turns, ingests redacted turns into `sessions.db`, and inserts a
+    /// pending `remote_l2_outbox` row inside ONE `BEGIN IMMEDIATE` transaction (R7-M1 + R8-M2).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn ingest_inline_stop_with_remote_outbox(
+        &self,
+        meta: NewSession,
+        turns: &[TurnInput],
+        workspace_root: &str,
+        destination_url: &str,
+        event_key: Option<&str>,
+        mode: InlineStopCommitMode,
+    ) -> CoreResult<Option<(usize, usize, String)>> {
+        if turns.is_empty() {
+            return Ok(None);
+        }
+        let redacted_turns = redact_turns(turns);
+        let redacted_title = meta.title.as_deref().map(redact_secrets);
+        let norm_dest = crate::config::normalize_remote_base_url(destination_url);
+        let ws_key = workspace_root;
+        let session_id = meta.session_id.clone();
+        let harness = meta.harness.clone();
+
+        let tx = ImmediateTx::begin(&self.conn)?;
+        if let Some(ek) = event_key {
+            let ts = next_timestamp_rfc3339();
+            let inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id, ek, ts],
+            )?;
+            if inserted == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
+        let Some((from_turn, to_turn, append_turns)) =
+            self.resolve_inline_turns_in_tx(&session_id, &redacted_turns, mode)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let _ = self.ingest_session_idempotent(meta, &append_turns, None, Some(from_turn))?;
+        let delivery_id = self.insert_remote_outbox_in_tx(
+            ws_key,
+            &norm_dest,
+            &session_id,
+            &harness,
+            redacted_title.as_deref(),
             from_turn,
             to_turn,
-            bytes_read: delta.bytes_read,
-            cursor: updated_cursor,
-            was_reset: delta.was_reset,
-            session: session_meta,
-        })
+            &append_turns,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(Some((from_turn, to_turn, delivery_id)))
+    }
+
+    /// Atomically claims an optional `event_key` in `inline_stop_events`, computes any cumulative
+    /// suffix against live stored turns, AND ingests redacted inline turns into `sessions.db`
+    /// inside ONE `BEGIN IMMEDIATE` transaction (R7-M1 + R8-M2).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn ingest_inline_stop_idempotent(
+        &self,
+        meta: NewSession,
+        turns: &[TurnInput],
+        event_key: Option<&str>,
+        mode: InlineStopCommitMode,
+    ) -> CoreResult<Option<(usize, usize, Vec<TurnInput>)>> {
+        if turns.is_empty() {
+            return Ok(None);
+        }
+        let redacted_turns = redact_turns(turns);
+        let session_id = meta.session_id.clone();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        if let Some(ek) = event_key {
+            let ts = next_timestamp_rfc3339();
+            let inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id, ek, ts],
+            )?;
+            if inserted == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
+        let Some((from_turn, to_turn, append_turns)) =
+            self.resolve_inline_turns_in_tx(&session_id, &redacted_turns, mode)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let _ = self.ingest_session_idempotent(meta, &append_turns, None, Some(from_turn))?;
+        tx.commit()?;
+        Ok(Some((from_turn, to_turn, append_turns)))
+    }
+
+    /// Explicitly enqueues a redacted remote L2 delivery into `remote_l2_outbox` partitioned by
+    /// `workspace_root` (R4-H6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_remote_outbox(
+        &self,
+        workspace_root: &str,
+        destination_url: &str,
+        session_id: &str,
+        harness: &str,
+        title: Option<&str>,
+        from_turn: usize,
+        to_turn: usize,
+        turns: &[TurnInput],
+        explicit_delivery_id: Option<&str>,
+    ) -> CoreResult<String> {
+        let redacted_turns = redact_turns(turns);
+        let redacted_title = title.map(redact_secrets);
+        let norm_dest = crate::config::normalize_remote_base_url(destination_url);
+        let ws_key = workspace_root;
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let did = self.insert_remote_outbox_in_tx(
+            ws_key,
+            &norm_dest,
+            session_id,
+            harness,
+            redacted_title.as_deref(),
+            from_turn,
+            to_turn,
+            &redacted_turns,
+            explicit_delivery_id,
+        )?;
+        tx.commit()?;
+        Ok(did)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_remote_outbox_in_tx(
+        &self,
+        workspace_root: &str,
+        norm_dest: &str,
+        session_id: &str,
+        harness: &str,
+        redacted_title: Option<&str>,
+        from_turn: usize,
+        to_turn: usize,
+        redacted_turns: &[TurnInput],
+        explicit_delivery_id: Option<&str>,
+    ) -> CoreResult<String> {
+        let turns_json = serde_json::to_string(redacted_turns)?;
+        let delivery_id = if let Some(id) = explicit_delivery_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            id.to_string()
+        } else {
+            let canonical_id_json = serde_json::to_string(&(
+                "fireclick-remote-l2-v2",
+                workspace_root,
+                norm_dest,
+                session_id,
+                harness,
+                redacted_title,
+                from_turn,
+                to_turn,
+                redacted_turns,
+            ))?;
+            sha256_hex(canonical_id_json.as_bytes())
+        };
+        let ts = next_timestamp_rfc3339();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO remote_l2_outbox (
+                delivery_id, workspace_root, destination_url, session_id, harness, title,
+                from_turn, to_turn, turns_json, status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?10)",
+            params![
+                delivery_id,
+                workspace_root,
+                norm_dest,
+                session_id,
+                harness,
+                redacted_title,
+                i64::try_from(from_turn).unwrap_or(0),
+                i64::try_from(to_turn).unwrap_or(0),
+                turns_json,
+                ts,
+            ],
+        )?;
+        Ok(delivery_id)
+    }
+
+    /// Claims the strictly oldest pending row for `workspace_root` in `remote_l2_outbox` using an
+    /// exclusive `BEGIN IMMEDIATE` transaction. Partitioning by `workspace_root` prevents linked
+    /// Git worktrees mounted to different servers from interfering with or quarantining each
+    /// other's valid deliveries (R4-H6).
+    pub fn claim_next_remote_outbox_job(
+        &self,
+        workspace_root: &str,
+        owner: &str,
+        lease_secs: i64,
+    ) -> CoreResult<RemoteOutboxClaim> {
+        let now_secs = jiff::Timestamp::now().as_second();
+        let lease_until = now_secs.saturating_add(lease_secs.max(5));
+        let ts = next_timestamp_rfc3339();
+        let ws_key = workspace_root;
+        let tx = ImmediateTx::begin(&self.conn)?;
+
+        let head: Option<OutboxHeadRow> = self
+            .conn
+            .query_row(
+                "SELECT seq, delivery_id, workspace_root, destination_url, session_id, harness,
+                        title, from_turn, to_turn, turns_json, status, quarantine_reason,
+                        claim_owner, claim_lease_until, attempts, last_error
+                 FROM remote_l2_outbox
+                 WHERE status = 'pending' AND workspace_root = ?1
+                 ORDER BY seq ASC
+                 LIMIT 1",
+                params![ws_key],
+                |r| {
+                    Ok(OutboxHeadRow {
+                        seq: r.get(0)?,
+                        delivery_id: r.get(1)?,
+                        workspace_root: r.get(2)?,
+                        destination_url: r.get(3)?,
+                        session_id: r.get(4)?,
+                        harness: r.get(5)?,
+                        title: r.get(6)?,
+                        from_turn: r.get(7)?,
+                        to_turn: r.get(8)?,
+                        turns_json: r.get(9)?,
+                        status: r.get(10)?,
+                        quarantine_reason: r.get(11)?,
+                        claim_owner: r.get(12)?,
+                        claim_lease_until: r.get(13)?,
+                        attempts: r.get(14)?,
+                        last_error: r.get(15)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(head) = head else {
+            tx.commit()?;
+            return Ok(RemoteOutboxClaim::Empty);
+        };
+
+        if let Some(ref existing_owner) = head.claim_owner
+            && existing_owner != owner
+            && head.claim_lease_until > now_secs
+        {
+            tx.commit()?;
+            return Ok(RemoteOutboxClaim::Busy);
+        }
+
+        let updated = self.conn.execute(
+            "UPDATE remote_l2_outbox
+             SET claim_owner = ?1, claim_lease_until = ?2, attempts = attempts + 1, updated_at = ?3
+             WHERE seq = ?4
+               AND status = 'pending'
+               AND workspace_root = ?5
+               AND (claim_owner IS NULL OR claim_owner = ?1 OR claim_lease_until <= ?6)",
+            params![owner, lease_until, ts, head.seq, ws_key, now_secs],
+        )?;
+        tx.commit()?;
+
+        if updated == 0 {
+            return Ok(RemoteOutboxClaim::Busy);
+        }
+
+        let turns: Vec<TurnInput> = serde_json::from_str(&head.turns_json)?;
+        Ok(RemoteOutboxClaim::Job(Box::new(RemoteOutboxRow {
+            seq: head.seq,
+            delivery_id: head.delivery_id,
+            workspace_root: head.workspace_root,
+            destination_url: head.destination_url,
+            session_id: head.session_id,
+            harness: head.harness,
+            title: head.title,
+            from_turn: usize::try_from(head.from_turn).unwrap_or(0),
+            to_turn: usize::try_from(head.to_turn).unwrap_or(0),
+            turns,
+            status: head.status,
+            quarantine_reason: head.quarantine_reason,
+            attempts: u32::try_from(head.attempts.saturating_add(1)).unwrap_or(u32::MAX),
+            last_error: head.last_error,
+        })))
+    }
+
+    /// Removes a successfully delivered outbox row ONLY if still owned by `owner`.
+    pub fn complete_remote_outbox_job(&self, seq: i64, owner: &str) -> CoreResult<bool> {
+        let deleted = self.conn.execute(
+            "DELETE FROM remote_l2_outbox WHERE seq = ?1 AND claim_owner = ?2",
+            params![seq, owner],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Releases a claimed outbox row back to pending with an error note ONLY if still owned by `owner`.
+    pub fn release_remote_outbox_job(
+        &self,
+        seq: i64,
+        owner: &str,
+        err_msg: &str,
+    ) -> CoreResult<bool> {
+        let ts = next_timestamp_rfc3339();
+        let updated = self.conn.execute(
+            "UPDATE remote_l2_outbox
+             SET claim_owner = NULL, claim_lease_until = 0, last_error = ?3, updated_at = ?4
+             WHERE seq = ?1 AND claim_owner = ?2",
+            params![seq, owner, err_msg, ts],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Marks a claimed outbox row as quarantined (e.g. destination mismatch) ONLY if still owned by `owner`.
+    pub fn quarantine_remote_outbox_job(
+        &self,
+        seq: i64,
+        owner: &str,
+        reason: &str,
+    ) -> CoreResult<bool> {
+        let ts = next_timestamp_rfc3339();
+        let updated = self.conn.execute(
+            "UPDATE remote_l2_outbox
+             SET status = 'quarantined', quarantine_reason = ?3,
+                 claim_owner = NULL, claim_lease_until = 0, updated_at = ?4
+             WHERE seq = ?1 AND claim_owner = ?2",
+            params![seq, owner, reason, ts],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Quarantines all eligible (unclaimed or lease-expired) pending rows belonging to
+    /// `workspace_root` when that workspace is unmounted from remote mode. Never steals an active
+    /// worker lease (R4-M7) and never affects other linked worktrees (R4-H6).
+    pub fn quarantine_all_pending_remote_outbox(
+        &self,
+        workspace_root: &str,
+        reason: &str,
+    ) -> CoreResult<usize> {
+        let now_secs = jiff::Timestamp::now().as_second();
+        let ts = next_timestamp_rfc3339();
+        let ws_key = workspace_root;
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let updated = self.conn.execute(
+            "UPDATE remote_l2_outbox
+             SET status = 'quarantined', quarantine_reason = ?1,
+                 claim_owner = NULL, claim_lease_until = 0, updated_at = ?2
+             WHERE status = 'pending'
+               AND workspace_root = ?3
+               AND (claim_owner IS NULL OR claim_lease_until <= ?4)",
+            params![reason, ts, ws_key, now_secs],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn count_remote_outbox_by_status(&self, status: &str) -> CoreResult<usize> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM remote_l2_outbox WHERE status = ?1",
+            params![status],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+
+    pub fn count_remote_outbox_by_status_for_workspace(
+        &self,
+        workspace_root: &str,
+        status: &str,
+    ) -> CoreResult<usize> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM remote_l2_outbox WHERE workspace_root = ?1 AND status = ?2",
+            params![workspace_root, status],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+
+    pub fn list_remote_outbox(&self, status: Option<&str>) -> CoreResult<Vec<RemoteOutboxRow>> {
+        let sql = if status.is_some() {
+            "SELECT seq, delivery_id, workspace_root, destination_url, session_id, harness, title,
+                    from_turn, to_turn, turns_json, status, quarantine_reason, attempts, last_error
+             FROM remote_l2_outbox WHERE status = ?1 ORDER BY seq ASC"
+        } else {
+            "SELECT seq, delivery_id, workspace_root, destination_url, session_id, harness, title,
+                    from_turn, to_turn, turns_json, status, quarantine_reason, attempts, last_error
+             FROM remote_l2_outbox ORDER BY seq ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |r: &DbRow| -> DbResult<RemoteOutboxRow> {
+            let turns_json: String = r.get(9)?;
+            let turns: Vec<TurnInput> = serde_json::from_str(&turns_json).unwrap_or_default();
+            Ok(RemoteOutboxRow {
+                seq: r.get(0)?,
+                delivery_id: r.get(1)?,
+                workspace_root: r.get(2)?,
+                destination_url: r.get(3)?,
+                session_id: r.get(4)?,
+                harness: r.get(5)?,
+                title: r.get(6)?,
+                from_turn: usize::try_from(r.get::<i64>(7)?).unwrap_or(0),
+                to_turn: usize::try_from(r.get::<i64>(8)?).unwrap_or(0),
+                turns,
+                status: r.get(10)?,
+                quarantine_reason: r.get(11)?,
+                attempts: u32::try_from(r.get::<i64>(12)?).unwrap_or(0),
+                last_error: r.get(13)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(st) = status {
+            for row in stmt.query_map(params![st], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map([], map_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_remote_outbox_for_workspace(
+        &self,
+        workspace_root: &str,
+        status: Option<&str>,
+    ) -> CoreResult<Vec<RemoteOutboxRow>> {
+        Ok(self
+            .list_remote_outbox(status)?
+            .into_iter()
+            .filter(|r| r.workspace_root == workspace_root)
+            .collect())
+    }
+
+    /// Durable unbounded SQLite lookup for committed inline Stop event IDs (R6-M2).
+    pub fn has_inline_stop_event(&self, session_id: &str, event_key: &str) -> CoreResult<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM inline_stop_events WHERE session_id = ?1 AND event_key = ?2",
+                params![session_id, event_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Atomically records a committed inline Stop event ID in `sessions.db` (R6-M2).
+    /// Returns `Ok(true)` if newly recorded, `Ok(false)` if already present.
+    pub fn record_inline_stop_event(&self, session_id: &str, event_key: &str) -> CoreResult<bool> {
+        let ts = next_timestamp_rfc3339();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, event_key, ts],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Permanently records disclosure taint for `(session_id, workspace_root)` in `sessions.db`
+    /// for the full lifetime of the session archive, partitioned by physical workspace root so
+    /// linked Git worktrees sharing one `sessions.db` never collide or self-taint (R7-H1 + R9-H1).
+    ///
+    /// Conflict rule: repeating the exact same reason keeps it; any distinct or direct foreign
+    /// reason monotonically upgrades the stored reason to `"foreign_workspace_activity"`.
+    pub fn record_disclosure_taint(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        reason: &str,
+    ) -> CoreResult<()> {
+        let ts = next_timestamp_rfc3339();
+        self.conn.execute(
+            "INSERT INTO session_disclosure_taint (session_id, workspace_root, reason, tainted_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_id, workspace_root) DO UPDATE SET
+                 reason = CASE
+                     WHEN session_disclosure_taint.reason = excluded.reason
+                     THEN session_disclosure_taint.reason
+                     ELSE 'foreign_workspace_activity'
+                 END,
+                 tainted_at = excluded.tainted_at",
+            params![session_id, workspace_root, redact_secrets(reason), ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn disclosure_taint_reason(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+    ) -> CoreResult<Option<String>> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT reason FROM session_disclosure_taint
+                 WHERE session_id = ?1 AND workspace_root = ?2",
+                params![session_id, workspace_root],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn is_disclosure_tainted(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+    ) -> CoreResult<bool> {
+        Ok(self
+            .disclosure_taint_reason(session_id, workspace_root)?
+            .is_some())
+    }
+
+    /// Permanently records that `session_id` touched `workspace_root` (surviving compaction and
+    /// 7-day ephemeral hook-state pruning, partitioned per linked worktree — R7-H1 + R9-H1).
+    pub fn record_workspace_touch(&self, session_id: &str, workspace_root: &str) -> CoreResult<()> {
+        let ts = next_timestamp_rfc3339();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO session_workspace_touches (session_id, workspace_root, touched_at)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, workspace_root, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_workspace_touch(&self, session_id: &str, workspace_root: &str) -> CoreResult<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM session_workspace_touches
+                 WHERE session_id = ?1 AND workspace_root = ?2",
+                params![session_id, workspace_root],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     fn init_schema(&self) -> CoreResult<()> {
         self.conn.execute_batch(
             r"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
@@ -565,8 +1561,76 @@ impl SessionArchive {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (session_id, transcript_path)
             );
+
+            CREATE TABLE IF NOT EXISTS session_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL DEFAULT '',
+                applied_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS inline_stop_events (
+                session_id TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                committed_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, event_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS session_disclosure_taint (
+                session_id TEXT NOT NULL,
+                workspace_root TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                tainted_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, workspace_root)
+            );
+
+            CREATE TABLE IF NOT EXISTS session_workspace_touches (
+                session_id TEXT NOT NULL,
+                workspace_root TEXT NOT NULL DEFAULT '',
+                touched_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, workspace_root)
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_l2_outbox (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                delivery_id TEXT NOT NULL UNIQUE,
+                workspace_root TEXT NOT NULL DEFAULT '',
+                destination_url TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                title TEXT,
+                from_turn INTEGER NOT NULL,
+                to_turn INTEGER NOT NULL,
+                turns_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                quarantine_reason TEXT,
+                claim_owner TEXT,
+                claim_lease_until INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_remote_l2_outbox_status_seq
+                ON remote_l2_outbox(status, seq);
             ",
         )?;
+        // Backfill new columns on pre-existing `sessions.db` databases safely BEFORE creating
+        // indexes referencing those columns.
+        let _ = self.conn.execute(
+            "ALTER TABLE session_deliveries ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE remote_l2_outbox ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_remote_l2_outbox_ws_status_seq
+             ON remote_l2_outbox(workspace_root, status, seq)",
+            [],
+        );
         Ok(())
     }
 
@@ -576,9 +1640,80 @@ impl SessionArchive {
         meta: NewSession,
         turns: &[TurnInput],
     ) -> CoreResult<SessionMetadata> {
+        self.ingest_session_idempotent(meta, turns, None, None)
+    }
+
+    /// Idempotent, transactionally deduplicated session turn ingestion with conflict detection.
+    /// - Replaying an identical `delivery_id` + canonical delivery representation (all persisted
+    ///   session metadata + starting index + redacted turns) returns existing metadata without duplicates.
+    /// - Replaying the same `delivery_id` with ANY differing persisted field (or empty stored digest)
+    ///   OR writing divergent turn metadata/content at an occupied `(session_id, turn_index)` returns
+    ///   an explicit error and rolls back the entire savepoint (R3-M4 + R4-M3).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn ingest_session_idempotent(
+        &self,
+        meta: NewSession,
+        turns: &[TurnInput],
+        delivery_id: Option<&str>,
+        from_turn: Option<usize>,
+    ) -> CoreResult<SessionMetadata> {
         let ts = next_timestamp_rfc3339();
+        let redacted_turns = redact_turns(turns);
+        let redacted_title = meta.title.as_deref().map(redact_secrets);
+        let signal_class = if meta.signal_class.trim().is_empty() {
+            "work".to_string()
+        } else {
+            meta.signal_class.trim().to_ascii_lowercase()
+        };
+        let payload_sha256 = sha256_hex(
+            serde_json::to_string(&(
+                "fc-delivery-v2",
+                &meta.session_id,
+                &meta.project_id,
+                &meta.org_id,
+                &meta.harness,
+                &meta.parent_session_id,
+                &signal_class,
+                &redacted_title,
+                from_turn,
+                &redacted_turns,
+            ))?
+            .as_bytes(),
+        );
         let sp = crate::store::StoreSavepoint::new(&self.conn)?;
         let tx = &self.conn;
+
+        let clean_delivery_id = delivery_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(did) = clean_delivery_id {
+            let already_applied: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT session_id, payload_sha256 FROM session_deliveries WHERE delivery_id = ?1",
+                    params![did],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((prev_sid, prev_sha)) = already_applied {
+                if prev_sid != meta.session_id || prev_sha.is_empty() || prev_sha != payload_sha256
+                {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "conflicting replay for delivery_id '{did}': canonical delivery payload or metadata differs from previously committed delivery"
+                    )));
+                }
+                if let Some(stored) = tx
+                    .query_row(
+                        "SELECT session_id, project_id, org_id, harness, parent_session_id,
+                                lineage_root_id, signal_class, title, started_at, updated_at, turn_count
+                         FROM sessions WHERE session_id = ?1",
+                        params![meta.session_id],
+                        row_to_session_meta,
+                    )
+                    .optional()?
+                {
+                    sp.commit()?;
+                    return Ok(egress_redact_meta(stored));
+                }
+            }
+        }
 
         let lineage_root_id = match meta.parent_session_id.as_deref() {
             Some(parent_id) if !parent_id.trim().is_empty() => {
@@ -594,20 +1729,13 @@ impl SessionArchive {
             _ => meta.session_id.clone(),
         };
 
-        let redacted_title = meta.title.as_deref().map(redact_secrets);
-        let signal_class = if meta.signal_class.trim().is_empty() {
-            "work".to_string()
-        } else {
-            meta.signal_class.trim().to_ascii_lowercase()
-        };
-
-        let first_hist_ts = turns
+        let first_hist_ts = redacted_turns
             .iter()
             .filter_map(|t| t.timestamp.as_deref())
             .map(str::trim)
             .find(|s| !s.is_empty())
             .map(ToString::to_string);
-        let last_hist_ts = turns
+        let last_hist_ts = redacted_turns
             .iter()
             .rev()
             .filter_map(|t| t.timestamp.as_deref())
@@ -650,7 +1778,9 @@ impl SessionArchive {
             params![meta.session_id],
             |r| r.get(0),
         )?;
-        let start_idx = existing_max.map_or(0usize, |m| usize::try_from(m + 1).unwrap_or(0));
+        let start_idx = from_turn.unwrap_or_else(|| {
+            existing_max.map_or(0usize, |m| usize::try_from(m + 1).unwrap_or(0))
+        });
 
         let prior_open_failures: i64 = tx
             .query_row(
@@ -662,12 +1792,11 @@ impl SessionArchive {
         let mut has_open_failure = prior_open_failures > 0;
         let mut recent_paths: Vec<String> = Vec::new();
 
-        for (offset, turn) in turns.iter().enumerate() {
+        for (offset, turn) in redacted_turns.iter().enumerate() {
             let turn_idx = start_idx + offset;
-            let redacted_content = redact_secrets(&turn.content);
-            let redacted_tool = turn.tool_name.as_deref().map(redact_secrets);
-            let redacted_paths: Vec<String> =
-                turn.file_paths.iter().map(|p| redact_secrets(p)).collect();
+            let redacted_content = turn.content.clone();
+            let redacted_tool = turn.tool_name.clone();
+            let redacted_paths = turn.file_paths.clone();
             if !redacted_paths.is_empty() {
                 recent_paths.clone_from(&redacted_paths);
             }
@@ -701,8 +1830,8 @@ impl SessionArchive {
                 .filter(|s| !s.is_empty())
                 .map_or_else(next_timestamp_rfc3339, ToString::to_string);
             let tool_for_episode = redacted_tool.clone();
-            tx.execute(
-                "INSERT INTO session_turns (
+            let inserted_rows = tx.execute(
+                "INSERT OR IGNORE INTO session_turns (
                     session_id, turn_index, role, inline_content, blob_sha256,
                     tool_name, file_paths_json, signal_class, created_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -718,6 +1847,82 @@ impl SessionArchive {
                     turn_ts,
                 ],
             )?;
+
+            if inserted_rows == 0 {
+                // Verify EVERY semantically material persisted field matches identically (safe retry)
+                // or reject with explicit error + rollback (R3-M4 + R4-M3).
+                type StoredTurnRow = (
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                    String,
+                    String,
+                );
+                let existing_row: Option<StoredTurnRow> = tx
+                    .query_row(
+                        "SELECT role, inline_content, blob_sha256, tool_name, file_paths_json,
+                                signal_class, created_at
+                         FROM session_turns
+                         WHERE session_id = ?1 AND turn_index = ?2",
+                        params![meta.session_id, i64::try_from(turn_idx).unwrap_or(0)],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some((
+                    ex_role,
+                    ex_inline,
+                    ex_blob_sha,
+                    ex_tool,
+                    ex_paths_json,
+                    ex_signal,
+                    ex_created_at,
+                )) = existing_row
+                {
+                    let ex_content = if let Some(c) = ex_inline {
+                        c
+                    } else if let Some(sha) = ex_blob_sha {
+                        let gz: Vec<u8> = tx.query_row(
+                            "SELECT gzip_bytes FROM session_blobs WHERE sha256 = ?1",
+                            params![sha],
+                            |r| r.get(0),
+                        )?;
+                        gzip_decompress(&gz)?
+                    } else {
+                        String::new()
+                    };
+                    let ts_conflicts = turn
+                        .timestamp
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|explicit_ts| ex_created_at != explicit_ts);
+                    if ex_role != turn.role
+                        || ex_content != redacted_content
+                        || ex_tool != redacted_tool
+                        || ex_paths_json != paths_json
+                        || ex_signal != turn_signal
+                        || ts_conflicts
+                    {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "conflicting turn content or metadata at session '{}' turn_index {turn_idx}: refusing to overwrite or ignore divergent turn history",
+                            meta.session_id
+                        )));
+                    }
+                }
+                continue;
+            }
 
             tx.execute(
                 "INSERT INTO session_turns_fts (
@@ -783,6 +1988,15 @@ impl SessionArchive {
             "UPDATE sessions SET turn_count = ?1, updated_at = ?2 WHERE session_id = ?3",
             params![total_turns, updated_ts, meta.session_id],
         )?;
+
+        if let Some(did) = clean_delivery_id {
+            tx.execute(
+                "INSERT INTO session_deliveries (delivery_id, session_id, payload_sha256, applied_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(delivery_id) DO NOTHING",
+                params![did, meta.session_id, payload_sha256, ts],
+            )?;
+        }
 
         let stored = tx.query_row(
             "SELECT session_id, project_id, org_id, harness, parent_session_id,
@@ -2506,6 +3720,501 @@ mod tests {
         assert!(r_trunc.was_reset);
         assert!(r_trunc.ingested_turns.is_empty());
         assert_eq!(archive.session_turn_count("sess-o1")?, 103);
+
+        Ok(())
+    }
+
+    #[test]
+    fn idempotent_delivery_and_transactional_hook_rollback_preserve_order_and_redaction()
+    -> CoreResult<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let archive = SessionArchive::open(&tmp.path().join("sessions.db"))?;
+        let transcript = tmp.path().join("secret-session.jsonl");
+        let secret = concat!("sk", "-proj-TestCanarySecretTokenValue1234567890ABCD");
+        std::fs::write(
+            &transcript,
+            format!("{{\"role\":\"user\",\"content\":\"Rotate key {secret} now\"}}\n"),
+        )?;
+
+        // If `before_commit` fails (e.g. outbox disk write fails), cursor MUST roll back!
+        let err = archive.ingest_transcript_incremental_with_hook(
+            NewSession::work("sess-tx", "proj-tx", "claude-code"),
+            &transcript,
+            |_, _, _| {
+                Err(CoreError::InvalidArgument(
+                    "simulated outbox failure".into(),
+                ))
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(archive.session_turn_count("sess-tx")?, 0);
+        assert!(archive.get_tail_cursor("sess-tx", &transcript)?.is_none());
+
+        // Succeeding retry ingests the exact same turn and returns redacted content!
+        let ok = archive.ingest_transcript_incremental_with_hook(
+            NewSession::work("sess-tx", "proj-tx", "claude-code"),
+            &transcript,
+            |_from, _to, turns| {
+                assert!(
+                    !turns[0].content.contains(secret),
+                    "before_commit must receive redacted turns"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(ok.ingested_turns.len(), 1);
+        assert!(!ok.ingested_turns[0].content.contains(secret));
+        assert_eq!(archive.session_turn_count("sess-tx")?, 1);
+
+        // Idempotent remote receiver replay: same delivery_id or overlapping from_turn produces zero duplicates!
+        let turns_0_1 = vec![
+            TurnInput::new("user", "Segment 1 turn 0"),
+            TurnInput::new("assistant", "Segment 1 turn 1"),
+        ];
+        let m1 = archive.ingest_session_idempotent(
+            NewSession::work("sess-idem", "proj-idem", "claude-code"),
+            &turns_0_1,
+            Some("delivery-seg-1"),
+            Some(0),
+        )?;
+        assert_eq!(m1.turn_count, 2);
+
+        // Exact replay of delivery-seg-1
+        let m1_dup = archive.ingest_session_idempotent(
+            NewSession::work("sess-idem", "proj-idem", "claude-code"),
+            &turns_0_1,
+            Some("delivery-seg-1"),
+            Some(0),
+        )?;
+        assert_eq!(m1_dup.turn_count, 2);
+
+        // Different delivery_id overlapping same from_turn=0..2 + adding turn 2
+        let turns_overlap = vec![
+            TurnInput::new("user", "Segment 1 turn 0"),
+            TurnInput::new("assistant", "Segment 1 turn 1"),
+            TurnInput::new("user", "Segment 2 turn 2"),
+        ];
+        let m2 = archive.ingest_session_idempotent(
+            NewSession::work("sess-idem", "proj-idem", "claude-code"),
+            &turns_overlap,
+            Some("delivery-seg-2"),
+            Some(0),
+        )?;
+        assert_eq!(m2.turn_count, 3);
+        let all = archive.read_session_turns(
+            &SessionQueryContext::same_project("proj-idem"),
+            "sess-idem",
+            0,
+            10,
+        )?;
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].content, "Segment 1 turn 0");
+        assert_eq!(all[1].content, "Segment 1 turn 1");
+        assert_eq!(all[2].content, "Segment 2 turn 2");
+
+        // Verify FTS has no duplicate rows for turn_index=0.
+        let fts_count: i64 = archive.conn.query_row(
+            "SELECT COUNT(*) FROM session_turns_fts WHERE session_id = 'sess-idem'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fts_count, 3);
+
+        // R3-M4: Conflicting delivery_id OR conflicting turn content at same turn_index MUST fail and roll back!
+        let conflicting_same_did = archive.ingest_session_idempotent(
+            NewSession::work("sess-idem", "proj-idem", "claude-code"),
+            &[TurnInput::new("user", "DIVERGENT PAYLOAD")],
+            Some("delivery-seg-1"),
+            Some(0),
+        );
+        assert!(
+            conflicting_same_did.is_err(),
+            "R3-M4: conflicting payload for existing delivery_id must fail"
+        );
+        let conflicting_new_did = archive.ingest_session_idempotent(
+            NewSession::work("sess-idem", "proj-idem", "claude-code"),
+            &[TurnInput::new("user", "DIVERGENT TURN 0")],
+            Some("delivery-conflict-range"),
+            Some(0),
+        );
+        assert!(
+            conflicting_new_did.is_err(),
+            "R3-M4: conflicting turn content at existing turn_index must fail"
+        );
+        // Verify the rejected delivery_id was rolled back and NOT recorded in session_deliveries!
+        let conflict_recorded: i64 = archive.conn.query_row(
+            "SELECT COUNT(*) FROM session_deliveries WHERE delivery_id = 'delivery-conflict-range'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(conflict_recorded, 0);
+
+        // R3-H7: Secret canary in timestamp, role, signal_class, content, tool_name, file_paths is completely scrubbed!
+        let dirty_turn = TurnInput {
+            role: format!("user-{secret}"),
+            content: format!("token {secret}"),
+            tool_name: Some(format!("bash {secret}")),
+            file_paths: vec![format!("path/{secret}.txt")],
+            signal_class: format!("work-{secret}"),
+            timestamp: Some(format!("2026-01-01T00:00:00Z-{secret}")),
+        };
+        let cleaned = redact_turn_input(&dirty_turn);
+        let cleaned_json = serde_json::to_string(&cleaned)?;
+        assert!(
+            !cleaned_json.contains(secret),
+            "R3-H7: redact_turn_input must scrub secrets from all fields: {cleaned_json}"
+        );
+        assert_eq!(cleaned.role, "unknown");
+        assert_eq!(cleaned.signal_class, "work");
+        assert!(cleaned.timestamp.is_none());
+
+        // R3-H10 + R3-M2 + R3-M3 + R4-H6: Atomic SQLite outbox commits with cursor, partitions by
+        // workspace_root, enforces exclusive owner-bound claims, and drains >100 jobs in FIFO order!
+        for i in 0..105usize {
+            archive.enqueue_remote_outbox(
+                "/tmp/ws-bulk",
+                "http://127.0.0.1:8787",
+                "sess-bulk",
+                "claude-code",
+                Some("Bulk"),
+                i,
+                i,
+                &[TurnInput::new("user", format!("Bulk turn {i}"))],
+                None,
+            )?;
+        }
+        assert_eq!(
+            archive.count_remote_outbox_by_status_for_workspace("/tmp/ws-bulk", "pending")?,
+            105
+        );
+        let first_claim = archive.claim_next_remote_outbox_job("/tmp/ws-bulk", "worker-1", 60)?;
+        let first_row = match first_claim {
+            RemoteOutboxClaim::Job(r) => *r,
+            other @ (RemoteOutboxClaim::Busy | RemoteOutboxClaim::Empty) => {
+                panic!("expected first job claim, got {other:?}")
+            }
+        };
+        assert_eq!(first_row.from_turn, 0);
+        // Second concurrent worker sees Busy while lease is unexpired!
+        assert_eq!(
+            archive.claim_next_remote_outbox_job("/tmp/ws-bulk", "worker-2", 60)?,
+            RemoteOutboxClaim::Busy
+        );
+        // Wrong owner cannot delete or release worker-1's row!
+        assert!(!archive.complete_remote_outbox_job(first_row.seq, "worker-2")?);
+        assert!(archive.complete_remote_outbox_job(first_row.seq, "worker-1")?);
+        // Drain remaining 104 rows cleanly in strict FIFO order (no 100-job ceiling!).
+        let mut drained = 1usize;
+        while let RemoteOutboxClaim::Job(row) =
+            archive.claim_next_remote_outbox_job("/tmp/ws-bulk", "worker-1", 60)?
+        {
+            assert_eq!(row.from_turn, drained);
+            assert!(archive.complete_remote_outbox_job(row.seq, "worker-1")?);
+            drained += 1;
+        }
+        assert_eq!(drained, 105);
+        assert_eq!(archive.count_remote_outbox_by_status("pending")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_round5_deterministic_barrier_concurrency_canonical_replay_redaction_and_lease_safe_quarantine()
+    -> CoreResult<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let db_path = tmp.path().join("sessions.db");
+        let transcript_path = tmp.path().join("session.jsonl");
+        let ws_key = canonical_workspace_key(tmp.path());
+
+        // 1. Round 5 Gate #5 (High 5): Deterministic barrier concurrency test!
+        //    Seed session with 10 turns (0..=9), append 2 new turns (10..=11), then run TWO
+        //    concurrent OS threads synchronized with a `Barrier::new(2)` right between snapshot
+        //    read and `BEGIN IMMEDIATE` acquisition!
+        let mut initial_lines = String::new();
+        for i in 0..10usize {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            initial_lines.push_str(&format!(
+                "{{\"role\":\"{role}\",\"content\":\"Seed turn {i}\"}}\n"
+            ));
+        }
+        fs_err::write(&transcript_path, &initial_lines)?;
+
+        let seed_archive = SessionArchive::open(&db_path)?;
+        let seed_meta = NewSession::work("sess-barrier-1", "proj-1", "claude-code");
+        let seed_res =
+            seed_archive.ingest_transcript_incremental(seed_meta.clone(), &transcript_path)?;
+        assert_eq!(seed_res.ingested_turns.len(), 10);
+        assert_eq!(seed_archive.session_turn_count("sess-barrier-1")?, 10);
+
+        // Append turns 10 and 11.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)?;
+            writeln!(
+                f,
+                "{{\"role\":\"user\",\"content\":\"Turn 10 concurrent delta\"}}"
+            )?;
+            writeln!(
+                f,
+                "{{\"role\":\"assistant\",\"content\":\"Turn 11 concurrent delta\"}}"
+            )?;
+        }
+        let expected_len = fs_err::metadata(&transcript_path)?.len();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let db_p = db_path.clone();
+            let tp = transcript_path.clone();
+            let ws = ws_key.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            let m = seed_meta.clone();
+            handles.push(std::thread::spawn(move || -> CoreResult<usize> {
+                let arc = SessionArchive::open(&db_p)?;
+                let res = arc.ingest_transcript_incremental_with_remote_outbox_barrier(
+                    m,
+                    &tp,
+                    &ws,
+                    "https://space.example.test",
+                    move || {
+                        b.wait();
+                    },
+                )?;
+                Ok(res.ingested_turns.len())
+            }));
+        }
+
+        let mut counts = Vec::new();
+        for h in handles {
+            let n = h
+                .join()
+                .map_err(|_| CoreError::InvalidArgument("worker thread panicked".into()))??;
+            counts.push(n);
+        }
+        counts.sort_unstable();
+        assert_eq!(
+            counts,
+            vec![0, 2],
+            "R4-H5: under deterministic barrier race, exactly one Stop commits the 2 new turns and the other retries to a 0-turn no-op"
+        );
+        assert_eq!(
+            seed_archive.session_turn_count("sess-barrier-1")?,
+            12,
+            "R4-H5: local archive must contain exactly 12 turns with zero duplicates"
+        );
+        let outbox_rows =
+            seed_archive.list_remote_outbox_for_workspace(&ws_key, Some("pending"))?;
+        assert_eq!(
+            outbox_rows.len(),
+            1,
+            "R4-H5: remote_l2_outbox must contain exactly 1 matching delivery row"
+        );
+        assert_eq!(outbox_rows[0].from_turn, 10);
+        assert_eq!(outbox_rows[0].to_turn, 11);
+        let cursor = seed_archive
+            .get_tail_cursor("sess-barrier-1", &transcript_path)?
+            .ok_or_else(|| CoreError::InvalidArgument("missing cursor".into()))?;
+        assert_eq!(cursor.turn_seq, 12);
+        assert_eq!(cursor.byte_offset, expected_len);
+
+        // 2. R4-M1: Non-date numeric canary in timestamp MUST be rejected (None), while valid
+        //    ISO-8601 / RFC 3339 timestamps serialize canonically.
+        let mut numeric_canary_turn = TurnInput::new("user", "hi");
+        numeric_canary_turn.timestamp = Some("4111-1111-1111-1111".to_string());
+        assert!(
+            redact_turn_input(&numeric_canary_turn).timestamp.is_none(),
+            "R4-M1: non-date numeric canary must never pass timestamp sanitization"
+        );
+        let mut valid_ts_turn = TurnInput::new("user", "hi");
+        valid_ts_turn.timestamp = Some("2026-12-28T12:00:00Z".to_string());
+        assert_eq!(
+            redact_turn_input(&valid_ts_turn).timestamp.as_deref(),
+            Some("2026-12-28T12:00:00Z")
+        );
+
+        // 3. R4-M3: Canonical delivery replay equality rejects differing harness/title, empty stored
+        //    digest, AND differing turn metadata (`tool_name`, `file_paths`, `signal_class`, `timestamp`)!
+        let mut meta_a = NewSession::work("sess-replay-m3", "proj-1", "claude-code");
+        meta_a.title = Some("Original Title".to_string());
+        let turn_a = TurnInput {
+            role: "tool".to_string(),
+            content: "ran check".to_string(),
+            tool_name: Some("bash".to_string()),
+            file_paths: vec!["src/a.rs".to_string()],
+            signal_class: "work".to_string(),
+            timestamp: Some("2026-12-28T10:00:00Z".to_string()),
+        };
+        let _ = seed_archive.ingest_session_idempotent(
+            meta_a.clone(),
+            std::slice::from_ref(&turn_a),
+            Some("deliv-m3-1"),
+            Some(0),
+        )?;
+        // Identical replay succeeds cleanly.
+        let _ = seed_archive.ingest_session_idempotent(
+            meta_a.clone(),
+            std::slice::from_ref(&turn_a),
+            Some("deliv-m3-1"),
+            Some(0),
+        )?;
+        // Same delivery_id + turns but different title -> REJECTED!
+        let mut meta_diff_title = meta_a.clone();
+        meta_diff_title.title = Some("Tampered Title".to_string());
+        assert!(
+            seed_archive
+                .ingest_session_idempotent(
+                    meta_diff_title,
+                    std::slice::from_ref(&turn_a),
+                    Some("deliv-m3-1"),
+                    Some(0),
+                )
+                .is_err(),
+            "R4-M3: replay with changed title must be rejected"
+        );
+        // Same delivery_id + turns but different harness -> REJECTED!
+        let mut meta_diff_harness = meta_a.clone();
+        meta_diff_harness.harness = "codex".to_string();
+        assert!(
+            seed_archive
+                .ingest_session_idempotent(
+                    meta_diff_harness,
+                    std::slice::from_ref(&turn_a),
+                    Some("deliv-m3-1"),
+                    Some(0),
+                )
+                .is_err(),
+            "R4-M3: replay with changed harness must be rejected"
+        );
+        // New delivery_id targeting occupied index 0 with identical text but changed tool_name -> REJECTED!
+        let mut turn_diff_tool = turn_a.clone();
+        turn_diff_tool.tool_name = Some("write_file".to_string());
+        assert!(
+            seed_archive
+                .ingest_session_idempotent(
+                    meta_a.clone(),
+                    std::slice::from_ref(&turn_diff_tool),
+                    Some("deliv-m3-2"),
+                    Some(0),
+                )
+                .is_err(),
+            "R4-M3: occupied index with divergent tool_name must be rejected"
+        );
+        // Legacy empty `payload_sha256` row in `session_deliveries` must NEVER bypass verification!
+        seed_archive.conn.execute(
+            "INSERT INTO session_deliveries (delivery_id, session_id, payload_sha256, applied_at)
+             VALUES ('deliv-empty-sha', 'sess-replay-m3', '', '2026-12-28T10:00:00Z')",
+            [],
+        )?;
+        assert!(
+            seed_archive
+                .ingest_session_idempotent(
+                    meta_a,
+                    std::slice::from_ref(&turn_a),
+                    Some("deliv-empty-sha"),
+                    Some(0),
+                )
+                .is_err(),
+            "R4-M3: empty stored payload_sha256 must not bypass replay check"
+        );
+
+        // 4. R4-M7: Bulk quarantine MUST NOT steal an actively leased outbox job!
+        let ws_lease = "/tmp/ws-lease-m7";
+        let _ = seed_archive.enqueue_remote_outbox(
+            ws_lease,
+            "https://x.example.test",
+            "sess-lease",
+            "claude-code",
+            None,
+            0,
+            0,
+            &[TurnInput::new("user", "leased job")],
+            None,
+        )?;
+        let _ = seed_archive.enqueue_remote_outbox(
+            ws_lease,
+            "https://x.example.test",
+            "sess-lease",
+            "claude-code",
+            None,
+            1,
+            1,
+            &[TurnInput::new("user", "unclaimed job")],
+            None,
+        )?;
+        let claimed =
+            match seed_archive.claim_next_remote_outbox_job(ws_lease, "live-worker", 60)? {
+                RemoteOutboxClaim::Job(r) => *r,
+                other @ (RemoteOutboxClaim::Busy | RemoteOutboxClaim::Empty) => {
+                    panic!("expected Job claim, got {other:?}")
+                }
+            };
+        let q_cnt = seed_archive.quarantine_all_pending_remote_outbox(ws_lease, "unmounted")?;
+        assert_eq!(
+            q_cnt, 1,
+            "R4-M7: bulk quarantine must quarantine only unclaimed/expired rows, leaving active lease intact"
+        );
+        assert!(
+            seed_archive.complete_remote_outbox_job(claimed.seq, "live-worker")?,
+            "R4-M7: live worker must retain ownership and complete its leased delivery cleanly"
+        );
+
+        // 5. R5-M11 (Counterexample #11): Lossless outbox partition keys preserve significant
+        //    trailing whitespace and distinguish non-UTF-8 Unix paths!
+        let ws_plain = tmp.path().join("wt-space");
+        let ws_trailing_space = tmp.path().join("wt-space ");
+        fs_err::create_dir_all(&ws_plain)?;
+        fs_err::create_dir_all(&ws_trailing_space)?;
+        let key_plain = canonical_workspace_key(&ws_plain);
+        let key_trailing = canonical_workspace_key(&ws_trailing_space);
+        assert_ne!(
+            key_plain, key_trailing,
+            "R5-M11: distinct worktree directories differing only by trailing whitespace must have distinct partition keys"
+        );
+        let _ = seed_archive.enqueue_remote_outbox(
+            &key_plain,
+            "https://x.example.test",
+            "sess-plain",
+            "claude-code",
+            None,
+            0,
+            0,
+            &[TurnInput::new("user", "plain")],
+            None,
+        )?;
+        let _ = seed_archive.enqueue_remote_outbox(
+            &key_trailing,
+            "https://y.example.test",
+            "sess-trailing",
+            "claude-code",
+            None,
+            0,
+            0,
+            &[TurnInput::new("user", "trailing")],
+            None,
+        )?;
+        // Quarantining `key_plain` MUST NOT touch `key_trailing`!
+        assert_eq!(
+            seed_archive.quarantine_all_pending_remote_outbox(&key_plain, "unmounted plain")?,
+            1
+        );
+        assert_eq!(
+            seed_archive.count_remote_outbox_by_status_for_workspace(&key_trailing, "pending")?,
+            1,
+            "R5-M11: trailing-whitespace partition must stay isolated from plain partition"
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
+            let p_fe = Path::new(OsStr::from_bytes(b"/tmp/fc-nonutf8-\xfe"));
+            let p_ff = Path::new(OsStr::from_bytes(b"/tmp/fc-nonutf8-\xff"));
+            assert_ne!(
+                canonical_workspace_key(p_fe),
+                canonical_workspace_key(p_ff),
+                "R5-M11: distinct non-UTF-8 Unix paths must never collide"
+            );
+        }
 
         Ok(())
     }

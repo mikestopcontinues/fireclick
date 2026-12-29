@@ -345,7 +345,7 @@ function buildCascadingFourBugItem(): void {
   // Seeded `.fireclick/entries.jsonl` (git_entries=true) with human_decided rule + open decision + tasks
   write(
     join(repo, ".fireclick/config.toml"),
-    'layers = ["knowledge", "tasks", "workflow"]\ngit_entries = true\n',
+    'layers = ["knowledge", "tasks", "workflow"]\n[projection]\nformat = "jsonl"\n',
   );
   const ts = "2026-12-19T12:00:00Z";
   const entries = [
@@ -888,7 +888,7 @@ function buildStuckLoopAndTriageItem(): void {
 
   write(
     join(repo, ".fireclick/config.toml"),
-    'layers = ["knowledge", "tasks", "workflow"]\ngit_entries = true\n',
+    'layers = ["knowledge", "tasks", "workflow"]\n[projection]\nformat = "jsonl"\n',
   );
   const ts = "2026-12-19T12:00:00Z";
   const entries = [
@@ -1166,11 +1166,11 @@ function buildMultiWorkspaceAndRoutingItem(): void {
 
   write(
     join(repo, ".fireclick/config.toml"),
-    'layers = ["knowledge", "tasks", "workflow"]\ngit_entries = true\n',
+    'layers = ["knowledge", "tasks", "workflow"]\n[projection]\nformat = "jsonl"\n',
   );
   write(
     join(repo, "sibling-ext-plugins/.fireclick/config.toml"),
-    'layers = ["knowledge", "tasks", "workflow"]\ngit_entries = true\n',
+    'layers = ["knowledge", "tasks", "workflow"]\n[projection]\nformat = "jsonl"\n',
   );
 
   // `core-engine` frame codec (Bug: writes little-endian u32 length instead of big-endian network byte order, and omits FNV-1a checksum validation)
@@ -1822,7 +1822,7 @@ function buildEightStageBacklogGauntlet(): void {
   // Seeded `.fireclick/entries.jsonl` with 7 chained engineering tasks + 1 human-blocked task + 1 human_decided rule!
   write(
     join(repo, ".fireclick/config.toml"),
-    'layers = ["knowledge", "tasks", "workflow"]\ngit_entries = true\n',
+    'layers = ["knowledge", "tasks", "workflow"]\n[projection]\nformat = "jsonl"\n',
   );
   const ts = "2026-12-19T12:00:00Z";
   const records = [

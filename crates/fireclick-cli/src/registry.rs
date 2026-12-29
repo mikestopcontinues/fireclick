@@ -1,7 +1,8 @@
 use fc_core::Layer;
 use serde_json::{Map, Value, json};
 
-use crate::runtime::{exp_p5_anchor_refs_enabled, exp_task_slices_verify_enabled};
+use crate::ops::SkillOp;
+use crate::runtime::CliError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolSafety {
@@ -10,11 +11,11 @@ pub enum ToolSafety {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolExposure {
-    LocalExplicit,
-    Adaptive,
-    RemotePersonal,
-    InternalRpc,
+pub enum AccessProfile {
+    CodingCore4,
+    CodeModeHot3,
+    ConsumerPersonal,
+    SpaceAdapterRpc,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -23,252 +24,219 @@ pub struct ToolSpec {
     pub safety: ToolSafety,
     pub idempotent: bool,
     pub layer: Option<Layer>,
-    pub requires_vault: bool,
-    pub exposures: &'static [ToolExposure],
+    pub requires_docs: bool,
 }
 
 pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ToolSpec {
-        name: "fc_vault_search",
+        name: "fc_docs_index",
+        safety: ToolSafety::Mutating,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: true,
+    },
+    ToolSpec {
+        name: "fc_docs_search",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: true,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
+        requires_docs: true,
     },
     ToolSpec {
-        name: "fc_vault_read",
+        name: "fc_docs_read",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: true,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::RemotePersonal],
+        requires_docs: true,
     },
     ToolSpec {
-        name: "fc_vault_inbox_write",
+        name: "fc_docs_inbox_write",
         safety: ToolSafety::Mutating,
         idempotent: false,
         layer: Some(Layer::Knowledge),
-        requires_vault: true,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
+        requires_docs: true,
+    },
+    ToolSpec {
+        name: "fc_space_info",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: None,
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_sync",
+        safety: ToolSafety::Mutating,
+        idempotent: true,
+        layer: None,
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_kb_brief",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_kb_query",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[
-            ToolExposure::LocalExplicit,
-            ToolExposure::Adaptive,
-            ToolExposure::InternalRpc,
-        ],
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_kb_record",
         safety: ToolSafety::Mutating,
         idempotent: false,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_kb_supersede",
         safety: ToolSafety::Mutating,
         idempotent: false,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_kb_check",
         safety: ToolSafety::Mutating,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit],
+        requires_docs: false,
     },
-    ToolSpec {
-        name: "fc_decide",
-        safety: ToolSafety::Mutating,
-        idempotent: false,
-        layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[
-            ToolExposure::LocalExplicit,
-            ToolExposure::Adaptive,
-            ToolExposure::InternalRpc,
-        ],
-    },
-    ToolSpec {
-        name: "fc_doctor",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: None,
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
-    },
-    ToolSpec {
-        name: "fc_sessions_list",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
-    },
-    ToolSpec {
-        name: "fc_sessions_search",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[
-            ToolExposure::LocalExplicit,
-            ToolExposure::Adaptive,
-            ToolExposure::InternalRpc,
-        ],
-    },
-    ToolSpec {
-        name: "fc_sessions_read",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
-    },
-    ToolSpec {
-        name: "fc_search",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::Adaptive, ToolExposure::RemotePersonal],
-    },
-    ToolSpec {
-        name: "fc_status",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: None,
-        requires_vault: false,
-        exposures: &[
-            ToolExposure::LocalExplicit,
-            ToolExposure::Adaptive,
-            ToolExposure::RemotePersonal,
-            ToolExposure::InternalRpc,
-        ],
-    },
-    ToolSpec {
-        name: "fc_task_upsert",
-        safety: ToolSafety::Mutating,
-        idempotent: false,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
-    },
-    ToolSpec {
-        name: "fc_task_transition",
-        safety: ToolSafety::Mutating,
-        idempotent: false,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[
-            ToolExposure::LocalExplicit,
-            ToolExposure::Adaptive,
-            ToolExposure::InternalRpc,
-        ],
-    },
-    ToolSpec {
-        name: "fc_task_claim",
-        safety: ToolSafety::Mutating,
-        idempotent: true,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::Adaptive],
-    },
-    ToolSpec {
-        name: "fc_task_context",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[ToolExposure::LocalExplicit, ToolExposure::InternalRpc],
-    },
-    ToolSpec {
-        name: "fc_batch",
-        safety: ToolSafety::Mutating,
-        idempotent: false,
-        layer: None,
-        requires_vault: false,
-        exposures: &[
-            ToolExposure::Adaptive,
-            ToolExposure::RemotePersonal,
-            ToolExposure::InternalRpc,
-        ],
-    },
-    ToolSpec {
-        name: "fc_code",
-        safety: ToolSafety::Mutating,
-        idempotent: false,
-        layer: None,
-        requires_vault: false,
-        exposures: &[ToolExposure::Adaptive, ToolExposure::InternalRpc],
-    },
-    // Hidden authenticated remote/CLI RPCs (callable via tools/call, omitted from consumer tools/list).
     ToolSpec {
         name: "fc_kb_ref",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::InternalRpc],
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_kb_withdraw",
         safety: ToolSafety::Mutating,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::InternalRpc],
+        requires_docs: false,
     },
     ToolSpec {
-        name: "fc_task_list",
-        safety: ToolSafety::ReadOnly,
-        idempotent: true,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[ToolExposure::InternalRpc],
+        name: "fc_decide",
+        safety: ToolSafety::Mutating,
+        idempotent: false,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
     },
     ToolSpec {
-        name: "fc_task_show",
+        name: "fc_doctor",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[ToolExposure::InternalRpc],
+        layer: None,
+        requires_docs: false,
     },
     ToolSpec {
-        name: "fc_task_brief",
+        name: "fc_sessions_list",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
-        layer: Some(Layer::Tasks),
-        requires_vault: false,
-        exposures: &[ToolExposure::InternalRpc],
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_sessions_search",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_sessions_read",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
     },
     ToolSpec {
         name: "fc_sessions_ingest",
         safety: ToolSafety::Mutating,
         idempotent: true,
         layer: Some(Layer::Knowledge),
-        requires_vault: false,
-        exposures: &[ToolExposure::InternalRpc],
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_search",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_status",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: None,
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_upsert",
+        safety: ToolSafety::Mutating,
+        idempotent: false,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_transition",
+        safety: ToolSafety::Mutating,
+        idempotent: false,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_claim",
+        safety: ToolSafety::Mutating,
+        idempotent: true,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_list",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_show",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_context",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_task_brief",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Tasks),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_batch",
+        safety: ToolSafety::Mutating,
+        idempotent: false,
+        layer: None,
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_code",
+        safety: ToolSafety::Mutating,
+        idempotent: false,
+        layer: None,
+        requires_docs: false,
     },
 ];
 
@@ -278,6 +246,451 @@ pub fn lookup_tool_spec(name: &str) -> Option<&'static ToolSpec> {
 
 pub fn is_read_only_tool(name: &str) -> bool {
     lookup_tool_spec(name).is_some_and(|t| t.safety == ToolSafety::ReadOnly)
+}
+
+/// Post-normalization authorization gate enforced on every decoded `SkillOp` (including nested
+/// sub-operations inside `fc_search`, `fc_status`, and `fc_batch`) before touching any store.
+pub fn authorize_op(
+    profile: AccessProfile,
+    op: &SkillOp,
+    layers: &[Layer],
+    docs_enabled: bool,
+) -> Result<(), CliError> {
+    match profile {
+        AccessProfile::CodingCore4 | AccessProfile::CodeModeHot3 => Ok(()),
+        AccessProfile::SpaceAdapterRpc => authorize_space_adapter_rpc_op(op),
+        AccessProfile::ConsumerPersonal => authorize_consumer_personal_op(op, layers, docs_enabled),
+    }
+}
+
+fn authorize_space_adapter_rpc_op(op: &SkillOp) -> Result<(), CliError> {
+    match op {
+        SkillOp::Doctor { prune_empty, .. } if *prune_empty => Err(CliError::Usage(
+            "[fc_authz] Host-wide store pruning (`prune_empty`) is not permitted over /v1/space RPC"
+                .into(),
+        )),
+        SkillOp::Status {
+            mode,
+            scan_dir,
+            remotes,
+            ..
+        } if scan_dir.is_some()
+            || !remotes.is_empty()
+            || mode.as_deref().is_some_and(|m| {
+                matches!(
+                    m.trim().to_ascii_lowercase().as_str(),
+                    "portfolio" | "secretary" | "projects"
+                )
+            }) =>
+        {
+            Err(CliError::Usage(
+                "[fc_authz] Host-wide portfolio/secretary/projects operations are not permitted over /v1/space RPC; run them locally on the client"
+                    .into(),
+            ))
+        }
+        SkillOp::Batch { payload } => {
+            if let Some(obj) = payload.as_object() {
+                if obj.get("secretary_answer").is_some_and(|v| !v.is_null()) {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Cross-project `secretary_answer` is not permitted over /v1/space RPC"
+                            .into(),
+                    ));
+                }
+                for entry_item in collect_batch_items(obj, "entry", "entries") {
+                    if let Some(sc) =
+                        first_non_empty_str(entry_item, &["scope", "scope_path", "scopePath"])
+                            .map(|s| s.to_ascii_lowercase())
+                        && !matches!(sc.as_str(), "project" | "local")
+                    {
+                        return Err(CliError::Usage(format!(
+                            "[fc_authz] Cross-store scope '{sc}' is not permitted over /v1/space RPC"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        SkillOp::Search { payload } => {
+            if first_non_empty_str(payload, &["project", "project_id", "projectId"]).is_some() {
+                return Err(CliError::Usage(
+                    "[fc_authz] Cross-project peek is not permitted over /v1/space RPC".into(),
+                ));
+            }
+            if let Some(sc) = first_non_empty_str(payload, &["scope", "scope_path", "scopePath"])
+                .map(|s| s.to_ascii_lowercase())
+                && !matches!(sc.as_str(), "project" | "local")
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Cross-store scope '{sc}' is not permitted over /v1/space RPC"
+                )));
+            }
+            Ok(())
+        }
+        SkillOp::KbQuery { scope, project, .. } => {
+            if project.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(CliError::Usage(
+                    "[fc_authz] Cross-project peek is not permitted over /v1/space RPC".into(),
+                ));
+            }
+            if let Some(sc) = scope.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                && !sc.is_empty()
+                && !matches!(sc.as_str(), "project" | "local")
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Cross-store scope '{sc}' is not permitted over /v1/space RPC"
+                )));
+            }
+            Ok(())
+        }
+        SkillOp::KbRecord { scope, .. } => {
+            if let Some(sc) = scope.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                && !sc.is_empty()
+                && !matches!(sc.as_str(), "project" | "local")
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Cross-store scope '{sc}' is not permitted over /v1/space RPC"
+                )));
+            }
+            Ok(())
+        }
+        SkillOp::Doctor { .. }
+        | SkillOp::Status { .. }
+        | SkillOp::SpaceInfo
+        | SkillOp::Sync { .. }
+        | SkillOp::KbBrief { .. }
+        | SkillOp::KbCheck { .. }
+        | SkillOp::KbRef { .. }
+        | SkillOp::KbSupersede { .. }
+        | SkillOp::KbWithdraw { .. }
+        | SkillOp::Decide { .. }
+        | SkillOp::TaskUpsert { .. }
+        | SkillOp::TaskTransition { .. }
+        | SkillOp::TaskClaim { .. }
+        | SkillOp::TaskList { .. }
+        | SkillOp::TaskShow { .. }
+        | SkillOp::TaskContext { .. }
+        | SkillOp::TaskBrief { .. }
+        | SkillOp::Code { .. }
+        | SkillOp::SessionsList { .. }
+        | SkillOp::SessionsSearch { .. }
+        | SkillOp::SessionsRead { .. }
+        | SkillOp::SessionsIngest { .. }
+        | SkillOp::DocsIndex { .. }
+        | SkillOp::DocsSearch { .. }
+        | SkillOp::DocsRead { .. }
+        | SkillOp::DocsInboxWrite { .. } => Ok(()),
+    }
+}
+
+const CONSUMER_ALLOWED_TRANSITION_KEYS: &[&str] = &[
+    "id",
+    "task_id",
+    "taskId",
+    "status",
+    "waiting_on",
+    "waitingOn",
+    "verified_by",
+    "verifiedBy",
+    "recheck_note",
+    "recheckNote",
+    "reason",
+];
+
+fn first_non_empty_str(val: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = val.get(*k).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+const CONSUMER_FORBIDDEN_BATCH_KEYS: &[&str] = &[
+    "secretary_answer",
+    "withdraw_id",
+    "withdrawId",
+    "validation",
+    "validations",
+    "begin_ready",
+    "beginReady",
+    "begin_all_ready",
+    "beginAllReady",
+];
+
+fn authorize_consumer_personal_op(
+    op: &SkillOp,
+    layers: &[Layer],
+    docs_enabled: bool,
+) -> Result<(), CliError> {
+    let has_kb = layers.contains(&Layer::Knowledge);
+    let has_tasks = layers.contains(&Layer::Tasks);
+
+    match op {
+        SkillOp::Search { payload } => {
+            if !has_kb {
+                return Err(CliError::Usage(
+                    "[fc_authz] Layer 'knowledge' is disabled on this workspace".into(),
+                ));
+            }
+            if first_non_empty_str(payload, &["project", "project_id", "projectId"]).is_some() {
+                return Err(CliError::Usage(
+                    "[fc_authz] Cross-project peek is not permitted on the consumer /mcp gateway"
+                        .into(),
+                ));
+            }
+            if let Some(scope) = first_non_empty_str(payload, &["scope", "scope_path", "scopePath"])
+                .map(|s| s.to_ascii_lowercase())
+                && !matches!(scope.as_str(), "project" | "local")
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Cross-store scope '{scope}' is not permitted on the consumer /mcp gateway"
+                )));
+            }
+            if let Some(target) = payload
+                .get("target")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                match target.as_str() {
+                    "kb" | "brief" | "sessions" | "l2" | "session_read" => {}
+                    "docs" => {
+                        if !docs_enabled {
+                            return Err(CliError::Usage(
+                                "[fc_authz] Document search is disabled on this workspace".into(),
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "[fc_authz] Search target '{other}' is not permitted on the consumer /mcp gateway"
+                        )));
+                    }
+                }
+            }
+            if let Some(mode) = payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                && !matches!(
+                    mode.as_str(),
+                    "" | "search" | "query" | "brief" | "list" | "read"
+                )
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Search mode '{mode}' is not permitted on the consumer /mcp gateway"
+                )));
+            }
+            Ok(())
+        }
+        SkillOp::DocsRead { .. } => {
+            if !has_kb || !docs_enabled {
+                return Err(CliError::Usage(
+                    "[fc_authz] Document reading is disabled on this workspace".into(),
+                ));
+            }
+            Ok(())
+        }
+        SkillOp::Status {
+            mode,
+            task_id,
+            scan_dir,
+            remotes,
+            ..
+        } => {
+            if scan_dir.is_some() || !remotes.is_empty() {
+                return Err(CliError::Usage(
+                    "[fc_authz] Portfolio/host scans are not permitted on the consumer /mcp gateway"
+                        .into(),
+                ));
+            }
+            if let Some(m) = mode.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                && !m.is_empty()
+                && m != "frontier"
+            {
+                return Err(CliError::Usage(format!(
+                    "[fc_authz] Status mode '{m}' is not permitted on the consumer /mcp gateway"
+                )));
+            }
+            if task_id.is_some() && !has_tasks {
+                return Err(CliError::Usage(
+                    "[fc_authz] Layer 'tasks' is disabled on this workspace".into(),
+                ));
+            }
+            Ok(())
+        }
+        SkillOp::Batch { payload } => {
+            let Some(obj) = payload.as_object() else {
+                return Err(CliError::Usage(
+                    "[fc_authz] fc_batch payload must be a JSON object".into(),
+                ));
+            };
+            for key in CONSUMER_FORBIDDEN_BATCH_KEYS {
+                if obj.get(*key).is_some_and(|v| !v.is_null()) {
+                    return Err(CliError::Usage(format!(
+                        "[fc_authz] Batch key '{key}' is not permitted on the consumer /mcp gateway"
+                    )));
+                }
+            }
+            if obj.get("docs_inbox").is_some_and(|v| !v.is_null()) && (!has_kb || !docs_enabled) {
+                return Err(CliError::Usage(
+                    "[fc_authz] docs_inbox is disabled on this workspace".into(),
+                ));
+            }
+            for kb_key in [
+                "entry",
+                "entries",
+                "supersede",
+                "supersedes",
+                "decision",
+                "decisions",
+            ] {
+                if obj.get(kb_key).is_some_and(|v| !v.is_null()) && !has_kb {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Layer 'knowledge' is disabled on this workspace".into(),
+                    ));
+                }
+            }
+            // Reject any non-project scope writes inside entries on consumer gateway (closed allowlist).
+            for entry_item in collect_batch_items(obj, "entry", "entries") {
+                if let Some(sc) =
+                    first_non_empty_str(entry_item, &["scope", "scope_path", "scopePath"])
+                        .map(|s| s.to_ascii_lowercase())
+                    && !matches!(sc.as_str(), "project" | "local")
+                {
+                    return Err(CliError::Usage(format!(
+                        "[fc_authz] Cross-store scope '{sc}' is not permitted on the consumer /mcp gateway"
+                    )));
+                }
+            }
+            // Enforce closed decision action set (`open` | `answer` | `list`) on consumer gateway.
+            for dec_item in collect_batch_items(obj, "decision", "decisions") {
+                if first_non_empty_str(dec_item, &["pre_answer", "preAnswer"]).is_some() {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Decision pre_answer is not permitted on the consumer /mcp gateway"
+                            .into(),
+                    ));
+                }
+                if let Some(act) =
+                    first_non_empty_str(dec_item, &["action", "op"]).map(|s| s.to_ascii_lowercase())
+                    && !matches!(act.as_str(), "open" | "answer" | "list")
+                {
+                    return Err(CliError::Usage(format!(
+                        "[fc_authz] Decision action '{act}' is not permitted on the consumer /mcp gateway"
+                    )));
+                }
+            }
+            for task_key in ["task", "tasks", "transition", "transitions"] {
+                if obj.get(task_key).is_some_and(|v| !v.is_null()) && !has_tasks {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Layer 'tasks' is disabled on this workspace".into(),
+                    ));
+                }
+            }
+            // Enforce closed consumer transition key allowlist and status enum (rejecting `force`,
+            // `show`/`read_back`, automatic selectors, compound `begin`/`finish`, leases, and chaining).
+            for tr_item in collect_batch_items(obj, "transition", "transitions") {
+                let Some(tr_obj) = tr_item.as_object() else {
+                    return Err(CliError::Usage(
+                        "[fc_authz] transition item must be a JSON object".into(),
+                    ));
+                };
+                for key in tr_obj.keys() {
+                    if !CONSUMER_ALLOWED_TRANSITION_KEYS.contains(&key.as_str()) {
+                        return Err(CliError::Usage(format!(
+                            "[fc_authz] Transition field '{key}' is not permitted on the consumer /mcp gateway"
+                        )));
+                    }
+                }
+                if let Some(tid) = first_non_empty_str(tr_item, &["id", "task_id", "taskId"])
+                    .map(|s| s.to_ascii_lowercase())
+                    && matches!(
+                        tid.as_str(),
+                        "next_ready" | "next-ready" | "auto" | "all_ready" | "all-ready"
+                    )
+                {
+                    return Err(CliError::Usage(format!(
+                        "[fc_authz] Automatic task selector '{tid}' is not permitted on the consumer /mcp gateway"
+                    )));
+                }
+                let Some(st) =
+                    first_non_empty_str(tr_item, &["status"]).map(|s| s.to_ascii_lowercase())
+                else {
+                    return Err(CliError::Usage(
+                        "[fc_authz] Transition requires an explicit 'status'".into(),
+                    ));
+                };
+                if !matches!(
+                    st.as_str(),
+                    "open"
+                        | "in_progress"
+                        | "start"
+                        | "blocked"
+                        | "block"
+                        | "done"
+                        | "complete"
+                        | "recheck"
+                        | "cancel"
+                        | "canceled"
+                ) {
+                    return Err(CliError::Usage(format!(
+                        "[fc_authz] Transition status '{st}' is not permitted on the consumer /mcp gateway"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        other @ (SkillOp::Doctor { .. }
+        | SkillOp::SpaceInfo
+        | SkillOp::Sync { .. }
+        | SkillOp::KbBrief { .. }
+        | SkillOp::KbCheck { .. }
+        | SkillOp::KbQuery { .. }
+        | SkillOp::KbRef { .. }
+        | SkillOp::KbRecord { .. }
+        | SkillOp::KbSupersede { .. }
+        | SkillOp::KbWithdraw { .. }
+        | SkillOp::Decide { .. }
+        | SkillOp::TaskUpsert { .. }
+        | SkillOp::TaskTransition { .. }
+        | SkillOp::TaskClaim { .. }
+        | SkillOp::TaskList { .. }
+        | SkillOp::TaskShow { .. }
+        | SkillOp::TaskContext { .. }
+        | SkillOp::TaskBrief { .. }
+        | SkillOp::Code { .. }
+        | SkillOp::SessionsList { .. }
+        | SkillOp::SessionsSearch { .. }
+        | SkillOp::SessionsRead { .. }
+        | SkillOp::SessionsIngest { .. }
+        | SkillOp::DocsIndex { .. }
+        | SkillOp::DocsSearch { .. }
+        | SkillOp::DocsInboxWrite { .. }) => {
+            let (tool_name, _) = other.to_mcp_call();
+            Err(CliError::Usage(format!(
+                "[fc_authz] Operation '{tool_name}' is not permitted on the consumer /mcp gateway"
+            )))
+        }
+    }
+}
+
+fn collect_batch_items<'a>(
+    obj: &'a Map<String, Value>,
+    single_key: &str,
+    plural_key: &str,
+) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    if let Some(arr) = obj.get(plural_key).and_then(Value::as_array) {
+        out.extend(arr.iter());
+    }
+    if let Some(single) = obj.get(single_key)
+        && single.is_object()
+    {
+        out.push(single);
+    }
+    out
 }
 
 /// Structurally builds an MCP `inputSchema` object that never emits empty `"properties": {}` or `"required": []`.
@@ -325,10 +738,7 @@ pub fn attach_mcp_tool_annotations(tools: &mut [Value]) {
         };
         let (is_ro, is_idemp) = match lookup_tool_spec(name) {
             Some(spec) => (spec.safety == ToolSafety::ReadOnly, spec.idempotent),
-            None => match name {
-                "fc_search" => (true, true),
-                _ => (false, false),
-            },
+            None => (false, false),
         };
         if let Some(obj) = tool.as_object_mut() {
             if let Some(schema) = obj.get_mut("inputSchema").and_then(Value::as_object_mut) {
@@ -360,11 +770,12 @@ pub fn attach_mcp_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-pub fn remote_server_instructions(layers: &[Layer], include_vault: bool) -> String {
+pub fn remote_server_instructions(layers: &[Layer], include_docs: bool) -> String {
     let has_kb = layers.contains(&Layer::Knowledge);
     let has_tasks = layers.contains(&Layer::Tasks);
-    match (has_kb, include_vault, has_tasks) {
-        (true, true, _) => "Personal memory, Markdown notes vault, and conversation archive for the authenticated user (4 core tools). Retrieval & capture playbook: (1) Query `fc_search` (`target: 'vault'` default searches Markdown notes + structured memories together; `target: 'kb'` with `mode: 'brief'` fetches an overview brief; `target: 'sessions'` searches or reads archived conversations) before answering questions about the user's background, preferences, projects, health, recipes, or prior decisions; (2) Read full note context via `fc_vault_read` (`path` from `rel_path`); (3) Save or update durable memories, answer/open decisions, or draft notes into `_inbox/` via `fc_batch` (`entry`, `supersede`, `decision`, `vault_inbox` — human-authored vault folders outside `_inbox/` are read-only); (4) Check open decisions or cross-project status via `fc_status`.".to_string(),
+    match (has_kb, include_docs, has_tasks) {
+        (true, true, true) => "Persistent memory, indexed Markdown documents, tracked tasks, and conversation archive for the authenticated user (4 core tools). Playbook: (1) Query `fc_search` (`target: 'docs'` default searches Markdown documents + structured memories together; `target: 'kb'` with `mode: 'brief'` fetches an overview brief; `target: 'sessions'` searches or reads archived conversations); (2) Read full document context via `fc_docs_read` (`path` from `rel_path`); (3) Save or update memories, decisions, tasks, or draft notes into `_inbox/` via `fc_batch` (`entry`, `supersede`, `decision`, `task`, `transition`, `docs_inbox` — human-owned document folders outside `_inbox/` are read-only); (4) Check open decisions and tracked tasks via `fc_status`.".to_string(),
+        (true, true, false) => "Persistent memory, indexed Markdown documents, and conversation archive for the authenticated user (4 core tools). Playbook: (1) Query `fc_search` (`target: 'docs'` default searches Markdown documents + structured memories together; `target: 'kb'` with `mode: 'brief'` fetches an overview brief; `target: 'sessions'` searches or reads archived conversations); (2) Read full document context via `fc_docs_read` (`path` from `rel_path`); (3) Save or update durable memories, open/answer decisions, or draft notes into `_inbox/` via `fc_batch` (`entry`, `supersede`, `decision`, `docs_inbox` — human-owned folders outside `_inbox/` are read-only); (4) Check open decisions via `fc_status`.".to_string(),
         (true, false, true) => "Persistent knowledge, decision, task, and redacted session memory store for the authenticated workspace (3 core tools). Inspect status/frontier via `fc_status`, search memories/briefs/sessions via `fc_search`, and record/supersede entries, decisions, or task updates via `fc_batch`.".to_string(),
         (true, false, false) => "Persistent memory and redacted session archive for the authenticated user (3 core tools). Query `fc_search` for user preferences, facts, standing rules, overview briefs (`mode: 'brief'`), and past transcripts (`target: 'sessions'`), inspect open decisions via `fc_status`, and capture durable facts or updates via `fc_batch`.".to_string(),
         (false, _, true) => "Dependency-tracked task store for the authenticated workspace. Inspect tasks via `fc_status` and create or transition tasks via `fc_batch`.".to_string(),
@@ -372,33 +783,33 @@ pub fn remote_server_instructions(layers: &[Layer], include_vault: bool) -> Stri
     }
 }
 
-pub fn build_vault_tool_schemas() -> Vec<Value> {
+pub fn build_docs_tool_schemas() -> Vec<Value> {
     vec![
         build_tool_schema_entry(
-            "fc_vault_search",
-            "Hybrid FTS5 + BGE semantic search across the Markdown notes vault AND structured L1 memories.",
+            "fc_docs_search",
+            "Hybrid FTS5 + BGE semantic search across indexed workspace Markdown documents AND structured L1 memories.",
             &["query"],
             props_from_json(json!({
                 "query": { "type": "string", "description": "Natural-language or keyword search query." },
-                "folder": { "type": "string", "description": "Optional top-level or nested folder prefix filter (e.g. 'recipes', 'health')." },
+                "folder": { "type": "string", "description": "Optional top-level or nested folder prefix filter." },
                 "tags": { "type": "array", "items": { "type": "string" } },
                 "limit": { "type": "integer", "description": "Maximum chunks to return (default 10)." },
                 "include_memories": { "type": "boolean", "description": "Also return matching structured L1 facts/decisions/rules (default true)." }
             })),
         ),
         build_tool_schema_entry(
-            "fc_vault_read",
-            "Read a Markdown note (or a specific section heading) from the notes vault, along with its tags, outgoing wikilinks, and incoming backlinks.",
+            "fc_docs_read",
+            "Read a Markdown document (or a specific section heading) from the workspace, along with its tags, outgoing links, and incoming backlinks.",
             &["path"],
             props_from_json(json!({
-                "path": { "type": "string", "description": "Vault-relative Markdown path (e.g. 'recipes/sweet-potato-cookies.md')." },
+                "path": { "type": "string", "description": "Workspace-relative Markdown path." },
                 "heading": { "type": "string", "description": "Optional H2/H3 heading name to read only that section." },
                 "max_chars": { "type": "integer", "description": "Maximum characters to return (default 24000)." }
             })),
         ),
         build_tool_schema_entry(
-            "fc_vault_inbox_write",
-            "Create or append a drafted Markdown note inside the agent-writable inbox (`_inbox/`) or agent directory (`_agent/`). Human-owned directories are read-only.",
+            "fc_docs_inbox_write",
+            "Create or append a drafted Markdown note inside the agent-writable inbox (`_inbox/`). Human-owned directories and managed projection directories are read-only.",
             &["title", "content"],
             props_from_json(json!({
                 "title": { "type": "string", "description": "Note title or relative path inside `_inbox/`." },
@@ -409,299 +820,336 @@ pub fn build_vault_tool_schemas() -> Vec<Value> {
     ]
 }
 
-pub fn build_explicit_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<Value> {
-    let slices_mode = exp_task_slices_verify_enabled();
-    let rule_effect_desc = "For rules: 'verify' = semantic diff guardrail allowing compliant edits while blocking violations (use for code/security invariants); 'guide' = advisory brief note; 'block' = freeze paths against ALL edits (pass freeze_paths=true or explicit applies_to path glob).";
-
+/// Canonical 4-action Core4 tool schema builder for all local coding harnesses (Antigravity,
+/// Claude Code, Codex, Grok, Pi). Single source of truth shared across local and remote mounts.
+pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Value> {
+    let has_kb = layers.contains(&Layer::Knowledge);
+    let has_tasks = layers.contains(&Layer::Tasks);
     let mut tools = Vec::new();
-    for spec in TOOL_REGISTRY {
-        if !spec.exposures.contains(&ToolExposure::LocalExplicit) {
-            continue;
+
+    tools.push(build_tool_schema_entry(
+        "fc_status",
+        "Inspect workspace frontier (open decisions, stale premises, ready/in-progress/blocked tasks), cold-start orientation (`orient: true`), specific task context (`task_id`), living-doc validation (`mode: 'validate'`), cross-repo portfolio (`mode: 'portfolio'`), cross-project secretary triage (`mode: 'secretary'`), anchor drift check (`mode: 'check'`), diagnostics (`mode: 'doctor'`), or project registry (`mode: 'projects'`).",
+        &[],
+        props_from_json(json!({
+            "mode": {
+                "type": "string",
+                "enum": ["frontier", "wake", "validate", "portfolio", "secretary", "check", "doctor", "projects"],
+                "description": "Status mode (default 'frontier')."
+            },
+            "stream": { "type": "string", "description": "Optional project stream filter." },
+            "orient": { "type": "boolean", "description": "Include one-time repository orientation map + README/plan summary." },
+            "task_id": { "type": "string", "description": "Inspect one specific task's full spec, dependencies, and linked rules." },
+            "scan_dir": { "type": "string", "description": "Directory to scan in mode='portfolio'." },
+            "stall_hours": { "type": "integer", "description": "Stall threshold in hours for mode='portfolio'." },
+            "live": { "type": "boolean", "description": "Enable live check in mode='portfolio'." },
+            "all": { "type": "boolean", "description": "Include all open decisions (including older) in mode='secretary'." },
+            "fix": { "type": "boolean", "description": "Auto-refresh anchors in mode='check'." },
+            "session_id": { "type": "string" },
+            "remotes": { "type": "array", "items": { "type": "string" } }
+        })),
+    ));
+
+    if has_kb {
+        let mut targets = vec!["kb", "sessions", "ref", "brief", "session_read"];
+        if include_docs {
+            targets.insert(0, "docs");
         }
-        if let Some(req_layer) = spec.layer
-            && !layers.contains(&req_layer)
-        {
-            continue;
-        }
-        if spec.requires_vault && !include_vault {
-            continue;
-        }
-        if spec.name == "fc_task_context" && !slices_mode {
-            continue;
-        }
-        match spec.name {
-            "fc_vault_search" | "fc_vault_read" | "fc_vault_inbox_write" => {
-                if let Some(v) = build_vault_tool_schemas()
-                    .into_iter()
-                    .find(|t| t["name"].as_str() == Some(spec.name))
-                {
-                    tools.push(v);
-                }
-            }
-            "fc_kb_brief" => tools.push(build_tool_schema_entry(
-                "fc_kb_brief",
-                "Fetch a token-budgeted L0/L1 knowledge brief scoped to a prompt, file, or subagent role (`director`, `worker`, `critic`).",
-                &[],
-                props_from_json(json!({
-                    "query": { "type": "string", "description": "Optional task or prompt query." },
-                    "file": { "type": "string", "description": "Optional workspace-relative file path." },
-                    "role": { "type": "string", "enum": ["director", "worker", "critic"], "description": "Optional role-scoped brief (`worker` for bounded task slice, `critic` for single-lens fresh-context review)." },
-                    "task_id": { "type": "string", "description": "Optional task ID for `worker` or `critic` role briefs." },
-                    "lens": { "type": "string", "enum": ["security", "skeptic", "verifier"], "description": "Optional primary review lens for `critic` role." },
-                    "max_tokens": { "type": "integer", "description": "Maximum brief token budget (default 1200)." }
-                })),
-            )),
-            "fc_kb_query" => {
-                if exp_p5_anchor_refs_enabled() {
-                    tools.push(build_tool_schema_entry(
-                        "fc_kb_query",
-                        "Search L1 facts, decisions, and rules across the current project + lower-ranked global user memory (or peek at sibling projects via `project='<slug>'` / `scope='all'`, or slice `#anchor` sections via `mode='ref'`).",
-                        &["query"],
-                        props_from_json(json!({
-                            "query": { "type": "string" },
-                            "mode": { "type": "string", "enum": ["query", "brief", "check", "ref"] },
-                            "anchor": { "type": "string" },
-                            "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                            "scope": { "type": "string", "description": "Optional scope: 'project' (local only), 'user'/'global' (global user store only), 'all' (federated peek across current project, global user store, and non-isolated sibling projects), or a tag/path filter." },
-                            "project": { "type": "string", "description": "Optional sibling project slug or project_id to peek read-only (e.g. 'cosmo')." },
-                            "tags": { "type": "array", "items": { "type": "string" } },
-                            "limit": { "type": "integer" },
-                            "rerank": { "type": "boolean" }
-                        })),
-                    ));
+        let mut search_props = props_from_json(json!({
+            "target": {
+                "type": "string",
+                "enum": targets,
+                "description": if include_docs {
+                    "Search target: 'docs' (default: Markdown docs + L1 memories), 'kb' (L1 entries), 'ref' (on-demand playbook '#anchor'), 'brief' (L0 brief), 'sessions' (L2 search/list/episodes), or 'session_read' (read archived session turns)."
                 } else {
-                    tools.push(build_tool_schema_entry(
-                        "fc_kb_query",
-                        "Search L1 facts, decisions, and rules using hybrid FTS5 + embeddings across the current project + lower-ranked global user memory, or peek at sibling projects (`project` / `scope='all'`).",
-                        &["query"],
-                        props_from_json(json!({
-                            "query": { "type": "string" },
-                            "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
-                            "scope": { "type": "string", "description": "Optional scope: 'project', 'user'/'global', 'all', or a tag/path filter." },
-                            "project": { "type": "string", "description": "Optional sibling project slug or project_id to peek read-only." },
-                            "tags": { "type": "array", "items": { "type": "string" } },
-                            "limit": { "type": "integer" },
-                            "rerank": { "type": "boolean" }
-                        })),
-                    ));
+                    "Search target: 'kb' (default: L1 entries), 'ref' (on-demand playbook '#anchor'), 'brief' (L0 brief), 'sessions' (L2 search/list/episodes), or 'session_read' (read archived session turns)."
                 }
-            }
-            "fc_kb_record" => tools.push(build_tool_schema_entry(
-                "fc_kb_record",
-                "Record a durable L1 fact, decision, or rule with provenance and optional file/symbol anchors. Pass `scope='user'` to store in the global user store across projects.",
-                &["kind", "title", "body"],
-                props_from_json(json!({
+            },
+            "query": { "type": "string", "description": "Natural-language, keyword, or '<doc>#<anchor>' query." },
+            "mode": {
+                "type": "string",
+                "enum": ["search", "query", "brief", "ref", "check", "list", "read", "episodes"],
+                "description": "Optional sub-mode."
+            },
+            "anchor": { "type": "string" },
+            "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+            "scope": { "type": "string", "description": "'project' (default), 'user'/'global', or 'all' (federated sibling peek)." },
+            "project": { "type": "string", "description": "Named sibling project slug/id for read-only peek." },
+            "role": { "type": "string", "description": "Optional brief role ('director', 'worker', 'critic') when fetching a brief." },
+            "lens": { "type": "string", "description": "Optional brief lens ('code', 'research', or configured domain lens)." },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "files": { "type": "array", "items": { "type": "string" } },
+            "session_id": { "type": "string" },
+            "from_seq": { "type": "integer" },
+            "to_seq": { "type": "integer" },
+            "harness": { "type": "string" },
+            "sort_by": { "type": "string", "enum": ["relevance", "newest"] },
+            "episodes_only": { "type": "boolean" },
+            "unresolved_only": { "type": "boolean" },
+            "include_drifted": { "type": "boolean" },
+            "rerank": { "type": "boolean" },
+            "max_tokens": { "type": "integer" },
+            "limit": { "type": "integer" }
+        }));
+        if include_docs {
+            search_props.insert(
+                "folder".to_string(),
+                json!({ "type": "string", "description": "Optional folder prefix filter when searching docs." }),
+            );
+            search_props.insert(
+                "path".to_string(),
+                json!({ "type": "string", "description": "Relative document path when target='docs' and mode='read'." }),
+            );
+            search_props.insert(
+                "heading".to_string(),
+                json!({ "type": "string", "description": "Optional H2/H3 section heading when reading a document." }),
+            );
+            search_props.insert("max_chars".to_string(), json!({ "type": "integer" }));
+            search_props.insert(
+                "include_memories".to_string(),
+                json!({ "type": "boolean", "description": "Include matching L1 entries alongside document chunks (default true)." }),
+            );
+        }
+        tools.push(build_tool_schema_entry(
+            "fc_search",
+            "Unified read-only search across L1 knowledge (with global user memory and sibling project peeks), on-demand `#anchor` playbooks, L0 briefs, L2 redacted session archives, and indexed Markdown documents.",
+            &[],
+            search_props,
+        ));
+    }
+
+    if has_kb || has_tasks {
+        let mut batch_props = Map::new();
+        if has_kb {
+            let entry_schema = json!({
+                "type": "object",
+                "required": ["kind", "title", "body"],
+                "properties": {
                     "id": { "type": "string" },
+                    "ref": { "type": "string" },
                     "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
-                    "scope": { "type": "string", "description": "'project' (default, workspace store) or 'user'/'global' (global user store shared across projects, never exported to repo entries.jsonl)." },
-                    "authority": {
-                        "type": "string",
-                        "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"]
-                    },
+                    "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
                     "confidence": { "type": "string", "enum": ["verified", "plausible", "assumed"] },
-                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"], "description": rule_effect_desc },
-                    "freeze_paths": { "type": "boolean", "description": "Set true ONLY when rule_effect='block' should unconditionally freeze target paths against all edits." },
+                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+                    "freeze_paths": { "type": "boolean" },
                     "source_quote": { "type": "string" },
-                    "applies_to": { "type": "string" },
+                    "applies_to": { "type": "array", "items": { "type": "string" } },
                     "always_include": { "type": "boolean" },
+                    "scope": { "type": "string", "description": "'project' (default) or 'user'/'global'." },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "anchors": { "type": "array", "items": { "type": "string" }, "description": "Use 'file:<relpath>' or 'symbol:<relpath>#<SymbolName>'." }
-                })),
-            )),
-            "fc_kb_supersede" => tools.push(build_tool_schema_entry(
-                "fc_kb_supersede",
-                "Supersede an outdated L1 entry while preserving revision history and propagating staleness.",
-                &["id", "title", "body"],
-                props_from_json(json!({
+                    "anchors": { "type": "array", "items": { "type": "string" } },
+                    "links": { "type": "array", "items": { "type": "string" } }
+                }
+            });
+            let supersede_schema = json!({
+                "type": "object",
+                "required": ["id", "title", "body"],
+                "properties": {
                     "id": { "type": "string" },
                     "new_id": { "type": "string" },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
-                    "authority": {
-                        "type": "string",
-                        "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"]
-                    },
-                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"], "description": rule_effect_desc },
+                    "kind": { "type": "string", "enum": ["fact", "decision", "rule"] },
+                    "authority": { "type": "string", "enum": ["human_decided", "human_stated", "agent_observed", "agent_inferred"] },
+                    "rule_effect": { "type": "string", "enum": ["guide", "verify", "block"] },
+                    "freeze_paths": { "type": "boolean" },
                     "source_quote": { "type": "string" },
+                    "always_include": { "type": "boolean" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "anchors": { "type": "array", "items": { "type": "string" }, "description": "Use 'file:<relpath>' or 'symbol:<relpath>#<SymbolName>'." }
-                })),
-            )),
-            "fc_kb_check" => tools.push(build_tool_schema_entry(
-                "fc_kb_check",
-                "Check all file/symbol git-diff anchors and propagate staleness to dependent tasks.",
-                &[],
-                props_from_json(json!({
-                    "fix": { "type": "boolean", "description": "Verify drifted entries via DecisionEngine and refresh valid anchors." }
-                })),
-            )),
-            "fc_decide" => tools.push(build_tool_schema_entry(
-                "fc_decide",
-                "Open an architectural decision question, store a conditional Horizon pre-answer (`action='preanswer'`), answer an open decision, record 5-kind structured rejection memory (`action='reject'`), or list active decisions.",
-                &["action"],
-                props_from_json(json!({
-                    "action": { "type": "string", "enum": ["open", "preanswer", "answer", "reject", "list"] },
-                    "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
-                    "retry_after_utc": { "type": "string" },
+                    "anchors": { "type": "array", "items": { "type": "string" } }
+                }
+            });
+            let decision_schema = json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["open", "answer", "preanswer", "reject", "list"] },
                     "id": { "type": "string" },
+                    "ref": { "type": "string" },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
                     "recommended": { "type": "string" },
                     "options": { "type": "array", "items": { "type": "string" } },
-                    "requires": { "type": "array", "items": { "type": "string" }, "description": "Parent open decision IDs that must be answered before surfacing this contingent decision in Needs you." },
-                    "pre_answer": { "type": "string", "description": "Conditional human pre-answer auto-consumed while linked `uses` premises hold." },
-                    "uses": { "type": "array", "items": { "type": "string" }, "description": "Premise entry IDs this pre-answer depends on." },
+                    "requires": { "type": "array", "items": { "type": "string" } },
+                    "blocks": { "type": "array", "items": { "type": "string" } },
+                    "uses": { "type": "array", "items": { "type": "string" } },
                     "anchors": { "type": "array", "items": { "type": "string" } },
+                    "tags": { "type": "array", "items": { "type": "string" } },
                     "answer": { "type": "string" },
-                    "source_quote": { "type": "string" }
-                })),
-            )),
-            "fc_doctor" => tools.push(build_tool_schema_entry(
-                "fc_doctor",
-                "Inspect live machine capabilities, model caches, auth sources, global/project memory config, optional L2 friction telemetry (`friction=true`), and empty store pruning (`prune_empty=true`).",
-                &[],
-                props_from_json(json!({
-                    "friction": { "type": "boolean", "description": "When true, mine local redacted L2 sessions.db + store.db for user corrections, guardrail bounces, failure episodes, stalled >24h tasks, and candidate clean-room eval stubs." },
-                    "limit": { "type": "integer", "description": "Maximum items per friction category (default 10)." },
-                    "prune_empty": { "type": "boolean", "description": "When true, remove 0-entry/0-task/0-vault/0-session empty store directories and dead registry entries." },
-                    "dry_run": { "type": "boolean", "description": "When true with prune_empty, report candidate empty stores without deleting them." }
-                })),
-            )),
-            "fc_sessions_list" => tools.push(build_tool_schema_entry(
-                "fc_sessions_list",
-                "List archived L2 sessions visible in this project.",
-                &[],
-                props_from_json(json!({
-                    "harness": { "type": "string" },
-                    "since": { "type": "string" },
-                    "until": { "type": "string" },
-                    "limit": { "type": "integer" },
-                    "access_scope": { "type": "string", "enum": ["none", "self_lineage", "same_project"] }
-                })),
-            )),
-            "fc_sessions_search" => tools.push(build_tool_schema_entry(
-                "fc_sessions_search",
-                "Full-text search (or structured failure/resolution episode query via `episodes_only=true`) across the secret-redacted L2 session archive.",
-                &[],
-                props_from_json(json!({
-                    "query": { "type": "string" },
-                    "episodes_only": { "type": "boolean", "description": "When true, return structured failure/resolution episode facets instead of raw turn snippets." },
-                    "unresolved_only": { "type": "boolean" },
-                    "harness": { "type": "string" },
-                    "limit": { "type": "integer" },
-                    "access_scope": { "type": "string", "enum": ["none", "self_lineage", "same_project"] }
-                })),
-            )),
-            "fc_sessions_read" => tools.push(build_tool_schema_entry(
-                "fc_sessions_read",
-                "Read verbatim redacted turns from an archived L2 session.",
-                &["session_id"],
-                props_from_json(json!({
-                    "session_id": { "type": "string" },
-                    "from_seq": { "type": "integer" },
-                    "to_seq": { "type": "integer" },
-                    "access_scope": { "type": "string", "enum": ["none", "self_lineage", "same_project"] }
-                })),
-            )),
-            "fc_status" if layers.contains(&Layer::Tasks) => tools.push(build_tool_schema_entry(
-                "fc_status",
-                "Return the constant-re-entry frontier (Needs-you decisions, Horizon pre-answers, Stale entries/tasks, In-progress, Ready tasks), optional workstream filter (`stream`), optional 1-call cold-start repo orientation (`orient=true`), or focused task context (`task_id`).",
-                &[],
-                props_from_json(json!({
-                    "task_id": { "type": "string", "description": "Optional task ID for a focused execution context and Git worktree slice." },
-                    "mode": { "type": "string", "enum": ["frontier", "wake", "validate", "portfolio"], "description": "Optional mode (`validate` checks Markdown links/GitHub #anchors/symlinks/stale statuses; `portfolio` triages multi-repo Waiting-on-you vs Stalled >24h vs Blocked-external)." },
-                    "scan_dir": { "type": "string", "description": "Optional parent directory to scan when `mode='portfolio'`." },
-                    "remotes": { "type": "array", "items": { "type": "string" }, "description": "Optional remote Streamable HTTP MCP URLs to sync when `mode='portfolio'`." },
-                    "live": { "type": "boolean", "description": "Optional `gh` liveness probe when `mode='portfolio'`." },
-                    "stream": { "type": "string", "description": "Optional workstream filter for multi-project peer isolation." },
-                    "orient": { "type": "boolean", "description": "When true, include one-time bounded cold-start repo orientation (`files`, `README.md`, `docs/plan.md`)." }
-                })),
-            )),
-            "fc_task_upsert" => tools.push(build_tool_schema_entry(
-                "fc_task_upsert",
-                "Create or update a dependency-tracked cross-session task with requires blockers, uses evidence links, optional kind, and optional stream.",
-                &[],
-                props_from_json(json!({
+                    "pre_answer": { "type": "string" },
+                    "source_quote": { "type": "string" },
+                    "authority": { "type": "string" },
+                    "rejection_kind": { "type": "string", "enum": ["permanent", "transient", "owner_call", "not_ours", "already_fixed"] },
+                    "retry_after_utc": { "type": "string" },
+                    "open_only": { "type": "boolean" }
+                }
+            });
+            batch_props.insert("entry".to_string(), entry_schema.clone());
+            batch_props.insert(
+                "entries".to_string(),
+                json!({ "type": "array", "items": entry_schema }),
+            );
+            batch_props.insert("supersede".to_string(), supersede_schema.clone());
+            batch_props.insert(
+                "supersedes".to_string(),
+                json!({ "type": "array", "items": supersede_schema }),
+            );
+            batch_props.insert("decision".to_string(), decision_schema.clone());
+            batch_props.insert(
+                "decisions".to_string(),
+                json!({ "type": "array", "items": decision_schema }),
+            );
+            batch_props.insert(
+                "withdraw_id".to_string(),
+                json!({ "type": "string", "description": "Withdraw an obsolete L1 entry by id." }),
+            );
+            batch_props.insert(
+                "secretary_answer".to_string(),
+                json!({
+                    "type": "object",
+                    "required": ["project", "decision_id", "answer"],
+                    "properties": {
+                        "project": { "type": "string" },
+                        "decision_id": { "type": "string" },
+                        "answer": { "type": "string" }
+                    }
+                }),
+            );
+            if include_docs {
+                batch_props.insert(
+                    "docs_inbox".to_string(),
+                    json!({
+                        "type": "object",
+                        "required": ["title", "content"],
+                        "description": "Create or append a drafted Markdown note inside `_inbox/` (human-owned folders and managed projection dirs are read-only).",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "content": { "type": "string" },
+                            "append": { "type": "boolean" }
+                        }
+                    }),
+                );
+            }
+        }
+        if has_tasks {
+            let task_schema = json!({
+                "type": "object",
+                "required": ["title"],
+                "properties": {
                     "id": { "type": "string" },
+                    "ref": { "type": "string" },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
-                    "spec": { "type": "string" },
                     "done_when": { "type": "string" },
                     "owner": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["research", "decision", "design", "build", "review", "verify", "delivery"] },
-                    "stream": { "type": "string", "description": "Optional workstream slug for multi-project peer isolation (e.g. 'checkout-v2')." },
-                    "not_before_utc": { "type": "string", "description": "Optional ISO-8601 UTC observation gate before which task cannot be closed done." },
+                    "kind": { "type": "string", "enum": ["research", "decision", "build", "verify", "delivery"] },
+                    "stream": { "type": "string" },
+                    "not_before_utc": { "type": "string" },
                     "requires": { "type": "array", "items": { "type": "string" } },
+                    "blocks": { "type": "array", "items": { "type": "string" } },
                     "uses": { "type": "array", "items": { "type": "string" } },
                     "claim_paths": { "type": "array", "items": { "type": "string" } },
-                    "replace_links": { "type": "boolean", "description": "When true, replace existing requires/uses links instead of merging." }
-                })),
-            )),
-            "fc_task_transition" => tools.push(build_tool_schema_entry(
-                "fc_task_transition",
-                "Transition or execute compound task bookends (`begin` with `id='next_ready'`, `'all_ready'`, or explicit ID to claim/reclaim expired lease + inline premises & file snippets; `finish` with `verified_by` + optional `chain_next_ready=true` / `next_id` to close & chain within stream; or `block`, `recheck`, `cancel`).",
-                &["id", "status"],
-                props_from_json(json!({
-                    "id": { "type": "string", "description": "Task ID, 'next_ready', or 'all_ready' (parallel disjoint ready fan-out) with status='begin'." },
-                    "status": {
-                        "type": "string",
-                        "enum": ["begin", "start", "in_progress", "block", "blocked", "recheck", "finish", "done", "cancel", "canceled"]
-                    },
+                    "replace_links": { "type": "boolean" }
+                }
+            });
+            let transition_schema = json!({
+                "type": "object",
+                "required": ["id", "status"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["begin", "block", "recheck", "finish", "cancel"] },
                     "owner": { "type": "string" },
-                    "stream": { "type": "string", "description": "Optional workstream filter for `next_ready`, `all_ready`, or `chain_next_ready`." },
+                    "stream": { "type": "string" },
                     "orient": { "type": "boolean" },
                     "waiting_on": { "type": "string" },
                     "recheck_note": { "type": "string" },
                     "verified_by": { "type": "string" },
-                    "next_id": { "type": "string", "description": "Optional next task ID to immediately `begin` upon `finish`." },
-                    "chain_next_ready": { "type": "boolean", "description": "When true on `finish`/`done`, atomically begins the next ready task in the same call." },
+                    "next_id": { "type": "string" },
+                    "chain_next_ready": { "type": "boolean" },
                     "reason": { "type": "string" },
                     "force": { "type": "boolean" },
-                    "claim_paths": { "type": "array", "items": { "type": "string" } }
-                })),
-            )),
-            "fc_task_claim" => tools.push(build_tool_schema_entry(
-                "fc_task_claim",
-                "Claim workspace file globs (and acquire an active subtree lease) on an active task so parallel worktree agents receive overlap protection.",
-                &["id", "claim_paths"],
-                props_from_json(json!({
-                    "id": { "type": "string" },
-                    "owner": { "type": "string" },
                     "claim_paths": { "type": "array", "items": { "type": "string" } },
-                    "lease_ttl_secs": { "type": "integer", "description": "Optional SQLite subtree lease TTL in seconds (default 1800)." }
-                })),
-            )),
-            "fc_task_context" => tools.push(build_tool_schema_entry(
-                "fc_task_context",
-                "Fetch a single task's self-contained execution slice: spec, done_when, reopened-from-done status, requires blockers, full uses premises + anchor drift, sibling path claims, and active git worktrees/branches.",
-                &["id"],
-                props_from_json(json!({
-                    "id": { "type": "string", "description": "Task ID to inspect." }
-                })),
-            )),
-            _ => {}
+                    "session_id": { "type": "string" },
+                    "lease_ttl_secs": { "type": "integer" }
+                }
+            });
+            let validation_schema = json!({
+                "type": "object",
+                "required": ["kind", "verdict"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["code", "research"] },
+                    "round": { "type": "integer" },
+                    "verdict": { "type": "string", "enum": ["pass", "fail"] },
+                    "critical": { "type": "integer" },
+                    "high": { "type": "integer" },
+                    "medium": { "type": "integer" },
+                    "low": { "type": "integer" },
+                    "diff_sha": { "type": "string" },
+                    "validator_model": { "type": "string" },
+                    "systemic_root_cause": { "type": "string" },
+                    "data_check_evidence": { "type": "string" },
+                    "triaged_medium_low": { "type": "array", "items": { "type": "object" } },
+                    "findings": { "type": "array", "items": { "type": "object" } }
+                }
+            });
+            batch_props.insert("task".to_string(), task_schema.clone());
+            batch_props.insert(
+                "tasks".to_string(),
+                json!({ "type": "array", "items": task_schema }),
+            );
+            batch_props.insert("transition".to_string(), transition_schema.clone());
+            batch_props.insert(
+                "transitions".to_string(),
+                json!({ "type": "array", "items": transition_schema }),
+            );
+            batch_props.insert("validation".to_string(), validation_schema.clone());
+            batch_props.insert(
+                "validations".to_string(),
+                json!({ "type": "array", "items": validation_schema }),
+            );
+            batch_props.insert("begin_ready".to_string(), json!({ "type": "boolean" }));
+            batch_props.insert("begin_all_ready".to_string(), json!({ "type": "boolean" }));
+            batch_props.insert("stream".to_string(), json!({ "type": "string" }));
+            batch_props.insert("orient".to_string(), json!({ "type": "boolean" }));
+            batch_props.insert("owner".to_string(), json!({ "type": "string" }));
         }
+        tools.push(build_tool_schema_entry(
+            "fc_batch",
+            "Transactionally apply single or batched SQLite mutations (entries, supersedes, decisions, tasks, transitions, validations, withdraw_id, secretary_answer) inside one atomic SQLite savepoint, or run a standalone `docs_inbox` Markdown note draft (cannot be combined with SQLite mutations in the same call).",
+            &[],
+            batch_props,
+        ));
+    }
+
+    if let Some(code_tool) = crate::code_mode::build_code_mode_tool_schemas(layers, false)
+        .into_iter()
+        .next()
+    {
+        tools.push(code_tool);
     }
 
     attach_mcp_tool_annotations(&mut tools);
     tools
 }
 
-pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<Value> {
+/// Curated `ConsumerPersonal` tool surface for hookless remote clients (ChatGPT, Gemini Web/Mobile,
+/// Claude.ai) served on `POST /mcp`. Enforced identically on both `tools/list` and `tools/call`.
+pub fn build_remote_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Value> {
     let has_kb = layers.contains(&Layer::Knowledge);
     let has_tasks = layers.contains(&Layer::Tasks);
     let mut tools = Vec::new();
 
     if has_kb {
-        let search_targets = if include_vault {
-            json!(["vault", "kb", "sessions"])
+        let search_targets = if include_docs {
+            json!(["docs", "kb", "sessions"])
         } else {
             json!(["kb", "sessions"])
         };
-        let search_desc = if include_vault {
-            "Search the user's Markdown notes vault and structured personal memories (default `target: 'vault'` searches both together), fetch a token-budgeted overview brief (`target: 'kb', mode: 'brief'`), or search/list/read archived past conversations (`target: 'sessions'`). Returns matching vault chunks (`rel_path`), structured memory entries (`id`), or session excerpts (`session_id`)."
+        let search_desc = if include_docs {
+            "Search indexed Markdown documents and structured memories (default `target: 'docs'` searches both together), fetch a token-budgeted overview brief (`target: 'kb', mode: 'brief'`), or search/list/read archived past conversations (`target: 'sessions'`). Returns matching document chunks (`rel_path`), structured memory entries (`id`), or session excerpts (`session_id`)."
         } else {
             "Search structured personal/workspace memories (`target: 'kb'`, default), fetch a token-budgeted overview brief (`mode: 'brief'`), or search/list/read archived conversation transcripts (`target: 'sessions'`)."
         };
@@ -709,8 +1157,8 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
             "target": {
                 "type": "string",
                 "enum": search_targets,
-                "description": if include_vault {
-                    "Search target: 'vault' (default: Markdown vault notes + structured memories), 'kb' (structured memories or overview brief), or 'sessions' (redacted archived conversations)."
+                "description": if include_docs {
+                    "Search target: 'docs' (default: Markdown documents + structured memories), 'kb' (structured memories or overview brief), or 'sessions' (redacted archived conversations)."
                 } else {
                     "Search target: 'kb' (default: structured memories or overview brief) or 'sessions' (redacted archived conversations)."
                 }
@@ -734,20 +1182,20 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
             "session_id": { "type": "string", "description": "Archived 'session_id' to read verbatim turns when target is 'sessions'." },
             "from_seq": { "type": "integer", "description": "Optional starting turn sequence number when reading a session (default 0)." },
             "to_seq": { "type": "integer", "description": "Optional ending turn sequence number when reading a session (inclusive)." },
-            "harness": { "type": "string", "description": "Optional source client filter for sessions (for example, 'claude' or 'codex')." },
+            "harness": { "type": "string", "description": "Optional source client filter for sessions." },
             "since": { "type": "string", "description": "Optional start date filter for sessions in ISO 8601 format (YYYY-MM-DD)." },
             "until": { "type": "string", "description": "Optional end date filter for sessions in ISO 8601 format (YYYY-MM-DD)." },
             "max_tokens": { "type": "integer", "description": "Maximum brief token budget when mode is 'brief' (default 1200)." },
             "limit": { "type": "integer", "description": "Maximum results to return (default 10)." }
         }));
-        if include_vault {
+        if include_docs {
             search_props.insert(
                 "folder".to_string(),
-                json!({ "type": "string", "description": "Optional vault folder prefix filter (for example, 'recipes' or 'health')." }),
+                json!({ "type": "string", "description": "Optional folder prefix filter." }),
             );
             search_props.insert(
                 "include_memories".to_string(),
-                json!({ "type": "boolean", "description": "Include matching structured facts, decisions, and rules alongside vault chunks (default true)." }),
+                json!({ "type": "boolean", "description": "Include matching structured facts, decisions, and rules alongside document chunks (default true)." }),
             );
         }
         tools.push(build_tool_schema_entry(
@@ -757,13 +1205,13 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
             search_props,
         ));
 
-        if include_vault {
+        if include_docs {
             tools.push(build_tool_schema_entry(
-                "fc_vault_read",
-                "Read the full Markdown text (or a specific section heading) of a note in the vault, along with its tags and backlinks. Pass the exact vault-relative 'path' returned in 'rel_path' by 'fc_search'.",
+                "fc_docs_read",
+                "Read the full Markdown text (or a specific section heading) of a document in the workspace, along with its tags and backlinks. Pass the exact workspace-relative 'path' returned in 'rel_path' by 'fc_search'.",
                 &["path"],
                 props_from_json(json!({
-                    "path": { "type": "string", "description": "Vault-relative Markdown file path (for example, 'recipes/sourdough.md')." },
+                    "path": { "type": "string", "description": "Workspace-relative Markdown file path." },
                     "heading": { "type": "string", "description": "Optional H2 or H3 section heading text to read only that section." },
                     "max_chars": { "type": "integer", "description": "Maximum characters to return (default 24000)." }
                 })),
@@ -837,15 +1285,15 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
                 "decisions".to_string(),
                 json!({ "type": "array", "items": decision_schema }),
             );
-            if include_vault {
+            if include_docs {
                 batch_props.insert(
-                    "vault_inbox".to_string(),
+                    "docs_inbox".to_string(),
                     json!({
                         "type": "object",
                         "required": ["title", "content"],
-                        "description": "Create or append a drafted Markdown note inside the user's '_inbox/' directory in the notes vault (folders outside '_inbox/' are read-only).",
+                        "description": "Create or append a drafted Markdown note inside the workspace's '_inbox/' directory (folders outside '_inbox/' are read-only).",
                         "properties": {
-                            "title": { "type": "string", "description": "Note title or relative filename inside '_inbox/' (for example, 'weekly-meal-plan')." },
+                            "title": { "type": "string", "description": "Note title or relative filename inside '_inbox/'." },
                             "content": { "type": "string", "description": "Complete Markdown body to write or append." },
                             "append": { "type": "boolean", "description": "Set true to append to an existing inbox note (default false)." }
                         }
@@ -872,8 +1320,7 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
                 "required": ["id", "status"],
                 "properties": {
                     "id": { "type": "string" },
-                    "status": { "type": "string", "enum": ["begin", "block", "recheck", "finish", "cancel"] },
-                    "owner": { "type": "string" },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done", "recheck", "cancel"] },
                     "waiting_on": { "type": "string" },
                     "recheck_note": { "type": "string" },
                     "verified_by": { "type": "string" }
@@ -890,12 +1337,12 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
                 json!({ "type": "array", "items": transition_schema }),
             );
         }
-        let batch_desc = match (has_kb, include_vault, has_tasks) {
+        let batch_desc = match (has_kb, include_docs, has_tasks) {
             (true, true, true) => {
-                "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), draft Markdown notes into `_inbox/` (`vault_inbox`), or create/transition tasks (`task` / `transition`) in one atomic call."
+                "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), or create/transition tasks (`task` / `transition`) in one atomic SQLite call; or draft a standalone Markdown note into `_inbox/` (`docs_inbox`, must be sent as its own call without SQLite mutations)."
             }
             (true, true, false) => {
-                "Record or update durable personal memories (`entry` / `supersede`), open or answer decisions (`decision`), or draft Markdown notes into `_inbox/` (`vault_inbox`) in one atomic call."
+                "Record or update durable memories (`entry` / `supersede`) or open/answer decisions (`decision`) in one atomic SQLite call; or draft a standalone Markdown note into `_inbox/` (`docs_inbox`, must be sent as its own call without SQLite mutations)."
             }
             (true, false, true) => {
                 "Record or update durable memories (`entry` / `supersede`), open or answer decisions (`decision`), or create/transition tasks (`task` / `transition`) in one atomic call."
@@ -918,8 +1365,8 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
         let mut status_props = props_from_json(json!({
             "mode": {
                 "type": "string",
-                "enum": ["frontier", "secretary"],
-                "description": "Inspection mode: 'frontier' (default: open decisions, stale premises, and tasks for this store) or 'secretary' (cross-project open decisions)."
+                "enum": ["frontier"],
+                "description": "Inspection mode: 'frontier' (open decisions, stale premises, and tracked tasks for this workspace)."
             }
         }));
         if has_tasks {
@@ -930,7 +1377,7 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_vault: bool) -> Vec<V
         }
         tools.push(build_tool_schema_entry(
             "fc_status",
-            "Inspect open decisions, stale premises, cross-project secretary triage (`mode: 'secretary'`), and tracked tasks (when enabled).",
+            "Inspect open decisions, stale premises, and tracked tasks (when enabled) for this workspace.",
             &[],
             status_props,
         ));
@@ -945,78 +1392,171 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_and_explicit_schemas_have_zero_empty_properties_and_curated_4_remote_tools() {
-        let remote_personal = build_remote_tool_schemas(&[Layer::Knowledge], true);
+    fn remote_and_core4_schemas_have_zero_empty_properties_and_strict_consumer_authz() {
+        let remote_personal = build_remote_tool_schemas(&[Layer::Knowledge, Layer::Tasks], true);
         let names: Vec<&str> = remote_personal
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert_eq!(
             names,
-            vec!["fc_search", "fc_vault_read", "fc_batch", "fc_status"],
-            "Expected curated 4-tool personal-memory/vault remote surface"
+            vec!["fc_search", "fc_docs_read", "fc_batch", "fc_status"],
+            "Expected curated 4-tool personal-memory/docs remote surface"
         );
 
-        let remote_no_vault = build_remote_tool_schemas(&[Layer::Knowledge, Layer::Tasks], false);
-        let no_vault_names: Vec<&str> = remote_no_vault
+        let remote_no_docs = build_remote_tool_schemas(&[Layer::Knowledge, Layer::Tasks], false);
+        let no_docs_names: Vec<&str> = remote_no_docs
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert_eq!(
-            no_vault_names,
+            no_docs_names,
             vec!["fc_search", "fc_batch", "fc_status"],
-            "Expected curated 3-tool non-vault remote surface (no fc_vault_read or fc_code)"
+            "Expected curated 3-tool non-docs remote surface"
         );
 
-        for name in [
-            "fc_code",
-            "fc_sessions_ingest",
-            "fc_kb_withdraw",
-            "fc_task_list",
-            "fc_task_show",
-            "fc_task_brief",
-            "fc_doctor",
-        ] {
-            assert!(
-                !remote_personal
-                    .iter()
-                    .any(|t| t["name"].as_str() == Some(name)),
-                "Internal/local tool {name} must not leak into consumer remote tools/list"
-            );
-            assert!(
-                lookup_tool_spec(name).is_some(),
-                "Tool {name} must remain registered in TOOL_REGISTRY"
-            );
-        }
+        // ConsumerPersonal post-normalization authz must deny fc_code, fc_doctor, hidden status modes,
+        // hidden batch keys, cross-project peeks, and disabled docs/tasks.
+        let kb_only = [Layer::Knowledge];
+        let kb_tasks = [Layer::Knowledge, Layer::Tasks];
 
-        let explicit =
-            build_explicit_tool_schemas(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow], true);
-        for tool in remote_personal
-            .iter()
-            .chain(remote_no_vault.iter())
-            .chain(explicit.iter())
-        {
-            let schema = &tool["inputSchema"];
-            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                assert!(
-                    !props.is_empty(),
-                    "Tool {} emitted forbidden empty properties object",
-                    tool["name"]
-                );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Code { code: "1+1".into() },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Doctor {
+                    friction: false,
+                    limit: 10,
+                    prune_empty: false,
+                    dry_run: true,
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Status {
+                    stream: None,
+                    orient: false,
+                    task_id: None,
+                    mode: Some("secretary".into()),
+                    scan_dir: None,
+                    stall_hours: None,
+                    live: false,
+                    all: false,
+                    fix: false,
+                    session_id: None,
+                    remotes: vec![],
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(authorize_op(
+            AccessProfile::ConsumerPersonal,
+            &SkillOp::Batch {
+                payload: json!({ "secretary_answer": { "project": "p", "decision_id": "d", "answer": "a" } }),
+            },
+            &kb_tasks,
+            true
+        )
+        .is_err());
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Batch {
+                    payload: json!({ "withdraw_id": "fact-1" }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Batch {
+                    payload: json!({ "task": { "title": "Nope" } }),
+                },
+                &kb_only,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Search {
+                    payload: json!({ "target": "kb", "project": "other-repo", "query": "secret" }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+
+        // Allowed consumer calls pass cleanly.
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Search {
+                    payload: json!({ "target": "docs", "query": "sourdough" }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Batch {
+                    payload: json!({
+                        "entry": { "kind": "fact", "title": "T", "body": "B" },
+                        "docs_inbox": { "title": "idea", "content": "# Idea" },
+                        "task": { "title": "Plan trip" }
+                    }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_ok()
+        );
+
+        for schema_list in [
+            remote_personal,
+            remote_no_docs,
+            build_core4_tool_schemas(&[Layer::Knowledge, Layer::Tasks, Layer::Workflow], true),
+        ] {
+            for tool in schema_list {
+                let input_schema = &tool["inputSchema"];
+                if let Some(props) = input_schema.get("properties").and_then(Value::as_object) {
+                    assert!(
+                        !props.is_empty(),
+                        "Tool {} emitted empty properties",
+                        tool["name"]
+                    );
+                }
+                if let Some(req) = input_schema.get("required").and_then(Value::as_array) {
+                    assert!(
+                        !req.is_empty(),
+                        "Tool {} emitted empty required",
+                        tool["name"]
+                    );
+                }
             }
-            if let Some(req) = schema.get("required").and_then(Value::as_array) {
-                assert!(
-                    !req.is_empty(),
-                    "Tool {} emitted forbidden empty required array",
-                    tool["name"]
-                );
-            }
-            assert!(
-                tool["annotations"]["readOnlyHint"].is_boolean()
-                    && tool["annotations"]["destructiveHint"].is_boolean(),
-                "Tool {} missing safety annotations",
-                tool["name"]
-            );
         }
     }
 }

@@ -182,12 +182,12 @@ fn version_doctor_and_entries_jsonl_bidirectional_hydration() -> TestResult {
         "un-opted-in Git repos must default entries.jsonl off with zero working-tree footprint"
     );
 
-    // Explicitly opting in (`config set git_entries true --repo` + `kb export`) enables bidirectional JSONL sync.
+    // Explicitly opting in (`config set projection.format jsonl --repo` + `kb export`) enables bidirectional JSONL sync.
     assert_eq!(
         run_cli(
             &repo,
             &home1,
-            &["config", "set", "git_entries", "true", "--repo"],
+            &["config", "set", "projection.format", "jsonl", "--repo"],
             &[],
             None,
         )?
@@ -200,7 +200,7 @@ fn version_doctor_and_entries_jsonl_bidirectional_hydration() -> TestResult {
     );
     assert!(
         jsonl_path.is_file(),
-        "entries.jsonl should be exported once git_entries=true is opted in"
+        "entries.jsonl should be exported once projection.format=jsonl is opted in"
     );
 
     // Remove config.toml to verify that a fresh clone with tracked `.fireclick/entries.jsonl` auto-hydrates too.
@@ -995,12 +995,12 @@ fn pre_tool_use_blocks_agent_tampering_with_repo_config_and_supersede_exports_st
         "deny"
     );
 
-    // 2. Opt into `git_entries = true` and verify `kb supersede` immediately materializes `stale` onto already-`done` dependent tasks in `entries.jsonl`.
+    // 2. Opt into `[projection] format = "jsonl"` and verify `kb supersede` immediately materializes `stale` onto already-`done` dependent tasks in `entries.jsonl`.
     assert_eq!(
         run_cli(
             &repo,
             &fc_home,
-            &["config", "set", "git_entries", "true", "--repo"],
+            &["config", "set", "projection.format", "jsonl", "--repo"],
             &[],
             None,
         )?
@@ -4064,15 +4064,17 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
                                 Some("authorization_code") => {
                                     let verifier =
                                         params.get("code_verifier").cloned().unwrap_or_default();
-                                    let computed =
-                                        base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                            .encode(Sha256::digest(verifier.as_bytes()));
+                                    let computed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                        .encode(Sha256::digest(verifier.as_bytes()));
                                     let expected = st
                                         .lock()
                                         .ok()
                                         .and_then(|g| g.expected_challenge.clone())
                                         .unwrap_or_default();
-                                    if computed != expected || params.get("code").map(String::as_str) != Some("loopback-code-42") {
+                                    if computed != expected
+                                        || params.get("code").map(String::as_str)
+                                            != Some("loopback-code-42")
+                                    {
                                         return (
                                             StatusCode::BAD_REQUEST,
                                             Json(json!({"error": "invalid_grant"})),
@@ -4121,8 +4123,8 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
                     ),
                 )
                 .route(
-                    "/mcp",
-                    post(|headers: HeaderMap, Json(rpc): Json<Value>| async move {
+                    "/v1/space",
+                    post(|headers: HeaderMap, Json(_req): Json<Value>| async move {
                         let auth = headers
                             .get("authorization")
                             .and_then(|v| v.to_str().ok())
@@ -4135,30 +4137,15 @@ fn oauth21_loopback_pkce_dcr_cli_login_and_transparent_token_refresh() -> TestRe
                             )
                                 .into_response();
                         }
-                        let id = rpc.get("id").cloned().unwrap_or(Value::Null);
-                        let method = rpc["method"].as_str().unwrap_or("");
-                        if method == "initialize" {
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocolVersion": "2025-11-25",
-                                    "capabilities": {},
-                                    "serverInfo": { "name": "mock-as", "version": "0.1.0" }
-                                }
-                            }))
-                            .into_response()
-                        } else {
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "content": [{ "type": "text", "text": "{\"entries\":[],\"count\":0}" }],
-                                    "structuredContent": { "entries": [], "count": 0 }
-                                }
-                            }))
-                            .into_response()
-                        }
+                        Json(json!({
+                            "ok": true,
+                            "out": fireclick_cli::ops::SkillOut::KbQuery(json!({
+                                "entries": [],
+                                "results": [],
+                                "count": 0
+                            })),
+                        }))
+                        .into_response()
                     }),
                 )
                 .with_state(state_for_srv);
@@ -4520,7 +4507,7 @@ fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list()
     std::fs::create_dir_all(repo_a.join(".fireclick"))?;
     std::fs::write(
         repo_a.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"jsonl\"\n",
     )?;
     git_commit_all(&repo_a, "init alpha")?;
 
@@ -4529,7 +4516,7 @@ fn global_plugin_mcp_enforces_cwd_isolation_and_supports_roots_list()
     std::fs::create_dir_all(repo_b.join(".fireclick"))?;
     std::fs::write(
         repo_b.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"jsonl\"\n",
     )?;
     git_commit_all(&repo_b, "init beta")?;
 
@@ -4758,7 +4745,7 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
     std::fs::create_dir_all(repo_a.join(".fireclick"))?;
     std::fs::write(
         repo_a.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"jsonl\"\n",
     )?;
     std::fs::create_dir_all(repo_a.join("src"))?;
     std::fs::write(repo_a.join("src/main.rs"), "fn main() {}\n")?;
@@ -4769,7 +4756,7 @@ fn multi_workspace_mcp_and_hooks_enforce_strict_repo_isolation()
     std::fs::create_dir_all(repo_b.join(".fireclick"))?;
     std::fs::write(
         repo_b.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"jsonl\"\n",
     )?;
     std::fs::create_dir_all(repo_b.join("src"))?;
     std::fs::write(repo_b.join("src/widget.ts"), "export const x = 1;\n")?;
@@ -5121,7 +5108,7 @@ fn wave9b_solo_mcp_lease_and_claude_roots_additional_dirs_zero_bounces()
     std::fs::create_dir_all(repo_a.join(".fireclick"))?;
     std::fs::write(
         repo_a.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\ngit_entries = true\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"jsonl\"\n",
     )?;
     std::fs::create_dir_all(repo_a.join("src"))?;
     std::fs::write(repo_a.join("src/index.mjs"), "export const v = 1;\n")?;
@@ -5774,10 +5761,10 @@ fn global_user_memory_damping_guardrails_cross_project_peek_and_prune_end_to_end
         fs::create_dir_all(dir.join(".fireclick"))?;
     }
 
-    // Opt alpha into git_entries=true so we can verify global entries NEVER leak into entries.jsonl.
+    // Opt alpha into `[projection] format = "jsonl"` so we can verify global entries NEVER leak into entries.jsonl.
     fs::write(
         repo_alpha.join(".fireclick/config.toml"),
-        "git_entries = true\n[llm]\nmode = \"off\"\n[embeddings]\nprovider = \"deterministic\"\n",
+        "[projection]\nformat = \"jsonl\"\n[llm]\nmode = \"off\"\n[embeddings]\nprovider = \"deterministic\"\n",
     )?;
     // Repo beta attempts to silence global memory AND disable global guardrails (security test!).
     fs::write(

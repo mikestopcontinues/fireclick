@@ -108,11 +108,224 @@ struct SessionHookState {
     surfaced_drifted_ids: BTreeSet<String>,
     #[serde(default)]
     surfaced_claim_overlaps: BTreeSet<String>,
+    #[serde(default)]
+    last_inline_stop_digest: Option<String>,
+    #[serde(default)]
+    turn_epoch: u64,
+    #[serde(default)]
+    last_inline_stop_epoch: u64,
+    /// Monotonic session-touch flag that survives compaction (`surfaced_files.clear()`) and
+    /// non-Knowledge workspaces so multi-workspace remote disclosure guards never miss prior
+    /// activity in a sibling root (R6-C1).
+    #[serde(default)]
+    ever_touched_workspace: bool,
+    /// Monotonic flag set whenever any tool hook dispatched to this workspace observes an
+    /// absolute path or shell reference outside this workspace root (e.g. `--cwd /ws/remote_a`
+    /// reading `/ws/local_b/secret.txt`), poisoning remote L2 disclosure for this session (R6-C1).
+    #[serde(default)]
+    foreign_workspace_touched: bool,
+    /// Set once a `MessagesAuto` or `Cumulative` Stop confirms this harness delivers cumulative
+    /// conversation arrays, blocking full-history duplication on retries or empty turns (R6-M8).
+    #[serde(default)]
+    inline_stop_confirmed_cumulative: bool,
+    /// Bounded ring of recently committed inline Stop event IDs to reject out-of-order replays
+    /// (e.g. delayed redelivery of Stop #1 after Stop #2 — R6-M8).
+    #[serde(default)]
+    recent_inline_stop_events: Vec<String>,
 }
 
-fn prune_stale_hook_states(store_dir: &Path, active_session_id: &str) {
+fn workspace_state_tag(workspace_root: &Path) -> String {
+    fc_core::short_sha256_hex(&fc_core::canonical_workspace_key(workspace_root))
+}
+
+fn session_state_tag(session_id: &str) -> String {
+    fc_core::short_sha256_hex(session_id)
+}
+
+fn foreign_touch_flag_path(store_dir: &Path, workspace_root: &Path, session_id: &str) -> PathBuf {
+    store_dir.join(format!(
+        "hook-foreign-{}-{}.flag",
+        workspace_state_tag(workspace_root),
+        sanitize_slug(session_id)
+    ))
+}
+
+/// Collision-free dot-delimited sibling-taint flag filename using fixed-length hex hashes for
+/// `(workspace_root, session_id, active_root)` so session names sharing suffixes (e.g.
+/// `project-review` vs `review`) can NEVER collide (R10-M1).
+fn sibling_touch_flag_path(
+    store_dir: &Path,
+    workspace_root: &Path,
+    active_root: &Path,
+    session_id: &str,
+) -> PathBuf {
+    store_dir.join(format!(
+        "hook-sibling.{}.{}.{}.flag",
+        workspace_state_tag(workspace_root),
+        session_state_tag(session_id),
+        workspace_state_tag(active_root),
+    ))
+}
+
+fn workspace_touch_flag_path(store_dir: &Path, workspace_root: &Path, session_id: &str) -> PathBuf {
+    store_dir.join(format!(
+        "hook-touched-{}-{}.flag",
+        workspace_state_tag(workspace_root),
+        sanitize_slug(session_id)
+    ))
+}
+
+/// Monotonically additive, permanent, race-free session disclosure taint partitioned by
+/// `(session_id, workspace_root)` (R6-H2 + R7-H1 + R9-H1).
+/// Persists BOTH a non-expiring exclusive flag file AND a permanent row in `sessions.db`'s
+/// `session_disclosure_taint` table so taint survives concurrent `hook-state-*.json` saves AND
+/// 7-day ephemeral cache pruning while keeping linked worktrees strictly isolated!
+fn mark_foreign_flag(store_dir: &Path, workspace_root: &Path, session_id: &str) {
+    let _ = fs::create_dir_all(store_dir);
+    let path = foreign_touch_flag_path(store_dir, workspace_root, session_id);
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let ws_key = fc_core::canonical_workspace_key(workspace_root);
+    if let Ok(sessions) = fc_core::SessionArchive::open(&store_dir.join("sessions.db")) {
+        let _ = sessions.record_disclosure_taint(session_id, &ws_key, "foreign_workspace_activity");
+    }
+}
+
+/// Records sibling-activity taint on `other_workspace_root` caused by activity in `active_root`,
+/// isolated per linked worktree so touching linked worktree X taints Y without self-blocking X
+/// (R6-H1 + R9-H1).
+fn mark_sibling_taint_flag(
+    store_dir: &Path,
+    other_workspace_root: &Path,
+    active_root: &Path,
+    session_id: &str,
+) {
+    let _ = fs::create_dir_all(store_dir);
+    let path = sibling_touch_flag_path(store_dir, other_workspace_root, active_root, session_id);
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let other_key = fc_core::canonical_workspace_key(other_workspace_root);
+    let active_key = fc_core::canonical_workspace_key(active_root);
+    let reason = format!("sibling_workspace:{active_key}");
+    if let Ok(sessions) = fc_core::SessionArchive::open(&store_dir.join("sessions.db")) {
+        let _ = sessions.record_disclosure_taint(session_id, &other_key, &reason);
+    }
+}
+
+fn mark_touched_flag(store_dir: &Path, workspace_root: &Path, session_id: &str) {
+    let _ = fs::create_dir_all(store_dir);
+    let path = workspace_touch_flag_path(store_dir, workspace_root, session_id);
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let ws_key = fc_core::canonical_workspace_key(workspace_root);
+    if let Ok(sessions) = fc_core::SessionArchive::open(&store_dir.join("sessions.db")) {
+        let _ = sessions.record_workspace_touch(session_id, &ws_key);
+    }
+}
+
+fn has_any_sibling_flag(
+    store_dir: &Path,
+    workspace_root: &Path,
+    session_id: &str,
+    exclude_active_root: Option<&Path>,
+) -> bool {
+    let prefix = format!(
+        "hook-sibling.{}.{}.",
+        workspace_state_tag(workspace_root),
+        session_state_tag(session_id)
+    );
+    let excluded_tag = exclude_active_root.map(workspace_state_tag);
+    let Ok(entries) = fs::read_dir(store_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = s.strip_prefix(&prefix)
+            && let Some(active_tag) = rest.strip_suffix(".flag")
+            && !active_tag.is_empty()
+            && !active_tag.contains('.')
+        {
+            if excluded_tag.as_deref() == Some(active_tag) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn has_foreign_flag(store_dir: &Path, workspace_root: &Path, session_id: &str) -> bool {
+    if foreign_touch_flag_path(store_dir, workspace_root, session_id).is_file() {
+        return true;
+    }
+    if has_any_sibling_flag(store_dir, workspace_root, session_id, None) {
+        return true;
+    }
+    let db_path = store_dir.join("sessions.db");
+    let ws_key = fc_core::canonical_workspace_key(workspace_root);
+    db_path.is_file()
+        && fc_core::SessionArchive::open_read_only(&db_path).is_ok_and(|s| {
+            s.is_disclosure_tainted(session_id, &ws_key)
+                .unwrap_or(false)
+        })
+}
+
+/// Returns `true` iff `other_root` carries a foreign disclosure taint that was NOT caused solely
+/// by sibling activity in `self_root` (R9-H1: allows `[X, Y]` Stop for X when Y was only
+/// sibling-tainted by X, while still blocking if Y recorded independent foreign activity!).
+fn has_non_self_sibling_foreign_taint(
+    store_dir: &Path,
+    other_root: &Path,
+    self_root: &Path,
+    session_id: &str,
+) -> bool {
+    if foreign_touch_flag_path(store_dir, other_root, session_id).is_file() {
+        return true;
+    }
+    if has_any_sibling_flag(store_dir, other_root, session_id, Some(self_root)) {
+        return true;
+    }
+    let db_path = store_dir.join("sessions.db");
+    if !db_path.is_file() {
+        return false;
+    }
+    let other_key = fc_core::canonical_workspace_key(other_root);
+    let self_reason = format!(
+        "sibling_workspace:{}",
+        fc_core::canonical_workspace_key(self_root)
+    );
+    fc_core::SessionArchive::open_read_only(&db_path).is_ok_and(|s| {
+        s.disclosure_taint_reason(session_id, &other_key)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r != self_reason)
+    })
+}
+
+fn has_touched_flag(store_dir: &Path, workspace_root: &Path, session_id: &str) -> bool {
+    if workspace_touch_flag_path(store_dir, workspace_root, session_id).is_file() {
+        return true;
+    }
+    let db_path = store_dir.join("sessions.db");
+    let ws_key = fc_core::canonical_workspace_key(workspace_root);
+    db_path.is_file()
+        && fc_core::SessionArchive::open_read_only(&db_path)
+            .is_ok_and(|s| s.has_workspace_touch(session_id, &ws_key).unwrap_or(false))
+}
+
+fn prune_stale_hook_states(store_dir: &Path, workspace_root: &Path, active_session_id: &str) {
     let active_slug = sanitize_slug(active_session_id);
-    let active_hook = format!("hook-state-{active_slug}.json");
+    let active_ws_tag = workspace_state_tag(workspace_root);
+    let active_hook = format!("hook-state-{active_ws_tag}-{active_slug}.json");
     let active_shown = format!("shown-digests-{active_slug}.json");
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(HOOK_STATE_PRUNE_AGE_SECS))
@@ -128,12 +341,14 @@ fn prune_stale_hook_states(store_dir: &Path, active_session_id: &str) {
         if name_s == active_hook || name_s == active_shown {
             continue;
         }
-        let is_ephemeral_state = (name_s.starts_with("hook-state-")
+        // R7-H1: Prune ONLY ephemeral brief/UI JSON caches — NEVER prune disclosure taint or
+        // workspace-touch records, which must persist for the lifetime of the archived session!
+        let is_ephemeral_json = (name_s.starts_with("hook-state-")
             || name_s.starts_with("shown-digests-"))
             && Path::new(name_s)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        if !is_ephemeral_state {
+        if !is_ephemeral_json {
             continue;
         }
         if let Ok(meta) = entry.metadata()
@@ -167,26 +382,132 @@ fn is_ephemeral_subagent_stop(payload: &Value) -> bool {
 }
 
 impl SessionHookState {
-    fn path(store_dir: &Path, session_id: &str) -> PathBuf {
+    fn path(store_dir: &Path, workspace_root: &Path, session_id: &str) -> PathBuf {
+        let ws_tag = workspace_state_tag(workspace_root);
         let slug = sanitize_slug(session_id);
-        store_dir.join(format!("hook-state-{slug}.json"))
+        store_dir.join(format!("hook-state-{ws_tag}-{slug}.json"))
     }
 
-    fn load(store_dir: &Path, session_id: &str) -> Self {
-        let p = Self::path(store_dir, session_id);
+    fn load(store_dir: &Path, workspace_root: &Path, session_id: &str) -> Self {
+        let p = Self::path(store_dir, workspace_root, session_id);
         fs::read_to_string(p)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self, store_dir: &Path, session_id: &str) {
+    fn save(&self, store_dir: &Path, workspace_root: &Path, session_id: &str) {
+        use std::borrow::Cow;
+        struct RedactedStrSlice<'a>(&'a [String]);
+        impl serde::Serialize for RedactedStrSlice<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq as _;
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for item in self.0 {
+                    seq.serialize_element(&fc_core::redact_secrets_cow(item))?;
+                }
+                seq.end()
+            }
+        }
+        struct RedactedStrSet<'a>(&'a BTreeSet<String>);
+        impl serde::Serialize for RedactedStrSet<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq as _;
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for item in self.0 {
+                    seq.serialize_element(&fc_core::redact_secrets_cow(item))?;
+                }
+                seq.end()
+            }
+        }
+        struct RedactedStrMap<'a>(&'a BTreeMap<String, String>);
+        impl serde::Serialize for RedactedStrMap<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap as _;
+                let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                for (k, v) in self.0 {
+                    map.serialize_entry(
+                        &fc_core::redact_secrets_cow(k),
+                        &fc_core::redact_secrets_cow(v),
+                    )?;
+                }
+                map.end()
+            }
+        }
+        #[derive(Serialize)]
+        struct RedactedHookStateView<'a> {
+            onboarding_shown: bool,
+            staged_grok_brief: Option<Cow<'a, str>>,
+            staged_antigravity_updates: RedactedStrSlice<'a>,
+            surfaced_files: RedactedStrSet<'a>,
+            last_prompt: Option<Cow<'a, str>>,
+            last_brief_digest: Option<Cow<'a, str>>,
+            surfaced_risk_lenses: RedactedStrSet<'a>,
+            edited_files: RedactedStrSet<'a>,
+            prompt_l2_scouted: bool,
+            stop_drain_reminded: bool,
+            validation_gate_nudges: u8,
+            known_task_ids: RedactedStrSet<'a>,
+            active_streams: RedactedStrSet<'a>,
+            initial_brief_delivered: bool,
+            surfaced_entry_fps: RedactedStrMap<'a>,
+            surfaced_task_fps: RedactedStrMap<'a>,
+            surfaced_drifted_ids: RedactedStrSet<'a>,
+            surfaced_claim_overlaps: RedactedStrSet<'a>,
+            last_inline_stop_digest: Option<Cow<'a, str>>,
+            turn_epoch: u64,
+            last_inline_stop_epoch: u64,
+            ever_touched_workspace: bool,
+            foreign_workspace_touched: bool,
+            inline_stop_confirmed_cumulative: bool,
+            recent_inline_stop_events: RedactedStrSlice<'a>,
+        }
+
         let _ = fs::create_dir_all(store_dir);
-        let p = Self::path(store_dir, session_id);
-        if let Ok(serialized) = serde_json::to_string(self) {
+        let ws_tag = workspace_state_tag(workspace_root);
+        let slug = sanitize_slug(session_id);
+        let p = store_dir.join(format!("hook-state-{ws_tag}-{slug}.json"));
+        // R3-H7 + R4-M1: Redact EVERY persisted string field and collection directly at the
+        // serialization boundary with zero extra heap allocations when strings contain no secrets.
+        let view = RedactedHookStateView {
+            onboarding_shown: self.onboarding_shown,
+            staged_grok_brief: self
+                .staged_grok_brief
+                .as_deref()
+                .map(fc_core::redact_secrets_cow),
+            staged_antigravity_updates: RedactedStrSlice(&self.staged_antigravity_updates),
+            surfaced_files: RedactedStrSet(&self.surfaced_files),
+            last_prompt: self.last_prompt.as_deref().map(fc_core::redact_secrets_cow),
+            last_brief_digest: self
+                .last_brief_digest
+                .as_deref()
+                .map(fc_core::redact_secrets_cow),
+            surfaced_risk_lenses: RedactedStrSet(&self.surfaced_risk_lenses),
+            edited_files: RedactedStrSet(&self.edited_files),
+            prompt_l2_scouted: self.prompt_l2_scouted,
+            stop_drain_reminded: self.stop_drain_reminded,
+            validation_gate_nudges: self.validation_gate_nudges,
+            known_task_ids: RedactedStrSet(&self.known_task_ids),
+            active_streams: RedactedStrSet(&self.active_streams),
+            initial_brief_delivered: self.initial_brief_delivered,
+            surfaced_entry_fps: RedactedStrMap(&self.surfaced_entry_fps),
+            surfaced_task_fps: RedactedStrMap(&self.surfaced_task_fps),
+            surfaced_drifted_ids: RedactedStrSet(&self.surfaced_drifted_ids),
+            surfaced_claim_overlaps: RedactedStrSet(&self.surfaced_claim_overlaps),
+            last_inline_stop_digest: self
+                .last_inline_stop_digest
+                .as_deref()
+                .map(fc_core::redact_secrets_cow),
+            turn_epoch: self.turn_epoch,
+            last_inline_stop_epoch: self.last_inline_stop_epoch,
+            ever_touched_workspace: self.ever_touched_workspace,
+            foreign_workspace_touched: self.foreign_workspace_touched,
+            inline_stop_confirmed_cumulative: self.inline_stop_confirmed_cumulative,
+            recent_inline_stop_events: RedactedStrSlice(&self.recent_inline_stop_events),
+        };
+        if let Ok(serialized) = serde_json::to_string(&view) {
             let tmp = store_dir.join(format!(
-                ".hook-state-{}.tmp.{}",
-                sanitize_slug(session_id),
+                ".hook-state-{ws_tag}-{slug}.tmp.{}",
                 std::process::id()
             ));
             if fs::write(&tmp, serialized).is_ok() {
@@ -229,8 +550,9 @@ pub fn handle_hook_with_stdin(
         }
     };
 
-    let (event_kind, _) = classify_hook_event(&payload);
-    let workspace_paths = extract_hook_workspace_paths(&payload);
+    let (event_kind, raw_event_name) = classify_hook_event(&payload);
+    let payload_mw = collect_session_workspace_roots(None, &payload);
+    let workspace_paths = payload_mw.roots.clone();
     let session_id = extract_session_id(&payload);
 
     // Multi-workspace routing: when a harness attaches >=2 workspace roots (e.g. Antigravity
@@ -240,9 +562,10 @@ pub fn handle_hook_with_stdin(
         return handle_multi_workspace_hook(
             target,
             event_kind,
+            &raw_event_name,
             &session_id,
             &payload,
-            &workspace_paths,
+            &payload_mw,
         );
     }
 
@@ -305,28 +628,618 @@ pub fn handle_hook_with_stdin(
         }
     }
 
-    let Ok(mut runtime) = AppRuntime::open(&cwd) else {
+    // R6-C1 + R7-C1: Always include `explicit_cwd` alongside payload roots (and track any
+    // unresolved/unmounted declared roots), and record cross-workspace sibling taint BEFORE
+    // routing decisions or lazy `GlobalUser` early returns so `--cwd B` on an uninitialized
+    // `GlobalUser` sibling still taints remote sibling A!
+    let effective_mw = collect_session_workspace_roots(Some(&cwd), &payload);
+    if effective_mw.is_multi()
+        && matches!(
+            event_kind,
+            HookEventKind::PreToolUse | HookEventKind::PostToolUse
+        )
+    {
+        mark_foreign_on_other_remote_roots(&effective_mw.roots, &cwd, &session_id);
+    }
+    // R10-C4: Preserve payload-declared workspace membership through the Stop disclosure gate
+    // even when routing collapsed to a single root!
+    let mw_ctx_opt = (effective_mw.is_multi()
+        || (event_kind == HookEventKind::Stop
+            && (!effective_mw.payload_roots.is_empty()
+                || effective_mw.payload_has_unresolved_roots)))
+        .then_some(&effective_mw);
+    dispatch_hook_for_root(
+        &cwd,
+        target,
+        event_kind,
+        &raw_event_name,
+        &session_id,
+        &payload,
+        mw_ctx_opt,
+        false,
+    )
+}
+
+/// Single configuration-first hook dispatcher shared by single-root, ambient-redirect, and
+/// multi-workspace paths. Resolves `ResolvedConfig` BEFORE constructing `AppRuntime` so:
+/// 1. Uninitialized `GlobalUser` directories never materialize `stores/user/store.db`.
+/// 2. Plugin install directories never create stores.
+/// 3. Trusted remote-mounted workspaces NEVER open a local `AppRuntime`, NEVER import/export
+///    local projections, and NEVER create local project `store.db`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_hook_for_root(
+    cwd: &Path,
+    target: HookTarget,
+    event_kind: HookEventKind,
+    raw_event_name: &str,
+    session_id: &str,
+    payload: &Value,
+    multi_workspace_ctx: Option<&MultiWorkspaceContext>,
+    skip_l1_extract: bool,
+) -> Result<Option<String>, CliError> {
+    if is_plugin_install_dir_path(cwd) {
+        return Ok(neutral_allow_output(target, event_kind));
+    }
+
+    // R7-C1: Ensure remote sibling taint is always recorded on multi-workspace tool events
+    // BEFORE any lazy `GlobalUser` early return!
+    if let Some(ctx) = multi_workspace_ctx
+        && ctx.is_multi()
+        && matches!(
+            event_kind,
+            HookEventKind::PreToolUse | HookEventKind::PostToolUse
+        )
+    {
+        mark_foreign_on_other_remote_roots(&ctx.roots, cwd, session_id);
+    }
+
+    if let Ok(home) = fc_core::FireclickHome::resolve()
+        && let Ok(cfg) = fc_core::ResolvedConfig::load_for_home(cwd, &home, &|k| env::var(k).ok())
+    {
+        if cfg.workspace.is_global_user() && !cfg.workspace.store_db_path.is_file() {
+            return Ok(neutral_allow_output(target, event_kind));
+        }
+        if is_plugin_install_dir(&cfg.workspace) {
+            return Ok(neutral_allow_output(target, event_kind));
+        }
+        if cfg.backend.mode == fc_core::BackendMode::Remote
+            && cfg.backend.url_trusted
+            && cfg.backend.url.is_some()
+        {
+            return handle_trusted_remote_hook(
+                &home,
+                &cfg,
+                cwd,
+                target,
+                event_kind,
+                raw_event_name,
+                session_id,
+                payload,
+                multi_workspace_ctx,
+            );
+        }
+    }
+
+    let Ok(mut runtime) = AppRuntime::open(cwd) else {
         return Ok(neutral_allow_output(target, HookEventKind::Unknown));
     };
     if is_plugin_install_dir(&runtime.config.workspace) {
         return Ok(neutral_allow_output(target, event_kind));
     }
 
-    handle_hook_with_runtime_opts(&mut runtime, target, &payload, None, false)
+    handle_hook_with_runtime_opts(
+        &mut runtime,
+        cwd,
+        target,
+        payload,
+        multi_workspace_ctx,
+        skip_l1_extract,
+    )
+}
+
+/// Dedicated zero-local-AppRuntime hook path for trusted remote-mounted workspaces.
+/// Never opens local `store.db`, never runs local projection import/export, and never falls back
+/// to mutating local project SQLite on remote timeouts.
+#[allow(clippy::too_many_arguments)]
+fn handle_trusted_remote_hook(
+    home: &fc_core::FireclickHome,
+    cfg: &fc_core::ResolvedConfig,
+    invocation_cwd: &Path,
+    target: HookTarget,
+    event_kind: HookEventKind,
+    raw_event_name: &str,
+    session_id: &str,
+    payload: &Value,
+    multi_workspace_ctx: Option<&MultiWorkspaceContext>,
+) -> Result<Option<String>, CliError> {
+    let _harness_guard = crate::runtime::push_active_harness_override(match target {
+        HookTarget::ClaudeCode => "claude-code",
+        HookTarget::Codex => "codex",
+        HookTarget::Grok => "grok",
+        HookTarget::Antigravity => "antigravity",
+        HookTarget::Pi => "pi",
+    });
+
+    let has_knowledge = cfg.layers.contains(&Layer::Knowledge);
+    let has_tasks = cfg.layers.contains(&Layer::Tasks);
+    let has_workflow = cfg.layers.contains(&Layer::Workflow);
+    if !has_knowledge && !has_tasks && !has_workflow {
+        return Ok(neutral_allow_output(target, event_kind));
+    }
+
+    let Some(ref raw_url) = cfg.backend.url else {
+        return Ok(neutral_allow_output(target, event_kind));
+    };
+
+    let mut state = SessionHookState::load(
+        &cfg.workspace.store_dir,
+        &cfg.workspace.workspace_root,
+        session_id,
+    );
+
+    match event_kind {
+        HookEventKind::SessionStart | HookEventKind::TurnStart => {
+            if !has_knowledge && !has_tasks {
+                return Ok(neutral_allow_output(target, event_kind));
+            }
+            let is_session_start = event_kind == HookEventKind::SessionStart;
+            let prompt = extract_prompt_text(payload);
+            if let Some(ref p_text) = prompt
+                && !p_text.trim().is_empty()
+            {
+                state.last_prompt = Some(fc_core::redact_secrets(p_text));
+            }
+            if target == HookTarget::Grok && is_session_start {
+                state.save(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+                return Ok(None);
+            }
+            if target == HookTarget::Antigravity && !is_session_start {
+                let inv_num = payload
+                    .get("invocationNum")
+                    .or_else(|| payload.get("invocation_num"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if inv_num > 1 {
+                    return Ok(Some("{}".to_string()));
+                }
+            }
+            if !is_session_start {
+                state.turn_epoch = state.turn_epoch.saturating_add(1);
+            }
+            let is_compaction_or_resume = is_compaction_or_resume_event(payload, raw_event_name);
+            if is_compaction_or_resume {
+                state.last_brief_digest = None;
+                state.initial_brief_delivered = false;
+            }
+            let query_str = prompt.as_deref().unwrap_or("");
+            let remote_attempt = crate::backend::RemoteSpaceAdapter::new(
+                home.clone(),
+                raw_url,
+                cfg.layers.clone(),
+                cfg.docs.enabled,
+                std::time::Duration::from_millis(1_200),
+            )
+            .and_then(|mut rb| {
+                use crate::backend::SpaceAdapter as _;
+                rb.execute(
+                    &crate::backend::ExecutionContext::agent(),
+                    crate::ops::SkillOp::KbBrief {
+                        query: query_str.to_string(),
+                        files: Vec::new(),
+                        role: None,
+                        task_id: None,
+                        lens: None,
+                        max_tokens: 1_200,
+                        stream: None,
+                        holder: None,
+                        audience: None,
+                    },
+                )
+            });
+
+            let mut brief = if let Ok(out) = remote_attempt {
+                let rb_text = out.as_json()["brief"].as_str().unwrap_or("").to_string();
+                let rb_fp = format!("remote:{}", fc_core::short_sha256_hex(&rb_text));
+                if delta_l0_enabled()
+                    && !is_session_start
+                    && !is_compaction_or_resume
+                    && state.last_brief_digest.as_deref() == Some(rb_fp.as_str())
+                {
+                    state.save(
+                        &cfg.workspace.store_dir,
+                        &cfg.workspace.workspace_root,
+                        session_id,
+                    );
+                    return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
+                }
+                state.initial_brief_delivered = true;
+                state.last_brief_digest = Some(rb_fp);
+                rb_text
+            } else {
+                // Read-only warning on remote failure: NEVER fall back to opening local SQLite or
+                // exporting stale local projections.
+                format!(
+                    "[fc_remote_warning] Remote workspace backend ({raw_url}) unreachable within 1200ms hook budget; local fallback suppressed to avoid stale split-brain state. Run `fireclick auth login --remote {raw_url}` or check connectivity."
+                )
+            };
+
+            if let Some(ctx) = multi_workspace_ctx
+                && ctx.roots.len() > 1
+            {
+                let root_list = ctx
+                    .roots
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let notice = format!(
+                    "[fc_multi_workspace] Multiple workspaces attached ([{root_list}]). Brief below is scoped to remote workspace `{}`; always pass explicit `cwd` on fireclick MCP calls so memories and tasks stay strictly isolated per workspace.\n\n",
+                    cfg.workspace.workspace_root.display()
+                );
+                brief = format!("{notice}{brief}");
+            }
+
+            if target == HookTarget::Grok {
+                state.staged_grok_brief =
+                    Some(truncate_chars_safe(&brief, GROK_ADDITIONAL_CONTEXT_CAP));
+                state.save(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+                return Ok(None);
+            }
+            state.save(
+                &cfg.workspace.store_dir,
+                &cfg.workspace.workspace_root,
+                session_id,
+            );
+            let event_label = if raw_event_name.is_empty() {
+                if is_session_start {
+                    "SessionStart"
+                } else {
+                    "UserPromptSubmit"
+                }
+            } else {
+                raw_event_name
+            };
+            Ok(format_context_output(target, event_label, &brief))
+        }
+        HookEventKind::PreToolUse => {
+            let tool_name = extract_tool_name(payload);
+            let tool_args = extract_tool_args(payload);
+            let expanded_mounts = fc_core::expand_mount_roots(&cfg.mounts, &|k| env::var(k).ok());
+            let checked = inspect_tool_workspace_paths(
+                &cfg.workspace.workspace_root,
+                invocation_cwd,
+                extract_explicit_exec_cwd(payload).as_deref(),
+                tool_args,
+                multi_workspace_ctx.map(|c| c.roots.as_slice()),
+                &expanded_mounts,
+            );
+            let target_paths = checked.in_workspace;
+            let mut state_dirty = false;
+            if (!target_paths.is_empty() || checked.touched_workspace_via_cmd)
+                && !state.ever_touched_workspace
+            {
+                state.ever_touched_workspace = true;
+                state_dirty = true;
+                mark_touched_flag(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+            }
+            if checked.saw_foreign_path {
+                mark_foreign_flag(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+                if !state.foreign_workspace_touched {
+                    state.foreign_workspace_touched = true;
+                    state_dirty = true;
+                }
+            }
+            let mutating = is_mutating_file_tool(&tool_name, tool_args);
+
+            // Protect `.fireclick/config*.toml` from direct agent file-tool tampering.
+            if mutating && cfg.guardrails.enforce_blocks {
+                for rel_path in &target_paths {
+                    if matches!(
+                        rel_path.as_str(),
+                        ".fireclick/config.toml" | ".fireclick/config.local.toml"
+                    ) {
+                        if state_dirty {
+                            state.save(
+                                &cfg.workspace.store_dir,
+                                &cfg.workspace.workspace_root,
+                                session_id,
+                            );
+                        }
+                        let reason = format!(
+                            "[fc_guardrail] Blocked direct agent edit to protected configuration file `{rel_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
+                        );
+                        return Ok(Some(format_deny_output(target, &reason)));
+                    }
+                }
+            }
+
+            // Evaluate machine-local global user Block guardrails read-only when enabled.
+            if mutating
+                && cfg.guardrails.enforce_blocks
+                && cfg.memory.enforce_global_guardrails
+                && !target_paths.is_empty()
+                && cfg.workspace.user_store_db_path.is_file()
+                && let Ok(user_store) =
+                    fc_core::KnowledgeStore::open_read_only(&cfg.workspace.user_store_db_path)
+                && let Ok(global_rules) = user_store.list_active_guardrail_rules()
+            {
+                for rel_path in &target_paths {
+                    if let Some(rule) = global_rules.iter().find(|e| {
+                        e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path)
+                    }) {
+                        if state_dirty {
+                            state.save(
+                                &cfg.workspace.store_dir,
+                                &cfg.workspace.workspace_root,
+                                session_id,
+                            );
+                        }
+                        let reason = format!(
+                            "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}) [global user guardrail]: {}",
+                            rule.id, rule.title, rule.body
+                        );
+                        return Ok(Some(format_deny_output(target, &reason)));
+                    }
+                }
+            }
+
+            if mutating && !target_paths.is_empty() {
+                for rel_path in &target_paths {
+                    if !rel_path.is_empty() {
+                        state.edited_files.insert(rel_path.clone());
+                        state_dirty = true;
+                    }
+                }
+            }
+            if state_dirty {
+                state.save(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+            }
+
+            // Deliver any staged Grok brief on the first PreToolUse.
+            if target == HookTarget::Grok
+                && let Some(staged) = state.staged_grok_brief.take()
+            {
+                state.save(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+                let capped = truncate_chars_safe(&staged, GROK_ADDITIONAL_CONTEXT_CAP);
+                return Ok(Some(format_pre_tool_advisory_output(target, &capped)));
+            }
+            Ok(neutral_allow_output(target, HookEventKind::PreToolUse))
+        }
+        HookEventKind::PostToolUse => {
+            let tool_args = extract_tool_args(payload);
+            let expanded_mounts = fc_core::expand_mount_roots(&cfg.mounts, &|k| env::var(k).ok());
+            let checked = inspect_tool_workspace_paths(
+                &cfg.workspace.workspace_root,
+                invocation_cwd,
+                extract_explicit_exec_cwd(payload).as_deref(),
+                tool_args,
+                multi_workspace_ctx.map(|c| c.roots.as_slice()),
+                &expanded_mounts,
+            );
+            let mut state_dirty = false;
+            if !checked.in_workspace.is_empty() || checked.touched_workspace_via_cmd {
+                if !state.ever_touched_workspace {
+                    state.ever_touched_workspace = true;
+                    state_dirty = true;
+                }
+                mark_touched_flag(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+                for rel_path in checked.in_workspace {
+                    if !rel_path.is_empty() {
+                        state.surfaced_files.insert(rel_path);
+                        state_dirty = true;
+                    }
+                }
+            }
+            if checked.saw_foreign_path {
+                mark_foreign_flag(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+                if !state.foreign_workspace_touched {
+                    state.foreign_workspace_touched = true;
+                    state_dirty = true;
+                }
+            }
+            if state_dirty {
+                state.save(
+                    &cfg.workspace.store_dir,
+                    &cfg.workspace.workspace_root,
+                    session_id,
+                );
+            }
+            Ok(neutral_allow_output(target, HookEventKind::PostToolUse))
+        }
+        HookEventKind::Stop => {
+            let stop_active = payload
+                .get("stop_hook_active")
+                .or_else(|| payload.get("stopHookActive"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if stop_active || !has_knowledge {
+                return Ok(neutral_allow_output(target, HookEventKind::Stop));
+            }
+            // R4-H1 + R5-H1 + R6-C1 + R6-H1 + R6-H2: Enforce multi-workspace, payload-membership,
+            // and race-free foreign-flag disclosure eligibility at the remote disclosure boundary!
+            if let Err(reason) = is_remote_stop_push_allowed(
+                &cfg.workspace.workspace_root,
+                &cfg.workspace.store_dir,
+                &state,
+                multi_workspace_ctx,
+                session_id,
+            ) {
+                append_remote_sync_error_log(
+                    &cfg.workspace.store_dir,
+                    &format!("blocked remote L2 push for session={session_id}: {reason}"),
+                );
+                return Ok(neutral_allow_output(target, HookEventKind::Stop));
+            }
+            let sess_title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| {
+                    state
+                        .last_prompt
+                        .as_deref()
+                        .map(|p| truncate_chars_safe(p, 80))
+                })
+                .map(|t| fc_core::redact_secrets(&t));
+            let build_meta = || {
+                let mut meta = NewSession::work(
+                    session_id.to_string(),
+                    cfg.workspace.project_id.clone(),
+                    target.harness_id(),
+                );
+                meta.title.clone_from(&sess_title);
+                meta
+            };
+            let dest_url = fc_core::normalize_remote_base_url(raw_url);
+            let ws_key = fc_core::canonical_workspace_key(&cfg.workspace.workspace_root);
+            let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
+            let transcript_path = payload
+                .get("transcript_path")
+                .or_else(|| payload.get("transcriptPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new)
+                .filter(|p| p.is_file());
+
+            let mut handled_by_transcript = false;
+            if let Some(tp) = transcript_path {
+                match sessions.ingest_transcript_incremental_with_remote_outbox(
+                    build_meta(),
+                    tp,
+                    &ws_key,
+                    &dest_url,
+                ) {
+                    Ok(inc) => {
+                        if !inc.ingested_turns.is_empty()
+                            || inc.cursor.turn_seq > 0
+                            || inc.bytes_read > 0
+                        {
+                            handled_by_transcript = true;
+                        }
+                    }
+                    Err(err) => {
+                        append_remote_sync_error_log(
+                            &cfg.workspace.store_dir,
+                            &format!(
+                                "remote stop atomic transcript+outbox enqueue rolled back for session={session_id}: {err}"
+                            ),
+                        );
+                        // Cursor stayed rolled back inside SQLite; next Stop retries cleanly.
+                        handled_by_transcript = true;
+                    }
+                }
+            }
+            if !handled_by_transcript {
+                let plan = resolve_inline_stop_new_turns(&sessions, session_id, payload, &state);
+                if !plan.turns.is_empty() {
+                    let event_key_opt = plan
+                        .dedup_key
+                        .as_deref()
+                        .filter(|k| k.starts_with("evt:") || k.starts_with("epoch:"));
+                    // R7-M1 + R8-M2: Claim `event_key` AND slice cumulative suffixes inside ONE
+                    // `BEGIN IMMEDIATE` transaction alongside turn + outbox writes!
+                    match sessions.ingest_inline_stop_with_remote_outbox(
+                        build_meta(),
+                        &plan.turns,
+                        &ws_key,
+                        &dest_url,
+                        event_key_opt,
+                        plan.commit_mode,
+                    ) {
+                        Ok(Some(_)) => {
+                            record_inline_stop_commit(
+                                &sessions,
+                                session_id,
+                                &mut state,
+                                plan.dedup_key,
+                                plan.confirmed_cumulative,
+                            );
+                            state.save(
+                                &cfg.workspace.store_dir,
+                                &cfg.workspace.workspace_root,
+                                session_id,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            append_remote_sync_error_log(
+                                &cfg.workspace.store_dir,
+                                &format!(
+                                    "remote stop inline enqueue failed for session={session_id}: {err}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            prune_stale_hook_states(
+                &cfg.workspace.store_dir,
+                &cfg.workspace.workspace_root,
+                session_id,
+            );
+            if sessions
+                .count_remote_outbox_by_status_for_workspace(&ws_key, "pending")
+                .unwrap_or(0)
+                > 0
+            {
+                spawn_detached_remote_outbox_drain(&cfg.workspace.workspace_root);
+            }
+            Ok(neutral_allow_output(target, HookEventKind::Stop))
+        }
+        HookEventKind::Unknown => Ok(neutral_allow_output(target, HookEventKind::Unknown)),
+    }
 }
 
 fn handle_multi_workspace_hook(
     target: HookTarget,
     event_kind: HookEventKind,
+    raw_event_name: &str,
     session_id: &str,
     payload: &Value,
-    workspace_paths: &[PathBuf],
+    mw_ctx: &MultiWorkspaceContext,
 ) -> Result<Option<String>, CliError> {
+    let workspace_paths = &mw_ctx.roots;
     match event_kind {
         HookEventKind::PreToolUse | HookEventKind::PostToolUse => {
             let target_root = match infer_workspace_from_tool_payload(payload, workspace_paths) {
                 MultiRootMatch::Unique(root) => Some(root),
                 MultiRootMatch::Ambiguous => {
+                    // R6-C1: An ambiguous multi-root tool call touched multiple roots — taint
+                    // session hook states so Stop can never misclassify it as single-root!
+                    mark_foreign_workspace_touched_on_roots(workspace_paths, session_id);
                     return Ok(neutral_allow_output(target, event_kind));
                 }
                 MultiRootMatch::None => {
@@ -342,85 +1255,88 @@ fn handle_multi_workspace_hook(
                 }
             };
             let Some(root) = target_root else {
+                // R8-C1: An unattributable multi-workspace tool event could have touched ANY
+                // attached sibling — conservatively taint attached remote roots before returning!
+                mark_foreign_workspace_touched_on_roots(workspace_paths, session_id);
                 return Ok(neutral_allow_output(target, event_kind));
             };
-            let Ok(mut runtime) = AppRuntime::open(&root) else {
-                return Ok(neutral_allow_output(target, event_kind));
-            };
-            if is_plugin_install_dir(&runtime.config.workspace) {
-                return Ok(neutral_allow_output(target, event_kind));
-            }
-            handle_hook_with_runtime_opts(
-                &mut runtime,
+            // R6-H1: Immediately record a race-free foreign-activity flag on every OTHER attached
+            // remote workspace BEFORE dispatching to `root`, so even an uninitialized `GlobalUser`
+            // sibling (which stays lazy and creates zero files under `stores/user/`) taints any
+            // remote sibling against cross-workspace transcript disclosure!
+            mark_foreign_on_other_remote_roots(workspace_paths, &root, session_id);
+            dispatch_hook_for_root(
+                &root,
                 target,
+                event_kind,
+                raw_event_name,
+                session_id,
                 payload,
-                Some(workspace_paths),
+                Some(mw_ctx),
                 false,
             )
         }
         HookEventKind::SessionStart | HookEventKind::TurnStart => {
             let chosen = pick_turn_workspace_root(payload, workspace_paths, session_id);
-            let Ok(mut runtime) = AppRuntime::open(&chosen) else {
-                return Ok(neutral_allow_output(target, event_kind));
-            };
-            if is_plugin_install_dir(&runtime.config.workspace) {
-                return Ok(neutral_allow_output(target, event_kind));
-            }
-            handle_hook_with_runtime_opts(
-                &mut runtime,
+            dispatch_hook_for_root(
+                &chosen,
                 target,
+                event_kind,
+                raw_event_name,
+                session_id,
                 payload,
-                Some(workspace_paths),
+                Some(mw_ctx),
                 false,
             )
         }
         HookEventKind::Stop => {
             let (edited, touched) =
                 inspect_multi_workspace_session_activity(workspace_paths, session_id);
-            if edited.len() == 1 {
-                if let Ok(mut runtime) = AppRuntime::open(&edited[0])
-                    && !is_plugin_install_dir(&runtime.config.workspace)
-                {
-                    return handle_hook_with_runtime_opts(
-                        &mut runtime,
-                        target,
-                        payload,
-                        Some(workspace_paths),
-                        false,
-                    );
-                }
-                return Ok(neutral_allow_output(target, event_kind));
+            // R3-H9 + R4-H1 + R6-C1: Determine transcript disclosure eligibility from the COMPLETE
+            // touched-root set (`edited ∪ read ∪ ever_touched`) AND unresolved-root status BEFORE
+            // preferring an edited root. A session that edited remote workspace A and read local
+            // workspace B has `touched.len() == 2` and MUST NOT disclose its shared transcript to A!
+            if touched.len() == 1 && !mw_ctx.has_unresolved_roots {
+                return dispatch_hook_for_root(
+                    &touched[0],
+                    target,
+                    event_kind,
+                    raw_event_name,
+                    session_id,
+                    payload,
+                    Some(mw_ctx),
+                    false,
+                );
             }
-            if edited.is_empty() && touched.len() == 1 {
-                if let Ok(mut runtime) = AppRuntime::open(&touched[0])
-                    && !is_plugin_install_dir(&runtime.config.workspace)
-                {
-                    return handle_hook_with_runtime_opts(
-                        &mut runtime,
-                        target,
-                        payload,
-                        Some(workspace_paths),
-                        false,
-                    );
-                }
-                return Ok(neutral_allow_output(target, event_kind));
-            }
-            // Cross-repo or untargeted multi-workspace session: archive L2 only for actually
-            // touched roots and skip speculative L1 auto-extraction so memories from one repo
-            // never contaminate another repo's store.
+            // Cross-repo or untargeted multi-workspace session (`touched.len() != 1` or unresolved):
+            // 1. NEVER push a shared multi-workspace transcript to any remote destination server.
+            // 2. For local roots only, archive L2 locally and skip speculative L1 auto-extraction.
             let active_roots = if edited.is_empty() { touched } else { edited };
+            let home_opt = fc_core::FireclickHome::resolve().ok();
             for root in active_roots {
-                if let Ok(mut runtime) = AppRuntime::open(&root)
-                    && !is_plugin_install_dir(&runtime.config.workspace)
+                if let Some(ref home) = home_opt
+                    && let Ok(cfg) =
+                        fc_core::ResolvedConfig::load_for_home(&root, home, &|k| env::var(k).ok())
+                    && cfg.backend.mode == fc_core::BackendMode::Remote
                 {
-                    let _ = handle_hook_with_runtime_opts(
-                        &mut runtime,
-                        target,
-                        payload,
-                        Some(workspace_paths),
-                        true,
+                    append_remote_sync_error_log(
+                        &cfg.workspace.store_dir,
+                        &format!(
+                            "skipped remote L2 push for multi-workspace session={session_id} touching multiple roots (preventing cross-destination transcript disclosure)"
+                        ),
                     );
+                    continue;
                 }
+                let _ = dispatch_hook_for_root(
+                    &root,
+                    target,
+                    event_kind,
+                    raw_event_name,
+                    session_id,
+                    payload,
+                    Some(mw_ctx),
+                    true,
+                );
             }
             Ok(neutral_allow_output(target, event_kind))
         }
@@ -435,14 +1351,24 @@ pub fn handle_hook_with_runtime(
     target: HookTarget,
     payload: &Value,
 ) -> Result<Option<String>, CliError> {
-    handle_hook_with_runtime_opts(runtime, target, payload, None, false)
+    // R6-C1: Derive multi-workspace context directly from payload + runtime workspace root so
+    // even direct callers of `handle_hook_with_runtime` cannot bypass remote disclosure guards.
+    let ws_root = runtime.config.workspace.workspace_root.clone();
+    let mw_ctx = collect_session_workspace_roots(Some(&ws_root), payload);
+    let (ek_peek, _) = classify_hook_event(payload);
+    let mw_opt = (mw_ctx.is_multi()
+        || (ek_peek == HookEventKind::Stop
+            && (!mw_ctx.payload_roots.is_empty() || mw_ctx.payload_has_unresolved_roots)))
+        .then_some(&mw_ctx);
+    handle_hook_with_runtime_opts(runtime, &ws_root, target, payload, mw_opt, false)
 }
 
 fn handle_hook_with_runtime_opts(
     runtime: &mut AppRuntime,
+    invocation_cwd: &Path,
     target: HookTarget,
     payload: &Value,
-    multi_workspace_roots: Option<&[PathBuf]>,
+    multi_workspace_ctx: Option<&MultiWorkspaceContext>,
     skip_l1_extract: bool,
 ) -> Result<Option<String>, CliError> {
     let _harness_guard = crate::runtime::push_active_harness_override(match target {
@@ -462,7 +1388,12 @@ fn handle_hook_with_runtime_opts(
     }
 
     let session_id = extract_session_id(payload);
-    let mut state = SessionHookState::load(&runtime.config.workspace.store_dir, &session_id);
+    let mut state = SessionHookState::load(
+        &runtime.config.workspace.store_dir,
+        &runtime.config.workspace.workspace_root,
+        &session_id,
+    );
+    let mw_roots = multi_workspace_ctx.map(|c| c.roots.as_slice());
 
     match event_kind {
         HookEventKind::SessionStart => handle_turn_or_session_start(
@@ -473,7 +1404,7 @@ fn handle_hook_with_runtime_opts(
             payload,
             true,
             &raw_event_name,
-            multi_workspace_roots,
+            mw_roots,
         ),
         HookEventKind::TurnStart => handle_turn_or_session_start(
             runtime,
@@ -483,20 +1414,33 @@ fn handle_hook_with_runtime_opts(
             payload,
             false,
             &raw_event_name,
-            multi_workspace_roots,
+            mw_roots,
         ),
-        HookEventKind::PreToolUse => {
-            handle_pre_tool_use(runtime, &mut state, target, &session_id, payload)
-        }
-        HookEventKind::PostToolUse => {
-            handle_post_tool_use(runtime, &mut state, target, &session_id, payload)
-        }
+        HookEventKind::PreToolUse => handle_pre_tool_use(
+            runtime,
+            invocation_cwd,
+            &mut state,
+            target,
+            &session_id,
+            payload,
+            mw_roots,
+        ),
+        HookEventKind::PostToolUse => handle_post_tool_use(
+            runtime,
+            invocation_cwd,
+            &mut state,
+            target,
+            &session_id,
+            payload,
+            mw_roots,
+        ),
         HookEventKind::Stop => Ok(handle_stop(
             runtime,
             &mut state,
             target,
             &session_id,
             payload,
+            multi_workspace_ctx,
             skip_l1_extract,
         )),
         HookEventKind::Unknown => Ok(neutral_allow_output(target, event_kind)),
@@ -533,7 +1477,9 @@ fn handle_turn_or_session_start(
     {
         let same_as_last = state.last_prompt.as_deref() == Some(p_text.as_str());
         if !same_as_last {
-            let _ = runtime.store.record_prompt(Some(session_id), p_text);
+            if !runtime.config.workspace.is_global_user() {
+                let _ = runtime.store.record_prompt(Some(session_id), p_text);
+            }
             state.last_prompt = Some(p_text.clone());
         }
     }
@@ -552,7 +1498,11 @@ fn handle_turn_or_session_start(
 
     // Grok SessionStart is UI-only; UserPromptSubmit discards stdout on allow, so stage brief for 1st PreToolUse.
     if target == HookTarget::Grok && is_session_start {
-        state.save(&runtime.config.workspace.store_dir, session_id);
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
         return Ok(None);
     }
 
@@ -569,9 +1519,16 @@ fn handle_turn_or_session_start(
                 return Ok(Some("{}".to_string()));
             }
             let drained = std::mem::take(&mut state.staged_antigravity_updates).join("\n\n");
-            state.save(&runtime.config.workspace.store_dir, session_id);
+            state.save(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
             return Ok(Some(format_antigravity_inject(&drained)));
         }
+    }
+    if !is_session_start {
+        state.turn_epoch = state.turn_epoch.saturating_add(1);
     }
 
     let prompt_asks_for_config = prompt.as_deref().is_some_and(|p| {
@@ -595,14 +1552,22 @@ fn handle_turn_or_session_start(
         None
     };
 
+    let is_trusted_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
+        && runtime.config.backend.url_trusted
+        && runtime.config.backend.url.is_some();
+
     if !is_session_start
+        && !is_trusted_remote
+        && !runtime.config.workspace.is_global_user()
         && prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
         && crate::runtime::exp_w12_stop_decision_capture_enabled()
     {
         close_session_auto_captured_needs_you(runtime, session_id);
     }
 
-    if crate::runtime::exp_w12_correction_gate_enabled()
+    if !is_trusted_remote
+        && !runtime.config.workspace.is_global_user()
+        && crate::runtime::exp_w12_correction_gate_enabled()
         && let Some(ref p_text) = prompt
     {
         capture_explicit_user_corrections(runtime, p_text);
@@ -631,7 +1596,11 @@ fn handle_turn_or_session_start(
         && !runtime.has_nonempty_brief_signal()
         && get_active_peers_block(runtime).is_none()
     {
-        state.save(&runtime.config.workspace.store_dir, session_id);
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
         let ek = if is_session_start {
             HookEventKind::SessionStart
         } else {
@@ -648,7 +1617,11 @@ fn handle_turn_or_session_start(
     }
 
     if is_session_start {
-        prune_stale_hook_states(&runtime.config.workspace.store_dir, session_id);
+        prune_stale_hook_states(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
     }
 
     if is_compaction_or_resume
@@ -693,7 +1666,7 @@ fn handle_turn_or_session_start(
                 .unwrap_or_default();
             let newly_stale = runtime.store.materialize_stale_tasks().unwrap_or_default();
             if !drifted.is_empty() || !newly_stale.is_empty() {
-                let _ = runtime.sync_jsonl_after_write();
+                let _ = runtime.sync_projection_after_write();
             }
         }
         let current_fp = runtime.compute_state_fingerprint();
@@ -704,14 +1677,22 @@ fn handle_turn_or_session_start(
         };
         if state.last_brief_digest.as_deref() == Some(current_fp.as_str()) {
             if !staged_updates.is_empty() {
-                state.save(&runtime.config.workspace.store_dir, session_id);
+                state.save(
+                    &runtime.config.workspace.store_dir,
+                    &runtime.config.workspace.workspace_root,
+                    session_id,
+                );
                 return Ok(Some(format_antigravity_inject(
                     &staged_updates.join("\n\n"),
                 )));
             }
             if needs_first_prompt_l2_scout {
                 state.prompt_l2_scouted = true;
-                state.save(&runtime.config.workspace.store_dir, session_id);
+                state.save(
+                    &runtime.config.workspace.store_dir,
+                    &runtime.config.workspace.workspace_root,
+                    session_id,
+                );
                 let sess_ctx = runtime.session_query_context(None, Some(session_id.to_string()));
                 let q_str = prompt.as_deref().unwrap_or("");
                 if let Some(scout_delta) =
@@ -729,7 +1710,11 @@ fn handle_turn_or_session_start(
                     ));
                 }
             }
-            state.save(&runtime.config.workspace.store_dir, session_id);
+            state.save(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
             return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
         }
 
@@ -750,7 +1735,11 @@ fn handle_turn_or_session_start(
             state.surfaced_task_fps = t_fps;
             state.surfaced_drifted_ids = d_ids;
             state.last_brief_digest = Some(current_fp);
-            state.save(&runtime.config.workspace.store_dir, session_id);
+            state.save(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
             if delta_parts.is_empty() {
                 return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
             }
@@ -773,23 +1762,24 @@ fn handle_turn_or_session_start(
         state.prompt_l2_scouted = true;
     }
     let is_subagent_start = matches!(raw_event_name.trim(), "SubagentStart" | "subagent_start");
+    let mut remote_brief_served = false;
     let mut brief = if runtime.config.backend.mode == fc_core::BackendMode::Remote {
         if !runtime.config.backend.url_trusted {
             let mut local_brief =
                 runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?;
             local_brief.push_str(
-                "\n\n[fc_security] Ignored untrusted repository `backend.url` in hook; run `fireclick config trust-remote` to authorize remote memory sync.\n",
+                "\n\n[fc_security] Ignored untrusted repository `backend.url` in hook; configure `[mounts]` in `~/.agents/fireclick/config.toml` or run `fireclick config trust-remote` to authorize remote sync.\n",
             );
             local_brief
         } else if let Some(ref raw_url) = runtime.config.backend.url {
-            use crate::backend::{ExecutionContext, RemoteMcpBackend, SkillBackend};
+            use crate::backend::{ExecutionContext, RemoteSpaceAdapter, SpaceAdapter};
             use crate::ops::SkillOp;
-            let remote_attempt = RemoteMcpBackend::new(
+            let remote_attempt = RemoteSpaceAdapter::new(
                 runtime.home.clone(),
                 raw_url,
                 runtime.config.layers.clone(),
-                runtime.vault_is_active(),
-                std::time::Duration::from_millis(450),
+                runtime.docs_is_active(),
+                std::time::Duration::from_millis(1_200),
             )
             .and_then(|mut rb| {
                 rb.execute(
@@ -803,6 +1793,7 @@ fn handle_turn_or_session_start(
                         max_tokens: 1_200,
                         stream: None,
                         holder: None,
+                        audience: None,
                     },
                 )
             });
@@ -815,18 +1806,21 @@ fn handle_turn_or_session_start(
                     && state.staged_antigravity_updates.is_empty()
                     && state.last_brief_digest.as_deref() == Some(rb_fp.as_str())
                 {
-                    state.save(&runtime.config.workspace.store_dir, session_id);
+                    state.save(
+                        &runtime.config.workspace.store_dir,
+                        &runtime.config.workspace.workspace_root,
+                        session_id,
+                    );
                     return Ok(neutral_allow_output(target, HookEventKind::TurnStart));
                 }
+                remote_brief_served = true;
+                state.initial_brief_delivered = true;
                 state.last_brief_digest = Some(rb_fp);
                 rb_text
             } else {
-                let mut fallback =
-                    runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?;
-                fallback.push_str(
-                    "\n\n[fc_remote_warning] Remote backend unreachable within 450ms hook budget; served local brief.\n",
-                );
-                fallback
+                format!(
+                    "[fc_remote_warning] Remote backend ({raw_url}) unreachable within 1200ms hook budget; local fallback suppressed to avoid stale split-brain state."
+                )
             }
         } else {
             runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?
@@ -866,7 +1860,7 @@ fn handle_turn_or_session_start(
         runtime.run_kb_brief(query_str, &[], 1_200, show_onboarding, true)?
     };
 
-    if delta_l0_enabled() {
+    if delta_l0_enabled() && !remote_brief_served {
         let (e_fps, t_fps, d_ids) = runtime.snapshot_brief_state();
         state.surfaced_entry_fps = e_fps;
         state.surfaced_task_fps = t_fps;
@@ -907,11 +1901,19 @@ fn handle_turn_or_session_start(
 
     if target == HookTarget::Grok {
         state.staged_grok_brief = Some(truncate_chars_safe(&brief, GROK_ADDITIONAL_CONTEXT_CAP));
-        state.save(&runtime.config.workspace.store_dir, session_id);
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
         return Ok(None);
     }
 
-    state.save(&runtime.config.workspace.store_dir, session_id);
+    state.save(
+        &runtime.config.workspace.store_dir,
+        &runtime.config.workspace.workspace_root,
+        session_id,
+    );
 
     let event_label = if raw_event_name.is_empty() {
         if is_session_start {
@@ -928,18 +1930,93 @@ fn handle_turn_or_session_start(
 
 fn handle_pre_tool_use(
     runtime: &mut AppRuntime,
+    invocation_cwd: &Path,
     state: &mut SessionHookState,
     target: HookTarget,
     session_id: &str,
     payload: &Value,
+    multi_workspace_roots: Option<&[PathBuf]>,
+) -> Result<Option<String>, CliError> {
+    let mut state_dirty = false;
+    let res = handle_pre_tool_use_inner(
+        runtime,
+        invocation_cwd,
+        state,
+        &mut state_dirty,
+        target,
+        session_id,
+        payload,
+        multi_workspace_roots,
+    );
+    if state_dirty {
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pre_tool_use_inner(
+    runtime: &mut AppRuntime,
+    invocation_cwd: &Path,
+    state: &mut SessionHookState,
+    state_dirty: &mut bool,
+    target: HookTarget,
+    session_id: &str,
+    payload: &Value,
+    multi_workspace_roots: Option<&[PathBuf]>,
 ) -> Result<Option<String>, CliError> {
     let tool_name = extract_tool_name(payload);
     let tool_args = extract_tool_args(payload);
-    let target_paths = extract_workspace_rel_paths(
+    let expanded_mounts = if runtime.config.mounts.is_empty() {
+        Vec::new()
+    } else {
+        fc_core::expand_mount_roots(&runtime.config.mounts, &|k| env::var(k).ok())
+    };
+    let checked = inspect_tool_workspace_paths(
         &runtime.config.workspace.workspace_root,
-        extract_hook_cwd(payload).as_deref(),
+        invocation_cwd,
+        extract_explicit_exec_cwd(payload).as_deref(),
         tool_args,
+        multi_workspace_roots,
+        &expanded_mounts,
     );
+    let target_paths = checked.in_workspace;
+    if (!target_paths.is_empty() || checked.touched_workspace_via_cmd)
+        && !state.ever_touched_workspace
+    {
+        state.ever_touched_workspace = true;
+        *state_dirty = true;
+        if !runtime.config.workspace.is_global_user() {
+            let ws_key = fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
+            let ws_tag = fc_core::short_sha256_hex(&ws_key);
+            let _ = fs::create_dir_all(&runtime.config.workspace.store_dir);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(runtime.config.workspace.store_dir.join(format!(
+                    "hook-touched-{ws_tag}-{}.flag",
+                    sanitize_slug(session_id)
+                )));
+            let _ = runtime.sessions.record_workspace_touch(session_id, &ws_key);
+        }
+    }
+    if checked.saw_foreign_path {
+        if !runtime.config.workspace.is_global_user() {
+            mark_foreign_flag(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
+        }
+        if !state.foreign_workspace_touched {
+            state.foreign_workspace_touched = true;
+            *state_dirty = true;
+        }
+    }
     let mutating = is_mutating_file_tool(&tool_name, tool_args);
 
     // 0. Protect `.fireclick/config*.toml` from direct agent file-tool tampering when enforcement is active.
@@ -955,6 +2032,41 @@ fn handle_pre_tool_use(
                 return Ok(Some(format_deny_output(target, &reason)));
             }
         }
+    }
+
+    // 0b. On trusted remote-mounted workspaces, still enforce machine-local global user Block
+    // guardrails and deliver staged Grok briefs without touching local project SQLite.
+    if runtime.config.backend.mode == fc_core::BackendMode::Remote
+        && runtime.config.backend.url_trusted
+    {
+        if mutating
+            && runtime.config.guardrails.enforce_blocks
+            && runtime.config.memory.enforce_global_guardrails
+            && !target_paths.is_empty()
+            && let Some(user_store) = runtime.open_user_store_read_only()
+            && let Ok(global_rules) = user_store.list_active_guardrail_rules()
+        {
+            for rel_path in &target_paths {
+                if let Some(rule) = global_rules
+                    .iter()
+                    .find(|e| e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path))
+                {
+                    let reason = format!(
+                        "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}) [global user guardrail]: {}",
+                        rule.id, rule.title, rule.body
+                    );
+                    return Ok(Some(format_deny_output(target, &reason)));
+                }
+            }
+        }
+        if target == HookTarget::Grok
+            && let Some(staged) = state.staged_grok_brief.take()
+        {
+            *state_dirty = true;
+            let capped = truncate_chars_safe(&staged, GROK_ADDITIONAL_CONTEXT_CAP);
+            return Ok(Some(format_pre_tool_advisory_output(target, &capped)));
+        }
+        return Ok(neutral_allow_output(target, HookEventKind::PreToolUse));
     }
 
     // 1. Evaluate `RuleEffect::Block` and `RuleEffect::Verify` guardrails on mutating file edits.
@@ -1066,6 +2178,7 @@ fn handle_pre_tool_use(
     if target == HookTarget::Grok
         && let Some(staged) = state.staged_grok_brief.take()
     {
+        *state_dirty = true;
         advisories.push(staged);
     }
 
@@ -1154,6 +2267,7 @@ fn handle_pre_tool_use(
                 if !state.surfaced_claim_overlaps.insert(dedupe_key) {
                     continue;
                 }
+                *state_dirty = true;
                 advisories.push(format!(
                     "[fc_claim_overlap] `{}` is soft-claimed by in-progress task `{}` ({}) owned by `{}` (pattern `{}`). Coordinate before overwriting.",
                     c.file_path, c.task_id, c.task_title, c.owner, c.matched_pattern
@@ -1183,8 +2297,8 @@ fn handle_pre_tool_use(
 
     if mutating {
         for rel_path in &target_paths {
-            if !rel_path.is_empty() {
-                state.edited_files.insert(rel_path.clone());
+            if !rel_path.is_empty() && state.edited_files.insert(rel_path.clone()) {
+                *state_dirty = true;
             }
         }
     }
@@ -1226,18 +2340,16 @@ fn handle_pre_tool_use(
     }
 
     if advisories.is_empty() {
-        state.save(&runtime.config.workspace.store_dir, session_id);
         return Ok(neutral_allow_output(target, HookEventKind::PreToolUse));
     }
 
     let joined = advisories.join("\n\n");
     if target == HookTarget::Antigravity {
         state.staged_antigravity_updates.push(joined);
-        state.save(&runtime.config.workspace.store_dir, session_id);
+        *state_dirty = true;
         return Ok(Some("{\"decision\":\"allow\"}".to_string()));
     }
 
-    state.save(&runtime.config.workspace.store_dir, session_id);
     let capped = if target == HookTarget::Grok {
         truncate_chars_safe(&joined, GROK_ADDITIONAL_CONTEXT_CAP)
     } else {
@@ -1248,13 +2360,76 @@ fn handle_pre_tool_use(
 
 fn handle_post_tool_use(
     runtime: &mut AppRuntime,
+    invocation_cwd: &Path,
     state: &mut SessionHookState,
     target: HookTarget,
     session_id: &str,
     payload: &Value,
+    multi_workspace_roots: Option<&[PathBuf]>,
 ) -> Result<Option<String>, CliError> {
     let tool_name = extract_tool_name(payload);
     let tool_args = extract_tool_args(payload);
+    let expanded_mounts = if runtime.config.mounts.is_empty() {
+        Vec::new()
+    } else {
+        fc_core::expand_mount_roots(&runtime.config.mounts, &|k| env::var(k).ok())
+    };
+    let checked = inspect_tool_workspace_paths(
+        &runtime.config.workspace.workspace_root,
+        invocation_cwd,
+        extract_explicit_exec_cwd(payload).as_deref(),
+        tool_args,
+        multi_workspace_roots,
+        &expanded_mounts,
+    );
+    let mut touch_dirty = false;
+    if (!checked.in_workspace.is_empty() || checked.touched_workspace_via_cmd)
+        && !state.ever_touched_workspace
+    {
+        state.ever_touched_workspace = true;
+        touch_dirty = true;
+        if !runtime.config.workspace.is_global_user() {
+            let ws_key = fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
+            let ws_tag = fc_core::short_sha256_hex(&ws_key);
+            let _ = fs::create_dir_all(&runtime.config.workspace.store_dir);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(runtime.config.workspace.store_dir.join(format!(
+                    "hook-touched-{ws_tag}-{}.flag",
+                    sanitize_slug(session_id)
+                )));
+            let _ = runtime.sessions.record_workspace_touch(session_id, &ws_key);
+        }
+    }
+    if checked.saw_foreign_path {
+        if !runtime.config.workspace.is_global_user() {
+            mark_foreign_flag(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
+        }
+        if !state.foreign_workspace_touched {
+            state.foreign_workspace_touched = true;
+            touch_dirty = true;
+        }
+    }
+
+    // On trusted remote-mounted workspaces, skip local SQLite post-tool side-effects so hooks
+    // never drift or emit stale local knowledge/task notices.
+    if runtime.config.backend.mode == fc_core::BackendMode::Remote
+        && runtime.config.backend.url_trusted
+    {
+        if touch_dirty {
+            state.save(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
+        }
+        return Ok(neutral_allow_output(target, HookEventKind::PostToolUse));
+    }
 
     // 1. Capture human dialog answers (`AskUserQuestion` / `ask_question`) into `prompt_log`.
     if matches!(
@@ -1329,20 +2504,19 @@ fn handle_post_tool_use(
     }
 
     if !runtime.config.layers.contains(&Layer::Knowledge) {
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
         if live_intake_notices.is_empty() {
-            state.save(&runtime.config.workspace.store_dir, session_id);
             return Ok(neutral_allow_output(target, HookEventKind::PostToolUse));
         }
         let combined = live_intake_notices.join("\n\n");
-        state.save(&runtime.config.workspace.store_dir, session_id);
         return Ok(format_context_output(target, "PostToolUse", &combined));
     }
 
-    let target_paths = extract_workspace_rel_paths(
-        &runtime.config.workspace.workspace_root,
-        extract_hook_cwd(payload).as_deref(),
-        tool_args,
-    );
+    let target_paths = checked.in_workspace;
 
     let mut notices: Vec<String> = live_intake_notices;
 
@@ -1361,7 +2535,7 @@ fn handle_post_tool_use(
             )?;
             let _ = runtime.store.materialize_stale_tasks();
             if !drifted.is_empty() {
-                let _ = runtime.sync_jsonl_after_write();
+                let _ = runtime.sync_projection_after_write();
             }
             for rep in drifted {
                 let norm_anchor = normalize_rel_path(&rep.anchor.path);
@@ -1460,18 +2634,30 @@ fn handle_post_tool_use(
     }
 
     if notices.is_empty() {
-        state.save(&runtime.config.workspace.store_dir, session_id);
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
         return Ok(neutral_allow_output(target, HookEventKind::PostToolUse));
     }
 
     let combined = notices.join("\n\n");
     if target == HookTarget::Antigravity {
         state.staged_antigravity_updates.push(combined);
-        state.save(&runtime.config.workspace.store_dir, session_id);
+        state.save(
+            &runtime.config.workspace.store_dir,
+            &runtime.config.workspace.workspace_root,
+            session_id,
+        );
         return Ok(Some("{}".to_string()));
     }
 
-    state.save(&runtime.config.workspace.store_dir, session_id);
+    state.save(
+        &runtime.config.workspace.store_dir,
+        &runtime.config.workspace.workspace_root,
+        session_id,
+    );
     Ok(format_context_output(target, "PostToolUse", &combined))
 }
 
@@ -1481,6 +2667,7 @@ fn handle_stop(
     target: HookTarget,
     session_id: &str,
     payload: &Value,
+    multi_workspace_ctx: Option<&MultiWorkspaceContext>,
     skip_l1_extract: bool,
 ) -> Option<String> {
     let stop_active = payload
@@ -1492,10 +2679,21 @@ fn handle_stop(
         return neutral_allow_output(target, HookEventKind::Stop);
     }
 
+    // GlobalUser (`~/.agents/fireclick/stores/user/`) is strictly curated: never run passive Stop
+    // extraction, `Needs you` auto-capture, or L2 archival from unconfigured `$HOME`/scratch dirs.
+    if runtime.config.workspace.is_global_user() {
+        return neutral_allow_output(target, HookEventKind::Stop);
+    }
+
+    let is_trusted_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
+        && runtime.config.backend.url_trusted
+        && runtime.config.backend.url.is_some();
+
     // Phase 15 bounded diff-SHA validation gate (`<= 2` nudges per session):
     // never fires on read-only turns (`edited_files.is_empty()`), Tier-0 trivial edits,
-    // or ephemeral subagent/critic stops.
-    if crate::runtime::exp_p15_validation_gate_enabled()
+    // remote-mounted workspaces, or ephemeral subagent/critic stops.
+    if !is_trusted_remote
+        && crate::runtime::exp_p15_validation_gate_enabled()
         && !state.edited_files.is_empty()
         && !is_ephemeral_subagent_stop(payload)
         && state.validation_gate_nudges < 2
@@ -1517,7 +2715,11 @@ fn handle_stop(
                 });
             if !passed {
                 state.validation_gate_nudges = state.validation_gate_nudges.saturating_add(1);
-                state.save(&runtime.config.workspace.store_dir, session_id);
+                state.save(
+                    &runtime.config.workspace.store_dir,
+                    &runtime.config.workspace.workspace_root,
+                    session_id,
+                );
                 let reason = format!(
                     "[fc_validation_gate] Current workspace diff `{}` crosses Tier-1 threshold ({} lines, {} non-test source file(s), high_risk={}) without a matching independent Validator PASS. Dispatch a fresh-context Validator (`fc_search({{ target:'kb', mode:'brief', role:'critic', lens:'code' }})`) to verify systemic bug-class prevention + live data/system health, fix any Critical/High issues (triaging Medium/Low), and record the PASS via `fc_batch({{ validation: {{ kind:'code', diff_sha:'{}', verdict:'pass', critical:0, high:0, validator_model:'...', systemic_root_cause:'...', data_check_evidence:'...' }} }})` before finishing (nudge {}/2).",
                     fp.diff_sha,
@@ -1542,7 +2744,8 @@ fn handle_stop(
     // remind AT MOST ONCE per session ONLY for tasks owned by this session, overlapping files edited
     // in this session, or when the session prompt explicitly requested draining ready/backlog work —
     // never hijacking narrow unrelated edits or another peer session's `in_progress` task.
-    if crate::runtime::exp_r3_consensus_enabled()
+    if !is_trusted_remote
+        && crate::runtime::exp_r3_consensus_enabled()
         && !state.stop_drain_reminded
         && !state.edited_files.is_empty()
         && runtime.config.layers.contains(&Layer::Tasks)
@@ -1554,7 +2757,8 @@ fn handle_stop(
     {
         runtime.refresh_external_intake();
     }
-    if crate::runtime::exp_r3_consensus_enabled()
+    if !is_trusted_remote
+        && crate::runtime::exp_r3_consensus_enabled()
         && !state.stop_drain_reminded
         && !state.edited_files.is_empty()
         && runtime.config.layers.contains(&Layer::Tasks)
@@ -1697,7 +2901,11 @@ fn handle_stop(
 
         if !scoped_ready.is_empty() || !scoped_prog.is_empty() {
             state.stop_drain_reminded = true;
-            state.save(&runtime.config.workspace.store_dir, session_id);
+            state.save(
+                &runtime.config.workspace.store_dir,
+                &runtime.config.workspace.workspace_root,
+                session_id,
+            );
             let edited_list: Vec<&str> = state
                 .edited_files
                 .iter()
@@ -1755,50 +2963,145 @@ fn handle_stop(
         .map(Path::new)
         .filter(|p| p.is_file());
 
+    let mut remote_enqueued_atomically = false;
+    let remote_push_url: Option<String> = if runtime.config.backend.mode
+        == fc_core::BackendMode::Remote
+        && runtime.config.backend.url_trusted
+        && let Some(ref raw_url) = runtime.config.backend.url
+    {
+        match is_remote_stop_push_allowed(
+            &runtime.config.workspace.workspace_root,
+            &runtime.config.workspace.store_dir,
+            state,
+            multi_workspace_ctx,
+            session_id,
+        ) {
+            Ok(()) => Some(fc_core::normalize_remote_base_url(raw_url)),
+            Err(reason) => {
+                append_remote_sync_error_log(
+                    &runtime.config.workspace.store_dir,
+                    &format!(
+                        "blocked remote L2 push in handle_stop for session={session_id}: {reason}"
+                    ),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut ingested_delta: Option<(usize, usize, Vec<TurnInput>)> = None;
     let mut handled_by_transcript = false;
 
-    if let Some(tp) = transcript_path
-        && let Ok(res) = runtime
+    if let Some(tp) = transcript_path {
+        if let Some(ref dest_url) = remote_push_url {
+            let ws_key = fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
+            if let Ok(res) = runtime
+                .sessions
+                .ingest_transcript_incremental_with_remote_outbox(
+                    build_meta(),
+                    tp,
+                    &ws_key,
+                    dest_url,
+                )
+                && (!res.ingested_turns.is_empty() || res.cursor.turn_seq > 0 || res.bytes_read > 0)
+            {
+                handled_by_transcript = true;
+                if !res.ingested_turns.is_empty() {
+                    remote_enqueued_atomically = true;
+                    ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+                }
+            }
+        } else if let Ok(res) = runtime
             .sessions
             .ingest_transcript_incremental(build_meta(), tp)
-    {
-        // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
-        if !res.ingested_turns.is_empty() || res.cursor.turn_seq > 0 || res.bytes_read > 0 {
-            handled_by_transcript = true;
-            if !res.ingested_turns.is_empty() {
-                ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+        {
+            // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
+            if !res.ingested_turns.is_empty() || res.cursor.turn_seq > 0 || res.bytes_read > 0 {
+                handled_by_transcript = true;
+                if !res.ingested_turns.is_empty() {
+                    ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+                }
             }
         }
     }
 
     if !handled_by_transcript {
-        let inline_turns = collect_inline_stop_turns(payload, state.last_prompt.as_deref());
-        if !inline_turns.is_empty() {
-            let existing_count = runtime.sessions.session_turn_count(session_id).unwrap_or(0);
-            let new_turns: &[TurnInput] = if inline_turns.len() > existing_count {
-                &inline_turns[existing_count..]
-            } else if existing_count == 0 {
-                &inline_turns
-            } else {
-                &[]
-            };
-            if !new_turns.is_empty() {
-                let from_turn = existing_count;
-                let to_turn = existing_count + new_turns.len().saturating_sub(1);
-                let _ = runtime.sessions.ingest_session(build_meta(), new_turns);
-                ingested_delta = Some((from_turn, to_turn, new_turns.to_vec()));
+        let plan = resolve_inline_stop_new_turns(&runtime.sessions, session_id, payload, state);
+        if !plan.turns.is_empty() {
+            let event_key_opt = plan
+                .dedup_key
+                .as_deref()
+                .filter(|k| k.starts_with("evt:") || k.starts_with("epoch:"));
+            // R7-M1 + R8-M2: Claim `event_key` AND slice cumulative suffixes inside the SAME
+            // `BEGIN IMMEDIATE` transaction as turn ingestion (+ remote outbox enqueue)!
+            if let Some(ref dest_url) = remote_push_url {
+                let ws_key =
+                    fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
+                if let Ok(Some((from_turn, to_turn, _))) =
+                    runtime.sessions.ingest_inline_stop_with_remote_outbox(
+                        build_meta(),
+                        &plan.turns,
+                        &ws_key,
+                        dest_url,
+                        event_key_opt,
+                        plan.commit_mode,
+                    )
+                {
+                    record_inline_stop_commit(
+                        &runtime.sessions,
+                        session_id,
+                        state,
+                        plan.dedup_key,
+                        plan.confirmed_cumulative,
+                    );
+                    state.save(
+                        &runtime.config.workspace.store_dir,
+                        &runtime.config.workspace.workspace_root,
+                        session_id,
+                    );
+                    remote_enqueued_atomically = true;
+                    ingested_delta = Some((from_turn, to_turn, fc_core::redact_turns(&plan.turns)));
+                }
+            } else if let Ok(Some((from_turn, to_turn, redacted_turns))) =
+                runtime.sessions.ingest_inline_stop_idempotent(
+                    build_meta(),
+                    &plan.turns,
+                    event_key_opt,
+                    plan.commit_mode,
+                )
+            {
+                record_inline_stop_commit(
+                    &runtime.sessions,
+                    session_id,
+                    state,
+                    plan.dedup_key,
+                    plan.confirmed_cumulative,
+                );
+                state.save(
+                    &runtime.config.workspace.store_dir,
+                    &runtime.config.workspace.workspace_root,
+                    session_id,
+                );
+                ingested_delta = Some((from_turn, to_turn, redacted_turns));
             }
         }
     }
 
-    prune_stale_hook_states(&runtime.config.workspace.store_dir, session_id);
+    prune_stale_hook_states(
+        &runtime.config.workspace.store_dir,
+        &runtime.config.workspace.workspace_root,
+        session_id,
+    );
 
     if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
         let _ = runtime.store.remove_active_session(session_id);
-        let should_push_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
-            && runtime.config.backend.url_trusted
-            && runtime.config.backend.url.is_some();
+        let should_push_remote = remote_push_url.is_some();
+        if should_push_remote && remote_enqueued_atomically {
+            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
+            return neutral_allow_output(target, HookEventKind::Stop);
+        }
 
         // Never run speculative passive L1 extraction in ambient non-project dirs (`$HOME`, `/tmp`,
         // scratch dirs) or ephemeral subagent/worker stops, which otherwise accumulate noisy
@@ -1813,45 +3116,73 @@ fn handle_stop(
             && runtime.config.llm.mode != LlmMode::Off)
             || should_push_remote
         {
-            let excerpt = format_turns_excerpt(&new_turns, STOP_EXCERPT_MAX_CHARS);
+            let redacted_turns = fc_core::redact_turns(&new_turns);
+            let excerpt = fc_core::redact_secrets(&format_turns_excerpt(
+                &redacted_turns,
+                STOP_EXCERPT_MAX_CHARS,
+            ));
+            let redacted_title = sess_title.as_deref().map(fc_core::redact_secrets);
             if !excerpt.trim().is_empty() || should_push_remote {
-                let job = StopWorkerJob {
-                    cwd: runtime.config.workspace.workspace_root.clone(),
-                    session_id: session_id.to_string(),
-                    from_turn,
-                    to_turn,
-                    transcript_excerpt: excerpt,
-                    harness: Some(target.harness_id().to_string()),
-                    title: sess_title,
-                    remote_turns: if should_push_remote {
-                        new_turns
-                    } else {
-                        Vec::new()
-                    },
-                };
-
-                if (runtime.config.llm.mode == LlmMode::Sync
-                    || env_flag_truthy("FIRECLICK_SYNC_STOP"))
-                    && !should_push_remote
-                {
-                    let _ = execute_stop_job(runtime, &job);
+                if should_push_remote {
+                    if let Some(ref raw_url) = runtime.config.backend.url {
+                        let dest_url = fc_core::normalize_remote_base_url(raw_url);
+                        let ws_key = fc_core::canonical_workspace_key(
+                            &runtime.config.workspace.workspace_root,
+                        );
+                        let _ = runtime.sessions.enqueue_remote_outbox(
+                            &ws_key,
+                            &dest_url,
+                            session_id,
+                            target.harness_id(),
+                            redacted_title.as_deref(),
+                            from_turn,
+                            to_turn,
+                            &redacted_turns,
+                            None,
+                        );
+                        spawn_detached_remote_outbox_drain(
+                            &runtime.config.workspace.workspace_root,
+                        );
+                    }
                 } else {
-                    spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
+                    let job = StopWorkerJob {
+                        cwd: runtime.config.workspace.workspace_root.clone(),
+                        session_id: session_id.to_string(),
+                        from_turn,
+                        to_turn,
+                        transcript_excerpt: excerpt,
+                        harness: Some(target.harness_id().to_string()),
+                        title: redacted_title,
+                        remote_turns: Vec::new(),
+                        destination_url: None,
+                        delivery_id: None,
+                        seq: 0,
+                    };
+                    if runtime.config.llm.mode == LlmMode::Sync
+                        || env_flag_truthy("FIRECLICK_SYNC_STOP")
+                    {
+                        let _ = execute_stop_job(runtime, &job);
+                    } else {
+                        spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
+                    }
                 }
             }
         }
     }
 
-    if !skip_l1_extract && knowledge_v2_default_enabled() {
-        let prev_defer = runtime.defer_jsonl_sync;
-        runtime.defer_jsonl_sync = true;
+    if !skip_l1_extract && !is_trusted_remote && knowledge_v2_default_enabled() {
+        let prev_defer = runtime.defer_projection_sync;
+        runtime.defer_projection_sync = true;
         let _ = runtime.consolidate_agent_entries();
-        runtime.defer_jsonl_sync = prev_defer;
+        runtime.defer_projection_sync = prev_defer;
     }
 
     // Wave 12 deterministic Stop decision auto-capture (zero LLM cost): preserves full-context
     // `Needs you` items (and overnight held decisions) in SQLite so context survives compaction and restarts.
-    if !skip_l1_extract && crate::runtime::exp_w12_stop_decision_capture_enabled() {
+    if !skip_l1_extract
+        && !is_trusted_remote
+        && crate::runtime::exp_w12_stop_decision_capture_enabled()
+    {
         let last_msg = payload
             .get("last_assistant_message")
             .or_else(|| payload.get("lastAssistantMessage"))
@@ -1871,41 +3202,350 @@ fn handle_stop(
 }
 
 pub fn run_after_stop_worker_file(job_path: &Path) -> Result<(), CliError> {
-    let raw = fs::read_to_string(job_path)?;
-    let _ = fs::remove_file(job_path);
+    let raw = match fs::read_to_string(job_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(e) => return Err(CliError::Io(e)),
+    };
     let job: StopWorkerJob = serde_json::from_str(&raw)?;
+    let is_remote_job = job.destination_url.is_some() || !job.remote_turns.is_empty();
+
+    if let Ok(home) = fc_core::FireclickHome::resolve()
+        && let Ok(cfg) =
+            fc_core::ResolvedConfig::load_for_home(&job.cwd, &home, &|k| env::var(k).ok())
+    {
+        if cfg.backend.mode == fc_core::BackendMode::Remote
+            && cfg.backend.url_trusted
+            && let Some(ref raw_url) = cfg.backend.url
+        {
+            let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
+            let ws_key = fc_core::canonical_workspace_key(&cfg.workspace.workspace_root);
+            if !job.remote_turns.is_empty() {
+                let job_dest = job.destination_url.as_deref().map_or_else(
+                    || fc_core::normalize_remote_base_url(raw_url),
+                    fc_core::normalize_remote_base_url,
+                );
+                let _ = sessions.enqueue_remote_outbox(
+                    &ws_key,
+                    &job_dest,
+                    &job.session_id,
+                    job.harness.as_deref().unwrap_or("cli"),
+                    job.title.as_deref(),
+                    job.from_turn,
+                    job.to_turn,
+                    &job.remote_turns,
+                    job.delivery_id.as_deref(),
+                )?;
+            }
+            let _ = fs::remove_file(job_path);
+            return drain_remote_outbox_for_cfg(&home, &cfg, raw_url);
+        }
+
+        if is_remote_job {
+            let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
+            let ws_key = fc_core::canonical_workspace_key(&cfg.workspace.workspace_root);
+            if !job.remote_turns.is_empty() {
+                let job_dest = job.destination_url.as_deref().map_or_else(
+                    || "unknown-remote".to_string(),
+                    fc_core::normalize_remote_base_url,
+                );
+                let _ = sessions.enqueue_remote_outbox(
+                    &ws_key,
+                    &job_dest,
+                    &job.session_id,
+                    job.harness.as_deref().unwrap_or("cli"),
+                    job.title.as_deref(),
+                    job.from_turn,
+                    job.to_turn,
+                    &job.remote_turns,
+                    job.delivery_id.as_deref(),
+                );
+            }
+            let reason = format!(
+                "workspace {} is no longer a trusted remote mount (mode={:?})",
+                cfg.workspace.workspace_root.display(),
+                cfg.backend.mode
+            );
+            let _ = sessions.quarantine_all_pending_remote_outbox(&ws_key, &reason);
+            let _ = fs::remove_file(job_path);
+            append_remote_sync_error_log(&cfg.workspace.store_dir, &reason);
+            return Err(CliError::Usage(format!(
+                "[fc_remote_outbox] Quarantined remote L2 job: {reason}"
+            )));
+        }
+    }
+
     let mut runtime = AppRuntime::open(&job.cwd)?;
-    // Passive background Stop extraction stores `agent_inferred` observations in local SQLite
-    // without asynchronously dirtying tracked `.fireclick/entries.jsonl` in the working tree.
-    runtime.defer_jsonl_sync = true;
-    execute_stop_job(&mut runtime, &job)
+    runtime.defer_projection_sync = true;
+    let res = execute_stop_job(&mut runtime, &job);
+    if res.is_ok() {
+        let _ = fs::remove_file(job_path);
+    }
+    res
+}
+
+/// Drains all pending rows for `cwd` from `<store_dir>/sessions.db`'s durable `remote_l2_outbox`
+/// table in strict workspace-partitioned FIFO order using transactional owner-bound row leases
+/// (R3-H10, R3-M2, R3-M3, R4-H6, R4-M7).
+pub fn drain_remote_outbox_for_workspace(cwd: &Path) -> Result<(), CliError> {
+    let home = fc_core::FireclickHome::resolve()?;
+    let cfg = fc_core::ResolvedConfig::load_for_home(cwd, &home, &|k| env::var(k).ok())?;
+    if cfg.backend.mode == fc_core::BackendMode::Remote
+        && cfg.backend.url_trusted
+        && let Some(ref raw_url) = cfg.backend.url
+    {
+        return drain_remote_outbox_for_cfg(&home, &cfg, raw_url);
+    }
+    let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
+    let ws_key = fc_core::canonical_workspace_key(&cfg.workspace.workspace_root);
+    let reason = format!(
+        "workspace {} is no longer a trusted remote mount (mode={:?})",
+        cfg.workspace.workspace_root.display(),
+        cfg.backend.mode
+    );
+    let quarantined = sessions.quarantine_all_pending_remote_outbox(&ws_key, &reason)?;
+    if quarantined > 0 {
+        append_remote_sync_error_log(&cfg.workspace.store_dir, &reason);
+    }
+    Ok(())
+}
+
+fn deliver_remote_outbox_row(
+    home: &fc_core::FireclickHome,
+    cfg: &fc_core::ResolvedConfig,
+    raw_url: &str,
+    row: &fc_core::RemoteOutboxRow,
+) -> Result<(), CliError> {
+    use crate::backend::{ExecutionContext, RemoteSpaceAdapter, SpaceAdapter};
+    use crate::ops::SkillOp;
+
+    if row.turns.is_empty() {
+        return Ok(());
+    }
+    let redacted_turns = fc_core::redact_turns(&row.turns);
+    let redacted_title = row.title.as_deref().map(fc_core::redact_secrets);
+    let mut rb = RemoteSpaceAdapter::new(
+        home.clone(),
+        raw_url,
+        cfg.layers.clone(),
+        cfg.docs.enabled,
+        std::time::Duration::from_secs(10),
+    )?;
+    rb.execute(
+        &ExecutionContext::agent(),
+        SkillOp::SessionsIngest {
+            session_id: row.session_id.clone(),
+            harness: row.harness.clone(),
+            title: redacted_title,
+            turns: redacted_turns,
+            from_turn: Some(row.from_turn),
+            delivery_id: Some(row.delivery_id.clone()),
+        },
+    )?;
+    Ok(())
+}
+
+fn drain_remote_outbox_for_cfg(
+    home: &fc_core::FireclickHome,
+    cfg: &fc_core::ResolvedConfig,
+    raw_url: &str,
+) -> Result<(), CliError> {
+    const CLAIM_LEASE_SECS: i64 = 45;
+    let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
+    let ws_key = fc_core::canonical_workspace_key(&cfg.workspace.workspace_root);
+    let owner_id = format!(
+        "pid-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    );
+    let mut busy_waits = 0u32;
+
+    loop {
+        match sessions.claim_next_remote_outbox_job(&ws_key, &owner_id, CLAIM_LEASE_SECS)? {
+            fc_core::RemoteOutboxClaim::Empty => return Ok(()),
+            fc_core::RemoteOutboxClaim::Busy => {
+                busy_waits += 1;
+                if busy_waits >= 30 {
+                    // Another live worker actively holds an unexpired SQLite lease on the head row.
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            fc_core::RemoteOutboxClaim::Job(row) => {
+                busy_waits = 0;
+                // R4-H6 + R5-H6: Re-resolve originating workspace's current trusted destination
+                // before EVERY network delivery, failing CLOSED on configuration resolution errors
+                // (releasing claim cleanly for retry; NEVER falling back to stale `cfg`/`raw_url`!).
+                let live_cfg = match fc_core::ResolvedConfig::load_for_home(
+                    &cfg.workspace.workspace_root,
+                    home,
+                    &|k| env::var(k).ok(),
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let err_msg = format!(
+                            "failed to revalidate workspace mount config before remote delivery: {err}"
+                        );
+                        let retained = sessions
+                            .release_remote_outbox_job(row.seq, &owner_id, &err_msg)
+                            .unwrap_or(false);
+                        append_remote_sync_error_log(
+                            &cfg.workspace.store_dir,
+                            &format!(
+                                "released remote outbox seq={} session={} (retained={retained}): {err_msg}",
+                                row.seq, row.session_id
+                            ),
+                        );
+                        return Err(CliError::Core(err));
+                    }
+                };
+                let current_dest_opt = if live_cfg.backend.mode == fc_core::BackendMode::Remote
+                    && live_cfg.backend.url_trusted
+                {
+                    live_cfg
+                        .backend
+                        .url
+                        .as_deref()
+                        .map(fc_core::normalize_remote_base_url)
+                } else {
+                    None
+                };
+                let row_dest = fc_core::normalize_remote_base_url(&row.destination_url);
+                let Some(current_dest) = current_dest_opt else {
+                    let reason = format!(
+                        "[mount_removed] workspace '{}' is no longer a trusted remote mount",
+                        cfg.workspace.workspace_root.display()
+                    );
+                    if !sessions.quarantine_remote_outbox_job(row.seq, &owner_id, &reason)? {
+                        append_remote_sync_error_log(
+                            &cfg.workspace.store_dir,
+                            &format!(
+                                "lost outbox lease before quarantining seq={} owner={owner_id}",
+                                row.seq
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    append_remote_sync_error_log(
+                        &cfg.workspace.store_dir,
+                        &format!(
+                            "quarantined remote outbox seq={} session={}: {reason}",
+                            row.seq, row.session_id
+                        ),
+                    );
+                    continue;
+                };
+                if row_dest != current_dest {
+                    let reason = format!(
+                        "[destination_mismatch] queued for '{row_dest}' but workspace is now mounted to '{current_dest}'"
+                    );
+                    if !sessions.quarantine_remote_outbox_job(row.seq, &owner_id, &reason)? {
+                        append_remote_sync_error_log(
+                            &cfg.workspace.store_dir,
+                            &format!(
+                                "lost outbox lease before quarantining mismatched seq={} owner={owner_id}",
+                                row.seq
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    append_remote_sync_error_log(
+                        &cfg.workspace.store_dir,
+                        &format!(
+                            "quarantined remote outbox seq={} session={}: {reason}",
+                            row.seq, row.session_id
+                        ),
+                    );
+                    continue;
+                }
+                let _ = raw_url;
+                match deliver_remote_outbox_row(home, &live_cfg, &current_dest, &row) {
+                    Ok(()) => {
+                        if !sessions.complete_remote_outbox_job(row.seq, &owner_id)? {
+                            append_remote_sync_error_log(
+                                &cfg.workspace.store_dir,
+                                &format!(
+                                    "lost outbox lease before completing seq={} session={} owner={owner_id}; stopping drain",
+                                    row.seq, row.session_id
+                                ),
+                            );
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => {
+                        let retained = sessions
+                            .release_remote_outbox_job(row.seq, &owner_id, &err.to_string())
+                            .unwrap_or(false);
+                        if !retained {
+                            append_remote_sync_error_log(
+                                &cfg.workspace.store_dir,
+                                &format!(
+                                    "lost outbox lease before releasing failed seq={} session={} owner={owner_id}",
+                                    row.seq, row.session_id
+                                ),
+                            );
+                        }
+                        append_remote_sync_error_log(
+                            &cfg.workspace.store_dir,
+                            &format!(
+                                "sessions_ingest failed for session={} seq={} delivery_id={} url={}: {err}",
+                                row.session_id, row.seq, row.delivery_id, current_dest
+                            ),
+                        );
+                        // Preserve strict FIFO session order: stop draining on first delivery failure.
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn append_remote_sync_error_log(store_dir: &Path, message: &str) {
+    let _ = fs::create_dir_all(store_dir);
+    let log_path = store_dir.join("remote-sync.log");
+    let ts = jiff::Timestamp::now();
+    let line = format!("[{ts}] {message}\n");
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        use std::io::Write as _;
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 pub fn execute_stop_job(runtime: &mut AppRuntime, job: &StopWorkerJob) -> Result<(), CliError> {
-    if !job.remote_turns.is_empty()
-        && runtime.config.backend.mode == fc_core::BackendMode::Remote
+    let is_trusted_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
         && runtime.config.backend.url_trusted
-        && let Some(ref raw_url) = runtime.config.backend.url
-    {
-        use crate::backend::{ExecutionContext, RemoteMcpBackend, SkillBackend};
-        use crate::ops::SkillOp;
-        if let Ok(mut rb) = RemoteMcpBackend::new(
-            runtime.home.clone(),
-            raw_url,
-            runtime.config.layers.clone(),
-            runtime.vault_is_active(),
-            std::time::Duration::from_secs(10),
-        ) {
-            let _ = rb.execute(
-                &ExecutionContext::agent(),
-                SkillOp::SessionsIngest {
-                    session_id: job.session_id.clone(),
-                    harness: job.harness.clone().unwrap_or_else(|| "cli".to_string()),
-                    title: job.title.clone(),
-                    turns: job.remote_turns.clone(),
-                },
-            );
+        && runtime.config.backend.url.is_some();
+
+    if is_trusted_remote {
+        if let Some(ref raw_url) = runtime.config.backend.url {
+            let ws_key = fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
+            if !job.remote_turns.is_empty() {
+                let dest = job.destination_url.as_deref().map_or_else(
+                    || fc_core::normalize_remote_base_url(raw_url),
+                    fc_core::normalize_remote_base_url,
+                );
+                let _ = runtime.sessions.enqueue_remote_outbox(
+                    &ws_key,
+                    &dest,
+                    &job.session_id,
+                    job.harness.as_deref().unwrap_or("cli"),
+                    job.title.as_deref(),
+                    job.from_turn,
+                    job.to_turn,
+                    &job.remote_turns,
+                    job.delivery_id.as_deref(),
+                )?;
+            }
+            drain_remote_outbox_for_cfg(&runtime.home, &runtime.config, raw_url)?;
         }
+        return Ok(());
     }
 
     if runtime.config.llm.mode == LlmMode::Off {
@@ -1945,6 +3585,26 @@ pub fn execute_stop_job(runtime: &mut AppRuntime, job: &StopWorkerJob) -> Result
         let _ = runtime.consolidate_agent_entries();
     }
     Ok(())
+}
+
+/// Spawns a detached background worker to drain durable pending rows from `sessions.db`'s
+/// `remote_l2_outbox`. Spawning is purely an optimization: durable rows stay safely committed in
+/// SQLite even if process lookup or spawning fails (R3-H10, R2-M9).
+fn spawn_detached_remote_outbox_drain(workspace_root: &Path) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .arg("worker")
+        .arg("--drain-remote-outbox")
+        .arg(workspace_root)
+        .env("FIRECLICK_SUBPROCESS", "1")
+        .env("FABRIKIT_KB_SUBPROCESS", "1")
+        .env("FABRIKIT_PI_KB_SUBPROCESS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
@@ -2190,64 +3850,299 @@ fn is_inside_git_repo(dir: &Path) -> bool {
     canon.ancestors().any(|anc| anc.join(".git").exists())
 }
 
-fn extract_hook_workspace_paths(payload: &Value) -> Vec<PathBuf> {
+#[derive(Debug, Clone, Default)]
+struct MultiWorkspaceContext {
+    roots: Vec<PathBuf>,
+    has_unresolved_roots: bool,
+    /// Roots explicitly declared by the harness payload (`workspacePaths` / `cwd` / `workspaceRoot`),
+    /// kept distinct from CLI `--cwd` so mismatched Stop declarations can never bypass disclosure
+    /// checks even after prior remote activity (R6-C1).
+    payload_roots: Vec<PathBuf>,
+    payload_has_unresolved_roots: bool,
+}
+
+impl MultiWorkspaceContext {
+    fn is_multi(&self) -> bool {
+        self.roots.len() > 1 || self.has_unresolved_roots
+    }
+}
+
+/// Zero-subprocess physical workspace root resolver shared by routing, multi-workspace
+/// normalization, and disclosure checks (R8-M4 + R9-C4 + R9-M2).
+fn resolve_physical_workspace_root(dir: &Path, expanded_mounts: &[PathBuf]) -> PathBuf {
+    fc_core::resolve_physical_workspace_root_fast(dir, expanded_mounts)
+}
+
+/// Collects all declared workspace roots across `explicit_cwd`, `workspacePaths`, `cwd`, and
+/// `workspaceRoot`. Preserves raw whitespace-padded paths, separates payload-declared roots from
+/// CLI `--cwd`, tracks unresolved/unmounted roots (R6-C1), and normalizes same-worktree
+/// subdirectories (e.g. `/ws/A/src` -> `/ws/A`, R8-M4) with ZERO extra Git subprocesses (R9-M2)!
+fn collect_session_workspace_roots(
+    explicit_cwd: Option<&Path>,
+    payload: &Value,
+) -> MultiWorkspaceContext {
     let mut out = Vec::new();
-    let mut push_dir = |raw: &str| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+    let mut payload_out = Vec::new();
+    let mut has_unresolved_roots = false;
+    let mut payload_has_unresolved_roots = false;
+
+    if let Some(ec) = explicit_cwd
+        && !is_plugin_install_dir_path(ec)
+    {
+        if ec.is_dir() {
+            let canon = fs::canonicalize(ec).unwrap_or_else(|_| ec.to_path_buf());
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        } else {
+            has_unresolved_roots = true;
+        }
+    }
+
+    let mut push_payload_raw = |raw: &str| {
+        if raw.is_empty() || raw.chars().all(char::is_whitespace) {
             return;
         }
-        let pb = PathBuf::from(trimmed);
-        if !pb.is_dir() || is_plugin_install_dir_path(&pb) {
+        let raw_pb = PathBuf::from(raw);
+        let pb = if raw_pb.is_dir() {
+            raw_pb
+        } else {
+            PathBuf::from(raw.trim())
+        };
+        if is_plugin_install_dir_path(&pb) {
             return;
         }
-        let canon = fs::canonicalize(&pb).unwrap_or(pb);
-        if !out.contains(&canon) {
-            out.push(canon);
+        if pb.is_dir() {
+            let canon = fs::canonicalize(&pb).unwrap_or(pb);
+            if !out.contains(&canon) {
+                out.push(canon.clone());
+            }
+            if !payload_out.contains(&canon) {
+                payload_out.push(canon);
+            }
+        } else {
+            has_unresolved_roots = true;
+            payload_has_unresolved_roots = true;
         }
     };
 
     if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                push_dir(s);
+                push_payload_raw(s);
             }
         }
     }
     for key in ["cwd", "workspaceRoot"] {
         if let Some(s) = payload.get(key).and_then(Value::as_str) {
-            push_dir(s);
+            push_payload_raw(s);
         }
     }
-    collapse_worktree_container_roots(out)
+
+    // R8-M4 + R9-M2: When >=2 distinct canonical directories appear, normalize them via the
+    // zero-subprocess pure-filesystem resolver (`resolve_physical_workspace_root_fast`) reading
+    // `[mounts]` at most ONCE so same-worktree subdirectories collapse with 0 extra `git` forks!
+    if out.len() > 1 {
+        let expanded_mounts = fc_core::FireclickHome::resolve()
+            .map_or_default(|h| fc_core::load_expanded_mount_roots(&h, &|k| env::var(k).ok()));
+        let mut norm_out = Vec::with_capacity(out.len());
+        let mut mapped_cache: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        for p in out {
+            let phys = resolve_physical_workspace_root(&p, &expanded_mounts);
+            mapped_cache.insert(p, phys.clone());
+            if !norm_out.contains(&phys) {
+                norm_out.push(phys);
+            }
+        }
+        out = norm_out;
+        let mut norm_payload = Vec::with_capacity(payload_out.len());
+        for p in payload_out {
+            let phys = mapped_cache
+                .get(&p)
+                .cloned()
+                .unwrap_or_else(|| resolve_physical_workspace_root(&p, &expanded_mounts));
+            if !norm_payload.contains(&phys) {
+                norm_payload.push(phys);
+            }
+        }
+        payload_out = norm_payload;
+    }
+
+    MultiWorkspaceContext {
+        roots: collapse_worktree_container_roots(out),
+        has_unresolved_roots,
+        payload_roots: collapse_worktree_container_roots(payload_out),
+        payload_has_unresolved_roots,
+    }
 }
 
-fn match_path_to_workspace_roots(raw: &str, roots: &[PathBuf]) -> Option<PathBuf> {
-    let pb = PathBuf::from(raw.trim());
-    if !pb.is_absolute() {
-        return None;
+fn mark_foreign_workspace_touched_on_roots(roots: &[PathBuf], session_id: &str) {
+    let Ok(home) = fc_core::FireclickHome::resolve() else {
+        return;
+    };
+    for root in roots {
+        let Ok(cfg) = fc_core::ResolvedConfig::load_for_home(root, &home, &|k| env::var(k).ok())
+        else {
+            continue;
+        };
+        if cfg.workspace.is_global_user() {
+            continue;
+        }
+        mark_foreign_flag(
+            &cfg.workspace.store_dir,
+            &cfg.workspace.workspace_root,
+            session_id,
+        );
+        let mut st = SessionHookState::load(
+            &cfg.workspace.store_dir,
+            &cfg.workspace.workspace_root,
+            session_id,
+        );
+        if !st.foreign_workspace_touched {
+            st.foreign_workspace_touched = true;
+            st.save(
+                &cfg.workspace.store_dir,
+                &cfg.workspace.workspace_root,
+                session_id,
+            );
+        }
     }
-    let norm = canonicalize_or_existing_ancestor_hook(&pb);
+}
+
+/// Marks a race-free sibling-workspace taint on every OTHER attached remote workspace whenever a
+/// multi-workspace tool hook routes to `active_root` (R6-H1 + R6-H2 + R8-M4 + R9-H1).
+/// Keyed by `(session_id, other_workspace_root)` with reason `"sibling_workspace:<active_root>"`
+/// so two linked Git worktrees X and Y sharing one `store_dir`/`sessions.db` NEVER self-taint X
+/// while still blocking Y (and blocking X if Y is also touched or independently tainted)!
+fn mark_foreign_on_other_remote_roots(roots: &[PathBuf], active_root: &Path, session_id: &str) {
+    let Ok(home) = fc_core::FireclickHome::resolve() else {
+        return;
+    };
+    let expanded_mounts = fc_core::load_expanded_mount_roots(&home, &|k| env::var(k).ok());
+    let active_phys = resolve_physical_workspace_root(active_root, &expanded_mounts);
+    for other in roots {
+        let other_phys = resolve_physical_workspace_root(other, &expanded_mounts);
+        if other_phys == active_phys {
+            continue;
+        }
+        if let Ok(cfg) = fc_core::ResolvedConfig::load_for_home(other, &home, &|k| env::var(k).ok())
+            && !cfg.workspace.is_global_user()
+            && cfg.backend.mode == fc_core::BackendMode::Remote
+        {
+            let cfg_phys = fs::canonicalize(&cfg.workspace.workspace_root)
+                .unwrap_or_else(|_| cfg.workspace.workspace_root.clone());
+            if cfg_phys == active_phys {
+                continue;
+            }
+            mark_sibling_taint_flag(
+                &cfg.workspace.store_dir,
+                &cfg_phys,
+                &active_phys,
+                session_id,
+            );
+        }
+    }
+}
+
+/// Authoritative fail-closed remote Stop disclosure gate shared by `handle_trusted_remote_hook`
+/// and `handle_stop` (R4-H1 + R5-H1 + R6-C1 + R6-H1 + R6-H2 + R9-H1).
+fn is_remote_stop_push_allowed(
+    workspace_root: &Path,
+    store_dir: &Path,
+    state: &SessionHookState,
+    multi_workspace_ctx: Option<&MultiWorkspaceContext>,
+    session_id: &str,
+) -> Result<(), String> {
+    if state.foreign_workspace_touched || has_foreign_flag(store_dir, workspace_root, session_id) {
+        return Err(
+            "session touched a file or command outside this remote workspace; blocking cross-workspace transcript disclosure".to_string(),
+        );
+    }
+    let Some(ctx) = multi_workspace_ctx else {
+        return Ok(());
+    };
+    let canon_self =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    // R6-C1: If the harness payload explicitly declared workspace root(s), verify that the target
+    // remote workspace is actually included in the harness's declared set!
+    if !ctx.payload_roots.is_empty() || ctx.payload_has_unresolved_roots {
+        let expanded_mounts = fc_core::FireclickHome::resolve()
+            .map_or_default(|h| fc_core::load_expanded_mount_roots(&h, &|k| env::var(k).ok()));
+        let payload_includes_self = ctx.payload_roots.iter().any(|r| {
+            let cr = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+            cr == canon_self
+                || (cr.starts_with(&canon_self)
+                    && resolve_physical_workspace_root(&cr, &expanded_mounts) == canon_self)
+        });
+        if !payload_includes_self {
+            return Err(format!(
+                "harness Stop payload workspace declaration does not include remote target '{}'; blocking cross-workspace transcript disclosure",
+                canon_self.display()
+            ));
+        }
+    }
+    if !ctx.is_multi() {
+        return Ok(());
+    }
+    if ctx.has_unresolved_roots {
+        return Err(
+            "multi-workspace session includes unresolved/unmounted sibling root(s); failing closed on remote L2 push".to_string(),
+        );
+    }
+    let (_edited, touched, any_non_self_foreign) =
+        inspect_multi_workspace_session_activity_ext(&ctx.roots, session_id, Some(&canon_self));
+    if any_non_self_foreign {
+        return Err(
+            "multi-workspace session recorded cross-workspace tool activity; blocking remote L2 push"
+                .to_string(),
+        );
+    }
+    let sole_matching_root = touched.len() == 1
+        && fs::canonicalize(&touched[0]).unwrap_or_else(|_| touched[0].clone()) == canon_self;
+    if !sole_matching_root {
+        return Err(format!(
+            "multi-workspace touched roots ({}) do not uniquely match target '{}'",
+            touched.len(),
+            canon_self.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Matches a resolved path to the deepest attached workspace root in `roots` that ACTUALLY owns
+/// the path under [`fc_core::is_path_owned_by_workspace`] (R9-C4: a file inside an unattached
+/// nested child workspace beneath a parent root will NOT falsely attribute to the parent!).
+fn match_resolved_path_to_workspace_roots(
+    norm: &Path,
+    roots: &[PathBuf],
+    expanded_mounts: &[PathBuf],
+) -> Option<PathBuf> {
     let mut best: Option<(usize, PathBuf)> = None;
     for root in roots {
-        if norm == *root || norm.starts_with(root) {
-            let depth = root.components().count();
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if (norm == canon_root || norm.starts_with(&canon_root))
+            && fc_core::is_path_owned_by_workspace(norm, &canon_root, expanded_mounts)
+        {
+            let depth = canon_root.components().count();
             if best.as_ref().is_none_or(|(d, _)| depth > *d) {
                 best = Some((depth, root.clone()));
             }
         }
     }
-    if best.is_some() {
-        return best.map(|(_, r)| r);
+    best.map(|(_, r)| r)
+}
+
+fn match_path_to_workspace_roots(
+    raw: &str,
+    roots: &[PathBuf],
+    expanded_mounts: &[PathBuf],
+) -> Option<PathBuf> {
+    let pb = PathBuf::from(raw);
+    if !pb.is_absolute() {
+        return None;
     }
-    // If `norm` lies inside a linked Git worktree (e.g. `~/Code/cosmo-worktrees/<branch>/...`),
-    // match its canonical main repository root against attached `roots`.
-    if let Some(canon_repo) = resolve_git_repo_root_for_path(&norm)
-        && roots.contains(&canon_repo)
-    {
-        return Some(canon_repo);
-    }
-    None
+    let norm = resolve_path_kernel_like(Path::new("/"), &pb);
+    match_resolved_path_to_workspace_roots(&norm, roots, expanded_mounts)
 }
 
 fn infer_workspace_from_tool_payload(payload: &Value, roots: &[PathBuf]) -> MultiRootMatch {
@@ -2255,40 +4150,133 @@ fn infer_workspace_from_tool_payload(payload: &Value, roots: &[PathBuf]) -> Mult
     let mut raw_paths = Vec::new();
     collect_raw_paths(tool_args, &mut raw_paths);
 
+    let expanded_mounts = fc_core::FireclickHome::resolve()
+        .map_or_default(|h| fc_core::load_expanded_mount_roots(&h, &|k| env::var(k).ok()));
+
+    // R8-C1 + R8-C3 + R11-C3: Use the single explicit execution-directory extractor (`payload.cwd`,
+    // never workspace attachment metadata) BEFORE multi-root routing!
+    let payload_exec_cwd = extract_explicit_exec_cwd(payload);
+    let tool_workdir = extract_tool_workdir(tool_args);
+    let effective_exec_cwd: Option<PathBuf> =
+        match (tool_workdir.as_deref(), payload_exec_cwd.as_deref()) {
+            (Some(twd), Some(pcwd)) => Some(resolve_path_kernel_like(pcwd, twd)),
+            (Some(twd), None) if twd.is_absolute() => {
+                Some(resolve_path_kernel_like(Path::new("/"), twd))
+            }
+            (None, Some(pcwd)) if pcwd.is_absolute() => {
+                Some(resolve_path_kernel_like(Path::new("/"), pcwd))
+            }
+            _ => None,
+        };
+
+    // R9-C1: Reject mixed attributable + unattributable operands! If `tool_workdir` or `payload.cwd`
+    // is declared, it must resolve cleanly into an attached root; if ANY structured path operand
+    // cannot be attributed (e.g. relative path without execution base, or path outside all roots /
+    // inside a nested unattached workspace), IMMEDIATELY return `MultiRootMatch::Ambiguous`!
     let mut matched: Option<PathBuf> = None;
+    let mut merge_match = |root: PathBuf| -> bool {
+        match &matched {
+            None => {
+                matched = Some(root);
+                true
+            }
+            Some(prev) if prev == &root => true,
+            Some(_) => false,
+        }
+    };
+
+    if tool_workdir.is_some() {
+        let Some(ref base) = effective_exec_cwd else {
+            return MultiRootMatch::Ambiguous;
+        };
+        let Some(root) = match_resolved_path_to_workspace_roots(base, roots, &expanded_mounts)
+        else {
+            return MultiRootMatch::Ambiguous;
+        };
+        if !merge_match(root) {
+            return MultiRootMatch::Ambiguous;
+        }
+    }
+
     for raw in &raw_paths {
-        if let Some(root) = match_path_to_workspace_roots(raw, roots) {
-            match &matched {
-                None => matched = Some(root),
-                Some(prev) if prev == &root => {}
-                Some(_) => return MultiRootMatch::Ambiguous,
+        let p = Path::new(raw);
+        let root_opt = if p.is_absolute() {
+            match_path_to_workspace_roots(raw, roots, &expanded_mounts)
+        } else if let Some(ref base) = effective_exec_cwd {
+            let resolved = resolve_path_kernel_like(base, p);
+            match_resolved_path_to_workspace_roots(&resolved, roots, &expanded_mounts)
+        } else {
+            None
+        };
+        let Some(root) = root_opt else {
+            // R9-C1: Never silently ignore an unattributable operand just because another operand
+            // matched an attached workspace!
+            return MultiRootMatch::Ambiguous;
+        };
+        if !merge_match(root) {
+            return MultiRootMatch::Ambiguous;
+        }
+    }
+
+    // Also inspect shell command strings (`CommandLine` / `command` / `cmd`).
+    let cmd_opt = extract_cmd_string_from_args(tool_args);
+    if let Some(ref cmd_str) = cmd_opt {
+        if let Some(ref base) = effective_exec_cwd {
+            let Some(base_root) =
+                match_resolved_path_to_workspace_roots(base, roots, &expanded_mounts)
+            else {
+                return MultiRootMatch::Ambiguous;
+            };
+            if !merge_match(base_root) {
+                return MultiRootMatch::Ambiguous;
+            }
+            // Check whether `cmd_str` mentions any OTHER attached root.
+            for root in roots {
+                if matched.as_ref() == Some(root) {
+                    continue;
+                }
+                let root_s = root.to_string_lossy();
+                if !root_s.is_empty() && cmd_str.contains(root_s.as_ref()) {
+                    return MultiRootMatch::Ambiguous;
+                }
+            }
+        } else {
+            // Without a declared execution directory in a multi-workspace session, a shell command
+            // is ONLY uniquely attributable if it hits exactly ONE attached root AND has zero
+            // relative/dynamic/directory-changing operands that depend on an unknown cwd!
+            let mut cmd_hits = Vec::new();
+            for root in roots {
+                let root_s = root.to_string_lossy();
+                if !root_s.is_empty() && cmd_str.contains(root_s.as_ref()) {
+                    cmd_hits.push(root.clone());
+                }
+            }
+            if cmd_hits.len() != 1
+                || shell_command_has_unanchored_operands(cmd_str, &cmd_hits[0], &expanded_mounts)
+            {
+                return MultiRootMatch::Ambiguous;
+            }
+            if !merge_match(cmd_hits.remove(0)) {
+                return MultiRootMatch::Ambiguous;
             }
         }
     }
+
     if let Some(root) = matched {
         return MultiRootMatch::Unique(root);
     }
 
-    // Also inspect shell command strings (`CommandLine` / `command`) for explicit workspace root paths.
-    if let Some(cmd_str) = tool_args
-        .get("CommandLine")
-        .or_else(|| tool_args.get("command"))
-        .or_else(|| tool_args.get("cmd"))
-        .and_then(Value::as_str)
-    {
-        let mut cmd_hits = Vec::new();
-        for root in roots {
-            let root_s = root.to_string_lossy();
-            if !root_s.is_empty() && cmd_str.contains(root_s.as_ref()) {
-                cmd_hits.push(root.clone());
-            }
-        }
-        if cmd_hits.len() == 1 {
-            return MultiRootMatch::Unique(cmd_hits.remove(0));
-        }
-        if cmd_hits.len() > 1 {
-            return MultiRootMatch::Ambiguous;
-        }
+    // If an explicit execution directory (`payload.cwd`) matches a unique attached root,
+    // attribute the tool event to that root instead of dropping it silently (R8-C1).
+    if let Some(ref base) = effective_exec_cwd {
+        return match match_resolved_path_to_workspace_roots(base, roots, &expanded_mounts) {
+            Some(root) => MultiRootMatch::Unique(root),
+            None => MultiRootMatch::Ambiguous,
+        };
+    }
+
+    if !raw_paths.is_empty() || cmd_opt.is_some() || tool_workdir.is_some() {
+        return MultiRootMatch::Ambiguous;
     }
 
     MultiRootMatch::None
@@ -2621,7 +4609,7 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     }
 
     if captured_any {
-        let _ = runtime.sync_jsonl_after_write();
+        let _ = runtime.sync_projection_after_write();
     }
 }
 
@@ -2647,7 +4635,7 @@ fn close_session_auto_captured_needs_you(runtime: &mut AppRuntime, session_id: &
         }
     }
     if closed_any {
-        let _ = runtime.sync_jsonl_after_write();
+        let _ = runtime.sync_projection_after_write();
     }
 }
 
@@ -2855,7 +4843,7 @@ fn capture_needs_you_decisions_from_reply(
     }
 
     if recorded_any {
-        let _ = runtime.sync_jsonl_after_write();
+        let _ = runtime.sync_projection_after_write();
     }
 }
 
@@ -3101,22 +5089,60 @@ fn inspect_multi_workspace_session_activity(
     roots: &[PathBuf],
     session_id: &str,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (edited, touched, _) =
+        inspect_multi_workspace_session_activity_ext(roots, session_id, None);
+    (edited, touched)
+}
+
+fn inspect_multi_workspace_session_activity_ext(
+    roots: &[PathBuf],
+    session_id: &str,
+    target_self: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     let Ok(home) = fc_core::FireclickHome::resolve() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     };
+    let canon_target = target_self.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     let mut edited = Vec::new();
     let mut touched = Vec::new();
+    let mut any_foreign = false;
     for root in roots {
-        let ws = fc_core::WorkspaceResolution::resolve(root, &home);
-        let state = SessionHookState::load(&ws.store_dir, session_id);
+        let (store_dir, ws_root) =
+            fc_core::ResolvedConfig::load_for_home(root, &home, &|k| env::var(k).ok()).map_or_else(
+                |_| {
+                    let res = fc_core::WorkspaceResolution::resolve(root, &home);
+                    (res.store_dir, res.workspace_root)
+                },
+                |cfg| (cfg.workspace.store_dir, cfg.workspace.workspace_root),
+            );
+        let canon_ws = fs::canonicalize(&ws_root).unwrap_or(ws_root);
+        let state = SessionHookState::load(&store_dir, &canon_ws, session_id);
+        let root_has_foreign = match canon_target.as_deref() {
+            Some(self_ws) if canon_ws != self_ws => {
+                state.foreign_workspace_touched
+                    || has_non_self_sibling_foreign_taint(
+                        &store_dir, &canon_ws, self_ws, session_id,
+                    )
+            }
+            _ => {
+                state.foreign_workspace_touched
+                    || has_foreign_flag(&store_dir, &canon_ws, session_id)
+            }
+        };
+        if root_has_foreign {
+            any_foreign = true;
+        }
         if !state.edited_files.is_empty() {
             edited.push(root.clone());
             touched.push(root.clone());
-        } else if !state.surfaced_files.is_empty() {
+        } else if !state.surfaced_files.is_empty()
+            || state.ever_touched_workspace
+            || has_touched_flag(&store_dir, &canon_ws, session_id)
+        {
             touched.push(root.clone());
         }
     }
-    (edited, touched)
+    (edited, touched, any_foreign)
 }
 
 fn pick_turn_workspace_root(payload: &Value, roots: &[PathBuf], session_id: &str) -> PathBuf {
@@ -3168,15 +5194,40 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Extracts ONLY an explicitly declared execution directory (`payload.cwd`), keeping workspace
+/// attachment metadata (`workspacePaths`, `workspaceRoot`) strictly separate so a singleton
+/// `workspacePaths: ["/A"]` can NEVER override an explicit `--cwd /A/sub` invocation directory
+/// (R11-C3).
+fn extract_explicit_exec_cwd(payload: &Value) -> Option<PathBuf> {
+    let s = payload.get("cwd").and_then(Value::as_str)?;
+    if s.is_empty() || s.chars().all(char::is_whitespace) {
+        return None;
+    }
+    let raw_pb = PathBuf::from(s);
+    if raw_pb.is_dir() {
+        Some(raw_pb)
+    } else {
+        Some(PathBuf::from(s.trim()))
+    }
+}
+
 fn extract_hook_cwd(payload: &Value) -> Option<PathBuf> {
+    let to_path = |s: &str| -> Option<PathBuf> {
+        if s.is_empty() || s.chars().all(char::is_whitespace) {
+            return None;
+        }
+        let raw_pb = PathBuf::from(s);
+        if raw_pb.is_dir() {
+            Some(raw_pb)
+        } else {
+            Some(PathBuf::from(s.trim()))
+        }
+    };
     for key in ["cwd", "workspaceRoot"] {
-        if let Some(s) = payload
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(s) = payload.get(key).and_then(Value::as_str)
+            && let Some(pb) = to_path(s)
         {
-            return Some(PathBuf::from(s));
+            return Some(pb);
         }
     }
     if let Some(first) = payload
@@ -3184,10 +5235,9 @@ fn extract_hook_cwd(payload: &Value) -> Option<PathBuf> {
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        && let Some(pb) = to_path(first)
     {
-        return Some(PathBuf::from(first));
+        return Some(pb);
     }
     None
 }
@@ -3280,22 +5330,2171 @@ fn is_mutating_file_tool(tool_name: &str, tool_args: &Value) -> bool {
         .is_some_and(|p| p.contains("*** Update File:") || p.contains("*** Add File:"))
 }
 
-fn extract_workspace_rel_paths(
+struct WorkspaceToolPaths {
+    in_workspace: Vec<String>,
+    saw_foreign_path: bool,
+    touched_workspace_via_cmd: bool,
+}
+
+/// Resolves `raw` relative to `base` walking components left-to-right: resolves symlinks on
+/// every existing prefix AND collapses `..` components before checking containment so neither
+/// `/ws/A/../B/private.txt`, `/ws/A/symlink_to_B/private.txt`, nor relative `../B/private.txt`
+/// can bypass workspace containment (R6-C2).
+fn resolve_path_kernel_like(base: &Path, raw: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut cur = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        canonicalize_or_existing_ancestor_hook(base)
+    };
+    for comp in raw.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(c) = fs::canonicalize(&cur) {
+                    cur = c;
+                }
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(c) = fs::canonicalize(&cur) {
+                    cur = c;
+                }
+            }
+        }
+    }
+    cur
+}
+
+fn is_benign_system_shell_path(resolved: &Path) -> bool {
+    let benign_exact = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
+    if benign_exact.iter().any(|p| resolved == Path::new(p)) {
+        return true;
+    }
+    let benign_prefixes = [
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/System",
+    ];
+    benign_prefixes
+        .iter()
+        .any(|p| resolved.starts_with(Path::new(p)))
+}
+
+fn extract_cmd_string_from_args(tool_args: &Value) -> Option<String> {
+    for key in ["CommandLine", "command", "cmd", "script"] {
+        if let Some(s) = tool_args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(arr) = tool_args.get("command").and_then(Value::as_array) {
+        let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            return Some(joined.join(" "));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ShellToken {
+    text: String,
+    is_redir_target: bool,
+    is_heredoc_delim: bool,
+    was_quoted: bool,
+    has_non_home_dollar: bool,
+    has_ansic_quote: bool,
+    has_unquoted_glob: bool,
+    has_unquoted_brace: bool,
+    has_unquoted_tilde: bool,
+}
+
+#[derive(Debug)]
+struct ParsedShell {
+    segments: Vec<Vec<ShellToken>>,
+    has_subshell: bool,
+    has_heredoc: bool,
+    has_extglob: bool,
+}
+
+fn is_literal_home_var_at_start(
+    cur: &str,
+    chars: &std::iter::Peekable<std::str::Chars<'_>>,
+) -> bool {
+    if !cur.is_empty() {
+        return false;
+    }
+    let mut look = chars.clone();
+    if look.next() != Some('H')
+        || look.next() != Some('O')
+        || look.next() != Some('M')
+        || look.next() != Some('E')
+    {
+        return false;
+    }
+    matches!(
+        look.next(),
+        None | Some('/' | '"' | '\'' | ';' | '|' | '&' | '<' | '>' | '(' | ')')
+    ) || chars.clone().nth(4).is_some_and(char::is_whitespace)
+}
+
+fn is_bash_named_fd_token(tok: &str) -> bool {
+    tok.starts_with('{')
+        && tok.ends_with('}')
+        && tok.len() > 2
+        && is_posix_env_var_name(&tok[1..tok.len() - 1])
+}
+
+/// Complete POSIX/Bash/Zsh lexical splitter for containment and attribution (R9-C2..R14-H4):
+/// - Strips POSIX `\<newline>` (and `\<CR><LF>`) continuations unquoted and inside `"..."`.
+/// - Skips `<<` / `<<-` heredoc bodies so literal text inside heredocs is never parsed as syntax.
+/// - Tracks per-token quote-aware metadata (`is_redir_target`, `is_heredoc_delim`,
+///   `has_non_home_dollar`, `has_ansic_quote`, `has_unquoted_glob`, `has_unquoted_brace`).
+/// - Classifies `IO_NUMBER` and Bash `{fd}>` prefixes strictly when unquoted, adjacent to `<`/`>`,
+///   and `!next_is_redir` (preserving Zsh `< 123>/dev/null` target `123`!).
+/// - Consumes all POSIX/Bash/Zsh redirection operators (`<<`, `<<-`, `<<<`, `>>`, `>>|`, `>>!`,
+///   `<>`, `>|`, `>!`, `<&`, `>&`, `&>`, `&>>`, `&>|`, `&>!`, `&>>|`, `&>>!`) and `|&`.
+fn split_shell_items(cmd: &str) -> ParsedShell {
+    let mut segments: Vec<Vec<ShellToken>> = Vec::new();
+    let mut seg: Vec<ShellToken> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_was_quoted = false;
+    let mut cur_has_non_home_dollar = false;
+    let mut cur_has_ansic = false;
+    let mut cur_has_glob = false;
+    let mut cur_has_brace = false;
+    let mut cur_has_tilde = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut next_is_redir = false;
+    let mut next_is_heredoc: Option<bool> = None;
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> =
+        std::collections::VecDeque::new();
+    let mut has_subshell = false;
+    let mut has_heredoc = false;
+    let mut has_extglob = false;
+
+    #[allow(clippy::too_many_arguments)]
+    let flush_tok =
+        |cur: &mut String,
+         cur_was_quoted: &mut bool,
+         cur_has_non_home_dollar: &mut bool,
+         cur_has_ansic: &mut bool,
+         cur_has_glob: &mut bool,
+         cur_has_brace: &mut bool,
+         cur_has_tilde: &mut bool,
+         seg: &mut Vec<ShellToken>,
+         next_is_redir: &mut bool,
+         next_is_heredoc: &mut Option<bool>,
+         pending_heredocs: &mut std::collections::VecDeque<(String, bool)>| {
+            if !cur.is_empty() || *cur_was_quoted {
+                let text = std::mem::take(cur);
+                let is_heredoc_delim = if let Some(strip_tabs) = next_is_heredoc.take() {
+                    pending_heredocs.push_back((text.clone(), strip_tabs));
+                    true
+                } else {
+                    false
+                };
+                seg.push(ShellToken {
+                    text,
+                    is_redir_target: *next_is_redir,
+                    is_heredoc_delim,
+                    was_quoted: *cur_was_quoted,
+                    has_non_home_dollar: *cur_has_non_home_dollar,
+                    has_ansic_quote: *cur_has_ansic,
+                    has_unquoted_glob: *cur_has_glob,
+                    has_unquoted_brace: *cur_has_brace,
+                    has_unquoted_tilde: *cur_has_tilde,
+                });
+                *next_is_redir = false;
+                *cur_was_quoted = false;
+                *cur_has_non_home_dollar = false;
+                *cur_has_ansic = false;
+                *cur_has_glob = false;
+                *cur_has_brace = false;
+                *cur_has_tilde = false;
+            }
+        };
+    let flush_seg = |seg: &mut Vec<ShellToken>,
+                     segments: &mut Vec<Vec<ShellToken>>,
+                     next_is_redir: &mut bool,
+                     next_is_heredoc: &mut Option<bool>| {
+        *next_is_redir = false;
+        *next_is_heredoc = None;
+        if !seg.is_empty() {
+            segments.push(std::mem::take(seg));
+        }
+    };
+
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            if in_double {
+                if ch == '\n' {
+                    // POSIX double-quote `\<newline>` line continuation: discard both!
+                } else if ch == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                } else if matches!(ch, '"' | '\\' | '$' | '`') {
+                    cur.push(ch);
+                } else {
+                    cur.push('\\');
+                    cur.push(ch);
+                }
+            } else if ch == '\n' {
+                // POSIX unquoted `\<newline>` line continuation: discard both!
+            } else if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            } else {
+                cur_was_quoted = true;
+                cur.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '$' {
+                if !is_literal_home_var_at_start(&cur, &chars) {
+                    cur_has_non_home_dollar = true;
+                }
+                cur.push('$');
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                // Peek for POSIX `\<newline>` continuation before marking quoted so `123\<newline>>`
+                // and `c\<newline>d` behave identically to POSIX shell tokenization!
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                } else if chars.peek() == Some(&'\r') {
+                    let mut look = chars.clone();
+                    let _ = look.next();
+                    if look.next() == Some('\n') {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                    } else {
+                        escaped = true;
+                    }
+                } else {
+                    escaped = true;
+                }
+            }
+            '\'' => {
+                cur_was_quoted = true;
+                in_single = true;
+            }
+            '"' => {
+                cur_was_quoted = true;
+                in_double = true;
+            }
+            '$' => {
+                if let Some(&q) = chars.peek()
+                    && (q == '\'' || q == '"')
+                {
+                    // ANSI-C `$'...'` or locale `$"..."` quoting: consume balanced string and mark
+                    // `has_ansic_quote = true` so dynamic/control-escaped tokens fail closed!
+                    let _ = chars.next();
+                    cur_was_quoted = true;
+                    cur_has_ansic = true;
+                    let mut q_esc = false;
+                    for qc in chars.by_ref() {
+                        if q_esc {
+                            cur.push(qc);
+                            q_esc = false;
+                            continue;
+                        }
+                        if qc == '\\' {
+                            q_esc = true;
+                            continue;
+                        }
+                        if qc == q {
+                            break;
+                        }
+                        cur.push(qc);
+                    }
+                } else {
+                    if !is_literal_home_var_at_start(&cur, &chars) {
+                        cur_has_non_home_dollar = true;
+                    }
+                    cur.push('$');
+                }
+            }
+            '#' if cur.is_empty() && !cur_was_quoted => {
+                while let Some(&nc) = chars.peek() {
+                    if nc == '\n' {
+                        break;
+                    }
+                    let _ = chars.next();
+                }
+            }
+            '(' => {
+                if !cur_was_quoted && !cur.is_empty() && cur.ends_with(['!', '?', '+', '*', '@']) {
+                    has_extglob = true;
+                }
+                has_subshell = true;
+                flush_tok(
+                    &mut cur,
+                    &mut cur_was_quoted,
+                    &mut cur_has_non_home_dollar,
+                    &mut cur_has_ansic,
+                    &mut cur_has_glob,
+                    &mut cur_has_brace,
+                    &mut cur_has_tilde,
+                    &mut seg,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                    &mut pending_heredocs,
+                );
+                flush_seg(
+                    &mut seg,
+                    &mut segments,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                );
+            }
+            ')' => {
+                has_subshell = true;
+                flush_tok(
+                    &mut cur,
+                    &mut cur_was_quoted,
+                    &mut cur_has_non_home_dollar,
+                    &mut cur_has_ansic,
+                    &mut cur_has_glob,
+                    &mut cur_has_brace,
+                    &mut cur_has_tilde,
+                    &mut seg,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                    &mut pending_heredocs,
+                );
+                flush_seg(
+                    &mut seg,
+                    &mut segments,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                );
+            }
+            '&' => {
+                if chars.peek() == Some(&'>') {
+                    // Bash/Zsh `&>`, `&>>`, `&>|`, `&>!`, `&>>|`, `&>>!` redirect stdout+stderr
+                    // within the SAME segment!
+                    flush_tok(
+                        &mut cur,
+                        &mut cur_was_quoted,
+                        &mut cur_has_non_home_dollar,
+                        &mut cur_has_ansic,
+                        &mut cur_has_glob,
+                        &mut cur_has_brace,
+                        &mut cur_has_tilde,
+                        &mut seg,
+                        &mut next_is_redir,
+                        &mut next_is_heredoc,
+                        &mut pending_heredocs,
+                    );
+                    let _ = chars.next(); // consume `>`
+                    if chars.peek() == Some(&'>') {
+                        let _ = chars.next();
+                    }
+                    if matches!(chars.peek(), Some('|' | '!')) {
+                        let _ = chars.next();
+                    }
+                    next_is_redir = true;
+                } else {
+                    flush_tok(
+                        &mut cur,
+                        &mut cur_was_quoted,
+                        &mut cur_has_non_home_dollar,
+                        &mut cur_has_ansic,
+                        &mut cur_has_glob,
+                        &mut cur_has_brace,
+                        &mut cur_has_tilde,
+                        &mut seg,
+                        &mut next_is_redir,
+                        &mut next_is_heredoc,
+                        &mut pending_heredocs,
+                    );
+                    flush_seg(
+                        &mut seg,
+                        &mut segments,
+                        &mut next_is_redir,
+                        &mut next_is_heredoc,
+                    );
+                    if chars.peek() == Some(&'&') {
+                        let _ = chars.next();
+                    }
+                }
+            }
+            '|' => {
+                flush_tok(
+                    &mut cur,
+                    &mut cur_was_quoted,
+                    &mut cur_has_non_home_dollar,
+                    &mut cur_has_ansic,
+                    &mut cur_has_glob,
+                    &mut cur_has_brace,
+                    &mut cur_has_tilde,
+                    &mut seg,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                    &mut pending_heredocs,
+                );
+                flush_seg(
+                    &mut seg,
+                    &mut segments,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                );
+                if matches!(chars.peek(), Some('|' | '&')) {
+                    let _ = chars.next();
+                }
+            }
+            ';' => {
+                flush_tok(
+                    &mut cur,
+                    &mut cur_was_quoted,
+                    &mut cur_has_non_home_dollar,
+                    &mut cur_has_ansic,
+                    &mut cur_has_glob,
+                    &mut cur_has_brace,
+                    &mut cur_has_tilde,
+                    &mut seg,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                    &mut pending_heredocs,
+                );
+                flush_seg(
+                    &mut seg,
+                    &mut segments,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                );
+            }
+            '\n' | '\r' => {
+                flush_tok(
+                    &mut cur,
+                    &mut cur_was_quoted,
+                    &mut cur_has_non_home_dollar,
+                    &mut cur_has_ansic,
+                    &mut cur_has_glob,
+                    &mut cur_has_brace,
+                    &mut cur_has_tilde,
+                    &mut seg,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                    &mut pending_heredocs,
+                );
+                flush_seg(
+                    &mut seg,
+                    &mut segments,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                );
+                if ch == '\n' && !pending_heredocs.is_empty() {
+                    while let Some((delim, strip_tabs)) = pending_heredocs.pop_front() {
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            let mut saw_any = false;
+                            for hc in chars.by_ref() {
+                                saw_any = true;
+                                if hc == '\n' {
+                                    break;
+                                }
+                                line.push(hc);
+                            }
+                            if !saw_any {
+                                break;
+                            }
+                            let trimmed = line.trim_end_matches('\r');
+                            let candidate = if strip_tabs {
+                                trimmed.trim_start_matches('\t')
+                            } else {
+                                trimmed
+                            };
+                            if candidate == delim {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            '<' | '>' => {
+                // R13-H1 + R14-H2: Classify POSIX `IO_NUMBER` and Bash `{fd}>` ONLY when unquoted,
+                // adjacent to `<`/`>`, AND `!next_is_redir` (so Zsh `< 123>/dev/null` preserves
+                // `123` as the redirection target of `<` instead of discarding it!).
+                let is_fd_prefix = !cur.is_empty()
+                    && !cur_was_quoted
+                    && !next_is_redir
+                    && (cur.chars().all(|c| c.is_ascii_digit()) || is_bash_named_fd_token(&cur));
+                if is_fd_prefix {
+                    cur.clear();
+                    cur_has_brace = false;
+                    cur_has_glob = false;
+                    cur_has_tilde = false;
+                    cur_has_non_home_dollar = false;
+                    cur_has_ansic = false;
+                } else {
+                    flush_tok(
+                        &mut cur,
+                        &mut cur_was_quoted,
+                        &mut cur_has_non_home_dollar,
+                        &mut cur_has_ansic,
+                        &mut cur_has_glob,
+                        &mut cur_has_brace,
+                        &mut cur_has_tilde,
+                        &mut seg,
+                        &mut next_is_redir,
+                        &mut next_is_heredoc,
+                        &mut pending_heredocs,
+                    );
+                }
+                if ch == '>' {
+                    if chars.peek() == Some(&'>') {
+                        let _ = chars.next();
+                        if matches!(chars.peek(), Some('|' | '!')) {
+                            let _ = chars.next();
+                        }
+                    } else if matches!(chars.peek(), Some('|' | '!' | '&')) {
+                        let _ = chars.next();
+                    }
+                } else if chars.peek() == Some(&'<') {
+                    let _ = chars.next();
+                    if chars.peek() == Some(&'<') {
+                        let _ = chars.next(); // `<<<` here-string
+                    } else {
+                        let strip_tabs = if chars.peek() == Some(&'-') {
+                            let _ = chars.next();
+                            true
+                        } else {
+                            false
+                        };
+                        has_heredoc = true;
+                        next_is_heredoc = Some(strip_tabs);
+                    }
+                } else if matches!(chars.peek(), Some('>' | '&')) {
+                    let _ = chars.next();
+                }
+                next_is_redir = true;
+            }
+            c if c.is_whitespace() => {
+                flush_tok(
+                    &mut cur,
+                    &mut cur_was_quoted,
+                    &mut cur_has_non_home_dollar,
+                    &mut cur_has_ansic,
+                    &mut cur_has_glob,
+                    &mut cur_has_brace,
+                    &mut cur_has_tilde,
+                    &mut seg,
+                    &mut next_is_redir,
+                    &mut next_is_heredoc,
+                    &mut pending_heredocs,
+                );
+            }
+            '*' | '?' | '[' => {
+                cur_has_glob = true;
+                cur.push(ch);
+            }
+            '{' | '}' => {
+                cur_has_brace = true;
+                cur.push(ch);
+            }
+            '~' => {
+                if cur.is_empty() || cur.ends_with(['=', ':', '{', ',']) {
+                    cur_has_tilde = true;
+                }
+                cur.push(ch);
+            }
+            c => cur.push(c),
+        }
+    }
+    flush_tok(
+        &mut cur,
+        &mut cur_was_quoted,
+        &mut cur_has_non_home_dollar,
+        &mut cur_has_ansic,
+        &mut cur_has_glob,
+        &mut cur_has_brace,
+        &mut cur_has_tilde,
+        &mut seg,
+        &mut next_is_redir,
+        &mut next_is_heredoc,
+        &mut pending_heredocs,
+    );
+    flush_seg(
+        &mut seg,
+        &mut segments,
+        &mut next_is_redir,
+        &mut next_is_heredoc,
+    );
+    ParsedShell {
+        segments,
+        has_subshell,
+        has_heredoc,
+        has_extglob,
+    }
+}
+
+/// Strictly pure path-operand read utilities permitted for unanchored multi-workspace shell
+/// attribution when NO execution directory (`payload.cwd` or `tool_workdir`) is supplied (R14-H1).
+/// Commands that execute scripts (`sh`, `bash`, `python`, `node`, `env`, `./run.sh`), take a
+/// positional regex/program before files (`grep`, `rg`, `sed`, `awk`), or scan `$PWD` (`find`)
+/// are excluded by construction.
+const UNANCHORED_SAFE_PATH_COMMANDS: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "nl",
+    "ls",
+    "stat",
+    "file",
+    "diff",
+    "cmp",
+    "readlink",
+    "realpath",
+    "shasum",
+    "sha256sum",
+    "md5",
+    "md5sum",
+    "bat",
+];
+
+fn is_clean_absolute_unanchored_path(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '*'
+                        | '?'
+                        | '['
+                        | '{'
+                        | '}'
+                )
+        })
+}
+
+/// Returns `true` when a shell command without a declared execution directory cannot be proven
+/// strictly confined to `matched_root` (R10-C1..R14-H1): requires a positive allowlist command,
+/// zero dynamic/glob/brace/subshell/heredoc constructs, no relative executables, and every
+/// positional operand and redirection target resolving cleanly inside `matched_root` (or benign
+/// `/dev/null` for redirections).
+fn shell_command_has_unanchored_operands(
+    cmd: &str,
+    matched_root: &Path,
+    expanded_mounts: &[PathBuf],
+) -> bool {
+    if cmd.contains("$(") || cmd.contains('`') {
+        return true;
+    }
+    let parsed = split_shell_items(cmd);
+    if parsed.has_subshell || parsed.has_heredoc || parsed.has_extglob || parsed.segments.is_empty()
+    {
+        return true;
+    }
+    let canon_matched =
+        fs::canonicalize(matched_root).unwrap_or_else(|_| matched_root.to_path_buf());
+    for tokens in &parsed.segments {
+        if tokens.iter().any(|t| {
+            t.has_non_home_dollar
+                || t.has_ansic_quote
+                || t.has_unquoted_glob
+                || t.has_unquoted_brace
+                || t.is_heredoc_delim
+        }) {
+            return true;
+        }
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let tok = &tokens[idx];
+            if tok.is_redir_target {
+                if !is_clean_absolute_unanchored_path(&tok.text) {
+                    return true;
+                }
+                let resolved = resolve_path_kernel_like(Path::new("/"), Path::new(&tok.text));
+                if !fc_core::is_path_owned_by_workspace(&resolved, &canon_matched, expanded_mounts)
+                    && !is_benign_system_shell_path(&resolved)
+                {
+                    return true;
+                }
+                idx += 1;
+                continue;
+            }
+            if let Some((lhs, rhs)) = tok.text.split_once('=')
+                && is_posix_env_var_name(lhs)
+            {
+                if lhs == "CDPATH" {
+                    return true;
+                }
+                if !rhs.is_empty() {
+                    if !is_clean_absolute_unanchored_path(rhs) {
+                        return true;
+                    }
+                    let resolved = resolve_path_kernel_like(Path::new("/"), Path::new(rhs));
+                    if !fc_core::is_path_owned_by_workspace(
+                        &resolved,
+                        &canon_matched,
+                        expanded_mounts,
+                    ) {
+                        return true;
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        let Some(cmd_tok) = tokens.get(idx) else {
+            return true;
+        };
+        if cmd_tok.text.is_empty()
+            || ((cmd_tok.text.contains('/') || cmd_tok.text.contains('\\'))
+                && !cmd_tok.text.starts_with('/'))
+        {
+            return true;
+        }
+        let cmd_name = Path::new(&cmd_tok.text)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(cmd_tok.text.as_str());
+        if !UNANCHORED_SAFE_PATH_COMMANDS.contains(&cmd_name) {
+            return true;
+        }
+        let mut after_double_dash = false;
+        let mut has_abs_operand = false;
+        let mut flag_count = 0usize;
+        for tok in &tokens[idx + 1..] {
+            if tok.is_redir_target {
+                if !is_clean_absolute_unanchored_path(&tok.text) {
+                    return true;
+                }
+                let resolved = resolve_path_kernel_like(Path::new("/"), Path::new(&tok.text));
+                if !fc_core::is_path_owned_by_workspace(&resolved, &canon_matched, expanded_mounts)
+                    && !is_benign_system_shell_path(&resolved)
+                {
+                    return true;
+                }
+                continue;
+            }
+            if tok.text.is_empty() {
+                continue;
+            }
+            if tok.text.starts_with('/') {
+                if !is_clean_absolute_unanchored_path(&tok.text) {
+                    return true;
+                }
+                let resolved = resolve_path_kernel_like(Path::new("/"), Path::new(&tok.text));
+                if !fc_core::is_path_owned_by_workspace(&resolved, &canon_matched, expanded_mounts)
+                {
+                    return true;
+                }
+                has_abs_operand = true;
+                continue;
+            }
+            if !after_double_dash {
+                if tok.text == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if let Some(long_rest) = tok.text.strip_prefix("--") {
+                    if let Some((_, rhs)) = long_rest.split_once('=')
+                        && !rhs.is_empty()
+                    {
+                        if !is_clean_absolute_unanchored_path(rhs) {
+                            return true;
+                        }
+                        let resolved = resolve_path_kernel_like(Path::new("/"), Path::new(rhs));
+                        if !fc_core::is_path_owned_by_workspace(
+                            &resolved,
+                            &canon_matched,
+                            expanded_mounts,
+                        ) {
+                            return true;
+                        }
+                    }
+                    flag_count += 1;
+                    if flag_count > 1 {
+                        return true;
+                    }
+                    continue;
+                }
+                if let Some(short_rest) = tok.text.strip_prefix('-') {
+                    let mut chs = short_rest.chars();
+                    let is_single_ascii_flag =
+                        chs.next().is_some_and(|c| c.is_ascii_alphanumeric())
+                            && chs.next().is_none();
+                    if is_single_ascii_flag && flag_count == 0 {
+                        flag_count += 1;
+                        continue;
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+        if !has_abs_operand {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts tool-specific execution directory fields (`workdir`, `cwd`, `working_directory`, etc.)
+/// so commands executed in a foreign directory (e.g. Codex `exec_command { cmd, workdir }`) cannot
+/// bypass workspace containment (R8-C3).
+fn extract_tool_workdir(tool_args: &Value) -> Option<PathBuf> {
+    for key in [
+        "workdir",
+        "work_dir",
+        "working_directory",
+        "workingDirectory",
+        "cwd",
+        "Cwd",
+        "dir",
+        "directory",
+    ] {
+        if let Some(s) = tool_args.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+fn is_posix_env_var_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn expand_shell_home_or_path(raw: &str, home_dir: Option<&Path>) -> Option<PathBuf> {
+    if raw == "~" {
+        return home_dir.map(Path::to_path_buf);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home_dir.map(|h| h.join(rest));
+    }
+    if raw.starts_with('~') {
+        // R15-H3: Non-default tilde expansion (`~user`, `~-`, `~+`, `~1/...`) fails closed (`None`)!
+        return None;
+    }
+    if raw == "$HOME" {
+        return home_dir.map(Path::to_path_buf);
+    }
+    if let Some(rest) = raw.strip_prefix("$HOME/") {
+        return home_dir.map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(raw))
+}
+
+/// Collects candidate path operands from a single shell token at `seg_base`:
+/// 1. Always preserves the complete token (protecting `./external=archive/private.txt` — R8-C2).
+/// 2. Extracts the RHS of `--flag=value` and `ENV_VAR=value` tokens.
+/// 3. Walks EVERY valid UTF-8 char boundary after an arbitrary-length ASCII short-option prefix
+///    (NO arbitrary 3-char limit — catches `-Finfr9_ext/private.txt`, `-fexternal/private.txt`,
+///    `-Cexternal`, etc. with zero UTF-8 slicing panics — R9-C2 + R10-C2 + R10-H1!).
+fn push_shell_token_candidates(raw_tok: &str, seg_base: &Path, out: &mut Vec<String>) {
+    if raw_tok.is_empty() {
+        return;
+    }
+    out.push(raw_tok.to_string());
+    if let Some((lhs, rhs)) = raw_tok.split_once('=')
+        && !rhs.is_empty()
+        && (lhs.starts_with('-') || is_posix_env_var_name(lhs))
+    {
+        out.push(rhs.to_string());
+    }
+    if let Some(after_dash) = raw_tok.strip_prefix('-')
+        && !after_dash.starts_with('-')
+    {
+        for (char_pos, (byte_idx, _)) in after_dash.char_indices().enumerate() {
+            if char_pos == 0 {
+                continue;
+            }
+            let flag_prefix = &after_dash[..byte_idx];
+            if !flag_prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+                break;
+            }
+            let suffix = &after_dash[byte_idx..];
+            if suffix.is_empty() {
+                continue;
+            }
+            let has_path_sep = suffix.contains('/') || suffix.contains('\\');
+            let looks_like_glued_path = if suffix.starts_with('/')
+                || suffix.starts_with("./")
+                || suffix.starts_with("../")
+                || suffix == ".."
+                || suffix == "~"
+                || suffix.starts_with("~/")
+                || suffix.starts_with("$HOME/")
+                || suffix.split(['/', '\\']).any(|s| s == "..")
+            {
+                true
+            } else if has_path_sep {
+                char_pos == 1
+                    || suffix
+                        .split(['/', '\\'])
+                        .next()
+                        .filter(|first| !first.is_empty())
+                        .is_some_and(|first| {
+                            std::fs::symlink_metadata(seg_base.join(first)).is_ok()
+                        })
+            } else if char_pos == 1 {
+                suffix.starts_with('~')
+                    || suffix.starts_with('$')
+                    || suffix.contains(['*', '?', '[', '{'])
+                    || (suffix.len() > 1
+                        && std::fs::symlink_metadata(seg_base.join(suffix)).is_ok())
+                    || std::fs::symlink_metadata(seg_base.join(suffix))
+                        .is_ok_and(|m| m.file_type().is_symlink())
+            } else {
+                suffix.contains(['*', '?', '[', '{'])
+                    || std::fs::symlink_metadata(seg_base.join(suffix))
+                        .is_ok_and(|m| m.file_type().is_symlink())
+            };
+            if looks_like_glued_path {
+                out.push(suffix.to_string());
+            }
+        }
+    }
+}
+
+/// Expands simple Bash/Zsh brace expressions (`{a,b}` and ASCII `{a..f}` / `{1..10}` ranges),
+/// returning `None` on nested braces or cardinality overflow (> `limit`) so callers fail closed.
+fn expand_shell_braces(input: &str, limit: usize) -> Option<Vec<String>> {
+    let Some(open) = input.find('{') else {
+        return Some(vec![input.to_string()]);
+    };
+    let rest = &input[open + 1..];
+    let Some(rel_close) = rest.find('}') else {
+        return Some(vec![input.to_string()]);
+    };
+    let inner = &rest[..rel_close];
+    if inner.contains('{') {
+        return None;
+    }
+    let prefix = &input[..open];
+    let suffix = &rest[rel_close + 1..];
+
+    let alternatives: Vec<String> = if inner.contains(',') {
+        inner.split(',').map(str::to_string).collect()
+    } else if let Some((lo, hi)) = inner.split_once("..") {
+        if hi.contains("..") {
+            return None;
+        }
+        if let (Ok(a), Ok(b)) = (lo.parse::<i64>(), hi.parse::<i64>()) {
+            let span = a.abs_diff(b).saturating_add(1);
+            if span as usize > limit {
+                return None;
+            }
+            // R15-H2 + R16-L1: Emit BOTH zero-padded (Bash 4+/Zsh) and unpadded (macOS `/bin/bash`
+            // 3.2) forms for zero-padded integer ranges (`{01..02}` -> `01`, `1`, `02`, `2`).
+            let lo_digits = lo.strip_prefix('-').unwrap_or(lo);
+            let hi_digits = hi.strip_prefix('-').unwrap_or(hi);
+            let zero_pad = (lo_digits.len() > 1 && lo_digits.starts_with('0'))
+                || (hi_digits.len() > 1 && hi_digits.starts_with('0'));
+            let width = if zero_pad { lo.len().max(hi.len()) } else { 0 };
+            let push_num = |out: &mut Vec<String>, n: i64| {
+                let unpadded = n.to_string();
+                if width > 0 {
+                    let padded = if n < 0 {
+                        format!("-{:0w$}", n.unsigned_abs(), w = width.saturating_sub(1))
+                    } else {
+                        format!("{n:0width$}")
+                    };
+                    if padded != unpadded {
+                        out.push(padded);
+                    }
+                }
+                out.push(unpadded);
+            };
+            let mut vals = Vec::new();
+            if a <= b {
+                for n in a..=b {
+                    push_num(&mut vals, n);
+                }
+            } else {
+                for n in (b..=a).rev() {
+                    push_num(&mut vals, n);
+                }
+            }
+            vals
+        } else {
+            let mut lc = lo.chars();
+            let mut hc = hi.chars();
+            let (Some(a), None, Some(b), None) = (lc.next(), lc.next(), hc.next(), hc.next())
+            else {
+                return None;
+            };
+            if !a.is_ascii() || !b.is_ascii() {
+                return None;
+            }
+            let (ab, bb) = (a as u8, b as u8);
+            let span = usize::from(ab.abs_diff(bb)) + 1;
+            if span > limit {
+                return None;
+            }
+            if ab <= bb {
+                (ab..=bb).map(|c| (c as char).to_string()).collect()
+            } else {
+                (bb..=ab).rev().map(|c| (c as char).to_string()).collect()
+            }
+        }
+    } else {
+        let suffix_expanded = expand_shell_braces(suffix, limit)?;
+        let mut out = Vec::with_capacity(suffix_expanded.len());
+        for tail in suffix_expanded {
+            out.push(format!("{prefix}{{{inner}}}{tail}"));
+        }
+        return Some(out);
+    };
+
+    if alternatives.len() > limit {
+        return None;
+    }
+    let suffix_expanded = expand_shell_braces(suffix, limit)?;
+    if alternatives.len().saturating_mul(suffix_expanded.len()) > limit {
+        return None;
+    }
+    let mut out = Vec::with_capacity(alternatives.len() * suffix_expanded.len());
+    for alt in &alternatives {
+        for tail in &suffix_expanded {
+            out.push(format!("{prefix}{alt}{tail}"));
+        }
+    }
+    Some(out)
+}
+
+/// POSIX single-path-component glob matcher supporting `*`, `?`, and `[...]`/`[!...]`/`[^...]`
+/// character classes (over-approximating unclosed `[` conservatively as matching).
+fn glob_component_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    let mut dp = vec![false; s.len() + 1];
+    dp[0] = true;
+
+    let mut pi = 0usize;
+    while pi < p.len() {
+        let mut next = vec![false; s.len() + 1];
+        match p[pi] {
+            '*' => {
+                let mut seen = false;
+                for si in 0..=s.len() {
+                    if dp[si] {
+                        seen = true;
+                    }
+                    next[si] = seen;
+                }
+                pi += 1;
+            }
+            '?' => {
+                for si in 0..s.len() {
+                    if dp[si] {
+                        next[si + 1] = true;
+                    }
+                }
+                pi += 1;
+            }
+            '[' => {
+                let mut end = pi + 1;
+                if end < p.len() && matches!(p[end], '!' | '^') {
+                    end += 1;
+                }
+                if end < p.len() && p[end] == ']' {
+                    end += 1;
+                }
+                // R15-H2: Properly scan past nested POSIX bracket expressions (`[:alpha:]`,
+                // `[=a=]`, `[.ch.]`) so the inner `]` never truncates the outer `[...]`!
+                let mut has_posix_class = false;
+                while end < p.len() && p[end] != ']' {
+                    if p[end] == '[' && end + 1 < p.len() && matches!(p[end + 1], ':' | '=' | '.') {
+                        has_posix_class = true;
+                        let tag = p[end + 1];
+                        end += 2;
+                        while end + 1 < p.len() && !(p[end] == tag && p[end + 1] == ']') {
+                            end += 1;
+                        }
+                        if end + 1 < p.len() {
+                            end += 2;
+                        } else {
+                            return true;
+                        }
+                    } else {
+                        end += 1;
+                    }
+                }
+                if end >= p.len() {
+                    return true;
+                }
+                if has_posix_class {
+                    // Sound over-approximation for POSIX named/collating/equivalence classes:
+                    // match any single char so `[[:alpha:]]` / `[[:digit:]]` NEVER under-match!
+                    for si in 0..s.len() {
+                        if dp[si] {
+                            next[si + 1] = true;
+                        }
+                    }
+                    pi = end + 1;
+                } else {
+                    let negated = pi + 1 < end && matches!(p[pi + 1], '!' | '^');
+                    let class_start = if negated { pi + 2 } else { pi + 1 };
+                    for si in 0..s.len() {
+                        if !dp[si] {
+                            continue;
+                        }
+                        let ch = s[si];
+                        let mut matched = false;
+                        let mut ci = class_start;
+                        while ci < end {
+                            if ci + 2 < end && p[ci + 1] == '-' {
+                                if ch >= p[ci] && ch <= p[ci + 2] {
+                                    matched = true;
+                                    break;
+                                }
+                                ci += 3;
+                            } else {
+                                if ch == p[ci] {
+                                    matched = true;
+                                    break;
+                                }
+                                ci += 1;
+                            }
+                        }
+                        if matched != negated {
+                            next[si + 1] = true;
+                        }
+                    }
+                    pi = end + 1;
+                }
+            }
+            lit => {
+                for si in 0..s.len() {
+                    if dp[si] && s[si] == lit {
+                        next[si + 1] = true;
+                    }
+                }
+                pi += 1;
+            }
+        }
+        dp = next;
+    }
+    dp[s.len()]
+}
+
+fn walk_glob_components(
+    cur_dir: &Path,
+    comps: &[&str],
+    budget: &mut usize,
+    canon_ws: &Path,
+    expanded_mounts: &[PathBuf],
+    saw_foreign: &mut bool,
+    touched_ws: &mut bool,
+) {
+    let Some((&head, tail)) = comps.split_first() else {
+        return;
+    };
+    if *saw_foreign {
+        return;
+    }
+    if *budget == 0 {
+        *saw_foreign = true;
+        return;
+    }
+    if head == "**" {
+        walk_glob_components(
+            cur_dir,
+            tail,
+            budget,
+            canon_ws,
+            expanded_mounts,
+            saw_foreign,
+            touched_ws,
+        );
+        let Ok(rd) = std::fs::read_dir(cur_dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if *saw_foreign {
+                return;
+            }
+            if *budget == 0 {
+                *saw_foreign = true;
+                return;
+            }
+            *budget -= 1;
+            let resolved = resolve_path_kernel_like(cur_dir, Path::new(&entry.file_name()));
+            if !fc_core::is_path_owned_by_workspace(&resolved, canon_ws, expanded_mounts) {
+                *saw_foreign = true;
+                return;
+            }
+            *touched_ws = true;
+            if resolved.is_dir() {
+                walk_glob_components(
+                    &resolved,
+                    comps,
+                    budget,
+                    canon_ws,
+                    expanded_mounts,
+                    saw_foreign,
+                    touched_ws,
+                );
+            }
+        }
+        return;
+    }
+    if head.contains(['*', '?', '[']) {
+        let Ok(rd) = std::fs::read_dir(cur_dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if *saw_foreign {
+                return;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !glob_component_matches(head, &name) {
+                continue;
+            }
+            if *budget == 0 {
+                *saw_foreign = true;
+                return;
+            }
+            *budget -= 1;
+            let resolved = resolve_path_kernel_like(cur_dir, Path::new(&name));
+            if !fc_core::is_path_owned_by_workspace(&resolved, canon_ws, expanded_mounts) {
+                *saw_foreign = true;
+                return;
+            }
+            *touched_ws = true;
+            if !tail.is_empty() && resolved.is_dir() {
+                walk_glob_components(
+                    &resolved,
+                    tail,
+                    budget,
+                    canon_ws,
+                    expanded_mounts,
+                    saw_foreign,
+                    touched_ws,
+                );
+            }
+        }
+    } else {
+        *budget = budget.saturating_sub(1);
+        let resolved = resolve_path_kernel_like(cur_dir, Path::new(head));
+        if !fc_core::is_path_owned_by_workspace(&resolved, canon_ws, expanded_mounts) {
+            *saw_foreign = true;
+            return;
+        }
+        *touched_ws = true;
+        if !tail.is_empty() && resolved.is_dir() {
+            walk_glob_components(
+                &resolved,
+                tail,
+                budget,
+                canon_ws,
+                expanded_mounts,
+                saw_foreign,
+                touched_ws,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_glob_path_candidate(
+    cand: &str,
+    seg_base: &Path,
+    home_dir: Option<&Path>,
+    canon_ws: &Path,
+    expanded_mounts: &[PathBuf],
+    saw_foreign: &mut bool,
+    touched_ws: &mut bool,
+) {
+    let normalized = if cand.starts_with('~') && cand != "~" && !cand.starts_with("~/") {
+        *saw_foreign = true;
+        return;
+    } else if let Some(rest) = cand.strip_prefix("~/") {
+        let Some(h) = home_dir else {
+            *saw_foreign = true;
+            return;
+        };
+        format!("{}/{rest}", h.display())
+    } else if let Some(rest) = cand.strip_prefix("$HOME/") {
+        let Some(h) = home_dir else {
+            *saw_foreign = true;
+            return;
+        };
+        format!("{}/{rest}", h.display())
+    } else {
+        cand.to_string()
+    };
+
+    let is_abs = normalized.starts_with('/');
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    let Some(first_glob_idx) = parts.iter().position(|p| p.contains(['*', '?', '['])) else {
+        return;
+    };
+    let mut prefix = if is_abs {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    for part in &parts[..first_glob_idx] {
+        prefix.push(part);
+    }
+    let resolved_prefix = resolve_path_kernel_like(seg_base, &prefix);
+    // R15-H2: Never exempt globs outside `canon_ws` (e.g. `/System/Libr*/../..<ws_b>/private.txt`)!
+    if !fc_core::is_path_owned_by_workspace(&resolved_prefix, canon_ws, expanded_mounts) {
+        *saw_foreign = true;
+        return;
+    }
+    let mut budget = 512usize;
+    walk_glob_components(
+        &resolved_prefix,
+        &parts[first_glob_idx..],
+        &mut budget,
+        canon_ws,
+        expanded_mounts,
+        saw_foreign,
+        touched_ws,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_single_path_candidate(
+    candidate_str: &str,
+    tok: &ShellToken,
+    seg_base: &Path,
+    home_dir: Option<&Path>,
+    canon_ws: &Path,
+    expanded_mounts: &[PathBuf],
+    saw_foreign: &mut bool,
+    touched_ws: &mut bool,
+) {
+    if candidate_str.is_empty() {
+        return;
+    }
+    // R15-H2: Mixed unquoted `{`/`}` and quoted chars (e.g. `{sym_escape.txt,'}'}`) can alter
+    // brace boundaries after quote removal — fail closed immediately!
+    if tok.has_unquoted_brace && tok.was_quoted && candidate_str.contains(['{', '}']) {
+        *saw_foreign = true;
+        return;
+    }
+    let variants = if tok.has_unquoted_brace
+        && candidate_str.contains('{')
+        && candidate_str.contains('}')
+        && (candidate_str.contains(',') || candidate_str.contains(".."))
+    {
+        if candidate_str.matches('{').count() != candidate_str.matches('}').count() {
+            *saw_foreign = true;
+            return;
+        }
+        if let Some(expanded) = expand_shell_braces(candidate_str, 64) {
+            expanded
+        } else {
+            *saw_foreign = true;
+            return;
+        }
+    } else {
+        vec![candidate_str.to_string()]
+    };
+
+    for variant in variants {
+        if variant.is_empty() {
+            continue;
+        }
+        // R15-H3: Unquoted non-default tilde expansion (`~user/...`, `~-/...`, `~+/...`) fails closed!
+        if tok.has_unquoted_tilde
+            && variant.starts_with('~')
+            && variant != "~"
+            && !variant.starts_with("~/")
+        {
+            *saw_foreign = true;
+            continue;
+        }
+        if tok.has_unquoted_glob && variant.contains(['*', '?', '[']) {
+            inspect_glob_path_candidate(
+                &variant,
+                seg_base,
+                home_dir,
+                canon_ws,
+                expanded_mounts,
+                saw_foreign,
+                touched_ws,
+            );
+            continue;
+        }
+        let expanded_pb: Option<PathBuf> = if let Some(rest) = variant
+            .strip_prefix("~/")
+            .or_else(|| variant.strip_prefix("$HOME/"))
+        {
+            if let Some(h) = home_dir {
+                Some(h.join(rest))
+            } else {
+                *saw_foreign = true;
+                None
+            }
+        } else if variant == "~" || variant == "$HOME" {
+            if let Some(h) = home_dir {
+                Some(h.to_path_buf())
+            } else {
+                *saw_foreign = true;
+                None
+            }
+        } else if variant.starts_with('/')
+            || variant.contains('/')
+            || variant.contains('\\')
+            || variant.split(['/', '\\']).any(|s| s == "..")
+            || std::fs::symlink_metadata(seg_base.join(&variant)).is_ok()
+        {
+            Some(PathBuf::from(&variant))
+        } else {
+            None
+        };
+        if let Some(pb) = expanded_pb {
+            let resolved = resolve_path_kernel_like(seg_base, &pb);
+            if fc_core::is_path_owned_by_workspace(&resolved, canon_ws, expanded_mounts) {
+                *touched_ws = true;
+            } else if !is_benign_system_shell_path(&resolved) {
+                *saw_foreign = true;
+            }
+        }
+    }
+}
+
+/// Strictly monotonic two-pass fixpoint shell containment inspector (R6-C3..R15-M1):
+/// - **Pass 1 (Monotone Directory Fixpoint):** Computes the least fixpoint of all reachable
+///   working directories (`reachable_bases`, union-only, capped at 16 with fail-closed overflow)
+///   across every `cd`/`pushd`/`popd` in the script — making BOTH forward/backward loops
+///   (`for x in 1 2; do cat escape.txt; cd r10_sub; done`) AND POSIX function definitions
+///   (`f() { cat escape.txt; }; cd r10_sub && f`) 100% sound (R15-H4)!
+/// - **Pass 2 (Containment & Recursion):** Checks every segment's wrappers (`exec -a`,
+///   `env -u`/`-P`/`-C`/`-S`, `tar`/`make`/`gmake`/`git`/`rsync` including combined short `-C`),
+///   redirections, operands, braces, globs, tildes, and nested scripts (failing closed at
+///   `depth >= 2` and requiring `symlink_metadata` for `is_clean_ws_path` — R15-H1..H3, M1).
+#[allow(clippy::too_many_arguments)]
+fn inspect_shell_command_segments(
+    cmd: &str,
+    initial_base: &Path,
+    canon_ws: &Path,
+    expanded_mounts: &[PathBuf],
+    depth: u8,
+    saw_foreign: &mut bool,
+    touched_ws: &mut bool,
+) {
+    const MAX_REACHABLE_BASES: usize = 16;
+    if cmd.contains("$(") || cmd.contains('`') {
+        *saw_foreign = true;
+    }
+    let home_dir = env::var_os("HOME").map(PathBuf::from);
+    let mut reachable_bases: Vec<PathBuf> = vec![initial_base.to_path_buf()];
+
+    let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+        if !vec.contains(&p) {
+            vec.push(p);
+        }
+    };
+
+    let parsed = split_shell_items(cmd);
+    if parsed.has_extglob {
+        *saw_foreign = true;
+    }
+
+    let apply_dir_step = |bases: &mut Vec<PathBuf>,
+                          dir_tok: &ShellToken,
+                          saw_foreign: &mut bool,
+                          touched_ws: &mut bool| {
+        if dir_tok.has_non_home_dollar
+            || dir_tok.has_ansic_quote
+            || dir_tok.has_unquoted_glob
+            || dir_tok.has_unquoted_brace
+            || (dir_tok.has_unquoted_tilde
+                && dir_tok.text.starts_with('~')
+                && dir_tok.text != "~"
+                && !dir_tok.text.starts_with("~/"))
+        {
+            *saw_foreign = true;
+            return;
+        }
+        let Some(pb) = expand_shell_home_or_path(&dir_tok.text, home_dir.as_deref()) else {
+            *saw_foreign = true;
+            return;
+        };
+        let mut next_bases = Vec::with_capacity(bases.len());
+        for b in bases.iter() {
+            let next = resolve_path_kernel_like(b, &pb);
+            if fc_core::is_path_owned_by_workspace(&next, canon_ws, expanded_mounts) {
+                *touched_ws = true;
+            } else {
+                *saw_foreign = true;
+            }
+            push_unique(&mut next_bases, next);
+        }
+        for nb in next_bases {
+            push_unique(bases, nb);
+        }
+        if bases.len() > MAX_REACHABLE_BASES {
+            *saw_foreign = true;
+            bases.truncate(MAX_REACHABLE_BASES);
+        }
+    };
+
+    // Helper: parse leading keywords, `ENV=val`, and transparent wrappers (`exec`/`env`/etc.) for
+    // a segment's non-redir tokens, returning `cmd_idx` while unioning wrapper `-C` into `seg_bases`.
+    let parse_segment_command = |cmd_tokens: &[&ShellToken],
+                                 seg_bases: &mut Vec<PathBuf>,
+                                 saw_foreign: &mut bool,
+                                 touched_ws: &mut bool|
+     -> usize {
+        let mut cmd_idx = 0usize;
+        while cmd_idx < cmd_tokens.len() {
+            if matches!(
+                cmd_tokens[cmd_idx].text.as_str(),
+                "if" | "elif"
+                    | "while"
+                    | "until"
+                    | "case"
+                    | "for"
+                    | "then"
+                    | "else"
+                    | "do"
+                    | "fi"
+                    | "done"
+                    | "esac"
+                    | "!"
+                    | "{"
+                    | "}"
+            ) {
+                cmd_idx += 1;
+            } else {
+                break;
+            }
+        }
+        while cmd_idx < cmd_tokens.len()
+            && let Some((lhs, _)) = cmd_tokens[cmd_idx].text.split_once('=')
+            && is_posix_env_var_name(lhs)
+        {
+            cmd_idx += 1;
+        }
+        while cmd_idx < cmd_tokens.len() {
+            let ct = cmd_tokens[cmd_idx];
+            if ct.has_unquoted_glob || ct.has_unquoted_brace {
+                *saw_foreign = true;
+                break;
+            }
+            let base_cmd = Path::new(&ct.text)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(ct.text.as_str());
+            if base_cmd == "exec" {
+                cmd_idx += 1;
+                while cmd_idx < cmd_tokens.len() && cmd_tokens[cmd_idx].text.starts_with('-') {
+                    let flag = cmd_tokens[cmd_idx].text.as_str();
+                    cmd_idx += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                    if let Some(short) = flag.strip_prefix('-')
+                        && !short.starts_with('-')
+                        && short.ends_with('a')
+                    {
+                        cmd_idx = (cmd_idx + 1).min(cmd_tokens.len());
+                    }
+                }
+            } else if matches!(base_cmd, "command" | "builtin" | "nohup" | "time") {
+                cmd_idx += 1;
+                while cmd_idx < cmd_tokens.len() && cmd_tokens[cmd_idx].text.starts_with('-') {
+                    let flag = cmd_tokens[cmd_idx].text.as_str();
+                    cmd_idx += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                }
+            } else if base_cmd == "env" {
+                cmd_idx += 1;
+                while cmd_idx < cmd_tokens.len() {
+                    let tok = cmd_tokens[cmd_idx];
+                    let t = tok.text.as_str();
+                    if t == "--" {
+                        cmd_idx += 1;
+                        break;
+                    }
+                    if t == "-C" || t == "--chdir" {
+                        if let Some(&dir_tok) = cmd_tokens.get(cmd_idx + 1) {
+                            apply_dir_step(seg_bases, dir_tok, saw_foreign, touched_ws);
+                            cmd_idx += 2;
+                            continue;
+                        }
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    if let Some(dir_arg) = t.strip_prefix("--chdir=").filter(|s| !s.is_empty()) {
+                        let synth = ShellToken {
+                            text: dir_arg.to_string(),
+                            is_redir_target: false,
+                            is_heredoc_delim: false,
+                            was_quoted: tok.was_quoted,
+                            has_non_home_dollar: tok.has_non_home_dollar,
+                            has_ansic_quote: tok.has_ansic_quote,
+                            has_unquoted_glob: tok.has_unquoted_glob,
+                            has_unquoted_brace: tok.has_unquoted_brace,
+                            has_unquoted_tilde: tok.has_unquoted_tilde,
+                        };
+                        apply_dir_step(seg_bases, &synth, saw_foreign, touched_ws);
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    if t == "--split-string" || t.starts_with("--split-string=") {
+                        *saw_foreign = true;
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    if t == "--unset" {
+                        cmd_idx = (cmd_idx + 2).min(cmd_tokens.len());
+                        continue;
+                    }
+                    if t.starts_with("--") {
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    if let Some(short) = t.strip_prefix('-')
+                        && !short.is_empty()
+                    {
+                        let mut consume_next = false;
+                        for (byte_idx, c) in short.char_indices() {
+                            match c {
+                                'S' => {
+                                    *saw_foreign = true;
+                                    break;
+                                }
+                                'C' => {
+                                    let rest = &short[byte_idx + c.len_utf8()..];
+                                    if !rest.is_empty() {
+                                        let synth = ShellToken {
+                                            text: rest.to_string(),
+                                            is_redir_target: false,
+                                            is_heredoc_delim: false,
+                                            was_quoted: tok.was_quoted,
+                                            has_non_home_dollar: tok.has_non_home_dollar,
+                                            has_ansic_quote: tok.has_ansic_quote,
+                                            has_unquoted_glob: tok.has_unquoted_glob,
+                                            has_unquoted_brace: tok.has_unquoted_brace,
+                                            has_unquoted_tilde: tok.has_unquoted_tilde,
+                                        };
+                                        apply_dir_step(seg_bases, &synth, saw_foreign, touched_ws);
+                                    } else if let Some(&dir_tok) = cmd_tokens.get(cmd_idx + 1) {
+                                        apply_dir_step(seg_bases, dir_tok, saw_foreign, touched_ws);
+                                        consume_next = true;
+                                    }
+                                    break;
+                                }
+                                'u' | 'P' => {
+                                    let rest = &short[byte_idx + c.len_utf8()..];
+                                    if rest.is_empty() {
+                                        consume_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        cmd_idx += if consume_next { 2 } else { 1 };
+                        continue;
+                    }
+                    if t.split_once('=')
+                        .is_some_and(|(l, _)| is_posix_env_var_name(l))
+                    {
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        cmd_idx
+    };
+
+    // Pass 1 (R15-H4): Compute the monotone least fixpoint of all `cd`/`pushd`/`popd` reachable
+    // directories across the entire script so loops (`for ...; do cat escape.txt; cd sub; done`)
+    // and POSIX functions (`f() { cat escape.txt; }; cd sub && f`) see EVERY reachable directory!
+    for _ in 0..=MAX_REACHABLE_BASES {
+        let prev_len = reachable_bases.len();
+        let mut dir_stack: Vec<Vec<PathBuf>> = Vec::new();
+        for tokens in &parsed.segments {
+            if tokens.is_empty() {
+                continue;
+            }
+            let cmd_tokens: Vec<&ShellToken> =
+                tokens.iter().filter(|t| !t.is_redir_target).collect();
+            let mut scratch_bases = reachable_bases.clone();
+            let cmd_idx =
+                parse_segment_command(&cmd_tokens, &mut scratch_bases, saw_foreign, touched_ws);
+            let cmd_name = cmd_tokens.get(cmd_idx).map_or("", |t| {
+                Path::new(&t.text)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(t.text.as_str())
+            });
+            if matches!(cmd_name, "cd" | "pushd") {
+                let mut arg_idx = cmd_idx + 1;
+                while arg_idx < cmd_tokens.len() {
+                    let t = cmd_tokens[arg_idx].text.as_str();
+                    if t == "--" {
+                        arg_idx += 1;
+                        break;
+                    }
+                    if t.starts_with('-') && t.len() > 1 {
+                        arg_idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let remaining_args = cmd_tokens.len().saturating_sub(arg_idx);
+                if cmd_name == "cd" && remaining_args > 1 {
+                    *saw_foreign = true;
+                }
+                match cmd_tokens.get(arg_idx).copied() {
+                    None => {
+                        *saw_foreign = true;
+                    }
+                    Some(t) if t.text == "-" || t.text.starts_with('+') => {
+                        *saw_foreign = true;
+                    }
+                    Some(t) => {
+                        if cmd_name == "pushd" {
+                            dir_stack.push(reachable_bases.clone());
+                        }
+                        apply_dir_step(&mut reachable_bases, t, saw_foreign, touched_ws);
+                    }
+                }
+            } else if cmd_name == "popd" {
+                if let Some(prev_bases) = dir_stack.pop() {
+                    for b in prev_bases {
+                        push_unique(&mut reachable_bases, b);
+                    }
+                    if reachable_bases.len() > MAX_REACHABLE_BASES {
+                        *saw_foreign = true;
+                        reachable_bases.truncate(MAX_REACHABLE_BASES);
+                    }
+                } else {
+                    *saw_foreign = true;
+                }
+            }
+        }
+        if reachable_bases.len() == prev_len {
+            break;
+        }
+    }
+
+    // Pass 2: Inspect every segment's dynamic guards, wrappers, redirections, operands, and nested
+    // scripts against the full fixpoint `reachable_bases`!
+    for tokens in &parsed.segments {
+        if tokens.is_empty() {
+            continue;
+        }
+
+        for tok in tokens {
+            if tok.has_ansic_quote || tok.has_non_home_dollar {
+                *saw_foreign = true;
+            }
+            if tok
+                .text
+                .split_once('=')
+                .is_some_and(|(lhs, _)| lhs == "CDPATH")
+            {
+                *saw_foreign = true;
+            }
+        }
+
+        let mut cmd_tokens: Vec<&ShellToken> = Vec::with_capacity(tokens.len());
+        let mut redir_tokens: Vec<&ShellToken> = Vec::new();
+        for tok in tokens {
+            if tok.is_redir_target {
+                if !tok.is_heredoc_delim {
+                    redir_tokens.push(tok);
+                }
+            } else {
+                cmd_tokens.push(tok);
+            }
+        }
+
+        let mut seg_bases = reachable_bases.clone();
+        let cmd_idx = parse_segment_command(&cmd_tokens, &mut seg_bases, saw_foreign, touched_ws);
+
+        if let Some(cmd_tok) = cmd_tokens.get(cmd_idx)
+            && (cmd_tok.has_unquoted_glob || cmd_tok.has_unquoted_brace)
+        {
+            *saw_foreign = true;
+        }
+        let cmd_name = cmd_tokens.get(cmd_idx).map_or("", |t| {
+            Path::new(&t.text)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(t.text.as_str())
+        });
+
+        if matches!(cmd_name, "eval" | "source" | "." | "alias" | "function") {
+            *saw_foreign = true;
+        } else if matches!(
+            cmd_name,
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        ) {
+            if cmd_tokens[cmd_idx + 1..]
+                .iter()
+                .any(|t| t.text == "CDPATH" || t.text.starts_with("CDPATH="))
+            {
+                *saw_foreign = true;
+            }
+        } else if matches!(cmd_name, "git" | "make" | "gmake" | "tar" | "rsync") {
+            let mut i = cmd_idx + 1;
+            while i < cmd_tokens.len() {
+                let tok = cmd_tokens[i];
+                let t = tok.text.as_str();
+                if t == "--" {
+                    break;
+                }
+                if (t == "-C" || t == "--directory" || t == "--chdir")
+                    && let Some(&next_tok) = cmd_tokens.get(i + 1)
+                {
+                    apply_dir_step(&mut seg_bases, next_tok, saw_foreign, touched_ws);
+                    i += 2;
+                    continue;
+                }
+                if let Some(rest) = t
+                    .strip_prefix("--directory=")
+                    .or_else(|| t.strip_prefix("--chdir="))
+                    .filter(|s| !s.is_empty())
+                {
+                    let synth = ShellToken {
+                        text: rest.to_string(),
+                        is_redir_target: false,
+                        is_heredoc_delim: false,
+                        was_quoted: tok.was_quoted,
+                        has_non_home_dollar: tok.has_non_home_dollar,
+                        has_ansic_quote: tok.has_ansic_quote,
+                        has_unquoted_glob: tok.has_unquoted_glob,
+                        has_unquoted_brace: tok.has_unquoted_brace,
+                        has_unquoted_tilde: tok.has_unquoted_tilde,
+                    };
+                    apply_dir_step(&mut seg_bases, &synth, saw_foreign, touched_ws);
+                    i += 1;
+                    continue;
+                }
+                // R15-M1: Scan combined short options (`tar -cLC r10_sub`, `make -sC r10_sub`,
+                // `tar -cfC out.tar r10_sub`, or old-style bundled `tar cLC r10_sub`) for `C`!
+                let short_cluster =
+                    t.strip_prefix('-')
+                        .filter(|s| !s.starts_with('-'))
+                        .or_else(|| {
+                            (cmd_name == "tar"
+                                && i == cmd_idx + 1
+                                && t.chars().all(|c| c.is_ascii_alphanumeric()))
+                            .then_some(t)
+                        });
+                if let Some(short) = short_cluster
+                    && let Some(c_pos) = short.find('C')
+                {
+                    let rest = &short[c_pos + 1..];
+                    if !rest.is_empty() && cmd_name != "tar" {
+                        let synth = ShellToken {
+                            text: rest.to_string(),
+                            is_redir_target: false,
+                            is_heredoc_delim: false,
+                            was_quoted: tok.was_quoted,
+                            has_non_home_dollar: tok.has_non_home_dollar,
+                            has_ansic_quote: tok.has_ansic_quote,
+                            has_unquoted_glob: tok.has_unquoted_glob,
+                            has_unquoted_brace: tok.has_unquoted_brace,
+                            has_unquoted_tilde: tok.has_unquoted_tilde,
+                        };
+                        apply_dir_step(&mut seg_bases, &synth, saw_foreign, touched_ws);
+                        i += 1;
+                        continue;
+                    }
+                    if !rest.is_empty() {
+                        let synth = ShellToken {
+                            text: rest.to_string(),
+                            is_redir_target: false,
+                            is_heredoc_delim: false,
+                            was_quoted: tok.was_quoted,
+                            has_non_home_dollar: tok.has_non_home_dollar,
+                            has_ansic_quote: tok.has_ansic_quote,
+                            has_unquoted_glob: tok.has_unquoted_glob,
+                            has_unquoted_brace: tok.has_unquoted_brace,
+                            has_unquoted_tilde: tok.has_unquoted_tilde,
+                        };
+                        apply_dir_step(&mut seg_bases, &synth, saw_foreign, touched_ws);
+                    }
+                    if let Some(&arg1) = cmd_tokens.get(i + 1) {
+                        apply_dir_step(&mut seg_bases, arg1, saw_foreign, touched_ws);
+                    }
+                    if cmd_name == "tar"
+                        && short.len() > 1
+                        && let Some(&arg2) = cmd_tokens.get(i + 2)
+                    {
+                        apply_dir_step(&mut seg_bases, arg2, saw_foreign, touched_ws);
+                    }
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+
+        // Resolve redirection targets against the full fixpoint `seg_bases`.
+        for redir_tok in &redir_tokens {
+            for base in &seg_bases {
+                inspect_single_path_candidate(
+                    &redir_tok.text,
+                    redir_tok,
+                    base,
+                    home_dir.as_deref(),
+                    canon_ws,
+                    expanded_mounts,
+                    saw_foreign,
+                    touched_ws,
+                );
+            }
+        }
+
+        // Inspect EVERY command/argument token against EVERY reachable base in `seg_bases`!
+        for raw_tok in &cmd_tokens {
+            for seg_base in &seg_bases {
+                let mut candidates = Vec::new();
+                push_shell_token_candidates(&raw_tok.text, seg_base, &mut candidates);
+                for candidate_str in candidates {
+                    inspect_single_path_candidate(
+                        &candidate_str,
+                        raw_tok,
+                        seg_base,
+                        home_dir.as_deref(),
+                        canon_ws,
+                        expanded_mounts,
+                        saw_foreign,
+                        touched_ws,
+                    );
+                }
+
+                // R15-H1: Require real on-disk `symlink_metadata` for BOTH absolute and relative
+                // `is_clean_ws_path` exemptions, and fail closed (`*saw_foreign = true`) when
+                // nested script recursion exceeds `depth >= 2`!
+                if raw_tok.text.chars().any(|c| {
+                    c.is_whitespace() || matches!(c, '|' | '&' | ';' | '(' | ')' | '<' | '>' | '\n')
+                }) {
+                    let raw_path = Path::new(&raw_tok.text);
+                    let is_clean_ws_path = (raw_path.is_absolute()
+                        && std::fs::symlink_metadata(raw_path).is_ok()
+                        && fc_core::is_path_owned_by_workspace(
+                            &resolve_path_kernel_like(seg_base, raw_path),
+                            canon_ws,
+                            expanded_mounts,
+                        ))
+                        || (!raw_path.is_absolute()
+                            && std::fs::symlink_metadata(seg_base.join(raw_path)).is_ok()
+                            && fc_core::is_path_owned_by_workspace(
+                                &resolve_path_kernel_like(seg_base, raw_path),
+                                canon_ws,
+                                expanded_mounts,
+                            ));
+                    if !is_clean_ws_path {
+                        if depth >= 2 {
+                            *saw_foreign = true;
+                        } else {
+                            inspect_shell_command_segments(
+                                &raw_tok.text,
+                                seg_base,
+                                canon_ws,
+                                expanded_mounts,
+                                depth + 1,
+                                saw_foreign,
+                                touched_ws,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks tool arguments (file paths AND shell command strings) against `workspace_root` with
+/// authoritative workspace-ownership containment ([`fc_core::is_path_owned_by_workspace`]),
+/// preserving explicit payload execution directories verbatim while falling back to the actual
+/// CLI/hook `invocation_cwd` only when omitted (R9-C3 + R10-C3), nested workspace boundaries
+/// (R9-C4 + R10-C4), sound reachable-directory shell containment & arbitrary combined short
+/// options (R9-C2 + R10-C2), `=`-containing filenames (R8-C2), tool-specific `workdir` (R8-C3),
+/// and whitespace-only filenames (R8-H1).
+fn inspect_tool_workspace_paths(
     workspace_root: &Path,
+    invocation_cwd: &Path,
     raw_cwd: Option<&Path>,
     tool_args: &Value,
-) -> Vec<String> {
+    multi_workspace_roots: Option<&[PathBuf]>,
+    expanded_mounts: &[PathBuf],
+) -> WorkspaceToolPaths {
     let mut raw_paths = Vec::new();
     collect_raw_paths(tool_args, &mut raw_paths);
 
-    let mut out = Vec::new();
+    let canon_ws =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    // R9-C3 + R10-C3: Preserve explicit payload execution directory verbatim (NEVER overriding
+    // explicit `cwd: "/A"` with `invocation_cwd = "/A/sub"`!), falling back to `invocation_cwd`
+    // only when payload omits `cwd`!
+    let base_from_invocation = if invocation_cwd == workspace_root || invocation_cwd == canon_ws {
+        canon_ws.clone()
+    } else {
+        resolve_path_kernel_like(&canon_ws, invocation_cwd)
+    };
+    let payload_base = match raw_cwd {
+        None => base_from_invocation.clone(),
+        Some(c) if c == invocation_cwd => base_from_invocation.clone(),
+        Some(c) if c == workspace_root || c == canon_ws => canon_ws.clone(),
+        Some(c) => resolve_path_kernel_like(&base_from_invocation, c),
+    };
+    let tool_wd = extract_tool_workdir(tool_args);
+    let effective_base = tool_wd.as_deref().map_or_else(
+        || payload_base.clone(),
+        |wd| resolve_path_kernel_like(&payload_base, wd),
+    );
+    // R9-C4: Enforce full workspace ownership (including nested child workspace boundaries!).
+    let cwd_is_foreign =
+        !fc_core::is_path_owned_by_workspace(&effective_base, &canon_ws, expanded_mounts);
+
+    let mut in_workspace = Vec::new();
+    // R8-C3 + R9-C3 + R9-C4: Any foreign execution directory (`tool_input.workdir`, payload `cwd`,
+    // or foreign `invocation_cwd`) IMMEDIATELY establishes foreign activity even for pathless tools!
+    let mut saw_foreign_path = cwd_is_foreign;
+    let mut touched_workspace_via_cmd = false;
+
     for raw in raw_paths {
-        let rel = relativize_to_workspace(workspace_root, raw_cwd, &raw);
-        if !rel.is_empty() && !out.contains(&rel) {
-            out.push(rel);
+        match relativize_to_workspace_checked(
+            &canon_ws,
+            &effective_base,
+            cwd_is_foreign,
+            &raw,
+            expanded_mounts,
+        ) {
+            Some(rel) => {
+                if !rel.is_empty() && !in_workspace.contains(&rel) {
+                    in_workspace.push(rel);
+                }
+            }
+            None => {
+                saw_foreign_path = true;
+            }
         }
     }
-    out
+
+    if let Some(cmd_str) = extract_cmd_string_from_args(tool_args) {
+        if cwd_is_foreign {
+            saw_foreign_path = true;
+        }
+        let ws_raw_s = workspace_root.to_string_lossy();
+        let ws_canon_s = canon_ws.to_string_lossy();
+        if (!ws_raw_s.is_empty() && cmd_str.contains(ws_raw_s.as_ref()))
+            || (!ws_canon_s.is_empty() && cmd_str.contains(ws_canon_s.as_ref()))
+        {
+            touched_workspace_via_cmd = true;
+        }
+        if let Some(roots) = multi_workspace_roots {
+            for other in roots {
+                let canon_other = fs::canonicalize(other).unwrap_or_else(|_| other.clone());
+                if canon_other == canon_ws {
+                    continue;
+                }
+                let other_raw_s = other.to_string_lossy();
+                let other_canon_s = canon_other.to_string_lossy();
+                if (!other_raw_s.is_empty() && cmd_str.contains(other_raw_s.as_ref()))
+                    || (!other_canon_s.is_empty() && cmd_str.contains(other_canon_s.as_ref()))
+                {
+                    saw_foreign_path = true;
+                }
+            }
+        }
+        inspect_shell_command_segments(
+            &cmd_str,
+            &effective_base,
+            &canon_ws,
+            expanded_mounts,
+            0,
+            &mut saw_foreign_path,
+            &mut touched_workspace_via_cmd,
+        );
+    }
+
+    WorkspaceToolPaths {
+        in_workspace,
+        saw_foreign_path,
+        touched_workspace_via_cmd,
+    }
+}
+
+/// Returns `Some(rel_path)` iff `candidate` resolves strictly inside `canon_ws` AND is owned by
+/// `canon_ws` (not inside any nested child workspace) AFTER expanding all `..` segments and
+/// symlinks with zero whitespace trimming on structured path arguments (R6-C2 + R7-C2 + R7-H5 +
+/// R8-H1 + R9-C4).
+fn relativize_to_workspace_checked(
+    canon_ws: &Path,
+    effective_base: &Path,
+    cwd_is_foreign: bool,
+    candidate: &str,
+    expanded_mounts: &[PathBuf],
+) -> Option<String> {
+    let p = Path::new(candidate);
+    if !p.is_absolute() && cwd_is_foreign {
+        return None;
+    }
+
+    let resolved = resolve_path_kernel_like(effective_base, p);
+    if !fc_core::is_path_owned_by_workspace(&resolved, canon_ws, expanded_mounts) {
+        return None;
+    }
+    if let Ok(stripped) = resolved.strip_prefix(canon_ws) {
+        return Some(normalize_rel_path(&stripped.to_string_lossy()));
+    }
+
+    None
 }
 
 fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
@@ -3329,10 +7528,12 @@ fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
                 "file",
                 "filename",
             ] {
+                // R7-H5 + R8-H1: Preserve EVERY non-empty structured filesystem path byte-for-byte
+                // (including trailing-space and whitespace-only Unix filenames like `" "`)!
                 if let Some(s) = map.get(key).and_then(Value::as_str)
-                    && !s.trim().is_empty()
+                    && !s.is_empty()
                 {
-                    out.push(s.trim().to_string());
+                    out.push(s.to_string());
                 }
             }
             for patch_key in ["patch", "cmd", "input"] {
@@ -3348,42 +7549,6 @@ fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
-}
-
-fn relativize_to_workspace(
-    workspace_root: &Path,
-    raw_cwd: Option<&Path>,
-    candidate: &str,
-) -> String {
-    let p = Path::new(candidate.trim());
-    if !p.is_absolute() {
-        return normalize_rel_path(candidate);
-    }
-
-    if let Ok(stripped) = p.strip_prefix(workspace_root) {
-        return normalize_rel_path(&stripped.to_string_lossy());
-    }
-    if let Some(cwd) = raw_cwd
-        && let Ok(stripped) = p.strip_prefix(cwd)
-    {
-        return normalize_rel_path(&stripped.to_string_lossy());
-    }
-    if let Ok(canon_p) = fs::canonicalize(p)
-        && let Ok(stripped) = canon_p.strip_prefix(workspace_root)
-    {
-        return normalize_rel_path(&stripped.to_string_lossy());
-    }
-    if let Some(parent) = p.parent()
-        && let Some(name) = p.file_name()
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-    {
-        let joined = canon_parent.join(name);
-        if let Ok(stripped) = joined.strip_prefix(workspace_root) {
-            return normalize_rel_path(&stripped.to_string_lossy());
-        }
-    }
-
-    normalize_rel_path(candidate)
 }
 
 fn rule_matches_path(entry: &Entry, rel_path: &str) -> bool {
@@ -3523,7 +7688,73 @@ fn extract_proposed_edit_content(
     tool_args.to_string()
 }
 
-fn collect_inline_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> Vec<TurnInput> {
+enum InlineStopTurns {
+    Empty,
+    Cumulative(Vec<TurnInput>),
+    MessagesAuto(Vec<TurnInput>),
+    Incremental(Vec<TurnInput>),
+}
+
+fn extract_inline_stop_event_id(payload: &Value) -> Option<String> {
+    // R6-M8: Only accept genuine stable event/turn/message/request/response/step IDs as
+    // idempotency keys — NEVER volatile delivery timestamps (`timestamp`/`created_at`) that
+    // change on retries of an already-committed cumulative payload.
+    for key in [
+        "event_id",
+        "eventId",
+        "turn_id",
+        "turnId",
+        "message_id",
+        "messageId",
+        "request_id",
+        "requestId",
+        "response_id",
+        "responseId",
+        "step_id",
+        "stepId",
+    ] {
+        if let Some(v) = payload.get(key) {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(format!("{key}:{s}"));
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(format!("{key}:{n}"));
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(format!("{key}:{n}"));
+            }
+        }
+    }
+    None
+}
+
+fn record_inline_stop_commit(
+    sessions: &fc_core::SessionArchive,
+    session_id: &str,
+    state: &mut SessionHookState,
+    dedup_key: Option<String>,
+    confirmed_cumulative: bool,
+) {
+    if confirmed_cumulative {
+        state.inline_stop_confirmed_cumulative = true;
+    }
+    if let Some(key) = dedup_key {
+        if key.starts_with("evt:") {
+            // R6-M2: Persist committed event ID durably in `sessions.db` with zero 32-event cap!
+            let _ = sessions.record_inline_stop_event(session_id, &key);
+            if !state.recent_inline_stop_events.contains(&key) {
+                if state.recent_inline_stop_events.len() >= 32 {
+                    state.recent_inline_stop_events.remove(0);
+                }
+                state.recent_inline_stop_events.push(key.clone());
+            }
+        }
+        state.last_inline_stop_digest = Some(key);
+    }
+    state.last_inline_stop_epoch = state.turn_epoch;
+}
+
+fn collect_inline_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> InlineStopTurns {
     if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
         let mut jsonl = String::new();
         for m in msgs {
@@ -3534,7 +7765,25 @@ fn collect_inline_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> 
         }
         let parsed = parse_transcript_jsonl(&jsonl);
         if !parsed.is_empty() {
-            return parsed;
+            let mode_str = payload
+                .get("messages_mode")
+                .or_else(|| payload.get("messagesMode"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let explicit_incremental = payload
+                .get("incremental")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || mode_str.as_deref() == Some("incremental")
+                || payload.get("hook_event_name").and_then(Value::as_str) == Some("agent_end");
+            let explicit_cumulative = mode_str.as_deref() == Some("cumulative");
+            if explicit_incremental {
+                return InlineStopTurns::Incremental(parsed);
+            }
+            if explicit_cumulative {
+                return InlineStopTurns::Cumulative(parsed);
+            }
+            return InlineStopTurns::MessagesAuto(parsed);
         }
     }
 
@@ -3556,7 +7805,148 @@ fn collect_inline_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> 
     {
         fallback.push(TurnInput::new("assistant", a));
     }
-    fallback
+    if fallback.is_empty() {
+        InlineStopTurns::Empty
+    } else {
+        InlineStopTurns::Incremental(fallback)
+    }
+}
+
+struct InlineStopCommitPlan {
+    turns: Vec<TurnInput>,
+    dedup_key: Option<String>,
+    confirmed_cumulative: bool,
+    commit_mode: fc_core::InlineStopCommitMode,
+}
+
+/// Resolves an inline Stop payload into a transactional commit plan whose cumulative/prefix
+/// slicing executes INSIDE `BEGIN IMMEDIATE` (R8-M2), so concurrent overlapping cumulative Stops
+/// with distinct event IDs can never duplicate turns or outbox rows!
+fn resolve_inline_stop_new_turns(
+    sessions: &fc_core::SessionArchive,
+    session_id: &str,
+    payload: &Value,
+    state: &SessionHookState,
+) -> InlineStopCommitPlan {
+    let empty_plan = |confirmed: bool| InlineStopCommitPlan {
+        turns: Vec::new(),
+        dedup_key: None,
+        confirmed_cumulative: confirmed,
+        commit_mode: fc_core::InlineStopCommitMode::Incremental,
+    };
+    let event_id = extract_inline_stop_event_id(payload);
+    let compute_incremental_dedup = |redacted: &[TurnInput]| -> Option<String> {
+        if let Some(ref eid) = event_id {
+            return Some(format!("evt:{eid}"));
+        }
+        let digest =
+            serde_json::to_string(redacted).map_or_default(|s| fc_core::short_sha256_hex(&s));
+        if digest.is_empty() {
+            return None;
+        }
+        if state.turn_epoch > 0 {
+            Some(format!("epoch:{}:{digest}", state.turn_epoch))
+        } else {
+            Some(format!("digest:{digest}"))
+        }
+    };
+    let is_committed_event = |key: &Option<String>| -> bool {
+        let Some(k) = key.as_deref() else {
+            return false;
+        };
+        state.last_inline_stop_digest.as_deref() == Some(k)
+            || (k.starts_with("evt:")
+                && (state.recent_inline_stop_events.iter().any(|e| e == k)
+                    || sessions
+                        .has_inline_stop_event(session_id, k)
+                        .unwrap_or(false)))
+    };
+
+    match collect_inline_stop_turns(payload, state.last_prompt.as_deref()) {
+        InlineStopTurns::Empty => empty_plan(false),
+        InlineStopTurns::Cumulative(inline_turns) => {
+            let redacted_all = fc_core::redact_turns(&inline_turns);
+            let key = compute_incremental_dedup(&redacted_all);
+            if event_id.is_some() && is_committed_event(&key) {
+                return empty_plan(true);
+            }
+            // R8-M2: Pass the FULL cumulative snapshot and let `BEGIN IMMEDIATE` slice against
+            // `live_existing` atomically so concurrent cumulative Stops never duplicate overlaps!
+            InlineStopCommitPlan {
+                turns: redacted_all,
+                dedup_key: key,
+                confirmed_cumulative: true,
+                commit_mode: fc_core::InlineStopCommitMode::Cumulative,
+            }
+        }
+        InlineStopTurns::MessagesAuto(inline_turns) => {
+            let redacted_all = fc_core::redact_turns(&inline_turns);
+            let key = compute_incremental_dedup(&redacted_all);
+            if event_id.is_some() && is_committed_event(&key) {
+                return empty_plan(state.inline_stop_confirmed_cumulative);
+            }
+            let existing_count = sessions.session_turn_count(session_id).unwrap_or(0);
+            if existing_count == 0 {
+                return InlineStopCommitPlan {
+                    turns: redacted_all,
+                    dedup_key: key,
+                    confirmed_cumulative: false,
+                    commit_mode: fc_core::InlineStopCommitMode::AutoPrefixSlice {
+                        confirmed_cumulative: false,
+                    },
+                };
+            }
+            let prefix_matches = sessions
+                .turns_match_stored_prefix(session_id, &inline_turns)
+                .unwrap_or(false);
+            if inline_turns.len() > existing_count && prefix_matches {
+                return InlineStopCommitPlan {
+                    turns: redacted_all,
+                    dedup_key: key,
+                    confirmed_cumulative: true,
+                    commit_mode: fc_core::InlineStopCommitMode::AutoPrefixSlice {
+                        confirmed_cumulative: true,
+                    },
+                };
+            }
+            if prefix_matches && inline_turns.len() <= existing_count {
+                if state.inline_stop_confirmed_cumulative
+                    || inline_turns.len() < existing_count
+                    || inline_turns.len() > 2
+                {
+                    return empty_plan(state.inline_stop_confirmed_cumulative);
+                }
+                let new_epoch = state.turn_epoch > state.last_inline_stop_epoch;
+                let new_event = event_id.is_some() && !is_committed_event(&key);
+                if !new_epoch && !new_event {
+                    return empty_plan(false);
+                }
+            } else if is_committed_event(&key) {
+                return empty_plan(state.inline_stop_confirmed_cumulative);
+            }
+            InlineStopCommitPlan {
+                turns: redacted_all,
+                dedup_key: key,
+                confirmed_cumulative: state.inline_stop_confirmed_cumulative,
+                commit_mode: fc_core::InlineStopCommitMode::AutoPrefixSlice {
+                    confirmed_cumulative: state.inline_stop_confirmed_cumulative,
+                },
+            }
+        }
+        InlineStopTurns::Incremental(inc_turns) => {
+            let redacted = fc_core::redact_turns(&inc_turns);
+            let key = compute_incremental_dedup(&redacted);
+            if is_committed_event(&key) {
+                return empty_plan(false);
+            }
+            InlineStopCommitPlan {
+                turns: redacted,
+                dedup_key: key,
+                confirmed_cumulative: false,
+                commit_mode: fc_core::InlineStopCommitMode::Incremental,
+            }
+        }
+    }
 }
 
 fn strip_delimited_tag_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
@@ -3850,5 +8240,174 @@ mod tests {
         assert!(!excerpt.contains("USER_SETTINGS_CHANGE"));
         assert!(!excerpt.contains("BROWSER_HOST_FACTS"));
         assert!(!excerpt.contains("server restart"));
+    }
+
+    #[test]
+    fn unicode_shell_tokens_never_panic_during_attribution_or_containment() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_a = tmp.path().join("ws-a");
+        let root_b = tmp.path().join("ws-b");
+        fs::create_dir_all(&root_a).expect("mkdir a");
+        fs::create_dir_all(&root_b).expect("mkdir b");
+        let roots = vec![root_a.clone(), root_b];
+        let abs_a = root_a.join("README.md");
+
+        let unicode_cases = [
+            format!("cat -é {}", abs_a.display()),
+            format!("grep -é/x {}", abs_a.display()),
+            format!("grep -🔥/x {}", abs_a.display()),
+            format!("grep -Finf日本語/file {}", abs_a.display()),
+            format!("cat --opt=café {}", abs_a.display()),
+            format!("cd café && false && cd naïve; cat -ü {}", abs_a.display()),
+            "bash -lc 'cat -é -🔥 --=ü 👩‍💻/x'".to_string(),
+            "-é".to_string(),
+            "-🔥".to_string(),
+            "-aé".to_string(),
+            "-éa/b".to_string(),
+            "ENV_VAR=café/x cat -ü".to_string(),
+        ];
+
+        for cmd in &unicode_cases {
+            let _ = shell_command_has_unanchored_operands(cmd, &root_a, &[]);
+            let mut cands = Vec::new();
+            for tokens in split_shell_items(cmd).segments {
+                for tok in tokens {
+                    push_shell_token_candidates(&tok.text, &root_a, &mut cands);
+                }
+            }
+            let payload = json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "unicode-test",
+                "workspacePaths": [roots[0].display().to_string(), roots[1].display().to_string()],
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd }
+            });
+            let _ = infer_workspace_from_tool_payload(&payload, &roots);
+            let _ = inspect_tool_workspace_paths(
+                &root_a,
+                &root_a,
+                None,
+                &payload["tool_input"],
+                Some(&roots),
+                &[],
+            );
+        }
+
+        // Control: `-n` single ASCII flag with absolute file in A stays uniquely attributable;
+        // relative executables, nested `sh -c`, CWD-scanning `grep -r`, globs, and Zsh `< 123>`
+        // MUST all be rejected as unanchored!
+        assert!(!shell_command_has_unanchored_operands(
+            &format!("cat -n {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(!shell_command_has_unanchored_operands(
+            &format!("cat 2>/dev/null {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("grep -fpatterns {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat -é {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat -- -n {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat < -n; cat {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("ls; cat {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("grep -f -n {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("ls < {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("ls -l < {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("< {} ls", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat 123 < {} {}", abs_a.display(), abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat '123'<{} {}", abs_a.display(), abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat \\123<{} {}", abs_a.display(), abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat < 123>/dev/null {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("./run.sh {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("sh -c '/bin/cat {}; cat private.txt'", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("grep -r {}", abs_a.display()),
+            &root_a,
+            &[],
+        ));
+        assert!(shell_command_has_unanchored_operands(
+            &format!("cat {}/*.txt", root_a.display()),
+            &root_a,
+            &[],
+        ));
+        // R16-M1 & R16-L1: brace-embedded non-default tilde and Bash 3.2/4+ padded range!
+        let mut saw_foreign_brace_tilde = false;
+        let mut touched_brace_tilde = false;
+        inspect_shell_command_segments(
+            "cat {~-,.}/private.txt",
+            &root_a,
+            &root_a,
+            &[],
+            0,
+            &mut saw_foreign_brace_tilde,
+            &mut touched_brace_tilde,
+        );
+        assert!(saw_foreign_brace_tilde);
+        let padded_expanded = expand_shell_braces("b32_{01..02}", 64).expect("brace range");
+        assert!(padded_expanded.contains(&"b32_01".to_string()));
+        assert!(padded_expanded.contains(&"b32_1".to_string()));
+        assert!(padded_expanded.contains(&"b32_02".to_string()));
+        assert!(padded_expanded.contains(&"b32_2".to_string()));
     }
 }
