@@ -234,6 +234,13 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.match(yaml, /dist\/SHA256SUMS/);
     assert.match(yaml, /softprops\/action-gh-release@v2/);
     assert.match(yaml, /startsWith\(github\.ref,\s*'refs\/tags\/v'\)/);
+
+    // GHCR OCI image publishing reuses the verified static Linux x86_64 artifact with standard OCI labels.
+    assert.match(yaml, /publish-oci:/);
+    assert.match(yaml, /packages:\s*write/);
+    assert.match(yaml, /ghcr\.io\/\$\{\{\s*github\.repository\s*\}\}/);
+    assert.match(yaml, /docker\/build-push-action@v6/);
+    assert.match(yaml, /org\.opencontainers\.image\.source=/);
   });
 
   it("keeps all 6 harness plugin launcher scripts byte-identical and synchronized with Cargo.toml", () => {
