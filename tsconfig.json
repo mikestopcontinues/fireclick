@@ -16,6 +16,7 @@
     "evals/items-*/**/check.ts",
     "scripts/*.ts",
     "plugins/pi/index.ts",
+    "plugins/pi-roam/core.ts",
     "vite.config.ts"
   ],
   "exclude": [

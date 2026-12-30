@@ -149,7 +149,7 @@ jobs:
       - name: Run evaluation & release bootstrap suites
         env:
           FIRECLICK_HOME: ${{ runner.temp }}/fireclick-eval-home
-        run: node --test evals/self-test.ts evals/release-workflow.test.ts
+        run: node --test evals/self-test.ts evals/release-workflow.test.ts evals/pi-roam-plugin.test.ts
 
   build:
     name: Build (${{ matrix.target }})
@@ -299,7 +299,7 @@ jobs:
           mkdir -p plugins-pkg/.claude-plugin plugins-pkg/.agents/plugins plugins-pkg/plugins
           cp .claude-plugin/marketplace.json plugins-pkg/.claude-plugin/marketplace.json
           cp .agents/plugins/marketplace.json plugins-pkg/.agents/plugins/marketplace.json
-          for dir in antigravity claude-code codex grok pi; do
+          for dir in antigravity claude-code codex grok pi pi-roam; do
             cp -R "plugins/${dir}" "plugins-pkg/plugins/${dir}"
           done
           find plugins-pkg -name '.DS_Store' -delete

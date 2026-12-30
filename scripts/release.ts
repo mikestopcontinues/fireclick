@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Clean-room SemVer release manager for `fireclick`:
 //   - Defaults to `patch` bump (`0.1.0` -> `0.1.1`), with `minor`, `major`, or explicit `X.Y.Z` overrides.
-//   - Keeps Cargo.toml, Cargo.lock, all 6 versioned plugin manifests, and all 6 harness launcher scripts
+//   - Keeps Cargo.toml, Cargo.lock, all 8 versioned plugin manifests, and all 6 harness launcher scripts
 //     in strict lockstep (`tag="${FIRECLICK_RELEASE_TAG:-vX.Y.Z}"` + byte-identical launcher invariant).
 //   - Supports `--dry-run`, `--check`, `--check-tag <vX.Y.Z>`, `--apply-only`, `--no-verify`, `--no-push`, and `--json`.
 import { spawnSync } from "node:child_process";
@@ -29,6 +29,8 @@ export const VERSIONED_PLUGIN_JSONS = [
   "plugins/codex/.codex-plugin/plugin.json",
   "plugins/grok/.grok-plugin/plugin.json",
   "plugins/pi/package.json",
+  "plugins/pi-roam/package.json",
+  "plugins/pi-roam/plugin.json",
 ] as const;
 
 export const LAUNCHER_SCRIPTS = [
@@ -462,7 +464,7 @@ function main(): void {
       console.log(JSON.stringify({ ok: true, ...checked }, null, 2));
     } else {
       console.log(
-        `Verified version consistency: ${checked.version} (${checked.tag}) across Cargo.toml, Cargo.lock, 6 plugin manifests, and 6 launchers.`,
+        `Verified version consistency: ${checked.version} (${checked.tag}) across Cargo.toml, Cargo.lock, ${String(VERSIONED_PLUGIN_JSONS.length)} plugin manifests, and ${String(LAUNCHER_SCRIPTS.length)} launchers.`,
       );
     }
     return;

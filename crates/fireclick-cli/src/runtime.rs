@@ -2213,8 +2213,8 @@ impl AppRuntime {
         // Release probe lock cleanly BEFORE spawning so the child immediately acquires the kernel
         // lock without parent/child file-truncation handoff races.
         drop(probe_lease);
-        let _ = std::process::Command::new(exe)
-            .arg("--cwd")
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--cwd")
             .arg(&self.config.workspace.workspace_root)
             .arg("skills")
             .arg("index")
@@ -2223,8 +2223,13 @@ impl AppRuntime {
             .env("FIRECLICK_SKILL_INDEX_BACKGROUND", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let _ = cmd.spawn();
     }
 
     pub fn skill_catalog_health(&self) -> fc_core::SkillCatalogHealth {

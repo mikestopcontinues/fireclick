@@ -58,6 +58,7 @@ fn seed_plugin_tree(root: &Path, version: &str) {
     fs::create_dir_all(root.join("plugins/codex/.codex-plugin")).expect("mkdir");
     fs::create_dir_all(root.join("plugins/grok/.grok-plugin")).expect("mkdir");
     fs::create_dir_all(root.join("plugins/pi")).expect("mkdir");
+    fs::create_dir_all(root.join("plugins/pi-roam")).expect("mkdir");
 
     fs::write(
         root.join(".claude-plugin/marketplace.json"),
@@ -97,6 +98,16 @@ fn seed_plugin_tree(root: &Path, version: &str) {
     fs::write(
         root.join("plugins/pi/index.ts"),
         "export default () => {};\n",
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/pi-roam/package.json"),
+        json!({"name": "fireclick-pi-roam", "version": version}).to_string(),
+    )
+    .expect("write");
+    fs::write(
+        root.join("plugins/pi-roam/plugin.json"),
+        json!({"name": "fireclick.harness", "version": version}).to_string(),
     )
     .expect("write");
 }

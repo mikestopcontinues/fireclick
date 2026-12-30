@@ -1,6 +1,18 @@
 # Changelog
 
-All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
+All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
+
+## [0.10.0]
+
+### Added
+- **Native Pi Roam Durable-Hooks Plugin (`plugins/pi-roam/`, `fireclick.harness`):**
+  - Added pure ESM TypeScript Pi Roam (`v1.12.0+`) plugin (`package.json`, `plugin.json`, `plugin.ts`, `core.ts`, `worker.ts`, `tsconfig.json`, `README.md`) with zero runtime `dependencies` (no `node_modules/` required when staged to `~/.agents/fireclick/plugins/plugins/pi-roam`).
+  - Routes `GenerationTask` (`beforeRequest`, `onRunEnd`), `ToolTask` (`beforeTool`, `afterTool`), and `CompactionTask` (`beforeCompact`) through `SessionHarness` + `MachineProcesses` onto the conversation's active `ExecutionEnv`, giving full FireClick parity (L0 brief, Tier-1/Tier-2 skill auto-injection, PreToolUse edit guardrails, PostToolUse symbol-drift notices, compaction resume capsules, and L2 archiving) across both local and remote SSH sessions.
+  - Preserves KV-cache stability across tool rounds and live turns via Durable `api.memo(...)` + bounded per-conversation prefix replay, bubbles nested Code Mode notices to the outer tool output, skips aborted/synthetic harness errors in `0 ms`, and bundles `plugins/pi-roam` in `fireclick-plugins.tar.gz` and `fireclick update --from-repo` / `--stage-only` (16-file lockstep release & 7-manifest staged integrity).
+
+### Fixed
+- **Unix Process-Group Detachment for Background Workers (`crates/fireclick-cli/src/{hooks,runtime}.rs`):** Detached `worker --after-stop`, `worker --drain-remote-outbox`, and background `skills index` spawns with `.process_group(0)` on Unix so process-group-reaping supervisors like Pi Roam's `MachineProcess` never terminate background extraction or indexing when `fireclick hook pi` exits.
+- **User-Correction Auto-Capture Hygiene (`crates/fireclick-cli/src/hooks.rs`):** Hardened `capture_explicit_user_corrections` to skip synthetic `<SYSTEM_MESSAGE>` / background task-result envelopes, fenced/indented code blocks, unified diff lines, blockquotes, quoted string literals, and test assertion fragments so code snippets are never captured as `human_stated` rules.
 
 ## [0.9.2]
 

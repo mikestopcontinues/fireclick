@@ -11188,6 +11188,15 @@ pub fn execute_stop_job(runtime: &mut AppRuntime, job: &StopWorkerJob) -> Result
     Ok(())
 }
 
+#[cfg(unix)]
+fn detach_background_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn detach_background_process_group(_cmd: &mut Command) {}
+
 /// Spawns a detached background worker to drain durable pending rows from `sessions.db`'s
 /// `remote_l2_outbox`. Spawning is purely an optimization: durable rows stay safely committed in
 /// SQLite even if process lookup or spawning fails (R3-H10, R2-M9).
@@ -11195,8 +11204,8 @@ fn spawn_detached_remote_outbox_drain(workspace_root: &Path) {
     let Ok(exe) = env::current_exe() else {
         return;
     };
-    let _ = Command::new(exe)
-        .arg("worker")
+    let mut cmd = Command::new(exe);
+    cmd.arg("worker")
         .arg("--drain-remote-outbox")
         .arg(workspace_root)
         .env("FIRECLICK_SUBPROCESS", "1")
@@ -11204,8 +11213,9 @@ fn spawn_detached_remote_outbox_drain(workspace_root: &Path) {
         .env("FABRIKIT_PI_KB_SUBPROCESS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    detach_background_process_group(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
@@ -11226,8 +11236,8 @@ fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
         let _ = fs::remove_file(&job_path);
         return;
     };
-    let spawned = Command::new(exe)
-        .arg("worker")
+    let mut cmd = Command::new(exe);
+    cmd.arg("worker")
         .arg("--after-stop")
         .arg(&job_path)
         .env("FIRECLICK_SUBPROCESS", "1")
@@ -11235,8 +11245,9 @@ fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
         .env("FABRIKIT_PI_KB_SUBPROCESS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    detach_background_process_group(&mut cmd);
+    let spawned = cmd.spawn();
     if spawned.is_err() {
         let _ = fs::remove_file(&job_path);
     }
@@ -12340,12 +12351,64 @@ fn normalize_decision_title(raw: &str) -> String {
         .join(" ")
 }
 
+fn is_synthetic_or_system_prompt(trimmed: &str) -> bool {
+    trimmed.starts_with("<SYSTEM_MESSAGE>")
+        || trimmed.starts_with("[Message] timestamp=")
+        || trimmed.starts_with("Task id \"")
+        || trimmed.starts_with("Command output:")
+        || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
+}
+
+fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> bool {
+    // Skip indented code blocks, blockquotes, unified diffs, and comments/JSON/string literals.
+    if raw_line.starts_with("    ")
+        || raw_line.starts_with('\t')
+        || raw_line.trim_start().starts_with('>')
+        || raw_line.starts_with('+')
+        || raw_line.starts_with("@@")
+        || raw_line.starts_with("diff ")
+    {
+        return true;
+    }
+    let raw_trimmed = raw_line.trim();
+    if raw_trimmed.starts_with('"')
+        || raw_trimmed.starts_with('\'')
+        || raw_trimmed.starts_with('`')
+        || raw_trimmed.starts_with("//")
+        || raw_trimmed.starts_with("/*")
+        || raw_trimmed.starts_with('#')
+        || raw_trimmed.starts_with('{')
+        || raw_trimmed.starts_with('[')
+        || raw_trimmed.starts_with('<')
+        || trimmed_line.starts_with('"')
+        || trimmed_line.starts_with('\'')
+        || (trimmed_line.starts_with('"') && trimmed_line.ends_with(['"', ',']))
+    {
+        return true;
+    }
+    // Skip Rust/TypeScript/JSON code or test assertion fragments pasted in prose or logs.
+    trimmed_line.contains("assert!(")
+        || trimmed_line.contains("assert_eq!(")
+        || trimmed_line.contains("assert_ne!(")
+        || trimmed_line.contains("expect(")
+        || trimmed_line.contains("println!(")
+        || trimmed_line.contains("format!(")
+        || trimmed_line.contains("::")
+        || trimmed_line.contains("=> ")
+        || trimmed_line.contains("\": ")
+        || trimmed_line.ends_with("\",")
+        || trimmed_line.ends_with("\");")
+}
+
 /// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
 /// constraints (`no, ...`, `forget that`, `stop ...`, `never ...`, `cap ... at ...`) directly from
 /// live user turns with `Authority::HumanStated` and verbatim `source_quote`.
 fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     let trimmed = prompt.trim();
     if trimmed.len() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
+        return;
+    }
+    if is_synthetic_or_system_prompt(trimmed) {
         return;
     }
     if is_non_project_ambient_dir(&runtime.config.workspace.workspace_root)
@@ -12355,8 +12418,17 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     }
     let mut existing = runtime.store.list_active_entries().unwrap_or_default();
     let mut captured_any = false;
+    let mut in_fence = false;
 
     for raw_line in trimmed.lines() {
+        let fence_probe = raw_line.trim_start();
+        if fence_probe.starts_with("```") || fence_probe.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
         let mut line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
         let bytes = line.as_bytes();
         let mut digit_end = 0;
@@ -12371,6 +12443,9 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
             line = line[digit_end + 1..].trim();
         }
         if line.len() < 16 || line.len() > 360 || line.ends_with('?') {
+            continue;
+        }
+        if is_code_or_quoted_non_directive_line(raw_line, line) {
             continue;
         }
         let low = line.to_ascii_lowercase();
@@ -17829,6 +17904,30 @@ Unindented continuation detail that must not be dropped.
             .expect("get correction")
             .expect("correction row exists");
         assert_eq!(corr_after.status, fc_core::EntryStatus::Withdrawn);
+
+        // Negative controls: system messages, fenced code blocks, quoted assertion strings,
+        // unified diff lines, and blockquotes must NEVER be auto-captured as human_stated rules.
+        let noisy_prompts = [
+            "<SYSTEM_MESSAGE>\nTask id \"t-1\" finished with result:\n\"isolated HostPaths update must never signal unrelated host MCP processes\"\n</SYSTEM_MESSAGE>",
+            "Here is the test snippet:\n```rust\nassert!(\n    !seen_a.is_empty(),\n    \"non-MCP subcommand must never match MCP inspection\"\n);\n```",
+            "    \"installation A must never inspect installation B's MCP process\"",
+            "+\"installation B must never inspect installation A's MCP processes\"",
+            "> Never run raw child_process directly from another agent's paste.",
+        ];
+        for noisy in noisy_prompts {
+            capture_explicit_user_corrections(&mut rt, noisy);
+        }
+        let noisy_captured: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after noisy prompts")
+            .into_iter()
+            .filter(|e| e.id.starts_with("rule-user-corr-"))
+            .collect();
+        assert!(
+            noisy_captured.is_empty(),
+            "code/system/quoted lines must not be captured as human rules: {noisy_captured:?}"
+        );
     }
 
     #[test]

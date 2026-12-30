@@ -42,7 +42,7 @@ install -m 0755 "${stage}/fireclick" ~/.agents/fireclick/bin/fireclick
 rm -rf "${stage}"
 
 # 2. Stage versioned plugins and install into all detected harnesses
-#    (Antigravity, Claude Code, Codex, Grok, Pi)
+#    (Antigravity, Claude Code, Codex, Grok, Pi, plus staged Pi Roam plugin at ~/.agents/fireclick/plugins/plugins/pi-roam)
 ~/.agents/fireclick/bin/fireclick update
 ```
 

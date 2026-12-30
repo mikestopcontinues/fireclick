@@ -337,12 +337,14 @@ fn probe_binary_version(bin_path: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-const STAGED_PLUGIN_MANIFESTS: [&str; 5] = [
+const STAGED_PLUGIN_MANIFESTS: [&str; 7] = [
     "plugins/antigravity/plugin.json",
     "plugins/claude-code/.claude-plugin/plugin.json",
     "plugins/codex/.codex-plugin/plugin.json",
     "plugins/grok/.grok-plugin/plugin.json",
     "plugins/pi/package.json",
+    "plugins/pi-roam/package.json",
+    "plugins/pi-roam/plugin.json",
 ];
 
 fn read_staged_plugins_version(plugins_dir: &Path) -> Option<String> {
@@ -1633,7 +1635,14 @@ fn stage_plugins_from_repo(repo_root: &Path, stage_dir: &Path) -> Result<(), Cli
         )?;
     }
 
-    for dir in ["antigravity", "claude-code", "codex", "grok", "pi"] {
+    for dir in [
+        "antigravity",
+        "claude-code",
+        "codex",
+        "grok",
+        "pi",
+        "pi-roam",
+    ] {
         let src_dir = repo_root.join("plugins").join(dir);
         if !src_dir.is_dir() {
             return Err(CliError::Usage(format!(
@@ -2758,6 +2767,7 @@ mod tests {
             "plugins/codex/.codex-plugin",
             "plugins/grok/.grok-plugin",
             "plugins/pi",
+            "plugins/pi-roam",
             "target/release",
         ] {
             fs::create_dir_all(repo.join(d)).expect("mkdir");
@@ -2792,6 +2802,16 @@ mod tests {
             r#"{"name":"fireclick-pi","version":"0.8.0"}"#,
         )
         .expect("write pi pkg");
+        fs::write(
+            repo.join("plugins/pi-roam/package.json"),
+            r#"{"name":"fireclick-pi-roam","version":"0.8.0"}"#,
+        )
+        .expect("write pi-roam pkg");
+        fs::write(
+            repo.join("plugins/pi-roam/plugin.json"),
+            r#"{"name":"fireclick.harness","version":"0.8.0"}"#,
+        )
+        .expect("write pi-roam manifest");
         fs::write(
             repo.join("plugins/pi/index.ts"),
             "export default () => {};\n",

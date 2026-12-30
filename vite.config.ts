@@ -20,6 +20,7 @@ const SHARED_IGNORES = [
   "plugins/pi/scripts/**",
   "plugins/pi/package.json",
   "plugins/pi/README.md",
+  "plugins/pi-roam/**",
   "*.md",
   "*.toml",
   "Cargo.*",

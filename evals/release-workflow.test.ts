@@ -194,6 +194,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.doesNotMatch(yaml, /x86_64-apple-darwin|fireclick-darwin-x86_64|macos-15/);
     assert.match(yaml, /Accelerate\.framework/);
     assert.match(yaml, /FoundationModels\.framework/);
+    assert.match(yaml, /for dir in antigravity claude-code codex grok pi pi-roam; do/);
     assert.ok(
       yaml.includes("dist/fireclick-plugins.tar.gz") &&
         yaml.includes("dist/fireclick-plugins.tar.gz.sha256"),
@@ -262,7 +263,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     }
   });
 
-  it("bumps patch by default, supports minor/major/explicit SemVer, and enforces 14-file lockstep consistency", () => {
+  it("bumps patch by default, supports minor/major/explicit SemVer, and enforces 16-file lockstep consistency", () => {
     assert.equal(resolveNextSemVer("0.1.0").version, "0.1.1");
     assert.equal(resolveNextSemVer("0.1.0", "patch").tag, "v0.1.1");
     assert.equal(resolveNextSemVer("0.1.4", "minor").version, "0.2.0");
@@ -272,7 +273,24 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.throws(() => resolveNextSemVer("0.2.0", "0.2.0"), /strictly greater/);
     assert.throws(() => resolveNextSemVer("0.2.0", "not-semver"), /Invalid SemVer/);
 
-    // Copy all 14 versioned files into an isolated sandbox and test patch -> minor -> major lockstep bumps + drift detection.
+    // Verify plugins/pi-roam zero-dependency & Pi Roam schema contract.
+    const piRoamPkg = JSON.parse(
+      readFileSync(join(REPO_ROOT, "plugins/pi-roam/package.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const piRoamManifest = JSON.parse(
+      readFileSync(join(REPO_ROOT, "plugins/pi-roam/plugin.json"), "utf8"),
+    ) as Record<string, unknown>;
+    assert.equal(
+      piRoamPkg["dependencies"],
+      undefined,
+      "pi-roam plugin must have zero runtime dependencies",
+    );
+    assert.equal(piRoamPkg["type"], "module");
+    assert.equal(piRoamManifest["name"], "fireclick.harness");
+    assert.equal(piRoamManifest["version"], piRoamPkg["version"]);
+    assert.deepEqual(piRoamManifest["requires"], ["pi.harness", "pi.environments"]);
+
+    // Copy all 16 versioned files into an isolated sandbox and test patch -> minor -> major lockstep bumps + drift detection.
     const tmp = mkdtempSync(join(tmpdir(), "as-semver-sync-"));
     try {
       const relFiles = ["Cargo.toml", "Cargo.lock", ...VERSIONED_PLUGIN_JSONS, ...LAUNCHER_SCRIPTS];
@@ -285,7 +303,7 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
       const start = verifyRepoVersionConsistency(tmp);
       const patchRes = syncRepoVersion(tmp, undefined, { verifyCargoLocked: false });
       assert.equal(patchRes.bump, "patch");
-      assert.equal(patchRes.filesUpdated.length, 14);
+      assert.equal(patchRes.filesUpdated.length, 16);
       assert.equal(verifyRepoVersionConsistency(tmp, patchRes.tag).version, patchRes.version);
       assert.notEqual(patchRes.version, start.version);
 
