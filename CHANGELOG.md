@@ -2,6 +2,11 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.9.1]
+
+### Changed
+- **Dynamic Skill Auto-Injection Default (`crates/fc-core/src/config.rs`):** Enabled `[skills].auto_inject = true` by default so cross-harness Tier-1/Tier-2 skill routing activates out of the box without extra config boilerplate (users can still opt out explicitly via `auto_inject = false` in `~/.agents/fireclick/config.toml`; untrusted repo configs remain ignored).
+
 ## [0.9.0]
 
 ### Added

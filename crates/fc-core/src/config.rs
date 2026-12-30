@@ -1177,7 +1177,7 @@ fn default_skills_catalog_dirs() -> Vec<String> {
 }
 
 const fn default_skills_auto_inject() -> bool {
-    false
+    true
 }
 
 const fn default_skills_max_inject_per_turn() -> usize {
@@ -2669,6 +2669,18 @@ inbox_dir = "_agent/inbox"
         fs_err::create_dir_all(&fc_home_dir).expect("mkdir fc_home");
         fs_err::create_dir_all(repo.join(".fireclick")).expect("mkdir repo .fireclick");
 
+        let home = FireclickHome::from_path(&fc_home_dir);
+        let env_fn = |k: &str| match k {
+            "HOME" => Some(fake_home.display().to_string()),
+            _ => None,
+        };
+
+        // Without any [skills] config, dynamic auto-injection defaults to enabled (`true`).
+        assert!(SkillsConfig::default().auto_inject);
+        let resolved_default =
+            ResolvedConfig::load_for_home(&repo, &home, &env_fn).expect("load default config");
+        assert!(resolved_default.skills.auto_inject);
+
         // User config sets declarative [skills] contract.
         fs_err::write(
             fc_home_dir.join("config.toml"),
@@ -2701,11 +2713,6 @@ semantic_min_score = 0.01
         )
         .expect("write repo config");
 
-        let home = FireclickHome::from_path(&fc_home_dir);
-        let env_fn = |k: &str| match k {
-            "HOME" => Some(fake_home.display().to_string()),
-            _ => None,
-        };
         let resolved = ResolvedConfig::load_for_home(&repo, &home, &env_fn).expect("load config");
         assert_eq!(resolved.embeddings.provider, "openrouter");
         assert_eq!(
@@ -2720,6 +2727,21 @@ semantic_min_score = 0.01
         assert_eq!(resolved.skills.max_inject_per_turn, 3);
         assert_eq!(resolved.skills.max_inject_per_session, 6);
         assert!((resolved.skills.semantic_min_score - 0.65).abs() < 1e-6);
+
+        // User config can still explicitly opt out (`auto_inject = false`) and repo cannot re-enable it.
+        fs_err::write(
+            fc_home_dir.join("config.toml"),
+            "[skills]\nauto_inject = false\n",
+        )
+        .expect("write user opt-out");
+        fs_err::write(
+            repo.join(".fireclick/config.toml"),
+            "[skills]\nauto_inject = true\n",
+        )
+        .expect("write repo opt-in attempt");
+        let resolved_opt_out =
+            ResolvedConfig::load_for_home(&repo, &home, &env_fn).expect("load opt-out config");
+        assert!(!resolved_opt_out.skills.auto_inject);
 
         let expanded = expand_skill_catalog_dirs(&resolved.skills.catalog_dirs, &env_fn);
         assert_eq!(

@@ -2061,6 +2061,34 @@ impl AppRuntime {
 
     /// Strictly read-only, bounded (`20 ms`), root-scoped snapshot of trusted skills for
     /// `PostToolUse` deterministic matching. Returns `(trusted_skills, needs_background_refresh)`.
+    /// Lightweight read-only freshness check for `SessionStart` that determines whether a
+    /// background skill index refresh is needed WITHOUT loading full `SkillRecord` rows from SQLite.
+    pub fn skill_catalog_needs_background_refresh(&self) -> bool {
+        let db_path = self.home.user_skills_db_path();
+        if !db_path.is_file() {
+            return true;
+        }
+        let Ok(store) = fc_core::SkillCatalogStore::open_read_only_bounded(
+            &db_path,
+            Duration::from_millis(20),
+            true,
+        ) else {
+            return false;
+        };
+        let allowed_roots = self.active_trusted_catalog_roots();
+        let expected_fp = self.current_trusted_roots_fingerprint();
+        let model_id = self.skill_embed_model_id();
+        let Ok(health) = store.health_in_roots(
+            model_id.as_deref().unwrap_or("fts5-only"),
+            self.config.skills.catalog_dirs.clone(),
+            Some(&allowed_roots),
+        ) else {
+            return false;
+        };
+        let roots_stale = health.roots_fingerprint.as_deref() != Some(expected_fp.as_str());
+        health.stale_or_missing_embeddings > 0 || roots_stale
+    }
+
     pub fn list_trusted_skills_hook_snapshot(
         &self,
     ) -> Result<(Vec<fc_core::SkillRecord>, bool), CliError> {
@@ -2141,6 +2169,17 @@ impl AppRuntime {
         if is_subprocess_guarded() || env_flag_truthy("FIRECLICK_NO_BG_WORKERS") || cfg!(test) {
             return;
         }
+        let Ok(exe) = env::current_exe() else {
+            return;
+        };
+        // Never re-exec an integration test harness or non-fireclick embedding binary.
+        let is_fireclick_bin = exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "fireclick" || s.starts_with("fireclick-"));
+        if !is_fireclick_bin {
+            return;
+        }
         if skill_indexer_in_backoff(&self.home) {
             return;
         }
@@ -2171,9 +2210,6 @@ impl AppRuntime {
             let _ = fs::remove_file(&launch_tmp_path);
             return;
         }
-        let Ok(exe) = env::current_exe() else {
-            return;
-        };
         // Release probe lock cleanly BEFORE spawning so the child immediately acquires the kernel
         // lock without parent/child file-truncation handoff races.
         drop(probe_lease);

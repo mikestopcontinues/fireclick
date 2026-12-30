@@ -4762,8 +4762,13 @@ fn reconcile_stateless_early_return_compaction(
         BTreeSet::new()
     };
     let trigger = CompactionTrigger::from_hook(target, is_session_start, explicit_compaction);
+    let has_skill_catalog = skills_cfg.auto_inject
+        && (home.user_skills_db_path().is_file()
+            || fc_core::expand_skill_catalog_dirs(&skills_cfg.catalog_dirs, &|k| env::var(k).ok())
+                .iter()
+                .any(|d| d.is_dir()));
     let should_reconcile_turn =
-        turn_mode.is_turn_start() && (skills_cfg.auto_inject || has_session_file || has_pending);
+        turn_mode.is_turn_start() && (has_skill_catalog || has_session_file || has_pending);
     if explicit_compaction
         || evidence.has_transcript
         || should_reconcile_turn
@@ -8276,10 +8281,7 @@ fn handle_turn_or_session_start(
         state.workspace_stack_fingerprint = Some(fc_core::detect_workspace_stack_fingerprint(
             &runtime.config.workspace.workspace_root,
         ));
-        if runtime.config.skills.auto_inject
-            && let Ok((_, needs_bg)) = runtime.list_trusted_skills_hook_snapshot()
-            && needs_bg
-        {
+        if runtime.config.skills.auto_inject && runtime.skill_catalog_needs_background_refresh() {
             runtime.spawn_background_skill_indexer();
         }
     }
@@ -8558,8 +8560,10 @@ fn handle_turn_or_session_start(
         }
     }
 
-    // Avoid contending a second time on `.skill-session.lock` if compaction already hit contention.
-    let need_skill_state = runtime.config.skills.auto_inject && !compaction_persist_failed;
+    // Avoid contending a second time on `.skill-session.lock` if compaction already hit contention
+    // or on `SessionStart` (which never emits turn skill nudges and already reconciled compaction).
+    let need_skill_state =
+        runtime.config.skills.auto_inject && !compaction_persist_failed && !is_session_start;
     let (mut skill_state, _skill_state_lock) = if need_skill_state {
         SessionSkillState::load_locked(&runtime.home, session_id)
     } else {
