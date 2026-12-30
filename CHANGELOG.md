@@ -2,6 +2,11 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.8.1]
+
+### Changed
+- Merged the `publish-oci` GitHub Actions release job (`linux/amd64` GHCR image) into the `0.8.x` release line so `v0.8.1` ships both all Track 1 + Track 2 changes and the container image in lockstep.
+
 ## [0.8.0]
 
 ### Added
