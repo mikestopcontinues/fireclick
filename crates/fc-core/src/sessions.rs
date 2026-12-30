@@ -1437,24 +1437,16 @@ impl SessionArchive {
         Ok(inserted > 0)
     }
 
-    /// Atomically checks and claims finalization (`fin:<generation_id>`) for `generation_id`
-    /// inside ONE `BEGIN IMMEDIATE` transaction in `sessions.db` (R7-H1a):
-    /// 1. Ensures `gen:<generation_id>` is registered (preserving its original arrival `rowid`
-    ///    when already present).
-    /// 2. Returns `Ok(false)` if `fin:<generation_id>` already exists (duplicate replay).
-    /// 3. Returns `Ok(false)` if any strictly newer generation `H`
-    ///    (`gen:<H>.rowid > gen:<generation_id>.rowid`) already has `fin:<H>` (superseded).
-    /// 4. Otherwise inserts `fin:<generation_id>` and commits, returning `Ok(true)`.
-    ///
-    /// Returning `Err(_)` lets callers fail closed BEFORE mutating `store.db` (e.g. open
-    /// decisions) and surface `fireclick_archive_ack: "failed"` for clean retry.
-    pub fn claim_inline_stop_finalization(
+    /// Atomically ensures `gen:<generation_id>` is registered in `inline_stop_events` (preserving
+    /// its original arrival `rowid` when already present) and returns that strictly monotonic
+    /// arrival sequence (`rowid`) so `store.db` can fence and serialize decision mutations inside
+    /// its own `BEGIN IMMEDIATE` transaction (R8-H1 + R8-H2).
+    pub fn ensure_inline_stop_generation_seq(
         &self,
         session_id: &str,
         generation_id: &str,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<i64> {
         let gen_key = format!("gen:{generation_id}");
-        let fin_key = format!("fin:{generation_id}");
         let ts = next_timestamp_rfc3339();
         let tx = ImmediateTx::begin(&self.conn)?;
         self.conn.execute(
@@ -1462,66 +1454,13 @@ impl SessionArchive {
              VALUES (?1, ?2, ?3)",
             params![session_id, gen_key, ts],
         )?;
-        let already_fin: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM inline_stop_events WHERE session_id = ?1 AND event_key = ?2",
-                params![session_id, fin_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if already_fin.is_some() {
-            tx.commit()?;
-            return Ok(false);
-        }
-        let superseded =
-            self.is_generation_superseded_by_newer_finalization(session_id, generation_id)?;
-        if superseded {
-            tx.commit()?;
-            return Ok(false);
-        }
-        self.conn.execute(
-            "INSERT INTO inline_stop_events (session_id, event_key, committed_at)
-             VALUES (?1, ?2, ?3)",
-            params![session_id, fin_key, ts],
+        let seq: i64 = self.conn.query_row(
+            "SELECT rowid FROM inline_stop_events WHERE session_id = ?1 AND event_key = ?2",
+            params![session_id, gen_key],
+            |r| r.get(0),
         )?;
         tx.commit()?;
-        Ok(true)
-    }
-
-    /// Returns `true` when `generation_id` (registered once at original generation arrival under
-    /// `gen:<generation_id>`) has been superseded by a *strictly newer* finalized generation `H`
-    /// (`gen:<H>.rowid > gen:<generation_id>.rowid` AND `fin:<H>` exists). Comparing original
-    /// generation `gen:*` rowids (never finalization insertion order or per-batch `evt:*` IDs)
-    /// handles both multi-page delayed final batches (`A_p0 -> B -> fin B -> A_p1`) and inverse
-    /// interleavings (`A -> B -> fin A -> fin B`, where newer `B` still finalizes cleanly).
-    pub fn is_generation_superseded_by_newer_finalization(
-        &self,
-        session_id: &str,
-        generation_id: &str,
-    ) -> CoreResult<bool> {
-        let gen_key = format!("gen:{generation_id}");
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1
-                 FROM inline_stop_events AS g_self
-                 JOIN inline_stop_events AS g_other
-                   ON g_other.session_id = g_self.session_id
-                  AND g_other.event_key LIKE 'gen:%'
-                  AND g_other.event_key != ?2
-                  AND g_other.rowid > g_self.rowid
-                 JOIN inline_stop_events AS f_other
-                   ON f_other.session_id = g_other.session_id
-                  AND f_other.event_key = ('fin:' || substr(g_other.event_key, 5))
-                 WHERE g_self.session_id = ?1
-                   AND g_self.event_key = ?2
-                 LIMIT 1",
-                params![session_id, gen_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+        Ok(seq)
     }
 
     /// Permanently records disclosure taint for `(session_id, workspace_root)` in `sessions.db`

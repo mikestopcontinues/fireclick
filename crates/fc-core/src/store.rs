@@ -800,6 +800,13 @@ impl KnowledgeStore {
                 ON validation_runs(diff_sha, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_validation_runs_task_created
                 ON validation_runs(task_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS session_stop_finalizations (
+                session_id TEXT PRIMARY KEY,
+                last_gen_seq INTEGER NOT NULL,
+                last_gen_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
         let _ = self.conn.execute(
@@ -3759,6 +3766,263 @@ impl KnowledgeStore {
         Ok(true)
     }
 
+    /// Atomically fences and applies Stop `Needs you` decision replacement for `session_id`
+    /// inside ONE `BEGIN IMMEDIATE` transaction in `store.db` (R8-H1 + R8-H2):
+    /// 1. When `gen_fence = Some((gen_seq, gen_id))`, checks `session_stop_finalizations` for
+    ///    `session_id`. If an applied `last_gen_seq >= gen_seq` already exists (either an
+    ///    idempotent replay of `gen_id` OR a newer generation `B` that already committed
+    ///    concurrently!), commits with ZERO mutations and returns `SkippedStaleOrApplied`.
+    /// 2. When `retire_prior` is true, atomically retires prior active auto-captured
+    ///    `AgentObserved` open decisions tagged with `session_tag` (never touching `HumanDecided`
+    ///    or human-answered entries).
+    /// 3. Atomically deduplicates, re-asks retired auto-captured questions under a fresh
+    ///    occurrence ID, and inserts every candidate `NewEntry` (propagating ALL SQLite errors via
+    ///    `?` so any write failure rolls back retirement, partial inserts, and the watermark!).
+    /// 4. Advances `session_stop_finalizations` to `(gen_seq, gen_id)` inside the exact same
+    ///    transaction so retirement, replacement, and watermark advance succeed or fail together.
+    pub fn apply_stop_decisions_atomic(
+        &self,
+        session_id: &str,
+        session_tag: &str,
+        gen_fence: Option<(i64, &str)>,
+        retire_prior: bool,
+        candidates: &[StopDecisionCandidate],
+    ) -> CoreResult<StopDecisionApplyOutcome> {
+        for cand in candidates {
+            validate_authority_quote(cand.entry.authority, cand.entry.source_quote.as_deref())?;
+            validate_explicit_entry_id(&cand.base_id)?;
+        }
+
+        let tx = self.begin_immediate()?;
+
+        if let Some((gen_seq, _)) = gen_fence {
+            let applied_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT last_gen_seq FROM session_stop_finalizations WHERE session_id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if applied_seq.is_some_and(|last| last >= gen_seq) {
+                tx.commit()?;
+                return Ok(StopDecisionApplyOutcome::SkippedStaleOrApplied);
+            }
+        }
+
+        let mut retired_count = 0usize;
+        if retire_prior && !session_tag.trim().is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT id, scope_kind, scope_id, kind, status, authority,
+                        title, body, source_quote, rule_effect, always_include,
+                        tags_json, anchors_json, links_json, supersedes_id,
+                        open_decision, created_at, updated_at
+                 FROM entries
+                 WHERE status = 'active'
+                   AND kind = 'decision'
+                   AND open_decision = 1
+                   AND authority = 'agent_observed'",
+            )?;
+            let mut to_retire = Vec::new();
+            for row in stmt.query_map([], row_to_entry)? {
+                let entry = row?;
+                if entry.tags.iter().any(|t| t == "auto-captured")
+                    && entry.tags.iter().any(|t| t == session_tag)
+                {
+                    to_retire.push(entry);
+                }
+            }
+
+            for entry in to_retire {
+                let new_updated_at = next_timestamp_after([entry.updated_at.as_str()]);
+                let updated = tx.execute(
+                    "UPDATE entries
+                     SET status = 'withdrawn',
+                         open_decision = 0,
+                         updated_at = ?1
+                     WHERE id = ?2
+                       AND status = 'active'
+                       AND kind = 'decision'
+                       AND open_decision = 1
+                       AND authority = 'agent_observed'",
+                    params![new_updated_at, entry.id],
+                )?;
+                if updated == 1 {
+                    tx.execute("DELETE FROM entry_fts WHERE id = ?1", params![entry.id])?;
+                    clear_contradictions_referencing_in_tx(&tx, &entry.id)?;
+                    retired_count += 1;
+                }
+            }
+        }
+
+        let mut created_count = 0usize;
+        if !candidates.is_empty() {
+            let mut active_stmt = tx.prepare(
+                "SELECT id, scope_kind, scope_id, kind, status, authority,
+                        title, body, source_quote, rule_effect, always_include,
+                        tags_json, anchors_json, links_json, supersedes_id,
+                        open_decision, created_at, updated_at
+                 FROM entries
+                 WHERE status = 'active'",
+            )?;
+            let mut active_entries = Vec::new();
+            for row in active_stmt.query_map([], row_to_entry)? {
+                active_entries.push(row?);
+            }
+
+            for cand in candidates {
+                let norm_t = cand.normalized_title.as_str();
+                let norm_prefix: String = norm_t.chars().take(32).collect();
+                let dup = active_entries.iter().any(|e| {
+                    if e.id == cand.base_id {
+                        return true;
+                    }
+                    if e.kind != EntryKind::Decision {
+                        return false;
+                    }
+                    let existing_norm = normalize_decision_title_core(&e.title);
+                    existing_norm == norm_t
+                        || (!norm_prefix.is_empty() && existing_norm.contains(&norm_prefix))
+                });
+                if dup {
+                    continue;
+                }
+
+                let existing_by_id: Option<Entry> = tx
+                    .query_row(
+                        "SELECT id, scope_kind, scope_id, kind, status, authority,
+                                title, body, source_quote, rule_effect, always_include,
+                                tags_json, anchors_json, links_json, supersedes_id,
+                                open_decision, created_at, updated_at
+                         FROM entries
+                         WHERE id = ?1",
+                        params![cand.base_id],
+                        row_to_entry,
+                    )
+                    .optional()?;
+
+                let entry_id = match existing_by_id {
+                    None => cand.base_id.clone(),
+                    Some(prev)
+                        if prev.status == EntryStatus::Withdrawn
+                            && prev.kind == EntryKind::Decision
+                            && prev.authority == Authority::AgentObserved
+                            && prev.tags.iter().any(|t| t == "auto-captured") =>
+                    {
+                        let occ_hash = crate::short_sha256_hex(&format!(
+                            "{session_id}:{norm_t}:{}",
+                            next_timestamp_rfc3339()
+                        ));
+                        format!("{}-r{}", cand.base_id, &occ_hash[..6.min(occ_hash.len())])
+                    }
+                    Some(_) => continue,
+                };
+
+                let ts = next_timestamp_rfc3339();
+                let title = redact_secrets(cand.entry.title.trim());
+                let body = redact_secrets(cand.entry.body.trim_matches(['\r', '\n']));
+                let source_quote = cand
+                    .entry
+                    .source_quote
+                    .as_deref()
+                    .map(|q| redact_secrets(q.trim()))
+                    .filter(|q| !q.is_empty());
+                let mut tags = cand.entry.tags.clone();
+                if cand.entry.kind != EntryKind::Rule {
+                    strip_override_global_tags(&mut tags);
+                }
+
+                let entry = Entry {
+                    id: entry_id,
+                    scope: cand.entry.scope.clone(),
+                    kind: cand.entry.kind,
+                    status: EntryStatus::Active,
+                    authority: cand.entry.authority,
+                    title,
+                    body,
+                    source_quote,
+                    rule_effect: cand.entry.rule_effect,
+                    always_include: cand.entry.always_include,
+                    tags,
+                    anchors: cand.entry.anchors.clone(),
+                    links: cand.entry.links.clone(),
+                    supersedes_id: None,
+                    open_decision: cand.entry.open_decision,
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                };
+
+                let new_hash = entry_content_hash(&entry.title, &entry.body, &entry.tags);
+                let tags_json = serde_json::to_string(&entry.tags)?;
+                let anchors_json = serde_json::to_string(&entry.anchors)?;
+                let links_json = serde_json::to_string(&entry.links)?;
+
+                tx.execute(
+                    "INSERT INTO entries (
+                        id, scope_kind, scope_id, kind, status, authority,
+                        title, body, source_quote, rule_effect, always_include,
+                        tags_json, anchors_json, links_json, supersedes_id,
+                        open_decision, content_hash, created_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9, ?10, ?11,
+                        ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18, ?19
+                    )",
+                    params![
+                        entry.id,
+                        entry.scope.kind.as_str(),
+                        entry.scope.id,
+                        entry.kind.as_str(),
+                        entry.status.as_str(),
+                        entry.authority.as_str(),
+                        entry.title,
+                        entry.body,
+                        entry.source_quote,
+                        entry.rule_effect.as_str(),
+                        i32::from(entry.always_include),
+                        tags_json,
+                        anchors_json,
+                        links_json,
+                        entry.supersedes_id,
+                        i32::from(entry.open_decision),
+                        new_hash,
+                        entry.created_at,
+                        entry.updated_at,
+                    ],
+                )?;
+
+                let tags_text = entry.tags.join(" ");
+                tx.execute(
+                    "INSERT INTO entry_fts (id, title, body, tags_text) VALUES (?1, ?2, ?3, ?4)",
+                    params![entry.id, entry.title, entry.body, tags_text],
+                )?;
+
+                active_entries.push(entry);
+                created_count += 1;
+            }
+        }
+
+        if let Some((gen_seq, gen_id)) = gen_fence {
+            let ts = next_timestamp_rfc3339();
+            tx.execute(
+                "INSERT INTO session_stop_finalizations (session_id, last_gen_seq, last_gen_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    last_gen_seq = excluded.last_gen_seq,
+                    last_gen_id = excluded.last_gen_id,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.last_gen_seq > session_stop_finalizations.last_gen_seq",
+                params![session_id, gen_seq, gen_id, ts],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(StopDecisionApplyOutcome::Applied {
+            retired_count,
+            created_count,
+        })
+    }
+
     /// Atomically appends a Horizon pre-answer to an active open decision inside a single SQLite
     /// `SAVEPOINT`, enforcing agent monotonic/provenance guards and optimistic `updated_at`
     /// version checking while refreshing `entry_fts` and invalidating stale `embeddings`.
@@ -5333,6 +5597,29 @@ fn is_contradiction_tag(tag: &str) -> bool {
 /// Clears stale `conflicts_with:<retired_id>` (and any orphaned inactive `conflicts_with:*`) tags
 /// from surviving active entries inside the caller's transaction so withdrawing or superseding one
 /// side of a contradiction does not leave a lingering `[CONTRADICTION]` banner on the survivor.
+#[derive(Debug, Clone)]
+pub struct StopDecisionCandidate {
+    pub base_id: String,
+    pub normalized_title: String,
+    pub entry: NewEntry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopDecisionApplyOutcome {
+    SkippedStaleOrApplied,
+    Applied {
+        retired_count: usize,
+        created_count: usize,
+    },
+}
+
+fn normalize_decision_title_core(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn clear_contradictions_referencing_in_tx(tx: &Connection, retired_id: &str) -> CoreResult<()> {
     let mut stmt = tx.prepare(
         "SELECT id, scope_kind, scope_id, kind, status, authority,

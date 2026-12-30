@@ -6750,25 +6750,14 @@ fn handle_trusted_remote_hook(
                 }
             }
             let mut archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
-            let archive_only = payload
-                .get("archive_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if archive_outcome != ArchiveAckOutcome::Failed {
-                if archive_only {
-                    if !generation_committed_in_tx
-                        && let Some(ref gk) = generation_key
-                        && sessions.record_inline_stop_event(session_id, gk).is_err()
-                    {
-                        archive_outcome = ArchiveAckOutcome::Failed;
-                    }
-                } else if let Some(ref gen_id) = stop_generation_id
-                    && sessions
-                        .claim_inline_stop_finalization(session_id, gen_id)
-                        .is_err()
-                {
-                    archive_outcome = ArchiveAckOutcome::Failed;
-                }
+            if archive_outcome != ArchiveAckOutcome::Failed
+                && !generation_committed_in_tx
+                && let Some(ref gen_id) = stop_generation_id
+                && sessions
+                    .ensure_inline_stop_generation_seq(session_id, gen_id)
+                    .is_err()
+            {
+                archive_outcome = ArchiveAckOutcome::Failed;
             }
             prune_stale_hook_states(
                 &cfg.workspace.store_dir,
@@ -11033,63 +11022,86 @@ fn handle_stop_inner(
     );
     let _ = runtime.store.remove_active_session(session_id);
 
-    // Durable, generation-ordered SQLite finalization claim (`gen:<generation_id>` +
-    // `fin:<generation_id>` in ONE `BEGIN IMMEDIATE` tx in `sessions.db`, strictly BEFORE any
-    // `store.db` decision mutation — R7-H1a):
-    // 1. Fails closed (`ArchiveAckOutcome::Failed`) if `sessions.db` cannot durably record
-    //    `gen:*` / `fin:*`, preventing unprotected open decisions in `store.db`.
-    // 2. Skips already-finalized `fin:<gen_id>` replays cleanly.
-    // 3. Skips delayed final pages of an older generation (`A_p0 -> B -> fin B -> A_p1`) while
-    //    allowing inverse interleavings (`A -> B -> fin A -> fin B`) to finalize newer `B`.
-    let should_finalize = match stop_generation_id.as_deref() {
-        Some(gen_id) => match runtime
-            .sessions
-            .claim_inline_stop_finalization(session_id, gen_id)
-        {
-            Ok(claimed) => claimed,
+    if remote_stop_drained_early {
+        return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
+    }
+
+    // R8-H1 + R8-H2: Generation-fenced, store.db-atomic Stop finalization:
+    // 1. Obtain the monotonic arrival `rowid` (`gen_seq`) for `gen:<generation_id>` from
+    //    `sessions.db` (failing closed with `Failed` if `sessions.db` cannot read/register it).
+    // 2. Execute prior-decision retirement, replacement decision insertion, AND the applied
+    //    `session_stop_finalizations` watermark advance inside ONE `BEGIN IMMEDIATE` transaction
+    //    in `store.db` so concurrent older claimants can NEVER retire a newer generation's open
+    //    decisions and any `store.db` write failure rolls back cleanly without consuming the
+    //    watermark!
+    if !skip_l1_extract && !is_trusted_remote {
+        let gen_fence_owned: Option<(i64, String)> = match stop_generation_id.as_deref() {
+            Some(gen_id) => match runtime
+                .sessions
+                .ensure_inline_stop_generation_seq(session_id, gen_id)
+            {
+                Ok(seq) => Some((seq, gen_id.to_string())),
+                Err(_) => {
+                    return stop_output_with_ack(
+                        target,
+                        require_archive_ack,
+                        ArchiveAckOutcome::Failed,
+                        None,
+                    );
+                }
+            },
+            None => None,
+        };
+        let gen_fence = gen_fence_owned
+            .as_ref()
+            .map(|(seq, id)| (*seq, id.as_str()));
+
+        let last_msg = payload
+            .get("last_assistant_message")
+            .or_else(|| payload.get("lastAssistantMessage"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let capture_decisions = !is_agy_subagent
+            && !is_ephemeral_subagent_stop(payload)
+            && crate::runtime::exp_w12_stop_decision_capture_enabled()
+            && !last_msg.trim().is_empty();
+
+        let apply_outcome = if capture_decisions {
+            capture_needs_you_decisions_from_reply_atomic(
+                runtime,
+                session_id,
+                last_msg,
+                state.last_prompt.as_deref(),
+                gen_fence,
+            )
+        } else if runtime.config.layers.contains(&Layer::Knowledge) && gen_fence.is_some() {
+            let sid_tag = format!("session:{}", session_state_tag(session_id));
+            runtime
+                .store
+                .apply_stop_decisions_atomic(session_id, &sid_tag, gen_fence, false, &[])
+        } else {
+            Ok(fc_core::store::StopDecisionApplyOutcome::Applied {
+                retired_count: 0,
+                created_count: 0,
+            })
+        };
+
+        match apply_outcome {
+            Ok(fc_core::store::StopDecisionApplyOutcome::SkippedStaleOrApplied) => {}
+            Ok(fc_core::store::StopDecisionApplyOutcome::Applied { .. }) => {
+                if knowledge_v2_default_enabled() {
+                    let prev_defer = runtime.defer_projection_sync;
+                    runtime.defer_projection_sync = true;
+                    let _ = runtime.consolidate_agent_entries();
+                    runtime.defer_projection_sync = prev_defer;
+                }
+            }
             Err(_) => {
                 return stop_output_with_ack(
                     target,
                     require_archive_ack,
                     ArchiveAckOutcome::Failed,
                     None,
-                );
-            }
-        },
-        None => true,
-    };
-
-    if remote_stop_drained_early {
-        return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
-    }
-
-    if should_finalize {
-        if !skip_l1_extract && !is_trusted_remote && knowledge_v2_default_enabled() {
-            let prev_defer = runtime.defer_projection_sync;
-            runtime.defer_projection_sync = true;
-            let _ = runtime.consolidate_agent_entries();
-            runtime.defer_projection_sync = prev_defer;
-        }
-
-        // Wave 12 deterministic Stop decision auto-capture (zero LLM cost): preserves full-context
-        // `Needs you` items (and overnight held decisions) in SQLite so context survives compaction and restarts.
-        if !skip_l1_extract
-            && !is_trusted_remote
-            && !is_agy_subagent
-            && !is_ephemeral_subagent_stop(payload)
-            && crate::runtime::exp_w12_stop_decision_capture_enabled()
-        {
-            let last_msg = payload
-                .get("last_assistant_message")
-                .or_else(|| payload.get("lastAssistantMessage"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !last_msg.trim().is_empty() {
-                capture_needs_you_decisions_from_reply(
-                    runtime,
-                    session_id,
-                    last_msg,
-                    state.last_prompt.as_deref(),
                 );
             }
         }
@@ -12742,16 +12754,29 @@ fn normalize_directive_text_lower(line: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Conservative positive-grammar classifier for `Stop ...` directives before promoting text to
-/// `Authority::HumanStated`. Because `Stop` is also a lifecycle hook/event name in engineering
-/// prose (`"Stop shrinking starts at..."`, `"Stop shrinking doesn't work..."`, `"Stop polling
-/// runs at a cap of 30 per hour."`), ALL whitespace-normalized lines starting with `stop ` route
-/// exclusively here and require positive grammatical evidence of an imperative complement without
-/// a declarative main-clause finite predicate.
+/// Strict fail-closed classifier for `Stop ...` / `Please stop ...` directives before promoting
+/// text to `Authority::HumanStated` (R8-H3).
+///
+/// Bare `Stop <gerund> ...` phrases in English are structurally ambiguous between an imperative
+/// command and a declarative technical sentence where `"Stop <gerund> ..."` is a singular subject
+/// followed by a finite predicate (`"Stop shrinking with compression starts at the 8000-token floor."`,
+/// `"Stop using inline styles causes rendering failures."`). Therefore:
+/// - **Bare `stop ...` lines** default to NO automatic `HumanStated` capture unless the line
+///   carries an explicit standing prohibition after `:` / `;` (`must never `, `never shrink`,
+///   `do not `, `don't `) AND its leading `stop <gerund> ...` clause is strictly free of any
+///   finite-verb morphology or compound-subject conjunctions.
+/// - **Explicit grammatical `"please stop <gerund> ..."` lines** (where `"please"` is an
+///   unambiguous imperative marker in English) qualify when the pre-subordinator main clause is
+///   free of finite auxiliaries, contractions, negation/frequency adverbs, and declarative verbs.
 fn is_imperative_stop_directive(low: &str) -> bool {
-    let Some(rest) = low.strip_prefix("stop ") else {
+    let (explicit_please, rest) = if let Some(r) = low.strip_prefix("please stop ") {
+        (true, r)
+    } else if let Some(r) = low.strip_prefix("stop ") {
+        (false, r)
+    } else {
         return false;
     };
+
     let (main_clause, trailing_clause) = rest
         .split_once(':')
         .or_else(|| rest.split_once(';'))
@@ -12767,72 +12792,7 @@ fn is_imperative_stop_directive(low: &str) -> bool {
         return false;
     };
 
-    let is_finite_aux_or_contraction = |w: &str| -> bool {
-        w.ends_with("n't")
-            || w.ends_with("'s")
-            || w.ends_with("'re")
-            || w.ends_with("'ve")
-            || w.ends_with("'ll")
-            || w.ends_with("'d")
-            || matches!(
-                w,
-                "is" | "are"
-                    | "was"
-                    | "were"
-                    | "be"
-                    | "has"
-                    | "have"
-                    | "had"
-                    | "can"
-                    | "could"
-                    | "will"
-                    | "would"
-                    | "shall"
-                    | "should"
-                    | "may"
-                    | "might"
-                    | "must"
-                    | "does"
-                    | "did"
-            )
-    };
-
-    let is_subordinator = |w: &str| -> bool {
-        matches!(
-            w,
-            "until"
-                | "because"
-                | "when"
-                | "while"
-                | "since"
-                | "unless"
-                | "before"
-                | "after"
-                | "whereas"
-                | "although"
-                | "though"
-                | "whenever"
-                | "wherever"
-                | "whether"
-                | "if"
-                | "that"
-                | "which"
-                | "who"
-        )
-    };
-
-    // Demonstrative anaphors (`stop that/this/it`) qualify only as short imperative commands,
-    // never when followed by a declarative predicate (`stop that runs ...`).
-    if matches!(first, "that" | "this" | "it") {
-        return words.len() == 1
-            || (words.len() <= 3
-                && matches!(
-                    words[1],
-                    "now" | "please" | "immediately" | "right" | "altogether" | "permanently"
-                ));
-    }
-
-    let is_strictly_transitive_agent_gerund = matches!(
+    let is_allowed_agent_gerund = matches!(
         first,
         "asking"
             | "suggesting"
@@ -12863,177 +12823,232 @@ fn is_imperative_stop_directive(low: &str) -> bool {
             | "repeating"
             | "re-asking"
             | "auto-capturing"
+            | "shrinking"
+            | "truncating"
+            | "dropping"
+            | "skipping"
+            | "printing"
     );
-    let is_ambiguous_feature_gerund = matches!(
-        first,
-        "shrinking" | "truncating" | "dropping" | "skipping" | "printing"
-    );
-    if !is_strictly_transitive_agent_gerund && !is_ambiguous_feature_gerund {
+    if !is_allowed_agent_gerund || words.len() < 2 {
         return false;
     }
 
-    let Some(&second) = words.get(1) else {
-        return false;
+    let is_subordinator = |w: &str| -> bool {
+        matches!(
+            w,
+            "until"
+                | "because"
+                | "when"
+                | "while"
+                | "since"
+                | "unless"
+                | "before"
+                | "after"
+                | "whereas"
+                | "although"
+                | "though"
+                | "whenever"
+                | "wherever"
+                | "whether"
+                | "if"
+                | "that"
+                | "which"
+                | "who"
+        )
     };
-
-    // Any contraction, finite auxiliary/modal, frequency/negation adverb, irregular finite verb,
-    // regular 3rd-person singular `-s` verb, or regular past-tense `-ed` verb immediately after
-    // the gerund indicates a declarative subject (`"Stop shrinking starts/doesn't/never/hit..."`).
-    if second.contains('\'')
-        || is_finite_aux_or_contraction(second)
-        || matches!(
-            second,
-            "never"
-                | "always"
-                | "now"
-                | "still"
-                | "only"
-                | "already"
-                | "currently"
-                | "automatically"
-                | "usually"
-                | "often"
-                | "rarely"
-                | "sometimes"
-                | "seldom"
-                | "just"
-                | "also"
-                | "even"
-                | "not"
-                | "hit"
-                | "ran"
-                | "set"
-                | "put"
-                | "cut"
-                | "led"
-                | "broke"
-                | "took"
-                | "made"
-                | "gave"
-                | "went"
-                | "came"
-                | "kept"
-                | "held"
-                | "left"
-                | "fell"
-                | "grew"
-                | "built"
-                | "sent"
-                | "spent"
-                | "wrote"
-                | "got"
+    let is_finite_aux_or_adverb = |w: &str| -> bool {
+        w.contains('\'')
+            || matches!(
+                w,
+                "is" | "are"
+                    | "was"
+                    | "were"
+                    | "be"
+                    | "has"
+                    | "have"
+                    | "had"
+                    | "can"
+                    | "could"
+                    | "will"
+                    | "would"
+                    | "shall"
+                    | "should"
+                    | "may"
+                    | "might"
+                    | "must"
+                    | "does"
+                    | "did"
+                    | "never"
+                    | "always"
+                    | "now"
+                    | "still"
+                    | "only"
+                    | "already"
+                    | "currently"
+                    | "automatically"
+                    | "usually"
+                    | "often"
+                    | "rarely"
+                    | "sometimes"
+                    | "seldom"
+                    | "not"
+            )
+    };
+    let is_irregular_past_verb = |w: &str| -> bool {
+        matches!(
+            w,
+            "ate"
                 | "became"
                 | "began"
+                | "bent"
+                | "bit"
+                | "blew"
+                | "bore"
+                | "bought"
+                | "bound"
+                | "broke"
+                | "brought"
+                | "built"
+                | "burst"
+                | "came"
+                | "cast"
+                | "caught"
+                | "chose"
+                | "cost"
+                | "cut"
+                | "dealt"
+                | "drew"
+                | "drove"
+                | "dug"
+                | "fell"
+                | "fed"
+                | "felt"
+                | "flew"
+                | "fought"
                 | "found"
+                | "froze"
+                | "gave"
+                | "got"
+                | "grew"
+                | "held"
+                | "hid"
+                | "hit"
+                | "hung"
+                | "hurt"
+                | "kept"
+                | "knew"
+                | "laid"
+                | "led"
+                | "left"
+                | "lent"
+                | "let"
+                | "lit"
                 | "lost"
+                | "made"
+                | "meant"
                 | "met"
                 | "paid"
+                | "put"
+                | "ran"
                 | "read"
+                | "rode"
+                | "rose"
                 | "said"
+                | "sat"
                 | "saw"
+                | "sent"
+                | "set"
+                | "shook"
+                | "shot"
+                | "shrank"
+                | "shut"
+                | "slept"
+                | "slid"
                 | "sold"
-                | "showed"
+                | "sought"
+                | "sped"
+                | "spent"
+                | "split"
+                | "spoke"
+                | "spread"
                 | "stood"
+                | "stole"
+                | "struck"
+                | "stuck"
+                | "swore"
+                | "taught"
+                | "thought"
+                | "threw"
                 | "told"
+                | "took"
+                | "tore"
+                | "understood"
+                | "went"
+                | "woke"
                 | "won"
+                | "wore"
+                | "wrote"
         )
-    {
-        return false;
-    }
-    if second.ends_with('s')
-        && !second.ends_with("ss")
-        && !second.ends_with("us")
-        && !matches!(second, "this" | "these" | "those" | "as" | "vs")
-    {
-        return false;
-    }
-    if second.ends_with("ed")
-        && !matches!(
-            second,
-            "deprecated"
-                | "hardcoded"
-                | "nested"
-                | "cached"
-                | "shared"
-                | "typed"
-                | "styled"
-                | "unrequested"
-                | "unused"
-                | "unverified"
-                | "unpinned"
-                | "redacted"
-        )
-    {
-        return false;
-    }
+    };
 
-    // Reject if a finite auxiliary/copula/modal/contraction appears anywhere in the pre-subordinator
-    // main clause (e.g. `"Stop shrinking the buffer is disabled."` or `"Stop asking about X is broken."`).
+    // Scan the ENTIRE pre-subordinator main clause (`words[1..]`).
+    let mut main_tail: Vec<&str> = Vec::new();
     for &w in &words[1..] {
         if is_subordinator(w) {
             break;
         }
-        if is_finite_aux_or_contraction(w) {
+        if is_finite_aux_or_adverb(w) || is_irregular_past_verb(w) {
             return false;
         }
+        main_tail.push(w);
+    }
+    if main_tail.is_empty() {
+        return false;
     }
 
-    // Positive imperative complement evidence:
-    // 1. Closed-class determiner, preposition, object pronoun, or infinitive `to` immediately
-    //    following the gerund (`"Stop asking about ..."`, `"Stop shrinking the ..."`).
-    // 2. Explicit standing prohibition continuation after `:` / `;` (`": cards must never ..."`).
-    // 3. Multi-word bare-NP direct object ONLY for strictly transitive agent-interaction gerunds
-    //    (`"Stop using inline styles for these components."`, `"Stop touching host schedulers."`).
-    let has_closed_complement_introducer = matches!(
-        second,
-        "the"
-            | "a"
-            | "an"
-            | "this"
-            | "that"
-            | "these"
-            | "those"
-            | "my"
-            | "our"
-            | "your"
-            | "any"
-            | "all"
-            | "every"
-            | "each"
-            | "more"
-            | "extra"
-            | "new"
-            | "old"
-            | "legacy"
-            | "about"
-            | "for"
-            | "to"
-            | "with"
-            | "from"
-            | "into"
-            | "onto"
-            | "without"
-            | "whether"
-            | "if"
-            | "me"
-            | "us"
-            | "them"
-            | "it"
-            | "we"
-            | "yourself"
-    );
+    if explicit_please {
+        // `"Please stop <agent_gerund> ..."` is an explicit grammatical imperative; still guard
+        // against malformed declarative `-s` verbs directly after the gerund (`please stop using
+        // starts...`) or finite `-ed` verbs directly after the gerund.
+        let second = main_tail[0];
+        if (second.ends_with('s')
+            && !second.ends_with("ss")
+            && !second.ends_with("us")
+            && !matches!(second, "this" | "these" | "those" | "as" | "vs"))
+            || second.ends_with("ed")
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // Bare `stop ...` lines require BOTH:
+    // 1. An explicit standing prohibition clause after `:` / `;` (`must never `, `never shrink`,
+    //    `do not `, `don't `), AND
+    // 2. A strictly finite-verb-free leading clause (zero `-s` verbs, zero `-ed` verbs, zero
+    //    coordinating `and`/`or` plural-subject joiners).
     let has_explicit_prohibition_clause = trailing_clause.is_some_and(|t| {
         t.contains("must never ")
             || t.contains("never shrink")
             || t.contains("do not ")
             || t.contains("don't ")
     });
-    if is_ambiguous_feature_gerund {
-        return has_closed_complement_introducer || has_explicit_prohibition_clause;
+    if !has_explicit_prohibition_clause {
+        return false;
     }
-    has_closed_complement_introducer
-        || has_explicit_prohibition_clause
-        || (words.len() >= 3 && !matches!(second, "at" | "on" | "in" | "by" | "of"))
+    for &w in &main_tail {
+        if matches!(w, "and" | "or") || w.ends_with("ed") {
+            return false;
+        }
+        if w.ends_with('s')
+            && !w.ends_with("ss")
+            && !w.ends_with("us")
+            && !matches!(w, "this" | "these" | "those" | "as" | "vs")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
@@ -13113,10 +13128,11 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
         {
             continue;
         }
-        // Exclusive authority branch for lines beginning with `Stop `: a negative classification
-        // from `is_imperative_stop_directive` MUST NOT be overridden by generic substring
-        // heuristics (`cap ... at ...`, `floor <N>`, etc.).
-        let is_explicit_correction = if low.starts_with("stop ") {
+        // Exclusive authority branch for lines beginning with `Stop ` or `Please stop `: a
+        // negative classification from `is_imperative_stop_directive` MUST NOT be overridden by
+        // generic substring heuristics (`cap ... at ...`, `floor <N>`, etc.).
+        let is_explicit_correction = if low.starts_with("stop ") || low.starts_with("please stop ")
+        {
             is_imperative_stop_directive(&low)
         } else {
             low.starts_with("no,")
@@ -13238,26 +13254,39 @@ fn truncate_clean_title(text: &str, max_chars: usize) -> String {
 }
 
 /// Wave 12: Deterministically parses `Needs you` sections (or explicit overnight held decisions)
-/// at `Stop` and records them into SQLite with full trade-off context so decisions survive compaction
-/// and surface in `fireclick secretary`. Prior auto-captured items from the same session are retired
-/// whenever a newer turn completes or the user replies on the next turn.
+/// at `Stop` and applies retirement + insertion + applied-generation watermark atomically inside
+/// ONE `BEGIN IMMEDIATE` transaction in `store.db` (R8-H1 + R8-H2).
+#[cfg(test)]
 fn capture_needs_you_decisions_from_reply(
     runtime: &mut AppRuntime,
     session_id: &str,
     assistant_reply: &str,
     user_prompt: Option<&str>,
 ) {
+    let _ = capture_needs_you_decisions_from_reply_atomic(
+        runtime,
+        session_id,
+        assistant_reply,
+        user_prompt,
+        None,
+    );
+}
+
+fn capture_needs_you_decisions_from_reply_atomic(
+    runtime: &mut AppRuntime,
+    session_id: &str,
+    assistant_reply: &str,
+    user_prompt: Option<&str>,
+    gen_fence: Option<(i64, &str)>,
+) -> fc_core::CoreResult<fc_core::store::StopDecisionApplyOutcome> {
     if !runtime.config.layers.contains(&Layer::Knowledge) {
-        return;
+        return Ok(fc_core::store::StopDecisionApplyOutcome::Applied {
+            retired_count: 0,
+            created_count: 0,
+        });
     }
-    // Retire any prior auto-captured `Needs you` items from this exact session so only the latest
-    // unanswered turn's questions remain open (and turns finishing with no `Needs you` clear them).
-    close_session_auto_captured_needs_you(runtime, session_id);
 
-    let mut existing = runtime.store.list_active_entries().unwrap_or_default();
-    let mut recorded_any = false;
-
-    // 1. Extract body under `Needs you` heading if present.
+    // 1. Extract body under `Needs you` heading if present (pure in-memory parse).
     let mut in_needs_you = false;
     let mut needs_lines: Vec<&str> = Vec::new();
     for line in assistant_reply.lines() {
@@ -13370,80 +13399,61 @@ fn capture_needs_you_decisions_from_reply(
     }
 
     let sid_tag = session_state_tag(session_id);
+    let session_tag = if session_id.trim().is_empty() {
+        String::new()
+    } else {
+        format!("session:{sid_tag}")
+    };
+    let mut candidates = Vec::new();
     for (title, body) in items.into_iter().take(4) {
         if is_ephemeral_ui_or_vote_decision(&title, &body) {
             continue;
         }
         let low_t = title.to_ascii_lowercase();
         let norm_t = normalize_decision_title(&title);
-        let norm_prefix: String = norm_t.chars().take(32).collect();
         let hash = fc_core::short_sha256_hex(&low_t);
-        let id = format!("dec-auto-{}", &hash[..8.min(hash.len())]);
-        // Deduplicate against ALL active entries (including already-answered/closed
-        // `human_decided` decisions, NOT only open decisions) by deterministic ID or
-        // normalized decision title, and never overwrite any existing entry ID in any status.
-        let dup = existing.iter().any(|e| {
-            if e.id == id {
-                return true;
-            }
-            if e.kind != fc_core::EntryKind::Decision {
-                return false;
-            }
-            let existing_norm = normalize_decision_title(&e.title);
-            existing_norm == norm_t
-                || (!norm_prefix.is_empty() && existing_norm.contains(&norm_prefix))
-        });
-        if dup {
-            continue;
-        }
-        let entry_id = match runtime.store.get_entry(&id) {
-            Ok(None) => id,
-            Ok(Some(prev))
-                if prev.status == fc_core::EntryStatus::Withdrawn
-                    && prev.kind == fc_core::EntryKind::Decision
-                    && prev.authority == fc_core::Authority::AgentObserved
-                    && prev.tags.iter().any(|t| t == "auto-captured") =>
-            {
-                // Prior row was strictly an earlier auto-captured unanswered question that
-                // aged out/retired. Mint a fresh occurrence ID so repeating the unanswered
-                // question creates a new active open decision while preserving the historical
-                // withdrawn row untouched (and never reopening any human-authored entry).
-                let occ_hash = fc_core::short_sha256_hex(&format!(
-                    "{session_id}:{norm_t}:{}",
-                    fc_core::next_timestamp_rfc3339()
-                ));
-                format!("{id}-r{}", &occ_hash[..6.min(occ_hash.len())])
-            }
-            Ok(Some(_)) | Err(_) => continue,
-        };
+        let base_id = format!("dec-auto-{}", &hash[..8.min(hash.len())]);
         let mut tags = vec!["needs-you".to_string(), "auto-captured".to_string()];
-        if !session_id.trim().is_empty() {
-            tags.push(format!("session:{sid_tag}"));
+        if !session_tag.is_empty() {
+            tags.push(session_tag.clone());
         }
-        let entry = fc_core::NewEntry {
-            id: Some(entry_id),
-            scope: fc_core::ScopeRef::project(&runtime.config.workspace.project_id),
-            kind: fc_core::EntryKind::Decision,
-            title,
-            body,
-            authority: fc_core::Authority::AgentObserved,
-            source_quote: None,
-            rule_effect: fc_core::RuleEffect::Guide,
-            always_include: false,
-            tags,
-            anchors: Vec::new(),
-            links: Vec::new(),
-            open_decision: true,
-        };
-        if let Ok(Some(created)) = runtime.store.record_entry_create_only(entry) {
-            existing.push(created);
-            recorded_any = true;
-        }
+        candidates.push(fc_core::store::StopDecisionCandidate {
+            base_id: base_id.clone(),
+            normalized_title: norm_t,
+            entry: fc_core::NewEntry {
+                id: Some(base_id),
+                scope: fc_core::ScopeRef::project(&runtime.config.workspace.project_id),
+                kind: fc_core::EntryKind::Decision,
+                title,
+                body,
+                authority: fc_core::Authority::AgentObserved,
+                source_quote: None,
+                rule_effect: fc_core::RuleEffect::Guide,
+                always_include: false,
+                tags,
+                anchors: Vec::new(),
+                links: Vec::new(),
+                open_decision: true,
+            },
+        });
     }
 
-    if recorded_any {
+    let outcome = runtime.store.apply_stop_decisions_atomic(
+        session_id,
+        &session_tag,
+        gen_fence,
+        true,
+        &candidates,
+    )?;
+    if let fc_core::store::StopDecisionApplyOutcome::Applied {
+        retired_count,
+        created_count,
+    } = outcome
+        && (retired_count > 0 || created_count > 0)
+    {
         let _ = runtime.sync_projection_after_write();
     }
+    Ok(outcome)
 }
 
 /// Wave 13: `<2 ms` deterministic `PreToolUse` subagent cost-routing advisory reading only the
@@ -18978,8 +18988,24 @@ Unindented continuation detail that must not be dropped.
             "Stop shrinking never uses the 8000-token floor.",
             "Stop shrinking hit the 8000-token floor.",
             "Stop shrinking the token budget is disabled below the 8000-token floor.",
+            "Stop shrinking with compression starts at the 8000-token floor.",
+            "Stop\tshrinking with compression starts at the 8000-token floor.",
+            "Stop\u{00A0}shrinking with compression starts at the 8000-token floor.",
+            "Stop shrinking the buffer starts at the 8000-token floor.",
+            "Stop\tshrinking the buffer starts at the 8000-token floor.",
+            "Stop\u{00A0}shrinking the buffer starts at the 8000-token floor.",
+            "Stop using the cache reduces latency by 30 percent.",
+            "Stop\tusing the cache reduces latency by 30 percent.",
+            "Stop\u{00A0}using the cache reduces latency by 30 percent.",
+            "Stop using inline styles causes rendering failures.",
+            "Stop shrinking the token budget saves 8000 tokens per run.",
+            "Stop using a cache never improves throughput.",
             "Stop using doesn't work below the 8000-token floor.",
             "Stop using starts at the 8000-token floor.",
+            "Stop using these causes rendering failures.",
+            "Stop shrinking the buffer and the cache reduce latency below the 8000-token floor.",
+            "Stop asking about deployment fails.",
+            "Stop shrinking is disabled below the 8000-token floor: it must never run.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -19015,14 +19041,15 @@ Unindented continuation detail that must not be dropped.
         );
 
         // Positive controls through real hook entrypoint: genuine technical directives with `::`,
-        // imperative `Stop <gerund>...` directives, and real Markdown bullet items MUST still be captured.
+        // explicit grammatical `Please stop ...` imperatives, `Stop ...: <prohibition>` lines,
+        // and real Markdown bullet items MUST still be captured.
         let _ = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "before_agent_start",
                 "session_id": "sess-positive-corr",
-                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nStop asking about going public until the audit completes.\nStop asking about deployment approvals.\nStop using inline styles for these components.\nStop shrinking the token budget below 8000 tokens.\nStop shrinking card text below 12px: cards must never shrink below 12px."
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nPlease stop asking about going public until the audit completes.\nPlease stop asking about deployment approvals.\nPlease stop using inline styles for these components.\nPlease stop shrinking the token budget below 8000 tokens.\nStop shrinking card text below 12px: cards must never shrink below 12px."
             }),
         )
         .expect("positive correction hook turn");
@@ -19048,32 +19075,32 @@ Unindented continuation detail that must not be dropped.
         assert!(
             positive_captured
                 .iter()
-                .any(|e| e.body.contains("Stop asking about going public")),
-            "imperative Stop <gerund> directive must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured
-                .iter()
-                .any(|e| e.body.contains("Stop asking about deployment approvals.")),
-            "imperative Stop asking about deployment approvals must be captured: {positive_captured:?}"
+                .any(|e| e.body.contains("Please stop asking about going public")),
+            "explicit grammatical imperative Please stop asking must be captured: {positive_captured:?}"
         );
         assert!(
             positive_captured.iter().any(|e| e
                 .body
-                .contains("Stop using inline styles for these components.")),
-            "imperative Stop using inline styles must be captured: {positive_captured:?}"
+                .contains("Please stop asking about deployment approvals.")),
+            "explicit Please stop asking about deployment approvals must be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured.iter().any(|e| e
+                .body
+                .contains("Please stop using inline styles for these components.")),
+            "explicit Please stop using inline styles must be captured: {positive_captured:?}"
         );
         assert!(
             positive_captured
                 .iter()
-                .any(|e| e.body.contains("Stop shrinking the token budget")),
-            "imperative Stop shrinking directive must still be captured: {positive_captured:?}"
+                .any(|e| e.body.contains("Please stop shrinking the token budget")),
+            "explicit Please stop shrinking directive must be captured: {positive_captured:?}"
         );
         assert!(
             positive_captured
                 .iter()
                 .any(|e| e.body.contains("Stop shrinking card text below 12px")),
-            "imperative Stop shrinking card text with prohibition clause must be captured: {positive_captured:?}"
+            "Stop shrinking card text with explicit prohibition clause must be captured: {positive_captured:?}"
         );
 
         // R3-H3: Replaying an older finalized Stop event MUST NOT retire newer unanswered
@@ -19597,103 +19624,320 @@ Unindented continuation detail that must not be dropped.
             "retry A ack: {retry_a_ack}"
         );
 
-        // 8b. Reject `fin:%` insert -> MUST fail closed BEFORE mutating `store.db` decisions,
-        //     return `"failed"`, and succeed cleanly upon retry while protecting B from delayed A!
-        exec_sessions_sql(
-            "CREATE TRIGGER fail_fin_insert BEFORE INSERT ON inline_stop_events
-             WHEN NEW.event_key LIKE 'fin:%'
-             BEGIN SELECT RAISE(ABORT, 'injected fin write failure'); END;",
-        );
-        let fin_fail_ack = handle_hook_with_runtime(
+        // 8b. R8-H2: Selective `store.db` decision INSERT failure MUST roll back BOTH prior
+        //     decision retirement AND the `session_stop_finalizations` watermark, return `"failed"`,
+        //     and allow clean recovery on replay of the exact same generation!
+        let store_db_path = rt.config.workspace.store_db_path.clone();
+        let exec_store_sql = |sql: &str| {
+            use sqlx::Connection as _;
+            let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&store_db_path);
+            sql_rt.block_on(async {
+                let mut conn = sqlx::SqliteConnection::connect_with(&opts)
+                    .await
+                    .expect("connect store.db");
+                sqlx::query(sql).execute(&mut conn).await.expect("exec sql");
+                conn.close().await.expect("close store.db");
+            });
+        };
+        let sid_store_fault = "sess-stop-store-fault";
+        // Seed initial open decision from Generation A.
+        let seed_a_ack = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "agent_end",
-                "session_id": sid_fault,
-                "generation_id": "gen-fault-B",
-                "event_id": "evt-fault-B",
+                "session_id": sid_store_fault,
+                "generation_id": "gen-sf-A",
+                "event_id": "evt-sf-A",
                 "messages_mode": "incremental",
                 "require_archive_ack": true,
                 "messages": [
-                    { "role": "user", "content": "Fault B" },
-                    { "role": "assistant", "content": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship." }
+                    { "role": "user", "content": "Seed A" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve initial seed A?**\n   - A. Ship." }
                 ],
-                "last_assistant_message": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship."
+                "last_assistant_message": "### Needs you\n1. **Approve initial seed A?**\n   - A. Ship."
             }),
         )
-        .expect("fault fin B")
-        .expect("fault fin B ack json");
-        exec_sessions_sql("DROP TRIGGER fail_fin_insert;");
+        .expect("seed A")
+        .expect("seed A ack");
         assert!(
-            fin_fail_ack.contains("\"failed\""),
-            "rejected fin:* claim MUST return failed ack: {fin_fail_ack}"
+            seed_a_ack.contains("\"committed\""),
+            "seed A ack: {seed_a_ack}"
         );
-        let open_while_fin_failed: Vec<_> = rt
-            .store
-            .list_active_entries()
-            .expect("list active while fin failed")
-            .into_iter()
-            .filter(|e| e.title.contains("Approve fault-hardened B"))
-            .collect();
-        assert!(
-            open_while_fin_failed.is_empty(),
-            "rejected fin:* claim MUST NOT write unprotected open decision to store.db: {open_while_fin_failed:?}"
+
+        // Reject new decision INSERT in `store.db` during Generation B.
+        exec_store_sql(
+            "CREATE TRIGGER fail_decision_insert BEFORE INSERT ON entries
+             WHEN NEW.kind = 'decision'
+             BEGIN SELECT RAISE(ABORT, 'injected store decision insert failure'); END;",
         );
-        // Retry B after trigger drop -> turns hit already_committed, fin:B claims & creates B's decision!
-        let fin_retry_ack = handle_hook_with_runtime(
+        let store_fail_ack = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "agent_end",
-                "session_id": sid_fault,
-                "generation_id": "gen-fault-B",
-                "event_id": "evt-fault-B",
+                "session_id": sid_store_fault,
+                "generation_id": "gen-sf-B",
+                "event_id": "evt-sf-B",
                 "messages_mode": "incremental",
                 "require_archive_ack": true,
                 "messages": [
-                    { "role": "user", "content": "Fault B" },
-                    { "role": "assistant", "content": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship." }
+                    { "role": "user", "content": "Replacement B" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve store-recovered B?**\n   - A. Ship." }
                 ],
-                "last_assistant_message": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship."
+                "last_assistant_message": "### Needs you\n1. **Approve store-recovered B?**\n   - A. Ship."
             }),
         )
-        .expect("retry fin B")
-        .expect("retry fin B ack json");
+        .expect("store fail B")
+        .expect("store fail B ack");
+        exec_store_sql("DROP TRIGGER fail_decision_insert;");
         assert!(
-            fin_retry_ack.contains("\"already_committed\""),
-            "retry B ack: {fin_retry_ack}"
+            store_fail_ack.contains("\"failed\""),
+            "rejected store.db decision INSERT MUST return failed ack: {store_fail_ack}"
         );
-        // Delayed A page 1 arrives -> MUST be superseded by B and preserve B's open decision!
-        let _ = handle_hook_with_runtime(
+        // Prior decision A MUST still be active & open (retirement rolled back atomically!).
+        let active_after_store_fail = rt.store.list_active_entries().expect("list active");
+        assert!(
+            active_after_store_fail.iter().any(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve initial seed A")
+            }),
+            "rolled-back store.db tx MUST preserve prior open decision A: {active_after_store_fail:?}"
+        );
+        assert!(
+            !active_after_store_fail
+                .iter()
+                .any(|e| e.title.contains("Approve store-recovered B")),
+            "failed B decision must not exist yet"
+        );
+        // Replay exact Generation B after trigger drop -> MUST recover, retire A, and open B!
+        let store_retry_ack = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "agent_end",
-                "session_id": sid_fault,
-                "generation_id": "gen-fault-A",
-                "event_id": "evt-fault-A-p1",
+                "session_id": sid_store_fault,
+                "generation_id": "gen-sf-B",
+                "event_id": "evt-sf-B",
                 "messages_mode": "incremental",
                 "require_archive_ack": true,
-                "messages": [{ "role": "assistant", "content": "Fault A page 1 complete." }],
-                "last_assistant_message": "Fault A page 1 complete."
+                "messages": [
+                    { "role": "user", "content": "Replacement B" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve store-recovered B?**\n   - A. Ship." }
+                ],
+                "last_assistant_message": "### Needs you\n1. **Approve store-recovered B?**\n   - A. Ship."
             }),
         )
-        .expect("delayed fault A page 1");
-        let open_fault_b: Vec<_> = rt
+        .expect("store retry B")
+        .expect("store retry B ack");
+        assert!(
+            store_retry_ack.contains("\"already_committed\""),
+            "replay B after recovery ack: {store_retry_ack}"
+        );
+        let active_after_retry = rt
             .store
             .list_active_entries()
-            .expect("list active after delayed fault A")
+            .expect("list active after retry");
+        assert!(
+            active_after_retry.iter().any(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve store-recovered B")
+            }),
+            "replay of exact Generation B MUST recover replacement decision B: {active_after_retry:?}"
+        );
+        assert!(
+            !active_after_retry
+                .iter()
+                .any(|e| e.title.contains("Approve initial seed A")),
+            "recovered Generation B MUST retire prior decision A"
+        );
+
+        // 8c. R8-H2 watermark failure: rejecting `session_stop_finalizations` write MUST roll back
+        //     decision replacement too and return `"failed"`.
+        exec_store_sql(
+            "CREATE TRIGGER fail_watermark_update BEFORE UPDATE ON session_stop_finalizations
+             BEGIN SELECT RAISE(ABORT, 'injected watermark failure'); END;",
+        );
+        let wm_fail_ack = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_store_fault,
+                "generation_id": "gen-sf-C",
+                "event_id": "evt-sf-C",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [
+                    { "role": "user", "content": "Watermark C" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve watermark C?**\n   - A. Ship." }
+                ],
+                "last_assistant_message": "### Needs you\n1. **Approve watermark C?**\n   - A. Ship."
+            }),
+        )
+        .expect("wm fail C")
+        .expect("wm fail C ack");
+        exec_store_sql("DROP TRIGGER fail_watermark_update;");
+        assert!(
+            wm_fail_ack.contains("\"failed\""),
+            "rejected watermark update MUST return failed ack: {wm_fail_ack}"
+        );
+        let active_after_wm_fail = rt.store.list_active_entries().expect("list after wm fail");
+        assert!(
+            active_after_wm_fail.iter().any(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve store-recovered B")
+            }),
+            "rolled-back watermark failure MUST preserve prior decision B"
+        );
+
+        // 8d. R8-H1: Concurrent finalization interleaving — older A acquires `gen_seq_A` first and
+        //     pauses while newer B acquires `gen_seq_B` and completes its decision replacement;
+        //     when older A resumes and calls `apply_stop_decisions_atomic` (even concurrently with
+        //     a barrier!), `store.db` fences A out atomically and B's decision stays active & open!
+        let sid_conc = "sess-stop-concurrent-fence";
+        let seq_a = rt
+            .sessions
+            .ensure_inline_stop_generation_seq(sid_conc, "generation:conc-A")
+            .expect("seq A");
+        let seq_b = rt
+            .sessions
+            .ensure_inline_stop_generation_seq(sid_conc, "generation:conc-B")
+            .expect("seq B");
+        assert!(seq_b > seq_a);
+        // Newer B completes first (opening decision B).
+        let b_outcome = capture_needs_you_decisions_from_reply_atomic(
+            &mut rt,
+            sid_conc,
+            "### Needs you\n1. **Approve concurrent B cutover?**\n   - A. Ship.",
+            None,
+            Some((seq_b, "generation:conc-B")),
+        )
+        .expect("apply B");
+        assert!(matches!(
+            b_outcome,
+            fc_core::store::StopDecisionApplyOutcome::Applied {
+                created_count: 1,
+                ..
+            }
+        ));
+        // Older A now resumes with a plain assistant reply (no Needs you) -> MUST be fenced out!
+        let a_outcome = capture_needs_you_decisions_from_reply_atomic(
+            &mut rt,
+            sid_conc,
+            "Older A finished with no questions.",
+            None,
+            Some((seq_a, "generation:conc-A")),
+        )
+        .expect("apply stale A");
+        assert_eq!(
+            a_outcome,
+            fc_core::store::StopDecisionApplyOutcome::SkippedStaleOrApplied,
+            "older A resuming after B MUST be fenced out inside store.db BEGIN IMMEDIATE"
+        );
+        let open_conc_b: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after concurrent A resume")
             .into_iter()
             .filter(|e| {
                 e.kind == EntryKind::Decision
                     && e.open_decision
-                    && e.title.contains("Approve fault-hardened B")
+                    && e.title.contains("Approve concurrent B cutover")
             })
             .collect();
         assert_eq!(
-            open_fault_b.len(),
+            open_conc_b.len(),
             1,
-            "recovered fin:B MUST protect B's open decision against delayed A page 1"
+            "older A resuming after B MUST NEVER retire newer unanswered decision B"
+        );
+
+        // True multi-thread barrier race on `store.db` between older A (`seq_r1`) and newer B (`seq_r2`).
+        let sid_race = "sess-stop-barrier-race";
+        let seq_r1 = rt
+            .sessions
+            .ensure_inline_stop_generation_seq(sid_race, "generation:race-A")
+            .expect("seq r1");
+        let seq_r2 = rt
+            .sessions
+            .ensure_inline_stop_generation_seq(sid_race, "generation:race-B")
+            .expect("seq r2");
+        let race_tag = format!("session:{}", session_state_tag(sid_race));
+        let race_proj = rt.config.workspace.project_id.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = std::sync::Arc::clone(&barrier);
+        let p1 = store_db_path.clone();
+        let tag1 = race_tag.clone();
+        let h_a = std::thread::spawn(move || {
+            let st = fc_core::KnowledgeStore::open(&p1).expect("open store A");
+            b1.wait();
+            st.apply_stop_decisions_atomic(
+                sid_race,
+                &tag1,
+                Some((seq_r1, "generation:race-A")),
+                true,
+                &[],
+            )
+            .expect("thread A apply")
+        });
+        let b2 = std::sync::Arc::clone(&barrier);
+        let p2 = store_db_path.clone();
+        let tag2 = race_tag.clone();
+        let h_b = std::thread::spawn(move || {
+            let st = fc_core::KnowledgeStore::open(&p2).expect("open store B");
+            let cand = fc_core::store::StopDecisionCandidate {
+                base_id: "dec-auto-raceb001".to_string(),
+                normalized_title: "approve barrier race b?".to_string(),
+                entry: fc_core::NewEntry {
+                    id: Some("dec-auto-raceb001".to_string()),
+                    scope: fc_core::ScopeRef::project(&race_proj),
+                    kind: fc_core::EntryKind::Decision,
+                    title: "Approve barrier race B?".to_string(),
+                    body: "A. Ship.".to_string(),
+                    authority: fc_core::Authority::AgentObserved,
+                    source_quote: None,
+                    rule_effect: fc_core::RuleEffect::Guide,
+                    always_include: false,
+                    tags: vec![
+                        "needs-you".to_string(),
+                        "auto-captured".to_string(),
+                        tag2.clone(),
+                    ],
+                    anchors: Vec::new(),
+                    links: Vec::new(),
+                    open_decision: true,
+                },
+            };
+            b2.wait();
+            st.apply_stop_decisions_atomic(
+                sid_race,
+                &tag2,
+                Some((seq_r2, "generation:race-B")),
+                true,
+                &[cand],
+            )
+            .expect("thread B apply")
+        });
+        let _ = h_a.join().expect("join A");
+        let _ = h_b.join().expect("join B");
+        let open_race_b: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after barrier race")
+            .into_iter()
+            .filter(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve barrier race B")
+            })
+            .collect();
+        assert_eq!(
+            open_race_b.len(),
+            1,
+            "newer generation B's open decision MUST win regardless of concurrent thread scheduling"
         );
 
         // R3-H1: Real SQLite write failure (dropping required table / read-only DB) MUST return

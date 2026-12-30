@@ -304,9 +304,9 @@ export function truncateTailUnicodeSafe(text: string, maxUnits: number): string 
   return replaceLoneSurrogates(text.slice(start));
 }
 
-// Matches Rust's `str::trim()` (Unicode `White_Space`, including U+0085 NEXT LINE which
-// ECMAScript `String.prototype.trim()` omits) plus BOM (`U+FEFF`) so JS and Rust never
-// disagree on whether a transformed turn or content block is semantically non-empty.
+// Strips Unicode `White_Space` (matching Rust's `str::trim()`, including U+0085 NEXT LINE which
+// ECMAScript `String.prototype.trim()` omits) plus conservative producer-side BOM (`U+FEFF`)
+// normalization so empty/whitespace-only Roam content never produces noop Stop batches.
 const LEADING_OR_TRAILING_RUST_WHITESPACE_RE = /^[\p{White_Space}\uFEFF]+|[\p{White_Space}\uFEFF]+$/gu;
 const TRAILING_RUST_WHITESPACE_RE = /[\p{White_Space}\uFEFF]+$/gu;
 
