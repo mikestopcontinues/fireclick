@@ -4833,6 +4833,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
             &wt_x_key,
             &url_x,
             Some("evt:event_id:atomic-tx-1"),
+            None,
             fc_core::InlineStopCommitMode::Incremental,
         )?;
         assert!(first_claim.is_some());
@@ -4842,6 +4843,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
             &wt_x_key,
             &url_x,
             Some("evt:event_id:atomic-tx-1"),
+            None,
             fc_core::InlineStopCommitMode::Incremental,
         )?;
         assert!(
@@ -5455,6 +5457,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
                 &wt_x_key,
                 &url_x,
                 Some("evt:e1"),
+                None,
                 mode,
             )?;
             let r2 = client_wt_x_sessions.ingest_inline_stop_with_remote_outbox(
@@ -5463,6 +5466,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
                 &wt_x_key,
                 &url_x,
                 Some("evt:e2"),
+                None,
                 mode,
             )?;
             assert_eq!(r1.as_ref().map(|(f, t, _)| (*f, *t)), Some((0, 1)));
@@ -5499,6 +5503,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
                 &wt_x_key,
                 &url_x,
                 Some("evt:e2"),
+                None,
                 mode,
             )?;
             let r1 = client_wt_x_sessions.ingest_inline_stop_with_remote_outbox(
@@ -5507,6 +5512,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
                 &wt_x_key,
                 &url_x,
                 Some("evt:e1"),
+                None,
                 mode,
             )?;
             assert_eq!(r2.as_ref().map(|(f, t, _)| (*f, *t)), Some((0, 3)));

@@ -304,12 +304,26 @@ export function truncateTailUnicodeSafe(text: string, maxUnits: number): string 
   return replaceLoneSurrogates(text.slice(start));
 }
 
+// Matches Rust's `str::trim()` (Unicode `White_Space`, including U+0085 NEXT LINE which
+// ECMAScript `String.prototype.trim()` omits) plus BOM (`U+FEFF`) so JS and Rust never
+// disagree on whether a transformed turn or content block is semantically non-empty.
+const LEADING_OR_TRAILING_RUST_WHITESPACE_RE = /^[\p{White_Space}\uFEFF]+|[\p{White_Space}\uFEFF]+$/gu;
+const TRAILING_RUST_WHITESPACE_RE = /[\p{White_Space}\uFEFF]+$/gu;
+
+export function trimRustWhitespace(text: string): string {
+  return text.replace(LEADING_OR_TRAILING_RUST_WHITESPACE_RE, "");
+}
+
+function trimEndRustWhitespace(text: string): string {
+  return text.replace(TRAILING_RUST_WHITESPACE_RE, "");
+}
+
 /**
  * Bounds `lastAssistantMessage` while preserving both opening context and the trailing tail
  * (where `### Needs you` decision sections live in long responses).
  */
 export function clipLastAssistantPreservingTail(text: string): string {
-  const clean = replaceLoneSurrogates(text).trim();
+  const clean = trimRustWhitespace(replaceLoneSurrogates(text));
   if (clean.length <= MAX_LAST_ASSISTANT_CHARS) return clean;
   const head = truncateUnicodeSafe(clean, LAST_ASSISTANT_HEAD_CHARS);
   const tail = truncateTailUnicodeSafe(clean, LAST_ASSISTANT_TAIL_CHARS);
@@ -371,7 +385,7 @@ export function assembleBoundedNotices(
 
   for (const raw of items) {
     if (out.length >= maxCount) break;
-    const trimmed = replaceLoneSurrogates(raw).trim();
+    const trimmed = trimRustWhitespace(replaceLoneSurrogates(raw));
     if (trimmed.length === 0 || seen.has(trimmed)) continue;
 
     const sepLen = out.length > 0 ? 2 : 0; // "\n\n"
@@ -569,16 +583,16 @@ export function summarizeToolOutputForHook(
   for (const block of output) {
     if (remaining <= 0) break;
     if (block.type === "text" && typeof block["text"] === "string") {
-      const text = replaceLoneSurrogates(block["text"]).trim();
+      const text = trimRustWhitespace(replaceLoneSurrogates(block["text"]));
       if (text.length === 0) continue;
       if (text.length > remaining) {
         const prefixBudget = Math.max(0, remaining - TRUNCATION_SUFFIX.length);
-        const prefix = truncateUnicodeSafe(text, prefixBudget).trimEnd();
+        const prefix = trimEndRustWhitespace(truncateUnicodeSafe(text, prefixBudget));
         const clipped =
           prefix.length > 0
             ? `${prefix}${TRUNCATION_SUFFIX}`
             : truncateUnicodeSafe("...[truncated]", remaining);
-        if (clipped.trim().length > 0) {
+        if (trimRustWhitespace(clipped).length > 0) {
           out.push({ type: "text", text: clipped });
         }
         remaining = 0;
@@ -619,14 +633,16 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
     if (entry.model === undefined) continue;
     for (const msg of entry.model) {
       if (msg.role === "user") {
-        const clean = replaceLoneSurrogates(extractUserMessageText(msg as RoamUserMessage)).trim();
+        const clean = trimRustWhitespace(
+          replaceLoneSurrogates(extractUserMessageText(msg as RoamUserMessage)),
+        );
         if (clean.length > 0) {
           const userPrefixBudget = MAX_TRANSCRIPT_TEXT_CHARS - TRUNCATION_SUFFIX.length;
           const finalContent =
             clean.length > MAX_TRANSCRIPT_TEXT_CHARS
-              ? `${truncateUnicodeSafe(clean, userPrefixBudget).trimEnd()}${TRUNCATION_SUFFIX}`
+              ? `${trimEndRustWhitespace(truncateUnicodeSafe(clean, userPrefixBudget))}${TRUNCATION_SUFFIX}`
               : clean;
-          if (finalContent.trim().length > 0) {
+          if (trimRustWhitespace(finalContent).length > 0) {
             messages.push({
               role: "user",
               content: finalContent,
@@ -641,15 +657,15 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         let remaining = MAX_TRANSCRIPT_TEXT_CHARS;
         for (const blk of rawBlocks) {
           if (blk.type === "text" && typeof blk["text"] === "string") {
-            const cleanText = replaceLoneSurrogates(blk["text"]).trim();
+            const cleanText = trimRustWhitespace(replaceLoneSurrogates(blk["text"]));
             if (cleanText.length === 0) continue;
             rawAssistantTexts.push(cleanText);
             if (remaining > 0) {
-              const clipped = (
+              const clipped = trimRustWhitespace(
                 cleanText.length > remaining
                   ? truncateUnicodeSafe(cleanText, remaining)
-                  : cleanText
-              ).trim();
+                  : cleanText,
+              );
               if (clipped.length > 0) {
                 blocks.push({ type: "text", text: clipped });
                 remaining = Math.max(0, remaining - clipped.length);
@@ -658,7 +674,7 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
               }
             }
           } else if (blk.type === "toolCall" && typeof blk["name"] === "string") {
-            const toolName = replaceLoneSurrogates(blk["name"]).trim();
+            const toolName = trimRustWhitespace(replaceLoneSurrogates(blk["name"]));
             if (toolName.length > 0) {
               blocks.push({
                 type: "toolCall",
@@ -672,8 +688,9 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         if (rawAssistantTexts.length > 0) {
           lastAssistantMessage = clipLastAssistantPreservingTail(rawAssistantTexts.join("\n"));
         }
-        // Evaluate semantic eligibility strictly on the final clipped/sanitized representation so
-        // thinking-only or post-truncation-empty assistant turns never produce noop Stop batches.
+        // Evaluate semantic eligibility strictly on the final clipped/sanitized representation using
+        // Rust's Unicode `White_Space` definition so thinking-only or whitespace-only turns
+        // (including U+0085 NEXT LINE) never produce noop Stop batches.
         if (blocks.length > 0) {
           messages.push({
             role: "assistant",
@@ -685,13 +702,20 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         const tr = msg as RoamToolResultMessage;
         const summarized = summarizeToolOutputForHook(tr.content);
         const hasSemanticText = summarized.some(
-          (b) => b.type === "text" && typeof b["text"] === "string" && b["text"].trim().length > 0,
+          (b) =>
+            b.type === "text" &&
+            typeof b["text"] === "string" &&
+            trimRustWhitespace(b["text"]).length > 0,
         );
         if (hasSemanticText) {
+          const cleanToolName =
+            typeof tr.toolName === "string"
+              ? trimRustWhitespace(replaceLoneSurrogates(tr.toolName)) || undefined
+              : undefined;
           messages.push({
             role: "toolResult",
             content: summarized,
-            toolName: tr.toolName,
+            toolName: cleanToolName,
             toolCallId: tr.toolCallId,
             isError: tr.isError,
             timestamp: tr.timestamp,

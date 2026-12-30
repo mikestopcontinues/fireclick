@@ -43,6 +43,7 @@ import {
   isFireclickSelfTool,
   isPureReadOnlyPreTool,
   isRecursiveFireclickShellCommand,
+  trimRustWhitespace,
   replaceLoneSurrogates,
   sanitizeMessagesForStopHook,
   serializeHookPayloadJson,
@@ -1646,11 +1647,19 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         `replaying older Gen A Stop must preserve Gen B's open decision: ${openDecSearch.stdout}`,
       );
 
-      // 8. R6-H3 live control (both fresh AND cached-prompt sessions!):
+      // 8. R6-H3 + R7-H3 live control (both fresh AND cached-prompt sessions!):
+      //    - `trimRustWhitespace` matches ALL 25 Unicode `White_Space` code points (including
+      //      U+0085 NEXT LINE which ECMAScript `String.prototype.trim()` omits) plus U+FEFF;
       //    - Leading-whitespace + boundary emoji (`" ".repeat(16_383) + "🚀"`) stays preserved as `"🚀"`
       //      rather than clipping into whitespace-only empty text;
-      //    - Thinking-only assistant, image-only user, and whitespace-only toolResult (no toolName)
-      //      on Page 1 spawn 0 subprocesses (never producing noop or fabricated cached-prompt turns!).
+      //    - Thinking-only assistant, image-only user, ordinary whitespace toolResult, U+0085
+      //      assistant text, and U+0085 toolResult (no toolName) on Page 1 spawn 0 subprocesses
+      //      (never producing noop or fabricated cached-prompt turns!).
+      const allRustWhitespace =
+        "\t\n\v\f\r \u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
+      assert.equal(trimRustWhitespace(allRustWhitespace), "");
+      assert.equal(trimRustWhitespace("\u0085  ok  \u0085"), "ok");
+
       const whitespaceEmojiSanitized = sanitizeMessagesForStopHook([
         {
           id: "ws-1",
@@ -1669,7 +1678,18 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           model: [
             {
               role: "toolResult",
-              content: [{ type: "text", text: "   \n\t  " }],
+              content: [{ type: "text", text: "   \n\t\u0085  " }],
+              timestamp: 6999,
+            },
+          ],
+        },
+        {
+          id: "ws-3",
+          kind: "pi.assistant",
+          model: [
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "\u0085" }],
               timestamp: 6999,
             },
           ],
@@ -1692,6 +1712,17 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
             ],
           },
           {
+            id: "th-nel-asst",
+            kind: "pi.assistant",
+            model: [
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "\u0085" }],
+                timestamp: 7000,
+              },
+            ],
+          },
+          {
             id: "th-img",
             kind: "pi.user",
             model: [
@@ -1709,6 +1740,17 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
               {
                 role: "toolResult",
                 content: [{ type: "text", text: "   \n   " }],
+                timestamp: 7001,
+              },
+            ],
+          },
+          {
+            id: "th-nel-tr",
+            kind: "pi.tool-result",
+            model: [
+              {
+                role: "toolResult",
+                content: [{ type: "text", text: "\u0085" }],
                 timestamp: 7001,
               },
             ],

@@ -868,21 +868,24 @@ impl SessionArchive {
         Ok(matched == check_len)
     }
 
-    /// Atomically ingests newly appended transcript turns, advances `session_tail_cursors`, AND
-    /// inserts a redacted, workspace+destination-bound pending row into `remote_l2_outbox` inside
-    /// ONE single `BEGIN IMMEDIATE` transaction (R3-H10 + R4-H5 + R4-H6).
+    /// Atomically ingests newly appended transcript turns, advances `session_tail_cursors`,
+    /// optionally registers `generation_key` in `inline_stop_events`, AND inserts a redacted,
+    /// workspace+destination-bound pending row into `remote_l2_outbox` inside ONE single
+    /// `BEGIN IMMEDIATE` transaction (R3-H10 + R4-H5 + R4-H6 + R7-H1a).
     pub fn ingest_transcript_incremental_with_remote_outbox(
         &self,
         meta: NewSession,
         transcript_path: &Path,
         workspace_root: &str,
         destination_url: &str,
+        generation_key: Option<&str>,
     ) -> CoreResult<IncrementalIngestResult> {
         self.ingest_transcript_incremental_with_remote_outbox_barrier(
             meta,
             transcript_path,
             workspace_root,
             destination_url,
+            generation_key,
             || {},
         )
     }
@@ -894,6 +897,7 @@ impl SessionArchive {
         transcript_path: &Path,
         workspace_root: &str,
         destination_url: &str,
+        generation_key: Option<&str>,
         after_snapshot: B,
     ) -> CoreResult<IncrementalIngestResult>
     where
@@ -904,11 +908,20 @@ impl SessionArchive {
         let session_id = meta.session_id.clone();
         let harness = meta.harness.clone();
         let title = meta.title.as_deref().map(redact_secrets);
+        let gen_key = generation_key.map(ToString::to_string);
         self.ingest_transcript_incremental_with_barrier(
             meta,
             transcript_path,
             after_snapshot,
             |from_turn, to_turn, redacted_turns| {
+                if let Some(ref gk) = gen_key {
+                    let ts = next_timestamp_rfc3339();
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![session_id, gk, ts],
+                    )?;
+                }
                 let _ = self.insert_remote_outbox_in_tx(
                     &ws_key,
                     &norm_dest,
@@ -942,14 +955,16 @@ impl SessionArchive {
             workspace_root,
             destination_url,
             None,
+            None,
             InlineStopCommitMode::Incremental,
         )
     }
 
-    /// Atomically claims an optional `event_key` in `inline_stop_events`, computes any cumulative
-    /// suffix against live stored turns, ingests redacted turns into `sessions.db`, and inserts a
-    /// pending `remote_l2_outbox` row inside ONE `BEGIN IMMEDIATE` transaction (R7-M1 + R8-M2).
-    #[allow(clippy::needless_pass_by_value)]
+    /// Atomically claims an optional `event_key` and registers an optional `generation_key` in
+    /// `inline_stop_events`, computes any cumulative suffix against live stored turns, ingests
+    /// redacted turns into `sessions.db`, and inserts a pending `remote_l2_outbox` row inside ONE
+    /// `BEGIN IMMEDIATE` transaction (R7-M1 + R8-M2 + R7-H1a).
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     pub fn ingest_inline_stop_with_remote_outbox(
         &self,
         meta: NewSession,
@@ -957,6 +972,7 @@ impl SessionArchive {
         workspace_root: &str,
         destination_url: &str,
         event_key: Option<&str>,
+        generation_key: Option<&str>,
         mode: InlineStopCommitMode,
     ) -> CoreResult<Option<(usize, usize, String)>> {
         if turns.is_empty() {
@@ -988,6 +1004,14 @@ impl SessionArchive {
             tx.commit()?;
             return Ok(None);
         };
+        if let Some(gk) = generation_key {
+            let ts = next_timestamp_rfc3339();
+            self.conn.execute(
+                "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id, gk, ts],
+            )?;
+        }
         let _ = self.ingest_session_idempotent(meta, &append_turns, None, Some(from_turn))?;
         let delivery_id = self.insert_remote_outbox_in_tx(
             ws_key,
@@ -1004,15 +1028,17 @@ impl SessionArchive {
         Ok(Some((from_turn, to_turn, delivery_id)))
     }
 
-    /// Atomically claims an optional `event_key` in `inline_stop_events`, computes any cumulative
-    /// suffix against live stored turns, AND ingests redacted inline turns into `sessions.db`
-    /// inside ONE `BEGIN IMMEDIATE` transaction (R7-M1 + R8-M2).
+    /// Atomically claims an optional `event_key` and registers an optional `generation_key` in
+    /// `inline_stop_events`, computes any cumulative suffix against live stored turns, AND
+    /// ingests redacted inline turns into `sessions.db` inside ONE `BEGIN IMMEDIATE` transaction
+    /// (R7-M1 + R8-M2 + R7-H1a).
     #[allow(clippy::needless_pass_by_value)]
     pub fn ingest_inline_stop_idempotent(
         &self,
         meta: NewSession,
         turns: &[TurnInput],
         event_key: Option<&str>,
+        generation_key: Option<&str>,
         mode: InlineStopCommitMode,
     ) -> CoreResult<Option<(usize, usize, Vec<TurnInput>)>> {
         if turns.is_empty() {
@@ -1039,6 +1065,14 @@ impl SessionArchive {
             tx.commit()?;
             return Ok(None);
         };
+        if let Some(gk) = generation_key {
+            let ts = next_timestamp_rfc3339();
+            self.conn.execute(
+                "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id, gk, ts],
+            )?;
+        }
         let _ = self.ingest_session_idempotent(meta, &append_turns, None, Some(from_turn))?;
         tx.commit()?;
         Ok(Some((from_turn, to_turn, append_turns)))
@@ -1401,6 +1435,58 @@ impl SessionArchive {
             params![session_id, event_key, ts],
         )?;
         Ok(inserted > 0)
+    }
+
+    /// Atomically checks and claims finalization (`fin:<generation_id>`) for `generation_id`
+    /// inside ONE `BEGIN IMMEDIATE` transaction in `sessions.db` (R7-H1a):
+    /// 1. Ensures `gen:<generation_id>` is registered (preserving its original arrival `rowid`
+    ///    when already present).
+    /// 2. Returns `Ok(false)` if `fin:<generation_id>` already exists (duplicate replay).
+    /// 3. Returns `Ok(false)` if any strictly newer generation `H`
+    ///    (`gen:<H>.rowid > gen:<generation_id>.rowid`) already has `fin:<H>` (superseded).
+    /// 4. Otherwise inserts `fin:<generation_id>` and commits, returning `Ok(true)`.
+    ///
+    /// Returning `Err(_)` lets callers fail closed BEFORE mutating `store.db` (e.g. open
+    /// decisions) and surface `fireclick_archive_ack: "failed"` for clean retry.
+    pub fn claim_inline_stop_finalization(
+        &self,
+        session_id: &str,
+        generation_id: &str,
+    ) -> CoreResult<bool> {
+        let gen_key = format!("gen:{generation_id}");
+        let fin_key = format!("fin:{generation_id}");
+        let ts = next_timestamp_rfc3339();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, gen_key, ts],
+        )?;
+        let already_fin: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM inline_stop_events WHERE session_id = ?1 AND event_key = ?2",
+                params![session_id, fin_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already_fin.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let superseded =
+            self.is_generation_superseded_by_newer_finalization(session_id, generation_id)?;
+        if superseded {
+            tx.commit()?;
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO inline_stop_events (session_id, event_key, committed_at)
+             VALUES (?1, ?2, ?3)",
+            params![session_id, fin_key, ts],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Returns `true` when `generation_id` (registered once at original generation arrival under
@@ -4142,6 +4228,7 @@ mod tests {
                     &tp,
                     &ws,
                     "https://space.example.test",
+                    None,
                     move || {
                         b.wait();
                     },

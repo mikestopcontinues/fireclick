@@ -6659,6 +6659,9 @@ fn handle_trusted_remote_hook(
                 .map(Path::new)
                 .filter(|p| p.is_file());
 
+            let stop_generation_id = extract_inline_stop_generation_id(payload);
+            let generation_key = stop_generation_id.as_deref().map(|g| format!("gen:{g}"));
+            let mut generation_committed_in_tx = false;
             let mut archive_outcome: Option<ArchiveAckOutcome> = None;
             let mut handled_by_transcript = false;
             if let Some(tp) = transcript_path {
@@ -6667,11 +6670,15 @@ fn handle_trusted_remote_hook(
                     tp,
                     &ws_key,
                     &dest_url,
+                    generation_key.as_deref(),
                 ) {
                     Ok(inc) => {
                         let (handled, outcome) = classify_transcript_ingest_outcome(&inc);
                         handled_by_transcript = handled;
                         archive_outcome = outcome;
+                        if !inc.ingested_turns.is_empty() && generation_key.is_some() {
+                            generation_committed_in_tx = true;
+                        }
                     }
                     Err(err) => {
                         append_remote_sync_error_log(
@@ -6699,20 +6706,23 @@ fn handle_trusted_remote_hook(
                         .dedup_key
                         .as_deref()
                         .filter(|k| k.starts_with("evt:") || k.starts_with("epoch:"));
-                    // R7-M1 + R8-M2: Claim `event_key` AND slice cumulative suffixes inside ONE
-                    // `BEGIN IMMEDIATE` transaction alongside turn + outbox writes!
+                    // R7-M1 + R8-M2 + R7-H1a: Claim `event_key`, register `generation_key`, AND
+                    // slice cumulative suffixes inside ONE `BEGIN IMMEDIATE` transaction alongside
+                    // turn + outbox writes!
                     match sessions.ingest_inline_stop_with_remote_outbox(
                         build_meta(),
                         &plan.turns,
                         &ws_key,
                         &dest_url,
                         event_key_opt,
+                        generation_key.as_deref(),
                         plan.commit_mode,
                     ) {
                         Ok(Some(_)) => {
+                            if generation_key.is_some() {
+                                generation_committed_in_tx = true;
+                            }
                             record_inline_stop_commit(
-                                &sessions,
-                                session_id,
                                 &mut state,
                                 plan.dedup_key,
                                 plan.confirmed_cumulative,
@@ -6739,7 +6749,27 @@ fn handle_trusted_remote_hook(
                     }
                 }
             }
-            let archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
+            let mut archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
+            let archive_only = payload
+                .get("archive_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if archive_outcome != ArchiveAckOutcome::Failed {
+                if archive_only {
+                    if !generation_committed_in_tx
+                        && let Some(ref gk) = generation_key
+                        && sessions.record_inline_stop_event(session_id, gk).is_err()
+                    {
+                        archive_outcome = ArchiveAckOutcome::Failed;
+                    }
+                } else if let Some(ref gen_id) = stop_generation_id
+                    && sessions
+                        .claim_inline_stop_finalization(session_id, gen_id)
+                        .is_err()
+                {
+                    archive_outcome = ArchiveAckOutcome::Failed;
+                }
+            }
             prune_stale_hook_states(
                 &cfg.workspace.store_dir,
                 &cfg.workspace.workspace_root,
@@ -10719,6 +10749,9 @@ fn handle_stop_inner(
         None
     };
 
+    let stop_generation_id = extract_inline_stop_generation_id(payload);
+    let generation_key = stop_generation_id.as_deref().map(|g| format!("gen:{g}"));
+    let mut generation_committed_in_tx = false;
     let mut ingested_delta: Option<(usize, usize, Vec<TurnInput>)> = None;
     let mut handled_by_transcript = false;
     let mut archive_outcome: Option<ArchiveAckOutcome> = None;
@@ -10733,6 +10766,7 @@ fn handle_stop_inner(
                     tp,
                     &ws_key,
                     dest_url,
+                    generation_key.as_deref(),
                 ) {
                 Ok(res) => {
                     let (handled, outcome) = classify_transcript_ingest_outcome(&res);
@@ -10740,6 +10774,9 @@ fn handle_stop_inner(
                     archive_outcome = outcome;
                     if !res.ingested_turns.is_empty() {
                         remote_enqueued_atomically = true;
+                        if generation_key.is_some() {
+                            generation_committed_in_tx = true;
+                        }
                         ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
                     }
                 }
@@ -10754,20 +10791,32 @@ fn handle_stop_inner(
                     );
                 }
             }
-        } else if let Ok(res) = runtime
-            .sessions
-            .ingest_transcript_incremental(build_meta(), tp)
-        {
-            // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
-            let (handled, outcome) = classify_transcript_ingest_outcome(&res);
-            handled_by_transcript = handled;
-            archive_outcome = outcome;
-            if !res.ingested_turns.is_empty() {
-                ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
-            }
         } else {
-            handled_by_transcript = true;
-            archive_outcome = Some(ArchiveAckOutcome::Failed);
+            let gen_key_ref = generation_key.as_deref();
+            if let Ok(res) = runtime.sessions.ingest_transcript_incremental_with_hook(
+                build_meta(),
+                tp,
+                |_, _, _| {
+                    if let Some(gk) = gen_key_ref {
+                        let _ = runtime.sessions.record_inline_stop_event(session_id, gk)?;
+                    }
+                    Ok(())
+                },
+            ) {
+                // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
+                let (handled, outcome) = classify_transcript_ingest_outcome(&res);
+                handled_by_transcript = handled;
+                archive_outcome = outcome;
+                if !res.ingested_turns.is_empty() {
+                    if generation_key.is_some() {
+                        generation_committed_in_tx = true;
+                    }
+                    ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+                }
+            } else {
+                handled_by_transcript = true;
+                archive_outcome = Some(ArchiveAckOutcome::Failed);
+            }
         }
     }
 
@@ -10784,8 +10833,9 @@ fn handle_stop_inner(
                 .dedup_key
                 .as_deref()
                 .filter(|k| k.starts_with("evt:") || k.starts_with("epoch:"));
-            // R7-M1 + R8-M2: Claim `event_key` AND slice cumulative suffixes inside the SAME
-            // `BEGIN IMMEDIATE` transaction as turn ingestion (+ remote outbox enqueue)!
+            // R7-M1 + R8-M2 + R7-H1a: Claim `event_key`, register `generation_key`, AND slice
+            // cumulative suffixes inside the SAME `BEGIN IMMEDIATE` transaction as turn ingestion
+            // (+ remote outbox enqueue)!
             if let Some(ref dest_url) = remote_push_url {
                 let ws_key =
                     fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
@@ -10795,16 +10845,14 @@ fn handle_stop_inner(
                     &ws_key,
                     dest_url,
                     event_key_opt,
+                    generation_key.as_deref(),
                     plan.commit_mode,
                 ) {
                     Ok(Some((from_turn, to_turn, _))) => {
-                        record_inline_stop_commit(
-                            &runtime.sessions,
-                            session_id,
-                            state,
-                            plan.dedup_key,
-                            plan.confirmed_cumulative,
-                        );
+                        if generation_key.is_some() {
+                            generation_committed_in_tx = true;
+                        }
+                        record_inline_stop_commit(state, plan.dedup_key, plan.confirmed_cumulative);
                         state.save(
                             &runtime.config.workspace.store_dir,
                             &runtime.config.workspace.workspace_root,
@@ -10833,16 +10881,14 @@ fn handle_stop_inner(
                     build_meta(),
                     &plan.turns,
                     event_key_opt,
+                    generation_key.as_deref(),
                     plan.commit_mode,
                 ) {
                     Ok(Some((from_turn, to_turn, redacted_turns))) => {
-                        record_inline_stop_commit(
-                            &runtime.sessions,
-                            session_id,
-                            state,
-                            plan.dedup_key,
-                            plan.confirmed_cumulative,
-                        );
+                        if generation_key.is_some() {
+                            generation_committed_in_tx = true;
+                        }
+                        record_inline_stop_commit(state, plan.dedup_key, plan.confirmed_cumulative);
                         state.save(
                             &runtime.config.workspace.store_dir,
                             &runtime.config.workspace.workspace_root,
@@ -10862,29 +10908,108 @@ fn handle_stop_inner(
         }
     }
 
-    let archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
-    let stop_generation_id = extract_inline_stop_generation_id(payload);
+    let mut archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
+    let is_agy_subagent = target == HookTarget::Antigravity
+        && transcript_path.is_some_and(is_antigravity_subagent_transcript);
 
-    // Record original generation arrival order (`gen:<generation_id>`) once on the first
-    // non-failed batch (including `archive_only: true` pages) so multi-page delayed batches
-    // retain their true original generation position relative to newer generations.
+    // R7-H1a: When a non-failed Stop carries a `generation_id` whose `gen:*` row was not already
+    // committed inside the ingest transaction (e.g. an AlreadyCommitted/NoopEmpty `archive_only`
+    // batch or blocked Stop), register it fail-closed so a ledger write failure never yields an
+    // optimistic ack without generation ordering protection.
     if archive_outcome != ArchiveAckOutcome::Failed
-        && let Some(ref gen_id) = stop_generation_id
-    {
-        let _ = runtime
+        && !generation_committed_in_tx
+        && (archive_only || stop_block_output.is_some())
+        && let Some(ref gk) = generation_key
+        && runtime
             .sessions
-            .record_inline_stop_event(session_id, &format!("gen:{gen_id}"));
+            .record_inline_stop_event(session_id, gk)
+            .is_err()
+    {
+        archive_outcome = ArchiveAckOutcome::Failed;
+    }
+
+    // R7-M1: Shared post-ingest dispatch (remote outbox drain + detached passive L1 extraction)
+    // executes ONCE before policy-block and partial-tail failure returns so any durably committed
+    // prefix turns are never lost to passive extraction.
+    let mut remote_stop_drained_early = false;
+    if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
+        let should_push_remote = remote_push_url.is_some();
+        if should_push_remote && remote_enqueued_atomically {
+            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
+            remote_stop_drained_early = true;
+        } else {
+            // Never run speculative passive L1 extraction in ambient non-project dirs (`$HOME`, `/tmp`,
+            // scratch dirs) or ephemeral subagent/worker stops, which otherwise accumulate noisy
+            // `agent_inferred` observations. Explicit MCP/CLI `fc_kb_record` still works everywhere.
+            let suppress_ambient_extract = (!runtime.config.workspace.is_git_repo
+                && is_non_project_ambient_dir(&runtime.config.workspace.workspace_root))
+                || is_ephemeral_subagent_stop(payload)
+                || is_agy_subagent;
+
+            if (!archive_only
+                && !skip_l1_extract
+                && !suppress_ambient_extract
+                && runtime.config.llm.mode != LlmMode::Off)
+                || should_push_remote
+            {
+                let redacted_turns = fc_core::redact_turns(&new_turns);
+                let excerpt = fc_core::redact_secrets(&format_turns_excerpt(
+                    &redacted_turns,
+                    STOP_EXCERPT_MAX_CHARS,
+                ));
+                let redacted_title = sess_title.as_deref().map(fc_core::redact_secrets);
+                if !excerpt.trim().is_empty() || should_push_remote {
+                    if should_push_remote {
+                        if let Some(ref raw_url) = runtime.config.backend.url {
+                            let dest_url = fc_core::normalize_remote_base_url(raw_url);
+                            let ws_key = fc_core::canonical_workspace_key(
+                                &runtime.config.workspace.workspace_root,
+                            );
+                            let _ = runtime.sessions.enqueue_remote_outbox(
+                                &ws_key,
+                                &dest_url,
+                                session_id,
+                                target.harness_id(),
+                                redacted_title.as_deref(),
+                                from_turn,
+                                to_turn,
+                                &redacted_turns,
+                                None,
+                            );
+                            spawn_detached_remote_outbox_drain(
+                                &runtime.config.workspace.workspace_root,
+                            );
+                        }
+                    } else {
+                        let job = StopWorkerJob {
+                            cwd: runtime.config.workspace.workspace_root.clone(),
+                            session_id: session_id.to_string(),
+                            from_turn,
+                            to_turn,
+                            transcript_excerpt: excerpt,
+                            harness: Some(target.harness_id().to_string()),
+                            title: redacted_title,
+                            remote_turns: Vec::new(),
+                            destination_url: None,
+                            delivery_id: None,
+                            seq: 0,
+                        };
+                        if runtime.config.llm.mode == LlmMode::Sync
+                            || env_flag_truthy("FIRECLICK_SYNC_STOP")
+                        {
+                            let _ = execute_stop_job(runtime, &job);
+                        } else {
+                            spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Honor any computed Stop policy block orthogonally BEFORE returning on archival failure so
     // an archive error never erases a validation or drain block whose nudge counter already fired.
     if let Some(block_json) = stop_block_output {
-        if archive_outcome != ArchiveAckOutcome::Failed
-            && remote_push_url.is_some()
-            && remote_enqueued_atomically
-        {
-            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
-        }
         return stop_output_with_ack(
             target,
             require_archive_ack,
@@ -10893,60 +11018,11 @@ fn handle_stop_inner(
         );
     }
 
-    let is_agy_subagent = target == HookTarget::Antigravity
-        && transcript_path.is_some_and(is_antigravity_subagent_transcript);
-
     if archive_outcome == ArchiveAckOutcome::Failed {
-        // R6-M1: If a transcript committed a valid prefix before hitting an incomplete trailing
-        // write on a non-archive_only Stop, still trigger detached passive L1 extraction for the
-        // already-committed prefix turns while returning `Failed` ack for the incomplete tail.
-        if !archive_only && let Some((from_turn, to_turn, new_turns)) = ingested_delta {
-            let suppress_ambient_extract = (!runtime.config.workspace.is_git_repo
-                && is_non_project_ambient_dir(&runtime.config.workspace.workspace_root))
-                || is_ephemeral_subagent_stop(payload)
-                || is_agy_subagent;
-            if !skip_l1_extract
-                && !suppress_ambient_extract
-                && remote_push_url.is_none()
-                && runtime.config.llm.mode != LlmMode::Off
-            {
-                let redacted_turns = fc_core::redact_turns(&new_turns);
-                let excerpt = fc_core::redact_secrets(&format_turns_excerpt(
-                    &redacted_turns,
-                    STOP_EXCERPT_MAX_CHARS,
-                ));
-                let redacted_title = sess_title.as_deref().map(fc_core::redact_secrets);
-                if !excerpt.trim().is_empty() {
-                    let job = StopWorkerJob {
-                        cwd: runtime.config.workspace.workspace_root.clone(),
-                        session_id: session_id.to_string(),
-                        from_turn,
-                        to_turn,
-                        transcript_excerpt: excerpt,
-                        harness: Some(target.harness_id().to_string()),
-                        title: redacted_title,
-                        remote_turns: Vec::new(),
-                        destination_url: None,
-                        delivery_id: None,
-                        seq: 0,
-                    };
-                    if runtime.config.llm.mode == LlmMode::Sync
-                        || env_flag_truthy("FIRECLICK_SYNC_STOP")
-                    {
-                        let _ = execute_stop_job(runtime, &job);
-                    } else {
-                        spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
-                    }
-                }
-            }
-        }
         return stop_output_with_ack(target, require_archive_ack, ArchiveAckOutcome::Failed, None);
     }
 
     if archive_only {
-        if remote_push_url.is_some() && remote_enqueued_atomically {
-            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
-        }
         return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
     }
 
@@ -10955,110 +11031,37 @@ fn handle_stop_inner(
         &runtime.config.workspace.workspace_root,
         session_id,
     );
+    let _ = runtime.store.remove_active_session(session_id);
 
-    if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
-        let _ = runtime.store.remove_active_session(session_id);
-        let should_push_remote = remote_push_url.is_some();
-        if should_push_remote && remote_enqueued_atomically {
-            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
-            return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
-        }
-
-        // Never run speculative passive L1 extraction in ambient non-project dirs (`$HOME`, `/tmp`,
-        // scratch dirs) or ephemeral subagent/worker stops, which otherwise accumulate noisy
-        // `agent_inferred` observations. Explicit MCP/CLI `fc_kb_record` still works everywhere.
-        let suppress_ambient_extract = (!runtime.config.workspace.is_git_repo
-            && is_non_project_ambient_dir(&runtime.config.workspace.workspace_root))
-            || is_ephemeral_subagent_stop(payload)
-            || is_agy_subagent;
-
-        // Trigger L1 passive extraction (and/or async remote L2 push) without blocking Stop (<5ms).
-        if (!skip_l1_extract
-            && !suppress_ambient_extract
-            && runtime.config.llm.mode != LlmMode::Off)
-            || should_push_remote
-        {
-            let redacted_turns = fc_core::redact_turns(&new_turns);
-            let excerpt = fc_core::redact_secrets(&format_turns_excerpt(
-                &redacted_turns,
-                STOP_EXCERPT_MAX_CHARS,
-            ));
-            let redacted_title = sess_title.as_deref().map(fc_core::redact_secrets);
-            if !excerpt.trim().is_empty() || should_push_remote {
-                if should_push_remote {
-                    if let Some(ref raw_url) = runtime.config.backend.url {
-                        let dest_url = fc_core::normalize_remote_base_url(raw_url);
-                        let ws_key = fc_core::canonical_workspace_key(
-                            &runtime.config.workspace.workspace_root,
-                        );
-                        let _ = runtime.sessions.enqueue_remote_outbox(
-                            &ws_key,
-                            &dest_url,
-                            session_id,
-                            target.harness_id(),
-                            redacted_title.as_deref(),
-                            from_turn,
-                            to_turn,
-                            &redacted_turns,
-                            None,
-                        );
-                        spawn_detached_remote_outbox_drain(
-                            &runtime.config.workspace.workspace_root,
-                        );
-                    }
-                } else {
-                    let job = StopWorkerJob {
-                        cwd: runtime.config.workspace.workspace_root.clone(),
-                        session_id: session_id.to_string(),
-                        from_turn,
-                        to_turn,
-                        transcript_excerpt: excerpt,
-                        harness: Some(target.harness_id().to_string()),
-                        title: redacted_title,
-                        remote_turns: Vec::new(),
-                        destination_url: None,
-                        delivery_id: None,
-                        seq: 0,
-                    };
-                    if runtime.config.llm.mode == LlmMode::Sync
-                        || env_flag_truthy("FIRECLICK_SYNC_STOP")
-                    {
-                        let _ = execute_stop_job(runtime, &job);
-                    } else {
-                        spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
-                    }
-                }
-            }
-        }
-    }
-
-    // Durable, generation-ordered SQLite finalization ledger (`gen:<generation_id>` +
-    // `fin:<generation_id>` in `sessions.db`, strictly separate from per-batch `evt:<event_id>`):
-    // 1. Already-finalized `fin:<gen_id>` is skipped (even after >64 events or hook-state pruning).
-    // 2. Delayed final pages of an older multi-page generation (`A_p0 -> B -> fin B -> A_p1`)
-    //    compare original `gen:*` rowids and are superseded by newer finalized `B` (never retiring
-    //    B's unanswered decisions).
-    // 3. Inverse interleavings (`A -> B -> fin A -> fin B`) compare original `gen:*` rowids
-    //    (`gen_A < gen_B`) so newer `B` still finalizes cleanly after older `A` finalizes!
+    // Durable, generation-ordered SQLite finalization claim (`gen:<generation_id>` +
+    // `fin:<generation_id>` in ONE `BEGIN IMMEDIATE` tx in `sessions.db`, strictly BEFORE any
+    // `store.db` decision mutation — R7-H1a):
+    // 1. Fails closed (`ArchiveAckOutcome::Failed`) if `sessions.db` cannot durably record
+    //    `gen:*` / `fin:*`, preventing unprotected open decisions in `store.db`.
+    // 2. Skips already-finalized `fin:<gen_id>` replays cleanly.
+    // 3. Skips delayed final pages of an older generation (`A_p0 -> B -> fin B -> A_p1`) while
+    //    allowing inverse interleavings (`A -> B -> fin A -> fin B`) to finalize newer `B`.
     let should_finalize = match stop_generation_id.as_deref() {
-        Some(gen_id) => {
-            let fin_key = format!("fin:{gen_id}");
-            let already_done = runtime
-                .sessions
-                .has_inline_stop_event(session_id, &fin_key)
-                .unwrap_or(true);
-            let superseded = if already_done {
-                true
-            } else {
-                runtime
-                    .sessions
-                    .is_generation_superseded_by_newer_finalization(session_id, gen_id)
-                    .unwrap_or(true)
-            };
-            !already_done && !superseded
-        }
+        Some(gen_id) => match runtime
+            .sessions
+            .claim_inline_stop_finalization(session_id, gen_id)
+        {
+            Ok(claimed) => claimed,
+            Err(_) => {
+                return stop_output_with_ack(
+                    target,
+                    require_archive_ack,
+                    ArchiveAckOutcome::Failed,
+                    None,
+                );
+            }
+        },
         None => true,
     };
+
+    if remote_stop_drained_early {
+        return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
+    }
 
     if should_finalize {
         if !skip_l1_extract && !is_trusted_remote && knowledge_v2_default_enabled() {
@@ -11089,12 +11092,6 @@ fn handle_stop_inner(
                     state.last_prompt.as_deref(),
                 );
             }
-        }
-
-        if let Some(gen_id) = stop_generation_id.as_deref() {
-            let _ = runtime
-                .sessions
-                .record_inline_stop_event(session_id, &format!("fin:{gen_id}"));
         }
     }
 
@@ -12735,25 +12732,107 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
         || trimmed_line.ends_with("\");")
 }
 
-/// Conservative positive-allowlist classifier for `Stop ...` directives before promoting text
-/// to `Authority::HumanStated`. Because `Stop` is also a lifecycle hook/event name in engineering
-/// prose (`"Stop batching reduces contention"`, `"Stop polling runs every 30 seconds"`, `"Stop
-/// shrinking is disabled in this build"`), ALL `stop ...` phrases route exclusively through this
-/// single classifier: only unambiguous imperative agent-behavior gerunds or `stop that/this/it`
-/// qualify, and never when followed by a declarative finite/auxiliary predicate (directly or after
-/// a frequency/status adverb like `now`/`always`/`still`/`already`).
+/// Collapses all Unicode whitespace runs (`str::split_whitespace`) into single ASCII spaces
+/// and lowercases so directive prefixes (`Stop `, `Never `, `Always `, etc.) are classified
+/// identically regardless of tabs, NBSP (`U+00A0`), or other Unicode whitespace separators.
+fn normalize_directive_text_lower(line: &str) -> String {
+    line.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Conservative positive-grammar classifier for `Stop ...` directives before promoting text to
+/// `Authority::HumanStated`. Because `Stop` is also a lifecycle hook/event name in engineering
+/// prose (`"Stop shrinking starts at..."`, `"Stop shrinking doesn't work..."`, `"Stop polling
+/// runs at a cap of 30 per hour."`), ALL whitespace-normalized lines starting with `stop ` route
+/// exclusively here and require positive grammatical evidence of an imperative complement without
+/// a declarative main-clause finite predicate.
 fn is_imperative_stop_directive(low: &str) -> bool {
     let Some(rest) = low.strip_prefix("stop ") else {
         return false;
     };
-    let words: Vec<&str> = rest
+    let (main_clause, trailing_clause) = rest
+        .split_once(':')
+        .or_else(|| rest.split_once(';'))
+        .or_else(|| rest.split_once('—'))
+        .or_else(|| rest.split_once(" -- "))
+        .map_or((rest, None), |(m, t)| (m, Some(t)));
+
+    let words: Vec<&str> = main_clause
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
         .filter(|w| !w.is_empty())
         .collect();
     let Some(&first) = words.first() else {
         return false;
     };
-    let is_allowed_imperative_target = matches!(
+
+    let is_finite_aux_or_contraction = |w: &str| -> bool {
+        w.ends_with("n't")
+            || w.ends_with("'s")
+            || w.ends_with("'re")
+            || w.ends_with("'ve")
+            || w.ends_with("'ll")
+            || w.ends_with("'d")
+            || matches!(
+                w,
+                "is" | "are"
+                    | "was"
+                    | "were"
+                    | "be"
+                    | "has"
+                    | "have"
+                    | "had"
+                    | "can"
+                    | "could"
+                    | "will"
+                    | "would"
+                    | "shall"
+                    | "should"
+                    | "may"
+                    | "might"
+                    | "must"
+                    | "does"
+                    | "did"
+            )
+    };
+
+    let is_subordinator = |w: &str| -> bool {
+        matches!(
+            w,
+            "until"
+                | "because"
+                | "when"
+                | "while"
+                | "since"
+                | "unless"
+                | "before"
+                | "after"
+                | "whereas"
+                | "although"
+                | "though"
+                | "whenever"
+                | "wherever"
+                | "whether"
+                | "if"
+                | "that"
+                | "which"
+                | "who"
+        )
+    };
+
+    // Demonstrative anaphors (`stop that/this/it`) qualify only as short imperative commands,
+    // never when followed by a declarative predicate (`stop that runs ...`).
+    if matches!(first, "that" | "this" | "it") {
+        return words.len() == 1
+            || (words.len() <= 3
+                && matches!(
+                    words[1],
+                    "now" | "please" | "immediately" | "right" | "altogether" | "permanently"
+                ));
+    }
+
+    let is_strictly_transitive_agent_gerund = matches!(
         first,
         "asking"
             | "suggesting"
@@ -12773,89 +12852,40 @@ fn is_imperative_stop_directive(low: &str) -> bool {
             | "touching"
             | "deleting"
             | "removing"
-            | "printing"
-            | "shrinking"
-            | "truncating"
-            | "dropping"
-            | "skipping"
-            | "ignoring"
-            | "swallowing"
-            | "guessing"
+            | "overwriting"
+            | "rewriting"
+            | "reformatting"
             | "fabricating"
             | "inventing"
+            | "guessing"
+            | "ignoring"
+            | "swallowing"
             | "repeating"
             | "re-asking"
-            | "overwriting"
-            | "reformatting"
-            | "rewriting"
             | "auto-capturing"
-            | "that"
-            | "this"
-            | "it"
     );
-    if !is_allowed_imperative_target {
+    let is_ambiguous_feature_gerund = matches!(
+        first,
+        "shrinking" | "truncating" | "dropping" | "skipping" | "printing"
+    );
+    if !is_strictly_transitive_agent_gerund && !is_ambiguous_feature_gerund {
         return false;
     }
-    let is_declarative_verb = |w: &str| -> bool {
-        matches!(
-            w,
-            "is" | "are"
-                | "was"
-                | "were"
-                | "be"
-                | "has"
-                | "have"
-                | "had"
-                | "can"
-                | "could"
-                | "will"
-                | "would"
-                | "shall"
-                | "should"
-                | "may"
-                | "might"
-                | "must"
-                | "does"
-                | "did"
-                | "runs"
-                | "reduces"
-                | "improves"
-                | "prevents"
-                | "preserves"
-                | "causes"
-                | "fails"
-                | "returns"
-                | "works"
-                | "happens"
-                | "occurs"
-                | "remains"
-                | "stays"
-                | "becomes"
-                | "breaks"
-                | "needs"
-                | "requires"
-                | "supports"
-                | "enforces"
-                | "tracks"
-                | "takes"
-                | "gives"
-                | "keeps"
-                | "allows"
-                | "enables"
-                | "helps"
-                | "makes"
-                | "means"
-        )
+
+    let Some(&second) = words.get(1) else {
+        return false;
     };
-    if let Some(&second) = words.get(1) {
-        if is_declarative_verb(second) {
-            return false;
-        }
-        if matches!(
+
+    // Any contraction, finite auxiliary/modal, frequency/negation adverb, irregular finite verb,
+    // regular 3rd-person singular `-s` verb, or regular past-tense `-ed` verb immediately after
+    // the gerund indicates a declarative subject (`"Stop shrinking starts/doesn't/never/hit..."`).
+    if second.contains('\'')
+        || is_finite_aux_or_contraction(second)
+        || matches!(
             second,
-            "now"
+            "never"
                 | "always"
-                | "never"
+                | "now"
                 | "still"
                 | "only"
                 | "already"
@@ -12863,12 +12893,147 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                 | "automatically"
                 | "usually"
                 | "often"
-        ) && words.get(2).is_some_and(|w| is_declarative_verb(w))
-        {
+                | "rarely"
+                | "sometimes"
+                | "seldom"
+                | "just"
+                | "also"
+                | "even"
+                | "not"
+                | "hit"
+                | "ran"
+                | "set"
+                | "put"
+                | "cut"
+                | "led"
+                | "broke"
+                | "took"
+                | "made"
+                | "gave"
+                | "went"
+                | "came"
+                | "kept"
+                | "held"
+                | "left"
+                | "fell"
+                | "grew"
+                | "built"
+                | "sent"
+                | "spent"
+                | "wrote"
+                | "got"
+                | "became"
+                | "began"
+                | "found"
+                | "lost"
+                | "met"
+                | "paid"
+                | "read"
+                | "said"
+                | "saw"
+                | "sold"
+                | "showed"
+                | "stood"
+                | "told"
+                | "won"
+        )
+    {
+        return false;
+    }
+    if second.ends_with('s')
+        && !second.ends_with("ss")
+        && !second.ends_with("us")
+        && !matches!(second, "this" | "these" | "those" | "as" | "vs")
+    {
+        return false;
+    }
+    if second.ends_with("ed")
+        && !matches!(
+            second,
+            "deprecated"
+                | "hardcoded"
+                | "nested"
+                | "cached"
+                | "shared"
+                | "typed"
+                | "styled"
+                | "unrequested"
+                | "unused"
+                | "unverified"
+                | "unpinned"
+                | "redacted"
+        )
+    {
+        return false;
+    }
+
+    // Reject if a finite auxiliary/copula/modal/contraction appears anywhere in the pre-subordinator
+    // main clause (e.g. `"Stop shrinking the buffer is disabled."` or `"Stop asking about X is broken."`).
+    for &w in &words[1..] {
+        if is_subordinator(w) {
+            break;
+        }
+        if is_finite_aux_or_contraction(w) {
             return false;
         }
     }
-    true
+
+    // Positive imperative complement evidence:
+    // 1. Closed-class determiner, preposition, object pronoun, or infinitive `to` immediately
+    //    following the gerund (`"Stop asking about ..."`, `"Stop shrinking the ..."`).
+    // 2. Explicit standing prohibition continuation after `:` / `;` (`": cards must never ..."`).
+    // 3. Multi-word bare-NP direct object ONLY for strictly transitive agent-interaction gerunds
+    //    (`"Stop using inline styles for these components."`, `"Stop touching host schedulers."`).
+    let has_closed_complement_introducer = matches!(
+        second,
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "my"
+            | "our"
+            | "your"
+            | "any"
+            | "all"
+            | "every"
+            | "each"
+            | "more"
+            | "extra"
+            | "new"
+            | "old"
+            | "legacy"
+            | "about"
+            | "for"
+            | "to"
+            | "with"
+            | "from"
+            | "into"
+            | "onto"
+            | "without"
+            | "whether"
+            | "if"
+            | "me"
+            | "us"
+            | "them"
+            | "it"
+            | "we"
+            | "yourself"
+    );
+    let has_explicit_prohibition_clause = trailing_clause.is_some_and(|t| {
+        t.contains("must never ")
+            || t.contains("never shrink")
+            || t.contains("do not ")
+            || t.contains("don't ")
+    });
+    if is_ambiguous_feature_gerund {
+        return has_closed_complement_introducer || has_explicit_prohibition_clause;
+    }
+    has_closed_complement_introducer
+        || has_explicit_prohibition_clause
+        || (words.len() >= 3 && !matches!(second, "at" | "on" | "in" | "by" | "of"))
 }
 
 /// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
@@ -12939,7 +13104,7 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
         if is_code_or_quoted_non_directive_line(raw_line, line) {
             continue;
         }
-        let low = line.to_ascii_lowercase();
+        let low = normalize_directive_text_lower(line);
         // Skip ephemeral turn-only instructions ("only in this turn", "don't implement ... yet").
         if low.contains("in this turn")
             || low.contains("for now only")
@@ -16247,59 +16412,52 @@ enum InlineStopTurns {
     Incremental(Vec<TurnInput>),
 }
 
-fn extract_inline_stop_generation_id(payload: &Value) -> Option<String> {
-    for key in ["generation_id", "generationId"] {
+fn extract_canonical_wire_id(
+    payload: &Value,
+    canonical_kind: &str,
+    aliases: &[&str],
+) -> Option<String> {
+    for &key in aliases {
         if let Some(v) = payload.get(key) {
             if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(format!("{key}:{s}"));
+                return Some(format!("{canonical_kind}:{s}"));
             }
             if let Some(n) = v.as_i64() {
-                return Some(format!("{key}:{n}"));
+                return Some(format!("{canonical_kind}:{n}"));
             }
             if let Some(n) = v.as_u64() {
-                return Some(format!("{key}:{n}"));
-            }
-        }
-    }
-    extract_inline_stop_event_id(payload)
-}
-
-fn extract_inline_stop_event_id(payload: &Value) -> Option<String> {
-    // R6-M8: Only accept genuine stable event/turn/message/request/response/step IDs as
-    // idempotency keys — NEVER volatile delivery timestamps (`timestamp`/`created_at`) that
-    // change on retries of an already-committed cumulative payload.
-    for key in [
-        "event_id",
-        "eventId",
-        "turn_id",
-        "turnId",
-        "message_id",
-        "messageId",
-        "request_id",
-        "requestId",
-        "response_id",
-        "responseId",
-        "step_id",
-        "stepId",
-    ] {
-        if let Some(v) = payload.get(key) {
-            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(format!("{key}:{s}"));
-            }
-            if let Some(n) = v.as_i64() {
-                return Some(format!("{key}:{n}"));
-            }
-            if let Some(n) = v.as_u64() {
-                return Some(format!("{key}:{n}"));
+                return Some(format!("{canonical_kind}:{n}"));
             }
         }
     }
     None
 }
 
+fn extract_inline_stop_generation_id(payload: &Value) -> Option<String> {
+    extract_canonical_wire_id(payload, "generation", &["generation_id", "generationId"])
+        .or_else(|| extract_inline_stop_event_id(payload))
+}
+
+fn extract_inline_stop_event_id(payload: &Value) -> Option<String> {
+    // R6-M8 + R7-H1b: Accept genuine stable event/turn/message/request/response/step IDs as
+    // idempotency keys (never volatile delivery timestamps), normalized by semantic kind rather
+    // than raw snake_case/camelCase wire field spelling so aliases always map to one identity.
+    for (kind, aliases) in [
+        ("event", &["event_id", "eventId"][..]),
+        ("turn", &["turn_id", "turnId"][..]),
+        ("message", &["message_id", "messageId"][..]),
+        ("request", &["request_id", "requestId"][..]),
+        ("response", &["response_id", "responseId"][..]),
+        ("step", &["step_id", "stepId"][..]),
+    ] {
+        if let Some(id) = extract_canonical_wire_id(payload, kind, aliases) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 fn record_inline_stop_commit(
-    sessions: &fc_core::SessionArchive,
-    session_id: &str,
     state: &mut SessionHookState,
     dedup_key: Option<String>,
     confirmed_cumulative: bool,
@@ -16308,15 +16466,11 @@ fn record_inline_stop_commit(
         state.inline_stop_confirmed_cumulative = true;
     }
     if let Some(key) = dedup_key {
-        if key.starts_with("evt:") {
-            // R6-M2: Persist committed event ID durably in `sessions.db` with zero 32-event cap!
-            let _ = sessions.record_inline_stop_event(session_id, &key);
-            if !state.recent_inline_stop_events.contains(&key) {
-                if state.recent_inline_stop_events.len() >= 32 {
-                    state.recent_inline_stop_events.remove(0);
-                }
-                state.recent_inline_stop_events.push(key.clone());
+        if key.starts_with("evt:") && !state.recent_inline_stop_events.contains(&key) {
+            if state.recent_inline_stop_events.len() >= 32 {
+                state.recent_inline_stop_events.remove(0);
             }
+            state.recent_inline_stop_events.push(key.clone());
         }
         state.last_inline_stop_digest = Some(key);
     }
@@ -18196,6 +18350,115 @@ Unindented continuation detail that must not be dropped.
                 .expect("read partial-utf8 turns");
             assert_eq!(partial_turns.len(), 1);
             assert!(partial_turns[0].content.contains("Hello 🚀 world"));
+
+            // R7-M1: Policy-blocked Stop with a committed transcript prefix + incomplete trailing
+            // record MUST still dispatch passive L1 extraction for the committed prefix (0..=0)
+            // instead of skipping it behind the policy-block early return!
+            let blocked_partial_file = tmp.path().join("blocked-partial-utf8.jsonl");
+            let line0 =
+                "{\"role\":\"user\",\"content\":\"Turn zero committed under policy block\"}\n";
+            let line1 = "{\"role\":\"assistant\",\"content\":\"Turn one 🚀 trailing\"}\n";
+            let r1_pos = line1.find('🚀').expect("rocket pos in line1");
+            let mut partial_bytes = line0.as_bytes().to_vec();
+            partial_bytes.extend_from_slice(&line1.as_bytes()[..r1_pos + 2]);
+            fs::write(&blocked_partial_file, &partial_bytes).expect("write blocked partial file");
+            let prev_llm_mode = rt.config.llm.mode;
+            rt.config.llm.mode = LlmMode::Auto;
+            let mut blocked_partial_state = SessionHookState::default();
+            blocked_partial_state
+                .edited_files
+                .insert("src/a.rs".to_string());
+            blocked_partial_state
+                .edited_files
+                .insert("src/b.rs".to_string());
+            let bp_sid = "sess-blocked-partial-prefix";
+            let job_prefix = format!("pending-stop-{}-", session_state_tag(bp_sid));
+            let list_bp_jobs = |dir: &Path| -> Vec<StopWorkerJob> {
+                let mut jobs = Vec::new();
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with(&job_prefix)
+                            && let Ok(raw) = fs::read_to_string(entry.path())
+                            && let Ok(job) = serde_json::from_str::<StopWorkerJob>(&raw)
+                        {
+                            jobs.push(job);
+                        }
+                    }
+                }
+                jobs.sort_by_key(|j| (j.from_turn, j.to_turn));
+                jobs
+            };
+            let blocked_partial_out = handle_stop_inner(
+                &mut rt,
+                &mut blocked_partial_state,
+                HookTarget::ClaudeCode,
+                bp_sid,
+                &json!({
+                    "require_archive_ack": true,
+                    "transcript_path": blocked_partial_file.to_string_lossy()
+                }),
+                None,
+                false,
+                true,
+            )
+            .expect("policy-blocked partial prefix stop");
+            assert!(
+                blocked_partial_out.contains("\"block\"")
+                    && blocked_partial_out.contains("\"failed\""),
+                "policy-blocked partial prefix must compose block + failed ack: {blocked_partial_out}"
+            );
+            let sctx_bp = rt.session_query_context(None, Some(bp_sid.to_string()));
+            let bp_turns = rt
+                .sessions
+                .read_session_turns(&sctx_bp, bp_sid, 0, 10)
+                .expect("read blocked-partial turns");
+            assert_eq!(
+                bp_turns.len(),
+                1,
+                "committed prefix turn must be durable in L2"
+            );
+            let jobs_after_block = list_bp_jobs(&rt.config.workspace.store_dir);
+            assert_eq!(
+                jobs_after_block
+                    .iter()
+                    .map(|j| (j.from_turn, j.to_turn))
+                    .collect::<Vec<_>>(),
+                vec![(0, 0)],
+                "policy-blocked partial prefix must dispatch passive L1 worker for committed 0..=0 prefix: {jobs_after_block:?}"
+            );
+            // Complete trailing record on a subsequent unblocked Stop -> dispatches ONLY 1..=1 without duplicating 0..=0.
+            let mut full_bytes = line0.as_bytes().to_vec();
+            full_bytes.extend_from_slice(line1.as_bytes());
+            fs::write(&blocked_partial_file, &full_bytes).expect("complete blocked partial file");
+            let unblocked_complete_out = handle_stop_inner(
+                &mut rt,
+                &mut blocked_partial_state,
+                HookTarget::Pi,
+                bp_sid,
+                &json!({
+                    "require_archive_ack": true,
+                    "transcript_path": blocked_partial_file.to_string_lossy()
+                }),
+                None,
+                false,
+                false,
+            )
+            .expect("unblocked completion stop");
+            rt.config.llm.mode = prev_llm_mode;
+            assert!(
+                unblocked_complete_out.contains("\"committed\""),
+                "completed trailing record must ack committed: {unblocked_complete_out}"
+            );
+            let jobs_after_complete = list_bp_jobs(&rt.config.workspace.store_dir);
+            assert_eq!(
+                jobs_after_complete
+                    .iter()
+                    .map(|j| (j.from_turn, j.to_turn))
+                    .collect::<Vec<_>>(),
+                vec![(0, 0), (1, 1)],
+                "completing trailing record must dispatch exact 1..=1 job alongside prior 0..=0 job: {jobs_after_complete:?}"
+            );
         }
 
         // Now record a CODE PASS on `fp.diff_sha` — Stop MUST allow cleanly!
@@ -18706,8 +18969,17 @@ Unindented continuation detail that must not be dropped.
             "Stop batching now preserves chronological order.",
             "Stop polling runs every 30 seconds.",
             "Stop polling runs at a cap of 30 per hour.",
+            "Stop\tpolling runs at a cap of 30 per hour.",
+            "Stop\u{00A0}polling runs at a cap of 30 per hour.",
             "Stop shrinking is disabled in this build.",
             "Stop shrinking is disabled below the 8000-token floor.",
+            "Stop shrinking starts at the 8000-token floor.",
+            "Stop shrinking doesn't work below the 8000-token floor.",
+            "Stop shrinking never uses the 8000-token floor.",
+            "Stop shrinking hit the 8000-token floor.",
+            "Stop shrinking the token budget is disabled below the 8000-token floor.",
+            "Stop using doesn't work below the 8000-token floor.",
+            "Stop using starts at the 8000-token floor.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -18750,7 +19022,7 @@ Unindented continuation detail that must not be dropped.
             &json!({
                 "hook_event_name": "before_agent_start",
                 "session_id": "sess-positive-corr",
-                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nStop asking about going public until the audit completes.\nStop shrinking the token budget below 8000 tokens."
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nStop asking about going public until the audit completes.\nStop asking about deployment approvals.\nStop using inline styles for these components.\nStop shrinking the token budget below 8000 tokens.\nStop shrinking card text below 12px: cards must never shrink below 12px."
             }),
         )
         .expect("positive correction hook turn");
@@ -18782,8 +19054,26 @@ Unindented continuation detail that must not be dropped.
         assert!(
             positive_captured
                 .iter()
+                .any(|e| e.body.contains("Stop asking about deployment approvals.")),
+            "imperative Stop asking about deployment approvals must be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured.iter().any(|e| e
+                .body
+                .contains("Stop using inline styles for these components.")),
+            "imperative Stop using inline styles must be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured
+                .iter()
                 .any(|e| e.body.contains("Stop shrinking the token budget")),
             "imperative Stop shrinking directive must still be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured
+                .iter()
+                .any(|e| e.body.contains("Stop shrinking card text below 12px")),
+            "imperative Stop shrinking card text with prohibition clause must be captured: {positive_captured:?}"
         );
 
         // R3-H3: Replaying an older finalized Stop event MUST NOT retire newer unanswered
@@ -19136,18 +19426,304 @@ Unindented continuation detail that must not be dropped.
             "older E1 finalizing after E2 archived must NOT block newer generation E2 from finalizing"
         );
 
+        // 7. R7-H1b: Wire-alias normalization across snake_case and camelCase (`generation_id` vs
+        //    `generationId`, plus sibling `event_id`/`eventId`, `turn_id`/`turnId`, etc.).
+        assert_eq!(
+            extract_inline_stop_generation_id(&json!({"generation_id": "alias-1"})),
+            extract_inline_stop_generation_id(&json!({"generationId": "alias-1"})),
+        );
+        for (snake, camel) in [
+            ("event_id", "eventId"),
+            ("turn_id", "turnId"),
+            ("message_id", "messageId"),
+            ("request_id", "requestId"),
+            ("response_id", "responseId"),
+            ("step_id", "stepId"),
+        ] {
+            assert_eq!(
+                extract_inline_stop_event_id(&json!({ snake: "id-42" })),
+                extract_inline_stop_event_id(&json!({ camel: "id-42" })),
+                "wire aliases {snake} and {camel} must normalize to one canonical identity"
+            );
+        }
+        let sid_alias = "sess-stop-alias-conservation";
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_alias,
+                "generation_id": "gen-alias-A",
+                "event_id": "pi-alias-A-p0",
+                "archive_only": true,
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Alias A page 0" }],
+                "last_assistant_message": ""
+            }),
+        )
+        .expect("alias A page 0");
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_alias,
+                "generation_id": "gen-alias-B",
+                "event_id": "pi-alias-B",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [
+                    { "role": "user", "content": "Alias B" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve alias-safe B?**\n   - A. Ship." }
+                ],
+                "last_assistant_message": "### Needs you\n1. **Approve alias-safe B?**\n   - A. Ship."
+            }),
+        )
+        .expect("alias B final");
+        // Delayed A page 1 uses camelCase `generationId` and `eventId`!
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_alias,
+                "generationId": "gen-alias-A",
+                "eventId": "pi-alias-A-p1",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "assistant", "content": "Alias A page 1 done." }],
+                "last_assistant_message": "Alias A page 1 done."
+            }),
+        )
+        .expect("alias A page 1 camelCase");
+        let open_alias_b: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after alias A camelCase")
+            .into_iter()
+            .filter(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve alias-safe B")
+            })
+            .collect();
+        assert_eq!(
+            open_alias_b.len(),
+            1,
+            "camelCase generationId on delayed page 1 must normalize to gen-alias-A and preserve B's decision"
+        );
+
+        // 8. R7-H1a: Selective SQLite fault-injection proving transactional `gen:*` rollback and
+        //    fail-closed `fin:*` claim before `store.db` decision mutation!
+        let sql_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio current_thread runtime");
+        let sessions_db_path = rt.config.workspace.sessions_db_path.clone();
+        let exec_sessions_sql = |sql: &str| {
+            use sqlx::Connection as _;
+            let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&sessions_db_path);
+            sql_rt.block_on(async {
+                let mut conn = sqlx::SqliteConnection::connect_with(&opts)
+                    .await
+                    .expect("connect sessions.db");
+                sqlx::query(sql).execute(&mut conn).await.expect("exec sql");
+                conn.close().await.expect("close sessions.db");
+            });
+        };
+        let sid_fault = "sess-stop-ledger-fault";
+        // 8a. Reject `gen:%` insert -> MUST roll back turns & evt:* and ack `"failed"`.
+        exec_sessions_sql(
+            "CREATE TRIGGER fail_gen_insert BEFORE INSERT ON inline_stop_events
+             WHEN NEW.event_key LIKE 'gen:%'
+             BEGIN SELECT RAISE(ABORT, 'injected gen write failure'); END;",
+        );
+        let gen_fail_ack = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_fault,
+                "generation_id": "gen-fault-A",
+                "event_id": "evt-fault-A-p0",
+                "archive_only": true,
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Fault A page 0" }],
+                "last_assistant_message": ""
+            }),
+        )
+        .expect("fault gen stop")
+        .expect("fault gen ack json");
+        exec_sessions_sql("DROP TRIGGER fail_gen_insert;");
+        assert!(
+            gen_fail_ack.contains("\"failed\""),
+            "rejected gen:* registration MUST fail closed with failed ack, never committed: {gen_fail_ack}"
+        );
+        assert_eq!(
+            rt.sessions
+                .session_turn_count(sid_fault)
+                .expect("turn count"),
+            0,
+            "rejected gen:* write MUST roll back turns in the same BEGIN IMMEDIATE tx"
+        );
+        assert!(
+            !rt.sessions
+                .has_inline_stop_event(sid_fault, "evt:event:evt-fault-A-p0")
+                .expect("check rolled-back evt"),
+            "rejected gen:* write MUST roll back evt:* too so retry commits cleanly"
+        );
+        // Retry A page 0 after trigger drop -> commits cleanly!
+        let retry_a_ack = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_fault,
+                "generation_id": "gen-fault-A",
+                "event_id": "evt-fault-A-p0",
+                "archive_only": true,
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Fault A page 0" }],
+                "last_assistant_message": ""
+            }),
+        )
+        .expect("retry A page 0")
+        .expect("retry A ack json");
+        assert!(
+            retry_a_ack.contains("\"committed\""),
+            "retry A ack: {retry_a_ack}"
+        );
+
+        // 8b. Reject `fin:%` insert -> MUST fail closed BEFORE mutating `store.db` decisions,
+        //     return `"failed"`, and succeed cleanly upon retry while protecting B from delayed A!
+        exec_sessions_sql(
+            "CREATE TRIGGER fail_fin_insert BEFORE INSERT ON inline_stop_events
+             WHEN NEW.event_key LIKE 'fin:%'
+             BEGIN SELECT RAISE(ABORT, 'injected fin write failure'); END;",
+        );
+        let fin_fail_ack = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_fault,
+                "generation_id": "gen-fault-B",
+                "event_id": "evt-fault-B",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [
+                    { "role": "user", "content": "Fault B" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship." }
+                ],
+                "last_assistant_message": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship."
+            }),
+        )
+        .expect("fault fin B")
+        .expect("fault fin B ack json");
+        exec_sessions_sql("DROP TRIGGER fail_fin_insert;");
+        assert!(
+            fin_fail_ack.contains("\"failed\""),
+            "rejected fin:* claim MUST return failed ack: {fin_fail_ack}"
+        );
+        let open_while_fin_failed: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active while fin failed")
+            .into_iter()
+            .filter(|e| e.title.contains("Approve fault-hardened B"))
+            .collect();
+        assert!(
+            open_while_fin_failed.is_empty(),
+            "rejected fin:* claim MUST NOT write unprotected open decision to store.db: {open_while_fin_failed:?}"
+        );
+        // Retry B after trigger drop -> turns hit already_committed, fin:B claims & creates B's decision!
+        let fin_retry_ack = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_fault,
+                "generation_id": "gen-fault-B",
+                "event_id": "evt-fault-B",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [
+                    { "role": "user", "content": "Fault B" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship." }
+                ],
+                "last_assistant_message": "### Needs you\n1. **Approve fault-hardened B?**\n   - A. Ship."
+            }),
+        )
+        .expect("retry fin B")
+        .expect("retry fin B ack json");
+        assert!(
+            fin_retry_ack.contains("\"already_committed\""),
+            "retry B ack: {fin_retry_ack}"
+        );
+        // Delayed A page 1 arrives -> MUST be superseded by B and preserve B's open decision!
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_fault,
+                "generation_id": "gen-fault-A",
+                "event_id": "evt-fault-A-p1",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "assistant", "content": "Fault A page 1 complete." }],
+                "last_assistant_message": "Fault A page 1 complete."
+            }),
+        )
+        .expect("delayed fault A page 1");
+        let open_fault_b: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after delayed fault A")
+            .into_iter()
+            .filter(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve fault-hardened B")
+            })
+            .collect();
+        assert_eq!(
+            open_fault_b.len(),
+            1,
+            "recovered fin:B MUST protect B's open decision against delayed A page 1"
+        );
+
         // R3-H1: Real SQLite write failure (dropping required table / read-only DB) MUST return
         // `fireclick_archive_ack: "failed"` on both local and trusted-remote Stop paths!
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let db_path = rt.config.workspace.sessions_db_path.clone();
+            let wal_path = db_path.with_extension("db-wal");
             let orig_mode = fs::metadata(&db_path)
                 .expect("db stat")
                 .permissions()
                 .mode();
-            // Open a fresh AppRuntime after setting sessions.db read-only so SQLite write fails.
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).expect("chmod 444");
+            let orig_wal_mode = fs::metadata(&wal_path).ok().map(|m| m.permissions().mode());
+            let set_ro = |ro: bool| {
+                let mode = if ro { 0o444 } else { orig_mode };
+                fs::set_permissions(&db_path, fs::Permissions::from_mode(mode))
+                    .expect("chmod sessions.db");
+                if wal_path.exists() {
+                    let wmode = if ro {
+                        0o444
+                    } else {
+                        orig_wal_mode.unwrap_or(0o644)
+                    };
+                    fs::set_permissions(&wal_path, fs::Permissions::from_mode(wmode))
+                        .expect("chmod sessions.db-wal");
+                }
+            };
+            // Open a fresh AppRuntime after setting sessions.db (+ -wal) read-only so SQLite write fails.
+            set_ro(true);
             let mut rt_ro =
                 AppRuntime::open_for_home(&repo, fc_core::FireclickHome::from_path(&fc_home_dir))
                     .expect("open ro runtime");
@@ -19166,8 +19742,7 @@ Unindented continuation detail that must not be dropped.
             )
             .expect("ro stop returns json ack")
             .expect("expected json ack");
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode))
-                .expect("restore db perms");
+            set_ro(false);
             assert!(
                 fail_out.contains("\"failed\""),
                 "SQLite write failure must return fireclick_archive_ack=failed: {fail_out}"
@@ -19180,8 +19755,7 @@ Unindented continuation detail that must not be dropped.
             remote_cfg.backend.url = Some("https://memory.example.test/mcp".to_string());
             remote_cfg.backend.url_trusted = true;
             let remote_home = fc_core::FireclickHome::from_path(&fc_home_dir);
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444))
-                .expect("chmod 444 for remote");
+            set_ro(true);
             let remote_fail = handle_trusted_remote_hook(
                 &remote_home,
                 &remote_cfg,
@@ -19203,8 +19777,7 @@ Unindented continuation detail that must not be dropped.
             )
             .expect("trusted remote ro stop")
             .expect("expected remote fail ack");
-            fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode))
-                .expect("restore db perms after remote");
+            set_ro(false);
             assert!(
                 remote_fail.contains("\"failed\""),
                 "trusted remote SQLite write failure must return fireclick_archive_ack=failed: {remote_fail}"
