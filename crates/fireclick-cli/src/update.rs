@@ -379,6 +379,40 @@ fn validate_staged_plugin_bundle(
     Ok(())
 }
 
+fn prepare_repo_binary_snapshot(
+    paths: &HostPaths,
+    repo_bin: &Path,
+    expected_version: &str,
+) -> Result<(PathBuf, TempDirCleanup), CliError> {
+    if !is_executable_file(repo_bin) {
+        return Err(CliError::Usage(format!(
+            "expected built release binary at '{}' (run `cargo build --release --bin fireclick` first)",
+            repo_bin.display()
+        )));
+    }
+    let stage_dir_path = paths
+        .fireclick_home
+        .join(format!(".update-bin-stage.{}", std::process::id()));
+    if stage_dir_path.exists() {
+        let _ = fs::remove_dir_all(&stage_dir_path);
+    }
+    fs::create_dir_all(&stage_dir_path)?;
+    let stage_cleanup = TempDirCleanup::new(stage_dir_path);
+    let staged_bin = stage_cleanup.path().join("fireclick");
+    fs::copy(repo_bin, &staged_bin)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))?;
+    }
+    validate_staged_binary(
+        &staged_bin,
+        expected_version,
+        &format!("repo binary '{}'", repo_bin.display()),
+    )?;
+    Ok((staged_bin, stage_cleanup))
+}
+
 fn validate_staged_binary(
     bin_path: &Path,
     expected_version: &str,
@@ -2206,21 +2240,12 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
             }
         } else if let Some(ref repo) = opts.from_repo {
             let repo_bin = repo.join("target/release/fireclick");
-            if !is_executable_file(&repo_bin) {
-                return Err(CliError::Usage(format!(
-                    "expected built release binary at '{}' (run `cargo build --release --bin fireclick` first)",
-                    repo_bin.display()
-                )));
-            }
-            validate_staged_binary(
-                &repo_bin,
-                &target_version,
-                &format!("repo binary '{}'", repo_bin.display()),
-            )?;
+            let (staged_bin, stage_cleanup) =
+                prepare_repo_binary_snapshot(paths, &repo_bin, &target_version)?;
             let detail = format!("installed v{target_version} from {}", repo_bin.display());
             PreparedBinary::Ready {
-                src_path: repo_bin,
-                cleanup: None,
+                src_path: staged_bin,
+                cleanup: Some(stage_cleanup),
                 detail,
             }
         } else {
@@ -3047,5 +3072,64 @@ mod tests {
             Some(&bin_b),
             &paths_a
         ));
+    }
+
+    #[test]
+    fn prepare_repo_binary_snapshot_isolates_validated_bytes_from_concurrent_repo_writes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let fc_home = home.join(".agents/fireclick");
+        let repo_bin = tmp.path().join("repo/target/release/fireclick");
+        fs::create_dir_all(repo_bin.parent().expect("parent")).expect("mkdir repo bin");
+        let valid_body = "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.2\"}'\n";
+        fs::write(&repo_bin, valid_body).expect("write valid repo bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&repo_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let paths = HostPaths {
+            home_dir: home,
+            fireclick_home: fc_home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+        };
+
+        let (staged_bin, cleanup) =
+            prepare_repo_binary_snapshot(&paths, &repo_bin, "0.9.2").expect("snapshot valid bin");
+        let staged_sha = file_sha256_hex(&staged_bin).expect("hash staged snapshot");
+
+        // Simulate a concurrent `cargo build` overwriting `target/release/fireclick` with a
+        // mismatched/corrupted binary AFTER Phase-1 validation completed.
+        fs::write(
+            &repo_bin,
+            "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.0.0-corrupt\"}'\n",
+        )
+        .expect("overwrite repo bin");
+
+        // Committing from the validated snapshot must install the original validated bytes.
+        let dest_bin = paths.installed_binary_path();
+        let outcome = reconcile_binary_from_staged_file(
+            &staged_bin,
+            &dest_bin,
+            None,
+            false,
+            "0.9.2",
+            "installed snapshot".to_string(),
+        )
+        .expect("commit snapshot");
+        assert!(outcome.binary_updated);
+        assert_eq!(
+            file_sha256_hex(&dest_bin).as_deref(),
+            Some(staged_sha.as_str())
+        );
+        assert_eq!(probe_binary_version(&dest_bin).as_deref(), Some("0.9.2"));
+
+        let stage_dir = cleanup.path().to_path_buf();
+        drop(cleanup);
+        assert!(
+            !stage_dir.exists(),
+            "TempDirCleanup must remove binary snapshot directory on drop"
+        );
     }
 }
