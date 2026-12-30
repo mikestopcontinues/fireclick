@@ -1296,6 +1296,11 @@ fn main() -> ExitCode {
 
 fn run_update_cli(args: UpdateArgs, as_json: bool) -> ExitCode {
     let result = (|| -> Result<ExitCode, CliError> {
+        if args.stage_only && !args.harnesses.is_empty() {
+            return Err(CliError::Usage(
+                "cannot pass both `--stage-only` and `--harness` (`--stage-only` skips harness reconciliation)".into(),
+            ));
+        }
         let paths = HostPaths::resolve()?;
         let harnesses = parse_harness_list(&args.harnesses)?;
         let opts = UpdateOptions {
@@ -1320,7 +1325,9 @@ fn run_update_cli(args: UpdateArgs, as_json: bool) -> ExitCode {
         if args.check && !report.health.all_ok {
             return Ok(ExitCode::from(2));
         }
-        if report.actions.iter().any(|a| a.status == "failed") {
+        if report.actions.iter().any(|a| a.status == "failed")
+            || (!args.dry_run && args.stage_only && !report.health.all_ok)
+        {
             return Ok(ExitCode::from(1));
         }
         Ok(ExitCode::SUCCESS)

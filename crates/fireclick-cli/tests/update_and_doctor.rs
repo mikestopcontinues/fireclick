@@ -687,6 +687,10 @@ fn update_stage_only_stages_binary_and_plugins_without_touching_harness_configs(
     assert!(rep.stage_only);
     assert!(rep.binary_updated);
     assert!(rep.plugins_updated);
+    assert_eq!(
+        rep.mcp_recycled, 0,
+        "isolated HostPaths update must never signal unrelated host MCP processes"
+    );
     assert!(
         rep.health.all_ok,
         "stage-only must report all_ok=true once staged binary + plugins match target version even if harness configs are managed externally: {:?}",
@@ -745,6 +749,153 @@ fn update_stage_only_stages_binary_and_plugins_without_touching_harness_configs(
     assert!(!noop.binary_updated);
     assert!(!noop.plugins_updated);
     assert!(noop.health.all_ok);
+
+    // 6. STAGE-01 regression: deleting or skewing any one of the 5 staged manifests fails
+    //    `--check --stage-only` and forces restaging on the next `--stage-only` run.
+    let staged_pi_pkg = fc_home.join("plugins/plugins/pi/package.json");
+    fs::remove_file(&staged_pi_pkg).expect("remove staged pi manifest");
+    let broken_check = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("broken check stage-only");
+    assert!(!broken_check.health.all_ok);
+    assert_eq!(broken_check.health.staged_plugins_version, None);
+
+    let repaired = run_update(
+        &paths,
+        &UpdateOptions {
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("repair incomplete staged bundle");
+    assert!(repaired.plugins_updated);
+    assert!(repaired.health.all_ok);
+    assert!(staged_pi_pkg.is_file());
+
+    // 7. STAGE-04 regression: pinned `--version` and `--plugins-only` agree between `--check` and apply.
+    write_executable_script(
+        &fc_home.join("bin/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.1\"}'\n",
+    );
+    let plugins_only_check = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            stage_only: true,
+            plugins_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("plugins-only stage check");
+    assert!(
+        plugins_only_check.health.all_ok,
+        "staged plugins match latest v0.9.2 so --check --stage-only --plugins-only must be ok"
+    );
+
+    seed_plugin_tree(&fc_home.join("plugins"), "0.9.1");
+    let pinned_check = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            stage_only: true,
+            version: Some("v0.9.1".to_string()),
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("pinned version stage check");
+    assert!(
+        pinned_check.health.all_ok,
+        "pinned --check --stage-only --version v0.9.1 must not fail just because v0.9.2 exists remotely"
+    );
+
+    // 8. STAGE-05 regression: standalone `--check --plugins-only --from-repo` still requires
+    //    a matching installed binary (preserving master behavior outside --stage-only).
+    let repo_v2 = tmp.path().join("repo-v2");
+    seed_plugin_tree(&repo_v2, "0.9.2");
+    fs::write(
+        repo_v2.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.9.2\"\n",
+    )
+    .expect("write Cargo.toml");
+    let empty_home = tmp.path().join("empty-home");
+    let empty_paths = HostPaths {
+        home_dir: empty_home.clone(),
+        fireclick_home: empty_home.join(".agents/fireclick"),
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+    let standalone_check = run_update(
+        &empty_paths,
+        &UpdateOptions {
+            check_only: true,
+            plugins_only: true,
+            from_repo: Some(repo_v2),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("standalone check");
+    assert!(
+        !standalone_check.health.all_ok,
+        "standalone --check --plugins-only without installed binary must stay unhealthy"
+    );
+
+    // 9. STAGE-06 regression: local binary ahead of published release with mismatched staged
+    //    plugins MUST fail honestly under `--stage-only`, and succeed once staged plugins match.
+    write_executable_script(
+        &fc_home.join("bin/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.3\"}'\n",
+    );
+    let ahead_mismatch = run_update(
+        &paths,
+        &UpdateOptions {
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("ahead mismatch stage-only");
+    assert!(!ahead_mismatch.health.all_ok);
+    assert!(
+        ahead_mismatch
+            .actions
+            .iter()
+            .any(|a| a.target == "plugins" && a.status == "failed"),
+        "expected failed plugins action when ahead binary lacks matching staged plugins: {:?}",
+        ahead_mismatch.actions
+    );
+
+    seed_plugin_tree(&fc_home.join("plugins"), "0.9.3");
+    let ahead_match = run_update(
+        &paths,
+        &UpdateOptions {
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("ahead match stage-only");
+    assert!(ahead_match.health.all_ok);
+    assert!(
+        ahead_match
+            .actions
+            .iter()
+            .any(|a| a.target == "plugins" && a.status == "up_to_date")
+    );
 }
 
 #[test]
@@ -775,23 +926,33 @@ fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
 
     let fc_bin = env!("CARGO_BIN_EXE_fireclick");
 
-    // 1. CLI `--stage-only --harness pi` must exit 2 with JSON error.
-    let conflict = Command::new(fc_bin)
-        .args([
-            "--json",
-            "update",
-            "--from-repo",
-            &repo.display().to_string(),
-            "--stage-only",
-            "--harness",
-            "pi",
-        ])
-        .env("HOME", &home)
-        .env("FIRECLICK_HOME", &fc_home)
-        .output()
-        .expect("run conflict cli");
-    assert_eq!(conflict.status.code(), Some(2));
-    assert!(!fc_home.join("bin/fireclick").exists());
+    // 1. CLI `--stage-only --harness pi` AND `--stage-only --harness all` (STAGE-03) must exit 2
+    //    with JSON errors before touching disk.
+    for harness_arg in ["pi", "all"] {
+        let conflict = Command::new(fc_bin)
+            .args([
+                "--json",
+                "update",
+                "--from-repo",
+                &repo.display().to_string(),
+                "--stage-only",
+                "--harness",
+                harness_arg,
+            ])
+            .env("HOME", &home)
+            .env("FIRECLICK_HOME", &fc_home)
+            .output()
+            .expect("run conflict cli");
+        assert_eq!(
+            conflict.status.code(),
+            Some(2),
+            "expected exit 2 for --stage-only --harness {harness_arg}"
+        );
+        let err_json: Value =
+            serde_json::from_slice(&conflict.stderr).expect("parse conflict json error");
+        assert_eq!(err_json["isError"], json!(true));
+        assert!(!fc_home.join("bin/fireclick").exists());
+    }
 
     // 2. CLI `--from-repo <path> --stage-only --json` exits 0, stages binary + plugins, and
     //    leaves Antigravity and Pi untouched.
@@ -817,6 +978,7 @@ fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
     assert_eq!(parsed["stage_only"], json!(true));
     assert_eq!(parsed["binary_updated"], json!(true));
     assert_eq!(parsed["plugins_updated"], json!(true));
+    assert_eq!(parsed["mcp_recycled"], json!(0));
     assert_eq!(parsed["health"]["all_ok"], json!(true));
     assert_eq!(parsed["health"]["staged_plugins_version"], json!("0.9.2"));
     assert!(!home.join(".gemini/config/plugins/fireclick").exists());
@@ -824,4 +986,33 @@ fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
         fs::read_to_string(&pi_settings_path).expect("read pi"),
         "{\"packages\":[]}\n"
     );
+
+    // 3. STAGE-06 CLI regression: if `--from-repo` has a stale binary whose `--version-json`
+    //    does not match Cargo.toml, `--stage-only` reports `health.all_ok == false` and exits 1.
+    write_executable_script(
+        &repo.join("target/release/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.1\"}'\n",
+    );
+    let stale_bin_run = Command::new(fc_bin)
+        .args([
+            "--json",
+            "update",
+            "--from-repo",
+            &repo.display().to_string(),
+            "--stage-only",
+            "--force",
+        ])
+        .env("HOME", &home)
+        .env("FIRECLICK_HOME", &fc_home)
+        .output()
+        .expect("run stale bin cli");
+    assert_eq!(
+        stale_bin_run.status.code(),
+        Some(1),
+        "unmet stage-only postcondition must exit 1, stdout: {}",
+        String::from_utf8_lossy(&stale_bin_run.stdout)
+    );
+    let stale_parsed: Value =
+        serde_json::from_slice(&stale_bin_run.stdout).expect("parse stale json report");
+    assert_eq!(stale_parsed["health"]["all_ok"], json!(false));
 }

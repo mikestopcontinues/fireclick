@@ -337,20 +337,59 @@ fn probe_binary_version(bin_path: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
+const STAGED_PLUGIN_MANIFESTS: [&str; 5] = [
+    "plugins/antigravity/plugin.json",
+    "plugins/claude-code/.claude-plugin/plugin.json",
+    "plugins/codex/.codex-plugin/plugin.json",
+    "plugins/grok/.grok-plugin/plugin.json",
+    "plugins/pi/package.json",
+];
+
 fn read_staged_plugins_version(plugins_dir: &Path) -> Option<String> {
-    let candidates = [
-        plugins_dir.join("plugins/antigravity/plugin.json"),
-        plugins_dir.join("plugins/claude-code/.claude-plugin/plugin.json"),
-        plugins_dir.join("plugins/codex/.codex-plugin/plugin.json"),
-        plugins_dir.join("plugins/grok/.grok-plugin/plugin.json"),
-        plugins_dir.join("plugins/pi/package.json"),
-    ];
-    for c in candidates {
-        if let Some(v) = read_json_version(&c) {
-            return Some(v);
+    let mut expected: Option<String> = None;
+    for rel in STAGED_PLUGIN_MANIFESTS {
+        let ver = read_json_version(&plugins_dir.join(rel))?;
+        match &expected {
+            Some(first) if first != &ver => return None,
+            None => expected = Some(ver),
+            Some(_) => {}
         }
     }
-    None
+    expected
+}
+
+fn validate_staged_plugin_bundle(
+    stage_dir: &Path,
+    expected_version: &str,
+    source_desc: &str,
+) -> Result<(), CliError> {
+    for rel in STAGED_PLUGIN_MANIFESTS {
+        let manifest = stage_dir.join(rel);
+        let Some(ver) = read_json_version(&manifest) else {
+            return Err(CliError::Usage(format!(
+                "{source_desc} missing or invalid staged plugin manifest `{rel}`"
+            )));
+        };
+        if ver != expected_version {
+            return Err(CliError::Usage(format!(
+                "{source_desc} manifest `{rel}` version v{ver} does not match expected v{expected_version}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn stage_only_artifacts_ok(
+    health: &HostInstallHealth,
+    target_version: &str,
+    opts: &UpdateOptions,
+) -> bool {
+    let bin_ok = opts.plugins_only
+        || (health.installed_binary_exists
+            && health.installed_binary_version.as_deref() == Some(target_version));
+    let plugins_ok =
+        opts.binary_only || health.staged_plugins_version.as_deref() == Some(target_version);
+    bin_ok && plugins_ok
 }
 
 fn inspect_antigravity(paths: &HostPaths, expected_version: &str) -> HarnessHealth {
@@ -851,6 +890,111 @@ pub fn inspect_mcp_processes() -> Vec<McpProcessStatus> {
     out
 }
 
+fn canonicalize_binary_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    path.to_path_buf()
+}
+
+fn command_starts_with_path_prefix(cmd: &str, prefix: &Path) -> bool {
+    let prefix_str = prefix.to_string_lossy();
+    if prefix_str.is_empty() {
+        return false;
+    }
+    match cmd.strip_prefix(prefix_str.as_ref()) {
+        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_exe(pid: u32) -> Option<PathBuf> {
+    let raw = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let raw_str = raw.to_string_lossy();
+    if let Some(stripped) = raw_str.strip_suffix(" (deleted)") {
+        Some(PathBuf::from(stripped))
+    } else {
+        Some(raw)
+    }
+}
+
+fn mcp_process_matches_host(pid: u32, cmd: &str, paths: &HostPaths) -> bool {
+    let installed_bin = paths.installed_binary_path();
+    let target_bin = canonicalize_binary_path(&installed_bin);
+
+    // Handle paths containing spaces cleanly when argv0 matches raw or canonicalized binary path.
+    if command_starts_with_path_prefix(cmd, &installed_bin) {
+        let rest = &cmd[installed_bin.to_string_lossy().len()..];
+        return rest.split_whitespace().any(|tok| tok == "mcp");
+    }
+    if command_starts_with_path_prefix(cmd, &target_bin) {
+        let rest = &cmd[target_bin.to_string_lossy().len()..];
+        return rest.split_whitespace().any(|tok| tok == "mcp");
+    }
+
+    if !is_fireclick_mcp_command(cmd) {
+        return false;
+    }
+    let Some(argv0) = cmd.split_whitespace().next() else {
+        return false;
+    };
+
+    if argv0.contains('/') || argv0.contains(std::path::MAIN_SEPARATOR) {
+        return canonicalize_binary_path(Path::new(argv0)) == target_bin;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(exe) = linux_proc_exe(pid) {
+        return canonicalize_binary_path(&exe) == target_bin;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+
+    find_executable_in_path(argv0, &paths.path_env)
+        .is_some_and(|resolved| canonicalize_binary_path(&resolved) == target_bin)
+}
+
+pub fn inspect_mcp_processes_for_host(paths: &HostPaths) -> Vec<McpProcessStatus> {
+    let my_pid = std::process::id();
+    let Ok(output) = Command::new("ps").args(["-eo", "pid=,args="]).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, args_str)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        let cmd = args_str.trim();
+        if mcp_process_matches_host(pid, cmd, paths) {
+            out.push(McpProcessStatus {
+                pid,
+                command: cmd.to_string(),
+            });
+        }
+    }
+    out
+}
+
 fn is_fireclick_mcp_command(cmd: &str) -> bool {
     let mut tokens = cmd.split_whitespace();
     let Some(first) = tokens.next() else {
@@ -976,7 +1120,7 @@ pub fn inspect_host_health(
         staged_plugins_dir: plugins_dir.display().to_string(),
         staged_plugins_version: plugins_version,
         harnesses,
-        mcp_processes: inspect_mcp_processes(),
+        mcp_processes: inspect_mcp_processes_for_host(paths),
         remote,
         all_ok: bin_ok && harnesses_ok && remote_ok,
     }
@@ -1680,8 +1824,8 @@ fn reconcile_pi(paths: &HostPaths, plugin_root: &Path) -> Result<UpdateActionRes
     })
 }
 
-fn recycle_mcp_processes() -> usize {
-    let procs = inspect_mcp_processes();
+fn recycle_mcp_processes_for_host(paths: &HostPaths) -> usize {
+    let procs = inspect_mcp_processes_for_host(paths);
     let mut signaled = 0usize;
     for proc_info in procs {
         let status = Command::new("kill")
@@ -1709,7 +1853,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
     let previous_health = inspect_host_health(
         paths,
         env!("CARGO_PKG_VERSION"),
-        opts.check_only && opts.from_repo.is_none(),
+        opts.check_only && opts.from_repo.is_none() && opts.version.is_none(),
         opts.api_url.as_deref(),
     );
     let previous_version = previous_health
@@ -1762,19 +1906,16 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         let mut health =
             inspect_host_health(paths, &target_version, false, opts.api_url.as_deref());
         health.remote = remote_status.or(previous_health.remote);
-        let harnesses_ok = health
-            .harnesses
-            .iter()
-            .all(|h| matches!(h.status, HarnessStatus::Ok | HarnessStatus::NotInstalled));
-        let bin_matches = opts.plugins_only
-            || (health.installed_binary_exists
-                && health.installed_binary_version.as_deref() == Some(target_version.as_str()));
-        let plugins_match = opts.binary_only
-            || health.staged_plugins_version.as_deref() == Some(target_version.as_str());
-        let remote_up_to_date = health.remote.as_ref().is_none_or(|r| !r.update_available);
         health.all_ok = if opts.stage_only {
-            bin_matches && plugins_match && remote_up_to_date
+            stage_only_artifacts_ok(&health, &target_version, opts)
         } else {
+            let harnesses_ok = health
+                .harnesses
+                .iter()
+                .all(|h| matches!(h.status, HarnessStatus::Ok | HarnessStatus::NotInstalled));
+            let bin_matches = health.installed_binary_exists
+                && health.installed_binary_version.as_deref() == Some(target_version.as_str());
+            let remote_up_to_date = health.remote.as_ref().is_none_or(|r| !r.update_available);
             bin_matches && harnesses_ok && remote_up_to_date
         };
 
@@ -1889,7 +2030,6 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
     if !opts.binary_only {
         if let Some(ref repo) = opts.from_repo {
             let need_plugins = opts.force
-                || !staged_dir.join("plugins/antigravity/plugin.json").is_file()
                 || previous_health.staged_plugins_version.as_deref()
                     != Some(target_version.as_str());
 
@@ -1921,12 +2061,13 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     let _ = fs::remove_dir_all(&stage_dir);
                     return Err(err);
                 }
-                if !stage_dir.join("plugins/antigravity/plugin.json").is_file() {
+                if let Err(err) = validate_staged_plugin_bundle(
+                    &stage_dir,
+                    &target_version,
+                    &format!("staged repo '{}'", repo.display()),
+                ) {
                     let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(CliError::Usage(format!(
-                        "staged repo '{}' missing expected plugins/antigravity/plugin.json",
-                        repo.display()
-                    )));
+                    return Err(err);
                 }
                 swap_directory_atomically(&stage_dir, &staged_dir)?;
                 plugins_updated = true;
@@ -1940,28 +2081,42 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     ),
                 });
             }
-        } else {
-            let need_plugins = if local_ahead_of_remote {
-                false
-            } else {
-                opts.force
-                    || !staged_dir.join("plugins/antigravity/plugin.json").is_file()
-                    || previous_health.staged_plugins_version.as_deref()
-                        != Some(target_version.as_str())
-            };
-
-            if !need_plugins {
-                let detail = if local_ahead_of_remote {
-                    format!(
-                        "local v{target_version} is ahead of latest published release; skipping older bundle"
-                    )
-                } else {
-                    format!("staged bundle already at v{target_version}")
-                };
+        } else if local_ahead_of_remote {
+            let staged_matches =
+                previous_health.staged_plugins_version.as_deref() == Some(target_version.as_str());
+            if staged_matches {
                 actions.push(UpdateActionResult {
                     target: "plugins".to_string(),
                     status: "up_to_date".to_string(),
-                    detail,
+                    detail: format!("staged bundle already at v{target_version}"),
+                });
+            } else if opts.stage_only {
+                actions.push(UpdateActionResult {
+                    target: "plugins".to_string(),
+                    status: "failed".to_string(),
+                    detail: format!(
+                        "local v{target_version} is ahead of latest published release and staged plugins do not match v{target_version}; pass --from-repo or wait for v{target_version} release"
+                    ),
+                });
+            } else {
+                actions.push(UpdateActionResult {
+                    target: "plugins".to_string(),
+                    status: "up_to_date".to_string(),
+                    detail: format!(
+                        "local v{target_version} is ahead of latest published release; skipping older bundle"
+                    ),
+                });
+            }
+        } else {
+            let need_plugins = opts.force
+                || previous_health.staged_plugins_version.as_deref()
+                    != Some(target_version.as_str());
+
+            if !need_plugins {
+                actions.push(UpdateActionResult {
+                    target: "plugins".to_string(),
+                    status: "up_to_date".to_string(),
+                    detail: format!("staged bundle already at v{target_version}"),
                 });
             } else if opts.dry_run {
                 actions.push(UpdateActionResult {
@@ -1988,11 +2143,13 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     let _ = fs::remove_dir_all(&stage_dir);
                     return Err(err);
                 }
-                if !stage_dir.join("plugins/antigravity/plugin.json").is_file() {
+                if let Err(err) = validate_staged_plugin_bundle(
+                    &stage_dir,
+                    &target_version,
+                    PLUGINS_ARCHIVE_ASSET,
+                ) {
                     let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(CliError::Usage(format!(
-                        "{PLUGINS_ARCHIVE_ASSET} missing expected plugins/antigravity/plugin.json"
-                    )));
+                    return Err(err);
                 }
                 swap_directory_atomically(&stage_dir, &staged_dir)?;
                 plugins_updated = true;
@@ -2077,9 +2234,10 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         });
     }
 
-    // 4. Gracefully signal stale local MCP processes ONLY when the installed binary actually changed.
+    // 4. Gracefully signal stale local MCP processes ONLY when the installed binary actually changed,
+    //    strictly scoped to processes running this HostPaths installation's binary.
     let mcp_recycled = if !opts.dry_run && !opts.plugins_only && binary_changed {
-        recycle_mcp_processes()
+        recycle_mcp_processes_for_host(paths)
     } else {
         0
     };
@@ -2097,13 +2255,8 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
 
     let failed_action = actions.iter().any(|a| a.status == "failed");
     if opts.stage_only {
-        let bin_ok = opts.plugins_only
-            || (final_health.installed_binary_exists
-                && final_health.installed_binary_version.as_deref()
-                    == Some(target_version.as_str()));
-        let plugins_ok = opts.binary_only
-            || final_health.staged_plugins_version.as_deref() == Some(target_version.as_str());
-        final_health.all_ok = bin_ok && plugins_ok && !failed_action;
+        final_health.all_ok =
+            stage_only_artifacts_ok(&final_health, &target_version, opts) && !failed_action;
     } else if failed_action {
         final_health.all_ok = false;
     }
@@ -2322,6 +2475,21 @@ mod tests {
         )
         .expect("write agy manifest");
         fs::write(
+            repo.join("plugins/claude-code/.claude-plugin/plugin.json"),
+            r#"{"name":"fireclick","version":"0.8.0"}"#,
+        )
+        .expect("write claude manifest");
+        fs::write(
+            repo.join("plugins/codex/.codex-plugin/plugin.json"),
+            r#"{"name":"fireclick","version":"0.8.0"}"#,
+        )
+        .expect("write codex manifest");
+        fs::write(
+            repo.join("plugins/grok/.grok-plugin/plugin.json"),
+            r#"{"name":"fireclick","version":"0.8.0"}"#,
+        )
+        .expect("write grok manifest");
+        fs::write(
             repo.join("plugins/pi/package.json"),
             r#"{"name":"fireclick-pi","version":"0.8.0"}"#,
         )
@@ -2457,5 +2625,80 @@ mod tests {
                 repair_rep.actions
             );
         }
+    }
+
+    #[test]
+    fn read_staged_plugins_version_requires_all_five_matching_manifests() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        for rel in STAGED_PLUGIN_MANIFESTS {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, r#"{"name":"fireclick","version":"0.9.2"}"#).expect("write");
+        }
+        assert_eq!(read_staged_plugins_version(root).as_deref(), Some("0.9.2"));
+
+        // Version skew on a single manifest invalidates the whole staged bundle.
+        let codex_manifest = root.join("plugins/codex/.codex-plugin/plugin.json");
+        fs::write(&codex_manifest, r#"{"name":"fireclick","version":"0.9.1"}"#)
+            .expect("write skewed manifest");
+        assert_eq!(read_staged_plugins_version(root), None);
+
+        // Missing manifest invalidates the whole staged bundle even if antigravity matches.
+        fs::write(&codex_manifest, r#"{"name":"fireclick","version":"0.9.2"}"#)
+            .expect("restore codex manifest");
+        fs::remove_file(root.join("plugins/pi/package.json")).expect("remove pi manifest");
+        assert_eq!(read_staged_plugins_version(root), None);
+    }
+
+    #[test]
+    fn mcp_process_matches_host_scopes_recycling_to_installed_binary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_a = tmp.path().join("home a");
+        let fc_a = home_a.join(".agents/fireclick");
+        let bin_a = fc_a.join("bin/fireclick");
+        fs::create_dir_all(bin_a.parent().expect("parent")).expect("mkdir bin_a");
+        fs::write(&bin_a, "#!/bin/sh\n").expect("write bin_a");
+
+        let home_b = tmp.path().join("home-b");
+        let fc_b = home_b.join(".agents/fireclick");
+        let bin_b = fc_b.join("bin/fireclick");
+        fs::create_dir_all(bin_b.parent().expect("parent")).expect("mkdir bin_b");
+        fs::write(&bin_b, "#!/bin/sh\n").expect("write bin_b");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).expect("chmod a");
+            fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).expect("chmod b");
+        }
+
+        let paths_a = HostPaths {
+            home_dir: home_a,
+            fireclick_home: fc_a.clone(),
+            path_env: format!("{}:/usr/bin:/bin", fc_a.join("bin").display()),
+        };
+        let paths_b = HostPaths {
+            home_dir: home_b,
+            fireclick_home: fc_b,
+            path_env: "/usr/bin:/bin".to_string(),
+        };
+
+        let cmd_a = format!("{} --cwd /tmp/repo mcp", bin_a.display());
+        let cmd_b = format!("{} mcp", bin_b.display());
+        let cmd_non_mcp = format!("{} doctor", bin_a.display());
+
+        assert!(mcp_process_matches_host(999_991, &cmd_a, &paths_a));
+        assert!(!mcp_process_matches_host(999_991, &cmd_b, &paths_a));
+        assert!(!mcp_process_matches_host(999_991, &cmd_a, &paths_b));
+        assert!(!mcp_process_matches_host(999_991, &cmd_non_mcp, &paths_a));
+
+        // Bare `fireclick mcp` resolves strictly via `paths.path_env` to `paths.installed_binary_path()`.
+        assert!(mcp_process_matches_host(999_992, "fireclick mcp", &paths_a));
+        assert!(!mcp_process_matches_host(
+            999_992,
+            "fireclick mcp",
+            &paths_b
+        ));
     }
 }
