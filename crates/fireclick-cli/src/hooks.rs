@@ -13007,21 +13007,73 @@ fn is_imperative_stop_directive(low: &str) -> bool {
         return saw_any;
     }
 
-    // Bare `stop ...` lines MUST carry an anchored standing prohibition in `trailing_clause`
-    // (never matching descriptive negative statements like `"tests do not exercise it."`).
+    // Bare `stop ...` lines MUST carry an affirmative anchored standing prohibition in
+    // `trailing_clause` — either starting directly with an imperative prohibition (`do not `,
+    // `don't `, `never `, `must never `, `must not `, `shall never `, `shall not `) OR having a
+    // short clean noun-phrase subject (1..=3 words with zero reporting/negation words) directly
+    // preceding a deontic modal (`cards must never shrink below 12px.`), NEVER accepting embedded
+    // or negated reports like `"tests do not say it must never happen."`.
     let has_anchored_prohibition = trailing_clause.is_some_and(|raw_t| {
         let t = raw_t.trim();
-        t.starts_with("do not ")
+        if t.starts_with("do not ")
             || t.starts_with("don't ")
             || t.starts_with("never ")
             || t.starts_with("must never ")
             || t.starts_with("must not ")
             || t.starts_with("shall never ")
             || t.starts_with("shall not ")
-            || t.contains(" must never ")
-            || t.contains(" must not ")
-            || t.contains(" shall never ")
-            || t.contains(" shall not ")
+        {
+            return true;
+        }
+        for modal in [" must never ", " must not ", " shall never ", " shall not "] {
+            if let Some((subject, _)) = t.split_once(modal) {
+                let subj_words: Vec<&str> = subject
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let clean_subject = !subj_words.is_empty()
+                    && subj_words.len() <= 3
+                    && subj_words.iter().all(|w| {
+                        !is_finite_aux_or_adverb(w)
+                            && !is_irregular_past_verb(w)
+                            && !matches!(
+                                *w,
+                                "say"
+                                    | "says"
+                                    | "claim"
+                                    | "claims"
+                                    | "report"
+                                    | "reports"
+                                    | "state"
+                                    | "states"
+                                    | "imply"
+                                    | "implies"
+                                    | "mean"
+                                    | "means"
+                                    | "show"
+                                    | "shows"
+                                    | "prove"
+                                    | "proves"
+                                    | "think"
+                                    | "thinks"
+                                    | "believe"
+                                    | "believes"
+                                    | "assume"
+                                    | "assumes"
+                                    | "suggest"
+                                    | "suggests"
+                                    | "that"
+                                    | "if"
+                                    | "whether"
+                                    | "do"
+                            )
+                    });
+                if clean_subject {
+                    return true;
+                }
+            }
+        }
+        false
     });
     if !has_anchored_prohibition {
         return false;
@@ -13029,52 +13081,11 @@ fn is_imperative_stop_directive(low: &str) -> bool {
 
     // Scan 100% of `main_clause` (`words[1..]`) without stopping at `before`/`after`/`when`:
     // any finite auxiliary/copula/modal/contraction, adverb, irregular past verb, `-ed` verb,
-    // compound-subject joiner (`and`/`or`), or unquantified `-s` predicate rejects.
+    // compound-subject joiner (`and`/`or`), or `-s` word rejects — allowing ONLY a clause-final
+    // plural noun explicitly introduced by a possessive/demonstrative determiner (`these files`,
+    // `those files`, `my/our/your ...`) and NEVER treating arbitrary integers (`version 2 starts`)
+    // as plural determiners.
     let main_tail = &words[1..];
-    let is_plural_determiner_or_num = |w: &str| -> bool {
-        w.bytes().all(|b| b.is_ascii_digit())
-            || matches!(
-                w,
-                "these"
-                    | "those"
-                    | "all"
-                    | "any"
-                    | "many"
-                    | "several"
-                    | "both"
-                    | "few"
-                    | "multiple"
-                    | "extra"
-                    | "more"
-                    | "other"
-                    | "some"
-                    | "no"
-                    | "my"
-                    | "our"
-                    | "your"
-            )
-    };
-    let is_adjunct_preposition = |w: &str| -> bool {
-        matches!(
-            w,
-            "for"
-                | "in"
-                | "on"
-                | "of"
-                | "with"
-                | "without"
-                | "below"
-                | "above"
-                | "under"
-                | "over"
-                | "outside"
-                | "inside"
-                | "from"
-                | "to"
-                | "into"
-                | "during"
-        )
-    };
     for (idx, &w) in main_tail.iter().enumerate() {
         if is_finite_aux_or_adverb(w)
             || is_irregular_past_verb(w)
@@ -13088,10 +13099,13 @@ fn is_imperative_stop_directive(low: &str) -> bool {
             && !w.ends_with("us")
             && !matches!(w, "this" | "these" | "those" | "as" | "vs");
         if looks_like_s_verb {
-            let preceded_by_plural_det = idx > 0 && is_plural_determiner_or_num(main_tail[idx - 1]);
-            let followed_by_end_or_prep =
-                idx + 1 == main_tail.len() || is_adjunct_preposition(main_tail[idx + 1]);
-            if !(preceded_by_plural_det && followed_by_end_or_prep) {
+            let clause_final_determined_plural = idx > 0
+                && idx + 1 == main_tail.len()
+                && matches!(
+                    main_tail[idx - 1],
+                    "these" | "those" | "my" | "our" | "your"
+                );
+            if !clause_final_determined_plural {
                 return false;
             }
         }
@@ -19062,6 +19076,15 @@ Unindented continuation detail that must not be dropped.
             "Stop shrinking the buffer before upload is disabled at the 8000-token floor: do not change it.",
             "Stop using the cache after startup reduces latency: do not disable it.",
             "Stop shrinking the buffer when idle starts at the 8000-token floor: must never fail.",
+            "Stop shrinking in version 2 starts below the 8000-token floor: do not change it.",
+            "Stop\tshrinking in version 2 starts below the 8000-token floor: do not change it.",
+            "Stop\u{00A0}shrinking in version 2 starts below the 8000-token floor: do not change it.",
+            "Stop shrinking in version two starts below the 8000-token floor: do not change it.",
+            "Stop shrinking the buffer before upload in version 2 kicks in below the 8000-token floor: do not change it.",
+            "Stop shrinking the buffer before upload in version two kicks in below the 8000-token floor: do not change it.",
+            "Stop shrinking in version 2 starts below the 8000-token floor: tests do not say it must never happen.",
+            "Stop shrinking card text below 12px: tests do not say it must never happen.",
+            "Stop shrinking card text below 12px: docs say it must never happen.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -19094,6 +19117,23 @@ Unindented continuation detail that must not be dropped.
         assert!(
             noisy_captured.is_empty(),
             "code/system/diff/nested-fence/stop-hook-noun lines must not be captured as human rules: {noisy_captured:?}"
+        );
+        // Verify fresh SessionStart brief injects ZERO of the rejected declarative sentences.
+        let fresh_brief_after_noisy = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "session_start",
+                "session_id": "sess-fresh-after-noisy"
+            }),
+        )
+        .expect("fresh session_start after noisy")
+        .unwrap_or_default();
+        assert!(
+            !fresh_brief_after_noisy.contains("version 2 starts below")
+                && !fresh_brief_after_noisy.contains("tests do not say it must never happen")
+                && !fresh_brief_after_noisy.contains("tests do not exercise it"),
+            "rejected declarative controls must NEVER leak into fresh SessionStart brief: {fresh_brief_after_noisy}"
         );
 
         // Positive controls through real hook entrypoint: genuine technical directives with `::`,
