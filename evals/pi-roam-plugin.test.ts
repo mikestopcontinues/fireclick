@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 // Comprehensive unit + live end-to-end verification suite for `plugins/pi-roam` (`fireclick.harness`).
 // Exercises:
-//   1. `resolveFireclickBinary` per-env.id caching (Mac vs SSH host isolation) & PATH fallback TTL
-//   2. `beforeRequest` Durable memo deduplication, KV-cache prefix replay, and compaction reset
-//   3. `beforeTool` guardrail blocking, read-only / self-tool / recursive-bash skip, and nested advisory bubbling
-//   4. `afterTool` staged+post notice injection, nested Code Mode parent bubbling, and 0-ms abort/synthetic skip
-//   5. `onRunEnd` paginated EntryRecord -> transcript conversion and Stop archiving dispatch
-//   6. Process timeout kill (`proc.close()`) & fail-open behavior when `fireclick` is missing
-//   7. Live end-to-end integration against the REAL compiled `fireclick` binary (L0 brief, real PreToolUse block, real L2 Stop archive)
+//   1. Classifiers, surrogate-safe Unicode truncation, and lone-surrogate sanitization
+//   2. `resolveFireclickBinary` per-env.id caching, positive TTL expiry, and start-failure invalidation
+//   3. `beforeRequest` real `SessionStart` + `before_agent_start` Turn-1 handshake, Durable memo KV-cache
+//      stability, transient-failure non-memoization, and durable compaction-epoch resets
+//   4. `beforeTool` guardrail blocking, read-only / self-tool / recursive-bash skip, and nested advisory bubbling
+//   5. `afterTool` staged+post notice injection, deduplication/caps, nested Code Mode bubbling, and abort skip
+//   6. `onRunEnd` full multi-page pagination (>200 entries) with deterministic per-batch `event_id`s
+//   7. End-to-end deadline + `withCancel` propagation across stalled `resolveEnv`, `fileInfo`, and `start()`
+//      (including late-resolving `proc.close()` cleanup) and LRU conversation map bounds
+//   8. Live end-to-end integration against the REAL compiled `fireclick` binary (SessionStart fingerprint,
+//      L0 brief, PreToolUse block, Unicode boundary hook payloads, split UTF-8 stdout, and real L2 Stop
+//      archival with JSON-parsed 0-hit pre-check, exact `session_id` match, `sessions read`, and replay idempotency)
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -16,6 +21,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -30,10 +37,14 @@ import {
   isFireclickSelfTool,
   isPureReadOnlyPreTool,
   isRecursiveFireclickShellCommand,
+  replaceLoneSurrogates,
   sanitizeMessagesForStopHook,
+  summarizeToolOutputForHook,
+  truncateUnicodeSafe,
   type RoamEntryRecord,
   type RoamExecutionEnv,
   type RoamHookApiLike,
+  type RoamMachineProcess,
   type RoamMachineProcessOptions,
   type RoamMachineProcessStarter,
   type RoamMessage,
@@ -53,31 +64,14 @@ function isExecutable(filePath: string): boolean {
   }
 }
 
-function resolveMainWorktreeRoot(): string | null {
-  const res = spawnSync("git", ["-C", REPO_ROOT, "rev-parse", "--git-common-dir"], {
-    encoding: "utf8",
-  });
-  if (res.status !== 0) return null;
-  const raw = res.stdout.trim();
-  if (raw.length === 0) return null;
-  return resolve(REPO_ROOT, raw, "..");
-}
-
 function resolveCompiledFireclickBinary(): string {
   const explicit = process.env["FIRECLICK_BIN"];
   if (explicit !== undefined && isExecutable(explicit)) return explicit;
 
   const candidates = [
-    join(REPO_ROOT, "target/release/fireclick"),
     join(REPO_ROOT, "target/debug/fireclick"),
+    join(REPO_ROOT, "target/release/fireclick"),
   ];
-  const mainRoot = resolveMainWorktreeRoot();
-  if (mainRoot !== null && mainRoot !== REPO_ROOT) {
-    candidates.push(
-      join(mainRoot, "target/release/fireclick"),
-      join(mainRoot, "target/debug/fireclick"),
-    );
-  }
   for (const candidate of candidates) {
     if (isExecutable(candidate)) return candidate;
   }
@@ -146,6 +140,20 @@ function createMockEnv(
   };
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 describe("plugins/pi-roam core classifiers & sanitizers", () => {
   it("classifies self-tools, read-only tools, recursive bash commands, and harness diagnostics", () => {
     assert.equal(isFireclickSelfTool("fc_status"), true);
@@ -172,6 +180,50 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
       hasHarnessSynthesisDiagnostic([{ severity: "info", message: "ok", code: "custom_note" }]),
       false,
     );
+  });
+
+  it("truncates supplementary Unicode safely without splitting UTF-16 surrogate pairs", () => {
+    // Emoji `🚀` is 2 UTF-16 code units (\uD83D\uDE80).
+    assert.equal(truncateUnicodeSafe("a🚀b", 2), "a");
+    assert.equal(truncateUnicodeSafe("a🚀b", 3), "a🚀");
+    assert.equal(truncateUnicodeSafe("🚀", 1), "");
+    assert.equal(replaceLoneSurrogates(`ok\uD83Dmid\uDE80end`), "ok\uFFFDmid\uFFFDend");
+
+    // Place a 2-unit emoji right across the 16,384 code-unit truncation boundary.
+    const boundaryStr = `${"x".repeat(16_383)}🚀tail`;
+    const toolOut = summarizeToolOutputForHook([{ type: "text", text: boundaryStr }]);
+    assert.equal(toolOut.length, 1);
+    const firstOut = toolOut[0];
+    const clippedText =
+      firstOut !== undefined && typeof firstOut["text"] === "string" ? firstOut["text"] : "";
+    assert.equal(
+      hasLoneSurrogate(clippedText),
+      false,
+      "tool output must have zero lone surrogates",
+    );
+    assert.match(clippedText, /\.\.\.\[truncated\]$/);
+
+    const stopSanitized = sanitizeMessagesForStopHook([
+      {
+        id: "u1",
+        kind: "pi.user",
+        model: [{ role: "user", content: boundaryStr, timestamp: 1 }],
+      },
+      {
+        id: "a1",
+        kind: "pi.assistant",
+        model: [
+          { role: "assistant", content: [{ type: "text", text: boundaryStr }], timestamp: 2 },
+        ],
+      },
+    ]);
+    const stopUserContent = stopSanitized.messages[0]?.content;
+    assert.equal(typeof stopUserContent, "string");
+    assert.equal(
+      hasLoneSurrogate(typeof stopUserContent === "string" ? stopUserContent : ""),
+      false,
+    );
+    assert.equal(hasLoneSurrogate(stopSanitized.lastAssistantMessage), false);
   });
 
   it("sanitizes EntryRecord model messages and extracts lastAssistantMessage cleanly", () => {
@@ -240,14 +292,13 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
 });
 
 describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)", () => {
-  it("resolves binary independently per env.id, memoizes turns for KV-cache stability, and handles compaction reset", async () => {
+  it("dispatches real SessionStart + before_agent_start on Turn 1, memoizes turns for KV-cache stability, and resets cleanly on compaction", async () => {
     const calls: RecordedProcessCall[] = [];
     let currentEnv = createMockEnv(
       "ssh:remote-box",
       "/srv/work/app",
       "/remote/.agents/fireclick/bin/fireclick",
     );
-    let turnCounter = 0;
 
     const starter: RoamMachineProcessStarter<undefined> = {
       start: async (env, options: RoamMachineProcessOptions) => {
@@ -262,12 +313,17 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           },
           closeStdin() {
             calls.push({ envId: env.id, cwd: env.cwd, argv: options.argv, stdin: stdinBuf });
-            turnCounter += 1;
             const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
-            const reply =
-              parsed["source"] === "compact"
-                ? { hookSpecificOutput: { additionalContext: "[RESUMED AFTER COMPACT]" } }
-                : { hookSpecificOutput: { additionalContext: `[BRIEF-${String(turnCounter)}]` } };
+            let reply: Record<string, unknown> = {};
+            if (parsed["hook_event_name"] === "SessionStart") {
+              reply = { hookSpecificOutput: { additionalContext: "[SESSION-BRIEF-1]" } };
+            } else if (parsed["source"] === "compact") {
+              reply = { hookSpecificOutput: { additionalContext: "[RESUMED AFTER COMPACT]" } };
+            } else if (parsed["prompt"] === "Start task 1") {
+              reply = { hookSpecificOutput: { additionalContext: "[TURN-1-SKILLS]" } };
+            } else if (parsed["prompt"] === "Follow-up task 2") {
+              reply = { hookSpecificOutput: { additionalContext: "[TURN-2-DELTA]" } };
+            }
             options.onStdout(new TextEncoder().encode(JSON.stringify(reply)));
             resolveExit(0);
           },
@@ -289,9 +345,9 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     const userTurn1: RoamMessage = { role: "user", content: "Start task 1", timestamp: 1000 };
     const apiRun1 = createMockHookApi("gen-1", "conv-main");
 
-    // Round 1 of Turn 1: invokes fireclick on the SSH env with SessionStart.
+    // Round 1 of Turn 1: invokes SessionStart then before_agent_start on SSH env.
     const r1 = await bridge.beforeRequest({ messages: [userTurn1] }, apiRun1, undefined);
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 2);
     assert.deepEqual(calls[0]?.argv, [
       "/remote/.agents/fireclick/bin/fireclick",
       "--cwd",
@@ -299,11 +355,16 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "hook",
       "pi",
     ]);
-    const payload1 = JSON.parse(calls[0]?.stdin ?? "{}") as Record<string, unknown>;
-    assert.equal(payload1["hookEventName"], "SessionStart");
-    assert.equal(payload1["session_id"], formatRoamSessionId("sess-1", "conv-main"));
-    assert.equal(payload1["model"], "anthropic/claude-sonnet-5");
-    assert.equal(r1?.messages[0]?.content, "Start task 1\n\n[BRIEF-1]");
+    const startPayload = JSON.parse(calls[0]?.stdin ?? "{}") as Record<string, unknown>;
+    const turnPayload = JSON.parse(calls[1]?.stdin ?? "{}") as Record<string, unknown>;
+    assert.equal(startPayload["hook_event_name"], "SessionStart");
+    assert.equal(startPayload["hookEventName"], "SessionStart");
+    assert.equal(startPayload["session_id"], formatRoamSessionId("sess-1", "conv-main"));
+    assert.equal(startPayload["model"], "anthropic/claude-sonnet-5");
+    assert.equal(turnPayload["hook_event_name"], "before_agent_start");
+    assert.equal(turnPayload["hookEventName"], "UserPromptSubmit");
+    assert.equal(turnPayload["prompt"], "Start task 1");
+    assert.equal(r1?.messages[0]?.content, "Start task 1\n\n[SESSION-BRIEF-1]\n\n[TURN-1-SKILLS]");
 
     // Round 2 of Turn 1 (same GenerationTask after tool call): 0 extra subprocesses, identical prefix!
     const r1Round2 = await bridge.beforeRequest(
@@ -316,32 +377,395 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       apiRun1,
       undefined,
     );
-    assert.equal(calls.length, 1, "Round 2 of the same generation must reuse Durable memo");
-    assert.equal(r1Round2?.messages[0]?.content, "Start task 1\n\n[BRIEF-1]");
+    assert.equal(calls.length, 2, "Round 2 of the same generation must reuse Durable memo");
+    assert.equal(
+      r1Round2?.messages[0]?.content,
+      "Start task 1\n\n[SESSION-BRIEF-1]\n\n[TURN-1-SKILLS]",
+    );
+
+    // Turn 2 (no compaction): only before_agent_start fires (1 call), Turn 1 prefix stays identical!
+    const userTurn2: RoamMessage = { role: "user", content: "Follow-up task 2", timestamp: 1500 };
+    const apiRun2 = createMockHookApi("gen-2", "conv-main");
+    const r2 = await bridge.beforeRequest({ messages: [userTurn1, userTurn2] }, apiRun2, undefined);
+    assert.equal(calls.length, 3);
+    assert.equal(r2?.messages[0]?.content, "Start task 1\n\n[SESSION-BRIEF-1]\n\n[TURN-1-SKILLS]");
+    assert.equal(r2?.messages[1]?.content, "Follow-up task 2\n\n[TURN-2-DELTA]");
 
     // Switch conversation to a different machine env without installed binary -> falls back to PATH `fireclick`.
+    // Trigger compaction -> pre-compaction briefs are cleared and Turn 3 sends `source: "compact"`.
     currentEnv = createMockEnv("local:mac", "/tmp/local-repo", null);
     bridge.beforeCompact("conv-main");
 
-    const userTurn2: RoamMessage = {
+    const userTurn3: RoamMessage = {
       role: "user",
       content: "Continue after compact",
       timestamp: 2000,
     };
-    const apiRun2 = createMockHookApi("gen-2", "conv-main");
-    const r2 = await bridge.beforeRequest({ messages: [userTurn1, userTurn2] }, apiRun2, undefined);
+    const apiRun3 = createMockHookApi("gen-3", "conv-main");
+    const r3 = await bridge.beforeRequest({ messages: [userTurn3] }, apiRun3, undefined);
 
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls[1]?.argv, ["fireclick", "--cwd", "/tmp/local-repo", "hook", "pi"]);
-    const payload2 = JSON.parse(calls[1]?.stdin ?? "{}") as Record<string, unknown>;
-    assert.equal(payload2["hookEventName"], "UserPromptSubmit");
-    assert.equal(payload2["source"], "compact");
-    // Cross-turn KV-cache stability: Turn 1 keeps [BRIEF-1] and Turn 2 gets [RESUMED AFTER COMPACT].
-    assert.equal(r2?.messages[0]?.content, "Start task 1\n\n[BRIEF-1]");
-    assert.equal(r2?.messages[1]?.content, "Continue after compact\n\n[RESUMED AFTER COMPACT]");
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls[3]?.argv, ["fireclick", "--cwd", "/tmp/local-repo", "hook", "pi"]);
+    const payload3 = JSON.parse(calls[3]?.stdin ?? "{}") as Record<string, unknown>;
+    assert.equal(payload3["hook_event_name"], "before_agent_start");
+    assert.equal(payload3["source"], "compact");
+    assert.equal(r3?.messages[0]?.content, "Continue after compact\n\n[RESUMED AFTER COMPACT]");
   });
 
-  it("enforces PreToolUse blocks, bubbles nested Code Mode notices to parent, skips aborts, and cleans up timeouts", async () => {
+  it("preserves compaction reset and avoids memoizing null on transient failures, and invalidates memo on epoch bump", async () => {
+    let shouldFail = true;
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    const env = createMockEnv("local:retry", "/tmp/ws", "/bin/fireclick-mock");
+
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        let stdinBuf = "";
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write(data) {
+            stdinBuf += typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+          closeStdin() {
+            const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
+            seenPayloads.push(parsed);
+            if (shouldFail) {
+              resolveExit(1);
+              return;
+            }
+            const tag = parsed["source"] === "compact" ? "[COMPACT-RECOVERED]" : "[OK]";
+            options.onStdout(
+              new TextEncoder().encode(
+                JSON.stringify({ hookSpecificOutput: { additionalContext: tag } }),
+              ),
+            );
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+
+    const bridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-retry",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+    });
+
+    const api = createMockHookApi("gen-retry", "conv-retry");
+    const msg: RoamMessage = { role: "user", content: "Resume work", timestamp: 3000 };
+
+    bridge.beforeCompact("conv-retry");
+    // Attempt 1 fails transiently -> must NOT consume compaction reset or memoize `null`.
+    const failed = await bridge.beforeRequest({ messages: [msg] }, api, undefined);
+    assert.equal(failed, undefined);
+
+    // Attempt 2 succeeds on the SAME GenerationTask API -> still carries `source: "compact"`!
+    shouldFail = false;
+    const recovered = await bridge.beforeRequest({ messages: [msg] }, api, undefined);
+    assert.ok(recovered !== undefined);
+    const recoveredContent = recovered.messages[0]?.content;
+    assert.equal(typeof recoveredContent, "string");
+    assert.match(
+      typeof recoveredContent === "string" ? recoveredContent : "",
+      /\[COMPACT-RECOVERED\]/,
+    );
+    const recoveryPayloads = seenPayloads.slice(-2);
+    assert.ok(
+      recoveryPayloads.some((p) => p["source"] === "compact"),
+      "retry after transient failure must still transmit source='compact'",
+    );
+
+    // Bump compaction epoch again even on the same API -> invalidates prior epoch memo!
+    const countBeforeBump = seenPayloads.length;
+    bridge.beforeCompact("conv-retry");
+    const afterSecondCompact = await bridge.beforeRequest({ messages: [msg] }, api, undefined);
+    assert.ok(seenPayloads.length > countBeforeBump, "epoch bump must bypass stale epoch memo");
+    const secondCompactContent = afterSecondCompact?.messages[0]?.content;
+    assert.equal(typeof secondCompactContent, "string");
+    assert.match(
+      typeof secondCompactContent === "string" ? secondCompactContent : "",
+      /\[COMPACT-RECOVERED\]/,
+    );
+  });
+
+  it("expires positive binary cache after TTL and invalidates/retries once when cached binary fails to launch", async () => {
+    let fakeNow = 10_000;
+    let fileInfoCalls = 0;
+    let currentInstalledPath: string | null = "/opt/v1/fireclick";
+    let failV1Start = false;
+    const launchedBins: string[] = [];
+
+    const env: RoamExecutionEnv<undefined> = {
+      id: "ssh:ttl-box",
+      cwd: "/srv/repo",
+      absolutePath: async () => ({
+        ok: true,
+        value: currentInstalledPath ?? "/opt/missing/fireclick",
+      }),
+      fileInfo: async (path) => {
+        fileInfoCalls += 1;
+        if (currentInstalledPath !== null && path === currentInstalledPath) {
+          return { ok: true, value: { kind: "file" } };
+        }
+        return { ok: false, error: new Error("ENOENT") };
+      },
+    };
+
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        const bin = options.argv[0] ?? "";
+        launchedBins.push(bin);
+        if (failV1Start && bin === "/opt/v1/fireclick") {
+          throw new Error("ENOENT: binary moved");
+        }
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write() {},
+          closeStdin() {
+            options.onStdout(new TextEncoder().encode(JSON.stringify({ ok: true })));
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+
+    const bridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-ttl",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+      now: () => fakeNow,
+    });
+
+    // 1. Initial call populates positive cache; immediate second call hits cache (0 extra fileInfo).
+    assert.deepEqual(
+      await bridge.invokeHook("c1", { hook_event_name: "tool_call" }, 500, undefined),
+      {
+        ok: true,
+      },
+    );
+    assert.deepEqual(
+      await bridge.invokeHook("c1", { hook_event_name: "tool_call" }, 500, undefined),
+      {
+        ok: true,
+      },
+    );
+    assert.equal(fileInfoCalls, 1);
+
+    // 2. Advance past 5-minute positive TTL -> re-stats binary path.
+    fakeNow += 5 * 60_000 + 1;
+    assert.deepEqual(
+      await bridge.invokeHook("c1", { hook_event_name: "tool_call" }, 500, undefined),
+      {
+        ok: true,
+      },
+    );
+    assert.equal(fileInfoCalls, 2);
+
+    // 3. Cached `/opt/v1/fireclick` disappears before TTL expires -> start throws -> invalidates cache
+    //    and retries once using PATH fallback `fireclick`!
+    failV1Start = true;
+    currentInstalledPath = null;
+    const recovered = await bridge.invokeHook(
+      "c1",
+      { hook_event_name: "tool_call" },
+      500,
+      undefined,
+    );
+    assert.deepEqual(recovered, { ok: true });
+    assert.deepEqual(launchedBins.slice(-2), ["/opt/v1/fireclick", "fireclick"]);
+  });
+
+  it("enforces one end-to-end deadline with withCancel across stalled resolveEnv, fileInfo, and late-resolving start()", async () => {
+    // 1. Stalled resolveEnv
+    let cancelCount = 0;
+    const stalledResolveBridge = new FireclickRoamBridge<{ aborted: boolean }>({
+      sessionId: "sess-to-1",
+      memoKey: "fireclick.harness.turn-brief",
+      withCancel: (ctx) => ({
+        context: ctx,
+        cancel: () => {
+          cancelCount += 1;
+          ctx.aborted = true;
+        },
+      }),
+      resolveEnv: async () => new Promise(() => {}),
+      getStarter: () => ({
+        start: async () => {
+          throw new Error("should not reach start");
+        },
+      }),
+    });
+    const ctx1 = { aborted: false };
+    const t0 = Date.now();
+    const res1 = await stalledResolveBridge.invokeHook("c1", {}, 40, ctx1);
+    assert.equal(res1, null);
+    assert.equal(ctx1.aborted, true, "withCancel must be invoked on resolveEnv timeout");
+    assert.equal(cancelCount, 1);
+    assert.ok(Date.now() - t0 < 1000);
+
+    // 2. Stalled fileInfo
+    const stalledFileInfoEnv: RoamExecutionEnv<{ aborted: boolean }> = {
+      id: "ssh:stall-stat",
+      cwd: "/tmp/ws",
+      absolutePath: async () => ({ ok: true, value: "/bin/fc" }),
+      fileInfo: async () => new Promise(() => {}),
+    };
+    const stalledFileInfoBridge = new FireclickRoamBridge<{ aborted: boolean }>({
+      sessionId: "sess-to-2",
+      memoKey: "fireclick.harness.turn-brief",
+      withCancel: (ctx) => ({
+        context: ctx,
+        cancel: () => {
+          ctx.aborted = true;
+        },
+      }),
+      resolveEnv: async () => stalledFileInfoEnv,
+      getStarter: () => ({
+        start: async () => {
+          throw new Error("should not reach start");
+        },
+      }),
+    });
+    const ctx2 = { aborted: false };
+    const res2 = await stalledFileInfoBridge.invokeHook("c1", {}, 40, ctx2);
+    assert.equal(res2, null);
+    assert.equal(ctx2.aborted, true, "withCancel must be invoked on fileInfo timeout");
+
+    // 3. Stalled starter.start() that resolves AFTER timeout -> late process MUST be closed!
+    let resolveLateStart!: (proc: RoamMachineProcess) => void;
+    let lateProcClosed = false;
+    const stalledStartBridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-to-3",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => createMockEnv("local:late-start", "/tmp/ws", "/bin/fc"),
+      getStarter: () => ({
+        start: () =>
+          new Promise<RoamMachineProcess>((res) => {
+            resolveLateStart = res;
+          }),
+      }),
+    });
+    const res3 = await stalledStartBridge.invokeHook("c1", {}, 40, undefined);
+    assert.equal(res3, null);
+    resolveLateStart({
+      write() {},
+      closeStdin() {},
+      close() {
+        lateProcClosed = true;
+      },
+      exited: new Promise(() => {}),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(lateProcClosed, true, "late-resolving process after timeout must be closed");
+  });
+
+  it("paginates onRunEnd across >200 entries without dropping tail entries or final lastAssistantMessage", async () => {
+    const dispatched: Array<Record<string, unknown>> = [];
+    const env = createMockEnv("local:pages", "/tmp/ws", "/bin/fc");
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, _options) => {
+        let stdinBuf = "";
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write(data) {
+            stdinBuf += typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+          closeStdin() {
+            dispatched.push(JSON.parse(stdinBuf) as Record<string, unknown>);
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+
+    const bridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-pages",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+    });
+
+    // Build 250 entries across 3 pages (100 + 100 + 50), with the true final answer at entry #250.
+    const allEntries: RoamEntryRecord[] = [];
+    for (let i = 1; i <= 250; i += 1) {
+      allEntries.push(
+        i % 2 === 1
+          ? {
+              id: `e${String(i)}`,
+              kind: "pi.user",
+              model: [{ role: "user", content: `prompt-${String(i)}`, timestamp: i }],
+            }
+          : {
+              id: `e${String(i)}`,
+              kind: "pi.assistant",
+              model: [
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: `answer-${String(i)}` }],
+                  timestamp: i,
+                },
+              ],
+            },
+      );
+    }
+
+    const runEndApi: RoamRunEndApiLike<undefined> = {
+      conversationId: "conv-pages",
+      entries: async (_query, limit, cursor) => {
+        const start = cursor !== undefined ? Number(cursor) : 0;
+        const slice = allEntries.slice(start, start + limit);
+        const nextIdx = start + slice.length;
+        return {
+          items: slice,
+          nextCursor: nextIdx < allEntries.length ? String(nextIdx) : undefined,
+        };
+      },
+    };
+
+    await bridge.onRunEnd(
+      { kind: "answered", taskId: "gen-250", first: "e1", last: "e250" },
+      runEndApi,
+      undefined,
+    );
+
+    assert.equal(dispatched.length, 3, "expected 3 paginated Stop batches for 250 entries");
+    assert.equal(dispatched[0]?.["event_id"], "pi-roam-run-end-gen-250");
+    assert.equal(dispatched[1]?.["event_id"], "pi-roam-run-end-gen-250-p1");
+    assert.equal(dispatched[2]?.["event_id"], "pi-roam-run-end-gen-250-p2");
+    assert.equal(dispatched[0]?.["last_assistant_message"], "");
+    assert.equal(dispatched[1]?.["last_assistant_message"], "");
+    assert.equal(dispatched[2]?.["last_assistant_message"], "answer-250");
+
+    const totalArchivedMessages = dispatched.reduce((sum, batch) => {
+      const msgs = Array.isArray(batch["messages"]) ? batch["messages"] : [];
+      return sum + msgs.length;
+    }, 0);
+    assert.equal(totalArchivedMessages, 250, "all 250 entries must be archived without truncation");
+  });
+
+  it("enforces PreToolUse blocks, bubbles & deduplicates/caps nested Code Mode notices, skips aborts, and cleans up timeouts", async () => {
     const calls: RecordedProcessCall[] = [];
     let closedTimedOut = false;
     const env = createMockEnv("local:test", "/tmp/ws", "/bin/fireclick-mock");
@@ -367,7 +791,6 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
             const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
             const toolInput = (parsed["tool_input"] ?? {}) as Record<string, unknown>;
             if (toolInput["path"] === "hang.ts") {
-              // Simulate hung subprocess to verify timeout cleanup.
               return;
             }
             if (parsed["hookEventName"] === "PreToolUse" && toolInput["path"] === "frozen.ts") {
@@ -391,6 +814,22 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
                     hookSpecificOutput: {
                       additionalContext:
                         '<skill_context name="rust-stack">use Result</skill_context>',
+                    },
+                  }),
+                ),
+              );
+              resolveExit(0);
+              return;
+            }
+            if (
+              parsed["hookEventName"] === "PostToolUse" &&
+              typeof toolInput["noticeTag"] === "string"
+            ) {
+              options.onStdout(
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    hookSpecificOutput: {
+                      additionalContext: `[notice-${toolInput["noticeTag"]}]`,
                     },
                   }),
                 ),
@@ -441,23 +880,34 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     );
     assert.deepEqual(blocked, { block: "frozen.ts is locked by human rule" });
 
-    // 3. Nested Code Mode tool call bubbles PostToolUse notice to outer `codemode` call output.
-    const innerRes = await bridge.afterTool(
-      {
-        id: "inner-1",
-        name: "edit",
-        arguments: { path: "inner.rs" },
-        parent: { taskId: "cm-task", callId: "cm-outer" },
-      },
-      { output: [{ type: "text", text: "ok" }] },
-      api,
-      undefined,
-    );
-    assert.equal(
-      innerRes,
-      undefined,
-      "nested tool output must not be polluted before script sees it",
-    );
+    // 3. Nested Code Mode tool calls bubble notices to outer `codemode` call output, deduplicated & capped at 16.
+    for (let i = 0; i < 2; i += 1) {
+      const innerRes = await bridge.afterTool(
+        {
+          id: `inner-dup-${String(i)}`,
+          name: "edit",
+          arguments: { path: "inner.rs" },
+          parent: { taskId: "cm-task", callId: "cm-outer" },
+        },
+        { output: [{ type: "text", text: "ok" }] },
+        api,
+        undefined,
+      );
+      assert.equal(innerRes, undefined);
+    }
+    for (let i = 0; i < 20; i += 1) {
+      await bridge.afterTool(
+        {
+          id: `inner-many-${String(i)}`,
+          name: "edit",
+          arguments: { noticeTag: String(i) },
+          parent: { taskId: "cm-task", callId: "cm-outer" },
+        },
+        { output: [{ type: "text", text: "ok" }] },
+        api,
+        undefined,
+      );
+    }
 
     const outerRes = await bridge.afterTool(
       { id: "cm-outer", name: "codemode", arguments: {} },
@@ -470,7 +920,13 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       .filter((b): b is { readonly type: "text"; readonly text: string } => b.type === "text")
       .map((b) => b.text)
       .join("\n");
-    assert.match(outerTexts, /rust-stack/);
+    const rustMatches = outerTexts.match(/rust-stack/g) ?? [];
+    assert.equal(rustMatches.length, 1, "duplicate nested notices must be deduplicated");
+    assert.doesNotMatch(
+      outerTexts,
+      /\[notice-19\]/,
+      "per-parent staged notices must be capped at 16",
+    );
 
     // 4. Aborted/synthetic tool results skip PostToolUse with 0 subprocess calls.
     const callsBeforeAbort = calls.length;
@@ -496,7 +952,90 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     assert.equal(closedTimedOut, true);
   });
 
-  it("executes end-to-end against the real compiled fireclick binary (L0 brief, real PreToolUse block, real L2 Stop archive)", async () => {
+  it("evicts oldest conversation state via LRU once >64 conversations are tracked", async () => {
+    const eventsByConv = new Map<string, string[]>();
+    const env = createMockEnv("local:lru", "/tmp/ws", "/bin/fc");
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        let stdinBuf = "";
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write(data) {
+            stdinBuf += typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+          closeStdin() {
+            const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
+            const sid = typeof parsed["session_id"] === "string" ? parsed["session_id"] : "";
+            const ev =
+              typeof parsed["hook_event_name"] === "string" ? parsed["hook_event_name"] : "";
+            const list = eventsByConv.get(sid) ?? [];
+            list.push(ev);
+            eventsByConv.set(sid, list);
+            options.onStdout(
+              new TextEncoder().encode(
+                JSON.stringify({ hookSpecificOutput: { additionalContext: `[brief-${sid}]` } }),
+              ),
+            );
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+    const bridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-lru",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+    });
+
+    // Touch 66 distinct conversations (exceeds MAX_TRACKED_CONVERSATIONS = 64).
+    for (let i = 0; i < 66; i += 1) {
+      const convId = `conv-${String(i)}`;
+      await bridge.beforeRequest(
+        { messages: [{ role: "user", content: `msg-${String(i)}`, timestamp: i }] },
+        createMockHookApi(`gen-${String(i)}`, convId),
+        undefined,
+      );
+    }
+
+    // conv-0 was evicted from `#seenConversations`, so a new turn on conv-0 re-runs SessionStart;
+    // conv-65 is still tracked, so a new turn on conv-65 skips SessionStart!
+    const sid0 = formatRoamSessionId("sess-lru", "conv-0");
+    const sid65 = formatRoamSessionId("sess-lru", "conv-65");
+    const before0 = (eventsByConv.get(sid0) ?? []).length;
+    const before65 = (eventsByConv.get(sid65) ?? []).length;
+
+    await bridge.beforeRequest(
+      { messages: [{ role: "user", content: "follow-up-0", timestamp: 900 }] },
+      createMockHookApi("gen-follow-0", "conv-0"),
+      undefined,
+    );
+    await bridge.beforeRequest(
+      { messages: [{ role: "user", content: "follow-up-65", timestamp: 901 }] },
+      createMockHookApi("gen-follow-65", "conv-65"),
+      undefined,
+    );
+
+    assert.deepEqual(
+      (eventsByConv.get(sid0) ?? []).slice(before0),
+      ["SessionStart", "before_agent_start"],
+      "evicted oldest conversation should re-initialize cleanly",
+    );
+    assert.deepEqual(
+      (eventsByConv.get(sid65) ?? []).slice(before65),
+      ["before_agent_start"],
+      "recently active conversation should remain tracked within LRU cap",
+    );
+  });
+
+  it("executes end-to-end against the real compiled fireclick binary (SessionStart fingerprint, L0 brief, PreToolUse block, Unicode boundary, and verified L2 Stop archival)", async () => {
     const fcBin = resolveCompiledFireclickBinary();
     const tmp = mkdtempSync(join(tmpdir(), "fc-pi-roam-e2e-"));
     try {
@@ -504,6 +1043,10 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       const fcHome = join(tmp, "fc-home");
       mkdirSync(join(repo, "src"), { recursive: true });
       mkdirSync(fcHome, { recursive: true });
+      writeFileSync(
+        join(repo, "Cargo.toml"),
+        '[package]\nname = "roam-demo"\nversion = "0.1.0"\nedition = "2024"\n',
+      );
       writeFileSync(join(repo, "src/locked.ts"), "export const secret = 1;\n");
       writeFileSync(join(repo, "src/open.ts"), "export const ok = 1;\n");
 
@@ -513,6 +1056,12 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       spawnSync("git", ["config", "user.name", "Test"], { cwd: repo });
       spawnSync("git", ["add", "."], { cwd: repo });
       spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+      const envVars = {
+        ...process.env,
+        FIRECLICK_HOME: fcHome,
+        FIRECLICK_NO_BG_WORKERS: "1",
+      };
 
       // Seed a real human_decided blocking rule anchored to src/locked.ts.
       const seedRes = spawnSync(
@@ -538,34 +1087,27 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           "--source-quote",
           "Never edit src/locked.ts",
         ],
-        {
-          cwd: repo,
-          env: {
-            ...process.env,
-            FIRECLICK_HOME: fcHome,
-            FIRECLICK_NO_BG_WORKERS: "1",
-          },
-          encoding: "utf8",
-        },
+        { cwd: repo, env: envVars, encoding: "utf8" },
       );
       assert.equal(seedRes.status, 0, `seed failed: ${seedRes.stderr}`);
 
-      // Real Node-backed MachineProcessStarter invoking the compiled fireclick binary directly.
+      // Real Node-backed MachineProcessStarter invoking the compiled fireclick binary directly
+      // and feeding stdout in 1-byte chunks to prove split multi-byte UTF-8 reassembly.
       const liveStarter: RoamMachineProcessStarter<undefined> = {
         start: async (env, options) => {
           const [cmd, ...args] = options.argv;
           assert.ok(cmd !== undefined);
           const child = spawn(cmd, args, {
             cwd: env.cwd,
-            env: {
-              ...process.env,
-              ...options.env,
-              FIRECLICK_HOME: fcHome,
-              FIRECLICK_NO_BG_WORKERS: "1",
-            },
+            env: { ...envVars, ...options.env },
             stdio: ["pipe", "pipe", "pipe"],
           });
-          child.stdout.on("data", (chunk: Buffer) => options.onStdout(new Uint8Array(chunk)));
+          child.stdout.on("data", (chunk: Buffer) => {
+            // Emit split byte chunks (2 bytes at a time) to exercise multi-byte UTF-8 decoding.
+            for (let i = 0; i < chunk.length; i += 2) {
+              options.onStdout(new Uint8Array(chunk.subarray(i, Math.min(i + 2, chunk.length))));
+            }
+          });
           child.stderr.on("data", (chunk: Buffer) => options.onStderr?.(new Uint8Array(chunk)));
           const exited = new Promise<number>((res, rej) => {
             child.once("error", rej);
@@ -595,14 +1137,36 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       });
       const api = createMockHookApi("gen-live-1", "conv-live");
 
-      // 1. beforeRequest injects the real L0 Knowledge Brief containing our blocking rule.
+      // 1. Turn 1 beforeRequest runs real SessionStart (persisting workspace_stack_fingerprint)
+      //    + before_agent_start (injecting the real L0 Knowledge Brief).
       const req = await bridge.beforeRequest(
-        { messages: [{ role: "user", content: "Inspect src/locked.ts", timestamp: 5000 }] },
+        { messages: [{ role: "user", content: "Inspect src/locked.ts 🚀", timestamp: 5000 }] },
         api,
         undefined,
       );
       assert.ok(req !== undefined, "expected real L0 brief injection");
       assert.match(String(req.messages[0]?.content), /Do not modify locked config/);
+
+      // Verify real Rust `SessionStart` persisted `workspace_stack_fingerprint` in hook state!
+      const storesDir = join(fcHome, "stores");
+      assert.ok(existsSync(storesDir), "expected project store under FIRECLICK_HOME");
+      let foundRustFingerprint = false;
+      for (const projEntry of readdirSync(storesDir)) {
+        const projDir = join(storesDir, projEntry);
+        for (const f of readdirSync(projDir)) {
+          if (f.startsWith("hook-state-") && f.endsWith(".json")) {
+            const raw = readFileSync(join(projDir, f), "utf8");
+            if (raw.includes("workspace_stack_fingerprint") && raw.includes("rust")) {
+              foundRustFingerprint = true;
+            }
+          }
+        }
+      }
+      assert.equal(
+        foundRustFingerprint,
+        true,
+        "Turn 1 SessionStart must persist workspace_stack_fingerprint in Rust hook state",
+      );
 
       // 2. beforeTool enforces the real Rust PreToolUse block on src/locked.ts.
       const blocked = await bridge.beforeTool(
@@ -616,15 +1180,37 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       );
       assert.match(blocked.block, /Do not modify locked config|locked|block/i);
 
-      // 3. beforeTool allows edits to unguarded src/open.ts.
+      // 3. beforeTool allows edits to unguarded src/open.ts, and afterTool accepts supplementary Unicode
+      //    straddling the 16,384 code-unit truncation boundary without Rust serde_json rejection.
       const allowed = await bridge.beforeTool(
         { id: "tc-open", name: "edit", arguments: { path: "src/open.ts", new_text: "good" } },
         api,
         undefined,
       );
       assert.equal(allowed, undefined);
+      const unicodeBoundary = `${"a".repeat(16_383)}🚀after`;
+      await bridge.afterTool(
+        { id: "tc-open", name: "edit", arguments: { path: "src/open.ts" } },
+        { output: [{ type: "text", text: unicodeBoundary }] },
+        api,
+        undefined,
+      );
 
-      // 4. onRunEnd archives the real L2 session into SQLite `sessions.db`.
+      // 4. Positive control BEFORE onRunEnd: `sessions search` must return count === 0 and hits === [].
+      const preSearch = spawnSync(
+        fcBin,
+        ["--cwd", repo, "--json", "sessions", "search", "unique-roam-l2-marker"],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(preSearch.status, 0, `pre-stop sessions search failed: ${preSearch.stderr}`);
+      const preParsed = JSON.parse(preSearch.stdout) as {
+        count: number;
+        hits: Array<{ session_id?: string }>;
+      };
+      assert.equal(preParsed.count, 0, "expected 0 hits before onRunEnd archives turns");
+      assert.equal(preParsed.hits.length, 0);
+
+      // 5. onRunEnd archives the real L2 session (including boundary Unicode) into SQLite `sessions.db`.
       const runEndApi: RoamRunEndApiLike<undefined> = {
         conversationId: "conv-live",
         entries: async () => ({
@@ -632,7 +1218,13 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
             {
               id: "e1",
               kind: "pi.user",
-              model: [{ role: "user", content: "Check locked config policy", timestamp: 5000 }],
+              model: [
+                {
+                  role: "user",
+                  content: `Check locked config policy ${"z".repeat(16_383)}🚀tail`,
+                  timestamp: 5000,
+                },
+              ],
             },
             {
               id: "e2",
@@ -640,7 +1232,12 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
               model: [
                 {
                   role: "assistant",
-                  content: [{ type: "text", text: "Verified locked config rule is enforced." }],
+                  content: [
+                    {
+                      type: "text",
+                      text: "Verified unique-roam-l2-marker locked config rule is enforced.",
+                    },
+                  ],
                   timestamp: 5001,
                 },
               ],
@@ -654,23 +1251,58 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         undefined,
       );
 
-      // Prove L2 archiving succeeded by querying real `fireclick sessions search`!
-      const searchRes = spawnSync(
+      // 6. Prove L2 archiving succeeded via parsed JSON search + exact session_id + sessions read!
+      const expectedSessionId = formatRoamSessionId("roam-live-1", "conv-live");
+      const postSearch = spawnSync(
         fcBin,
-        ["--cwd", repo, "--json", "sessions", "search", "locked config rule"],
-        {
-          cwd: repo,
-          env: {
-            ...process.env,
-            FIRECLICK_HOME: fcHome,
-            FIRECLICK_NO_BG_WORKERS: "1",
-          },
-          encoding: "utf8",
-        },
+        ["--cwd", repo, "--json", "sessions", "search", "unique-roam-l2-marker"],
+        { cwd: repo, env: envVars, encoding: "utf8" },
       );
-      assert.equal(searchRes.status, 0, `sessions search failed: ${searchRes.stderr}`);
-      assert.match(searchRes.stdout, /roam-live-1|locked config/i);
-      assert.ok(existsSync(join(fcHome, "stores")), "expected project store under FIRECLICK_HOME");
+      assert.equal(postSearch.status, 0, `sessions search failed: ${postSearch.stderr}`);
+      const postParsed = JSON.parse(postSearch.stdout) as {
+        count: number;
+        hits: Array<{ session_id?: string }>;
+      };
+      assert.ok(postParsed.count >= 1, `expected >=1 L2 hit after onRunEnd: ${postSearch.stdout}`);
+      assert.ok(
+        postParsed.hits.some((h) => h.session_id === expectedSessionId),
+        `expected hit for ${expectedSessionId}: ${postSearch.stdout}`,
+      );
+
+      const readRes = spawnSync(
+        fcBin,
+        ["--cwd", repo, "--json", "sessions", "read", expectedSessionId],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(readRes.status, 0, `sessions read failed: ${readRes.stderr}`);
+      const readParsed = JSON.parse(readRes.stdout) as {
+        session_id: string;
+        count: number;
+        turns: Array<{ role: string; content: string }>;
+      };
+      assert.equal(readParsed.session_id, expectedSessionId);
+      assert.equal(readParsed.count, 2, `expected 2 archived turns: ${readRes.stdout}`);
+      assert.match(readParsed.turns[0]?.content ?? "", /Check locked config policy/);
+      assert.match(readParsed.turns[1]?.content ?? "", /unique-roam-l2-marker/);
+
+      // 7. Replaying onRunEnd with the identical taskId must be strictly idempotent (still 2 turns).
+      await bridge.onRunEnd(
+        { kind: "answered", taskId: "gen-live-1", first: "e1", last: "e2" },
+        runEndApi,
+        undefined,
+      );
+      const replayRead = spawnSync(
+        fcBin,
+        ["--cwd", repo, "--json", "sessions", "read", expectedSessionId],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(replayRead.status, 0, `replay sessions read failed: ${replayRead.stderr}`);
+      const replayParsed = JSON.parse(replayRead.stdout) as { count: number };
+      assert.equal(
+        replayParsed.count,
+        2,
+        "idempotent replay of onRunEnd with same taskId must not duplicate archived turns",
+      );
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

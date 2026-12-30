@@ -8676,9 +8676,9 @@ fn handle_turn_or_session_start(
     if !is_trusted_remote
         && !runtime.config.workspace.is_global_user()
         && crate::runtime::exp_w12_correction_gate_enabled()
-        && let Some(ref p_text) = prompt
+        && let Some(raw_p_text) = extract_raw_prompt_text(payload)
     {
-        capture_explicit_user_corrections(runtime, p_text);
+        capture_explicit_user_corrections(runtime, raw_p_text);
     }
 
     let mut cached_active_peers_block: Option<Option<String>> = None;
@@ -10279,9 +10279,13 @@ fn handle_stop_inner(
         && runtime.config.backend.url_trusted
         && runtime.config.backend.url.is_some();
 
+    let mut stop_block_output: Option<String> = None;
+
     // Phase 15 bounded diff-SHA validation gate (`<= 2` nudges per session):
     // never fires on read-only turns (`edited_files.is_empty()`), Tier-0 trivial edits,
     // remote-mounted workspaces, or ephemeral subagent/critic stops.
+    // Note: compute the block decision here without returning early so L2 session turns
+    // are ALWAYS archived idempotently below even when the Stop gate nudges the agent.
     if !is_trusted_remote
         && validation_gate_enabled
         && !state.edited_files.is_empty()
@@ -10324,7 +10328,7 @@ fn handle_stop_inner(
                     fp.diff_sha,
                     state.validation_gate_nudges,
                 );
-                return Some(
+                stop_block_output = Some(
                     json!({
                         "decision": "block",
                         "reason": reason,
@@ -10339,7 +10343,8 @@ fn handle_stop_inner(
     // remind AT MOST ONCE per session ONLY for tasks owned by this session, overlapping files edited
     // in this session, or when the session prompt explicitly requested draining ready/backlog work —
     // never hijacking narrow unrelated edits or another peer session's `in_progress` task.
-    if !is_trusted_remote
+    if stop_block_output.is_none()
+        && !is_trusted_remote
         && crate::runtime::exp_r3_consensus_enabled()
         && !state.stop_drain_reminded
         && !state.edited_files.is_empty()
@@ -10352,7 +10357,8 @@ fn handle_stop_inner(
     {
         runtime.refresh_external_intake();
     }
-    if !is_trusted_remote
+    if stop_block_output.is_none()
+        && !is_trusted_remote
         && crate::runtime::exp_r3_consensus_enabled()
         && !state.stop_drain_reminded
         && !state.edited_files.is_empty()
@@ -10513,7 +10519,7 @@ fn handle_stop_inner(
                 scoped_ready.join(", "),
                 scoped_prog.join(", ")
             );
-            return Some(
+            stop_block_output = Some(
                 json!({
                     "decision": "block",
                     "reason": reason,
@@ -10524,7 +10530,7 @@ fn handle_stop_inner(
     }
 
     if !runtime.config.layers.contains(&Layer::Knowledge) {
-        return neutral_allow_output(target, HookEventKind::Stop);
+        return stop_block_output.or_else(|| neutral_allow_output(target, HookEventKind::Stop));
     }
 
     let sess_title = payload
@@ -10682,6 +10688,13 @@ fn handle_stop_inner(
                 ingested_delta = Some((from_turn, to_turn, redacted_turns));
             }
         }
+    }
+
+    if let Some(block_json) = stop_block_output {
+        if remote_push_url.is_some() && remote_enqueued_atomically {
+            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
+        }
+        return Some(block_json);
     }
 
     prune_stale_hook_states(
@@ -12359,12 +12372,45 @@ fn is_synthetic_or_system_prompt(trimmed: &str) -> bool {
         || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
 }
 
+fn strip_markdown_list_prefix(raw_line: &str) -> Option<&str> {
+    // Reject 4+-space indented code blocks or tabs before stripping any list marker.
+    if raw_line.starts_with("    ") || raw_line.starts_with('\t') {
+        return None;
+    }
+    // Unified diff removed lines (`-Never ...`, `--- a/...`, `-    ...`) start with `-` at col 0
+    // without a single space into prose.
+    if raw_line.starts_with('-') && !raw_line.starts_with("- ") {
+        return None;
+    }
+    let trimmed = raw_line.trim();
+    if let Some(rest) = trimmed.strip_prefix("- ") {
+        return Some(rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("* ") {
+        return Some(rest.trim());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut digit_end = 0;
+    while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+        digit_end += 1;
+    }
+    if digit_end > 0
+        && digit_end + 1 < bytes.len()
+        && matches!(bytes[digit_end], b'.' | b')')
+        && bytes[digit_end + 1].is_ascii_whitespace()
+    {
+        return Some(trimmed[digit_end + 1..].trim());
+    }
+    Some(trimmed)
+}
+
 fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> bool {
     // Skip indented code blocks, blockquotes, unified diffs, and comments/JSON/string literals.
     if raw_line.starts_with("    ")
         || raw_line.starts_with('\t')
         || raw_line.trim_start().starts_with('>')
         || raw_line.starts_with('+')
+        || (raw_line.starts_with('-') && !raw_line.starts_with("- "))
         || raw_line.starts_with("@@")
         || raw_line.starts_with("diff ")
     {
@@ -12382,18 +12428,18 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
         || raw_trimmed.starts_with('<')
         || trimmed_line.starts_with('"')
         || trimmed_line.starts_with('\'')
-        || (trimmed_line.starts_with('"') && trimmed_line.ends_with(['"', ',']))
+        || trimmed_line.starts_with('`')
     {
         return true;
     }
-    // Skip Rust/TypeScript/JSON code or test assertion fragments pasted in prose or logs.
+    // Skip Rust/TypeScript/JSON code or test assertion fragments pasted in prose or logs,
+    // while allowing genuine technical directives containing paths like `std::process::exit`.
     trimmed_line.contains("assert!(")
         || trimmed_line.contains("assert_eq!(")
         || trimmed_line.contains("assert_ne!(")
         || trimmed_line.contains("expect(")
         || trimmed_line.contains("println!(")
         || trimmed_line.contains("format!(")
-        || trimmed_line.contains("::")
         || trimmed_line.contains("=> ")
         || trimmed_line.contains("\": ")
         || trimmed_line.ends_with("\",")
@@ -12404,11 +12450,11 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
 /// constraints (`no, ...`, `forget that`, `stop ...`, `never ...`, `cap ... at ...`) directly from
 /// live user turns with `Authority::HumanStated` and verbatim `source_quote`.
 fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
-    let trimmed = prompt.trim();
-    if trimmed.len() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
+    let trimmed_whole = prompt.trim();
+    if trimmed_whole.len() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
         return;
     }
-    if is_synthetic_or_system_prompt(trimmed) {
+    if is_synthetic_or_system_prompt(trimmed_whole) {
         return;
     }
     if is_non_project_ambient_dir(&runtime.config.workspace.workspace_root)
@@ -12419,9 +12465,23 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     let mut existing = runtime.store.list_active_entries().unwrap_or_default();
     let mut captured_any = false;
     let mut in_fence = false;
+    let mut in_system_block = false;
+    let mut in_diff_hunk = false;
 
-    for raw_line in trimmed.lines() {
+    for raw_line in prompt.lines() {
         let fence_probe = raw_line.trim_start();
+        if in_system_block {
+            if raw_line.contains("</SYSTEM_MESSAGE>") {
+                in_system_block = false;
+            }
+            continue;
+        }
+        if raw_line.contains("<SYSTEM_MESSAGE>") {
+            if !raw_line.contains("</SYSTEM_MESSAGE>") {
+                in_system_block = true;
+            }
+            continue;
+        }
         if fence_probe.starts_with("```") || fence_probe.starts_with("~~~") {
             in_fence = !in_fence;
             continue;
@@ -12429,19 +12489,30 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
         if in_fence {
             continue;
         }
-        let mut line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
-        let bytes = line.as_bytes();
-        let mut digit_end = 0;
-        while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
-            digit_end += 1;
-        }
-        if digit_end > 0
-            && digit_end + 1 < bytes.len()
-            && matches!(bytes[digit_end], b'.' | b')')
-            && bytes[digit_end + 1].is_ascii_whitespace()
+        if raw_line.starts_with("diff --git ")
+            || raw_line.starts_with("--- a/")
+            || raw_line.starts_with("+++ b/")
+            || raw_line.starts_with("@@ ")
         {
-            line = line[digit_end + 1..].trim();
+            in_diff_hunk = true;
+            continue;
         }
+        if in_diff_hunk {
+            if raw_line.starts_with('+')
+                || raw_line.starts_with('-')
+                || raw_line.starts_with(' ')
+                || raw_line.starts_with('\\')
+                || raw_line.starts_with("index ")
+                || raw_line.starts_with("@@ ")
+                || raw_line.starts_with("diff --git ")
+            {
+                continue;
+            }
+            in_diff_hunk = false;
+        }
+        let Some(line) = strip_markdown_list_prefix(raw_line) else {
+            continue;
+        };
         if line.len() < 16 || line.len() > 360 || line.ends_with('?') {
             continue;
         }
@@ -13205,18 +13276,21 @@ fn extract_session_id(payload: &Value) -> String {
     "default-session".to_string()
 }
 
-fn extract_prompt_text(payload: &Value) -> Option<String> {
+fn extract_raw_prompt_text(payload: &Value) -> Option<&str> {
     for key in ["prompt", "lastUserInput", "user_prompt"] {
         if let Some(s) = payload
             .get(key)
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
         {
-            return Some(s.to_string());
+            return Some(s);
         }
     }
     None
+}
+
+fn extract_prompt_text(payload: &Value) -> Option<String> {
+    extract_raw_prompt_text(payload).map(|s| s.trim().to_string())
 }
 
 fn extract_tool_name(payload: &Value) -> String {
@@ -17416,7 +17490,14 @@ Unindented continuation detail that must not be dropped.
             &mut state,
             HookTarget::ClaudeCode,
             "sess-stop-gate",
-            &json!({}),
+            &json!({
+                "event_id": "evt-stop-gate-archive-1",
+                "messages_mode": "incremental",
+                "messages": [
+                    { "role": "user", "content": "Update src/a.rs and src/b.rs carefully" },
+                    { "role": "assistant", "content": "Updated both files with new values." }
+                ]
+            }),
             None,
             true,
             true,
@@ -17425,6 +17506,17 @@ Unindented continuation detail that must not be dropped.
         assert!(
             blocked.contains("fc_validation_gate") && blocked.contains("\"block\""),
             "Research PASS on same diff_sha must NOT satisfy Code Stop gate: {blocked}"
+        );
+        // Even when the Stop validation gate blocks, inline L2 turns MUST still be archived idempotently.
+        let sctx = rt.session_query_context(None, Some("sess-stop-gate".to_string()));
+        let archived_on_block = rt
+            .sessions
+            .read_session_turns(&sctx, "sess-stop-gate", 0, 10)
+            .expect("read archived turns after blocked stop");
+        assert_eq!(
+            archived_on_block.len(),
+            2,
+            "Stop validation gate block must not drop inline L2 archival: {archived_on_block:?}"
         );
 
         // Now record a CODE PASS on `fp.diff_sha` — Stop MUST allow cleanly!
@@ -17814,11 +17906,23 @@ Unindented continuation detail that must not be dropped.
         let tmp = tempfile::tempdir().expect("tempdir");
         let fc_home_dir = tmp.path().join("fc-home");
         let repo = tmp.path().join("repo");
-        fs::create_dir_all(repo.join(".git")).expect("mkdir repo/.git");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "-q", "-b", "master"])
+                .status()
+                .expect("git init")
+                .success()
+        );
 
         let mut rt =
             AppRuntime::open_for_home(&repo, fc_core::FireclickHome::from_path(&fc_home_dir))
                 .expect("open runtime");
+        assert!(
+            !rt.config.workspace.is_global_user(),
+            "test repo must resolve as a project workspace so real hook correction capture runs"
+        );
 
         let reply = "### Summary\nPrepared rollout plan.\n\n### Needs you\n1. **Approve production DNS cutover?**\n   - A. (Recommended) Canary 10% first.\n   - B. Full cutover immediately.\n";
         capture_needs_you_decisions_from_reply(&mut rt, "sess-1", reply, None);
@@ -17905,17 +18009,30 @@ Unindented continuation detail that must not be dropped.
             .expect("correction row exists");
         assert_eq!(corr_after.status, fc_core::EntryStatus::Withdrawn);
 
-        // Negative controls: system messages, fenced code blocks, quoted assertion strings,
-        // unified diff lines, and blockquotes must NEVER be auto-captured as human_stated rules.
+        // Negative controls: system messages (start or mid-prompt), fenced code blocks,
+        // quoted assertion strings, unified diff hunks & `-` lines, indented line-1 code,
+        // and blockquotes must NEVER be auto-captured as human_stated rules.
         let noisy_prompts = [
             "<SYSTEM_MESSAGE>\nTask id \"t-1\" finished with result:\n\"isolated HostPaths update must never signal unrelated host MCP processes\"\n</SYSTEM_MESSAGE>",
+            "Thanks for checking.\n<SYSTEM_MESSAGE>\nNever deploy directly to production without passing CI.\n</SYSTEM_MESSAGE>\nProceed.",
             "Here is the test snippet:\n```rust\nassert!(\n    !seen_a.is_empty(),\n    \"non-MCP subcommand must never match MCP inspection\"\n);\n```",
-            "    \"installation A must never inspect installation B's MCP process\"",
+            "    Never deploy directly to production from indented code line 1.",
+            "-Never deploy directly to production from a removed diff line.",
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n- Never deploy directly to production from diff hunk.\n+ Always deploy carefully from diff hunk.",
             "+\"installation B must never inspect installation A's MCP processes\"",
             "> Never run raw child_process directly from another agent's paste.",
         ];
-        for noisy in noisy_prompts {
-            capture_explicit_user_corrections(&mut rt, noisy);
+        for (idx, noisy) in noisy_prompts.iter().enumerate() {
+            let _ = handle_hook_with_runtime(
+                &mut rt,
+                HookTarget::Pi,
+                &json!({
+                    "hook_event_name": "before_agent_start",
+                    "session_id": format!("sess-noisy-{idx}"),
+                    "prompt": noisy
+                }),
+            )
+            .expect("noisy hook turn");
         }
         let noisy_captured: Vec<_> = rt
             .store
@@ -17926,7 +18043,39 @@ Unindented continuation detail that must not be dropped.
             .collect();
         assert!(
             noisy_captured.is_empty(),
-            "code/system/quoted lines must not be captured as human rules: {noisy_captured:?}"
+            "code/system/diff/indented lines must not be captured as human rules: {noisy_captured:?}"
+        );
+
+        // Positive controls through real hook entrypoint: genuine technical directives with `::`
+        // and real Markdown bullet items MUST still be captured.
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "before_agent_start",
+                "session_id": "sess-positive-corr",
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging."
+            }),
+        )
+        .expect("positive correction hook turn");
+        let positive_captured: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after positive prompts")
+            .into_iter()
+            .filter(|e| e.id.starts_with("rule-user-corr-"))
+            .collect();
+        assert!(
+            positive_captured
+                .iter()
+                .any(|e| e.body.contains("std::process::exit")),
+            "technical directive containing :: must be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured
+                .iter()
+                .any(|e| e.body.contains("Always run cargo test before merging.")),
+            "Markdown bullet directive must be captured: {positive_captured:?}"
         );
     }
 

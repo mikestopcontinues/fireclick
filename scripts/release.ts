@@ -524,7 +524,12 @@ function main(): void {
     runChecked("cargo", ["test", "--workspace"], repoRoot);
     runChecked(
       "node",
-      ["--test", "evals/self-test.ts", "evals/release-workflow.test.ts"],
+      [
+        "--test",
+        "evals/self-test.ts",
+        "evals/release-workflow.test.ts",
+        "evals/pi-roam-plugin.test.ts",
+      ],
       repoRoot,
     );
   }

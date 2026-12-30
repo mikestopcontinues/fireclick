@@ -122,6 +122,11 @@ export interface RoamMachineProcessStarter<TContext = unknown> {
   ): Promise<RoamMachineProcess>;
 }
 
+export interface RoamCancelHandle<TContext = unknown> {
+  readonly context: TContext;
+  readonly cancel: (reason?: unknown) => void;
+}
+
 export interface RoamHookRuntime<TContext = unknown> {
   readonly sessionId: string;
   readonly memoKey: string;
@@ -130,6 +135,7 @@ export interface RoamHookRuntime<TContext = unknown> {
     context: TContext,
   ) => Promise<RoamExecutionEnv<TContext> | undefined>;
   readonly getStarter: () => RoamMachineProcessStarter<TContext> | undefined;
+  readonly withCancel?: ((context: TContext) => RoamCancelHandle<TContext>) | undefined;
   readonly now?: (() => number) | undefined;
   readonly timeouts?:
     | {
@@ -145,6 +151,7 @@ export interface RoamHookRuntime<TContext = unknown> {
 export interface RoamTurnMemo {
   readonly userKey: string;
   readonly additionalContext: string | null;
+  readonly compactionEpoch?: number | undefined;
 }
 
 export interface RoamHookApiLike<TContext = unknown> {
@@ -183,14 +190,21 @@ export interface RoamRunEndApiLike<TContext = unknown> {
 
 const DEFAULT_BINARY_RELATIVE = "~/.agents/fireclick/bin/fireclick";
 const FALLBACK_BINARY_NAME = "fireclick";
+const MAX_TRACKED_CONVERSATIONS = 64;
 const MAX_CACHED_BRIEF_TURNS = 32;
 const MAX_STAGED_NOTICES = 128;
+const MAX_NOTICES_PER_CALL = 16;
+const MAX_NOTICES_CHARS_PER_CALL = 32 * 1024;
 const MAX_BINARY_CACHE_ENTRIES = 32;
+const BINARY_POSITIVE_TTL_MS = 5 * 60_000;
 const BINARY_FALLBACK_TTL_MS = 60_000;
 const MAX_HOOK_STDOUT_BYTES = 512 * 1024;
 const MAX_TOOL_RESPONSE_CHARS = 16_384;
 const MAX_TRANSCRIPT_TEXT_CHARS = 16_384;
-const MAX_RUN_END_ENTRIES = 200;
+const RUN_END_PAGE_SIZE = 100;
+const MAX_RUN_END_PAGES = 100;
+
+const TIMEOUT_SENTINEL = Symbol("fireclick.roam.timeout");
 
 const HARNESS_ERROR_DIAGNOSTIC_CODES = new Set<string>([
   "tool_unavailable",
@@ -215,6 +229,58 @@ const READ_ONLY_SKIP_BEFORE_TOOL = new Set<string>([
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Replaces unpaired UTF-16 surrogates with U+FFFD so `JSON.stringify` never emits
+ * lone surrogate escapes (`\ud83d`) that strict Rust `serde_json` parsers reject.
+ */
+export function replaceLoneSurrogates(text: string): string {
+  let hasSurrogate = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      hasSurrogate = true;
+      break;
+    }
+  }
+  if (!hasSurrogate) return text;
+
+  let out = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += `${text[i] ?? ""}${text[i + 1] ?? ""}`;
+        i += 1;
+      } else {
+        out += "\uFFFD";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\uFFFD";
+    } else {
+      out += text[i] ?? "";
+    }
+  }
+  return out;
+}
+
+/**
+ * Truncates `text` to at most `maxUnits` UTF-16 code units without ever splitting a
+ * surrogate pair or returning unpaired surrogates.
+ */
+export function truncateUnicodeSafe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0 || text.length === 0) return "";
+  let end = Math.min(text.length, maxUnits);
+  if (end > 0 && end < text.length) {
+    const lastCodeUnit = text.charCodeAt(end - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  const sliced = end === text.length ? text : text.slice(0, end);
+  return replaceLoneSurrogates(sliced);
 }
 
 export function isTruthyEnvFlag(raw: string | undefined): boolean {
@@ -390,10 +456,18 @@ export function summarizeToolOutputForHook(
     if (remaining <= 0) break;
     if (block.type === "text" && typeof block["text"] === "string") {
       const text = block["text"];
-      const clipped =
-        text.length > remaining ? `${text.slice(0, remaining)}\n...[truncated]` : text;
-      out.push({ type: "text", text: clipped });
-      remaining -= clipped.length;
+      if (text.length > remaining) {
+        const prefix = truncateUnicodeSafe(text, remaining);
+        out.push({
+          type: "text",
+          text: prefix.length > 0 ? `${prefix}\n...[truncated]` : "...[truncated]",
+        });
+        remaining = 0;
+      } else {
+        const safe = replaceLoneSurrogates(text);
+        out.push({ type: "text", text: safe });
+        remaining -= safe.length;
+      }
     } else if (block.type === "image") {
       out.push({ type: "text", text: "[image omitted]" });
       remaining -= 15;
@@ -427,8 +501,8 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
           role: "user",
           content:
             text.length > MAX_TRANSCRIPT_TEXT_CHARS
-              ? `${text.slice(0, MAX_TRANSCRIPT_TEXT_CHARS)}\n...[truncated]`
-              : text,
+              ? `${truncateUnicodeSafe(text, MAX_TRANSCRIPT_TEXT_CHARS)}\n...[truncated]`
+              : replaceLoneSurrogates(text),
           timestamp: msg.timestamp,
         });
       } else if (msg.role === "assistant") {
@@ -438,12 +512,17 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         let remaining = MAX_TRANSCRIPT_TEXT_CHARS;
         for (const blk of rawBlocks) {
           if (blk.type === "text" && typeof blk["text"] === "string") {
+            const rawText = blk["text"];
             const clipped =
-              blk["text"].length > remaining ? blk["text"].slice(0, remaining) : blk["text"];
+              rawText.length > remaining
+                ? truncateUnicodeSafe(rawText, remaining)
+                : replaceLoneSurrogates(rawText);
             if (clipped.length > 0) {
               blocks.push({ type: "text", text: clipped });
               assistantTexts.push(clipped);
-              remaining -= clipped.length;
+              remaining = Math.max(0, remaining - clipped.length);
+            } else if (rawText.length > remaining) {
+              remaining = 0;
             }
           } else if (blk.type === "toolCall" && typeof blk["name"] === "string") {
             blocks.push({
@@ -496,7 +575,27 @@ function parseTurnMemo(raw: unknown): RoamTurnMemo | undefined {
   if (typeof raw["userKey"] !== "string") return undefined;
   const ctx = raw["additionalContext"];
   if (ctx !== null && typeof ctx !== "string") return undefined;
-  return { userKey: raw["userKey"], additionalContext: ctx };
+  const epochRaw = raw["compactionEpoch"];
+  if (
+    epochRaw !== undefined &&
+    (typeof epochRaw !== "number" || !Number.isFinite(epochRaw) || epochRaw < 0)
+  ) {
+    return undefined;
+  }
+  return {
+    userKey: raw["userKey"],
+    additionalContext: ctx,
+    compactionEpoch: epochRaw ?? 0,
+  };
+}
+
+function raceWithDeadline<T>(
+  promise: Promise<T>,
+  deadline: Promise<typeof TIMEOUT_SENTINEL>,
+): Promise<T | typeof TIMEOUT_SENTINEL> {
+  // Observe any late rejection on the raced promise if the deadline fires first.
+  void promise.catch(() => {});
+  return Promise.race([promise, deadline]);
 }
 
 interface BinaryCacheEntry {
@@ -504,13 +603,20 @@ interface BinaryCacheEntry {
   readonly expiresAtMs: number;
 }
 
+interface HookCallOutcome {
+  readonly ok: boolean;
+  readonly output: unknown;
+  readonly reason: "ok" | "disabled" | "no_env" | "timeout" | "error";
+}
+
 export class FireclickRoamBridge<TContext = unknown> {
   readonly #runtime: RoamHookRuntime<TContext>;
   readonly #binaryByEnvId = new Map<string, BinaryCacheEntry>();
   readonly #briefsByConversation = new Map<string, Map<string, string>>();
   readonly #stagedToolNotices = new Map<string, string[]>();
-  readonly #pendingCompactionReset = new Set<string>();
-  readonly #seenConversations = new Set<string>();
+  readonly #compactionEpochByConversation = new Map<string, number>();
+  readonly #ackedCompactionEpochByConversation = new Map<string, number>();
+  readonly #seenConversations = new Map<string, true>();
 
   constructor(runtime: RoamHookRuntime<TContext>) {
     this.#runtime = runtime;
@@ -527,22 +633,30 @@ export class FireclickRoamBridge<TContext = unknown> {
   async resolveFireclickBinary(
     env: RoamExecutionEnv<TContext>,
     context: TContext,
-  ): Promise<string> {
+    deadline?: Promise<typeof TIMEOUT_SENTINEL>,
+  ): Promise<string | typeof TIMEOUT_SENTINEL> {
     const now = this.#now();
     const cached = this.#binaryByEnvId.get(env.id);
-    if (cached !== undefined && (cached.expiresAtMs === 0 || now < cached.expiresAtMs)) {
+    if (cached !== undefined && now < cached.expiresAtMs) {
       return cached.command;
     }
 
     try {
-      const absRes = await env.absolutePath(DEFAULT_BINARY_RELATIVE, context);
+      const absPromise = env.absolutePath(DEFAULT_BINARY_RELATIVE, context);
+      const absRes = deadline !== undefined ? await raceWithDeadline(absPromise, deadline) : await absPromise;
+      if (absRes === TIMEOUT_SENTINEL) return TIMEOUT_SENTINEL;
+
       if (absRes.ok) {
-        const infoRes = await env.fileInfo(absRes.value, context);
+        const infoPromise = env.fileInfo(absRes.value, context);
+        const infoRes =
+          deadline !== undefined ? await raceWithDeadline(infoPromise, deadline) : await infoPromise;
+        if (infoRes === TIMEOUT_SENTINEL) return TIMEOUT_SENTINEL;
+
         if (infoRes.ok && (infoRes.value.kind === "file" || infoRes.value.kind === "symlink")) {
           setBoundedMap(
             this.#binaryByEnvId,
             env.id,
-            { command: absRes.value, expiresAtMs: 0 },
+            { command: absRes.value, expiresAtMs: now + BINARY_POSITIVE_TTL_MS },
             MAX_BINARY_CACHE_ENTRIES,
           );
           return absRes.value;
@@ -567,105 +681,227 @@ export class FireclickRoamBridge<TContext = unknown> {
     timeoutMs: number,
     context: TContext,
   ): Promise<unknown> {
-    if (this.#isDisabled()) return null;
+    const res = await this.#invokeHookDetailed(conversationId, payload, timeoutMs, context);
+    return res.ok ? res.output : null;
+  }
+
+  async #invokeHookDetailed(
+    conversationId: string,
+    payload: Readonly<Record<string, unknown>>,
+    timeoutMs: number,
+    context: TContext,
+  ): Promise<HookCallOutcome> {
+    if (this.#isDisabled()) {
+      return { ok: false, output: null, reason: "disabled" };
+    }
     const starter = this.#runtime.getStarter();
-    if (starter === undefined) return null;
-
-    let env: RoamExecutionEnv<TContext> | undefined;
-    try {
-      env = await this.#runtime.resolveEnv(conversationId, context);
-    } catch {
-      return null;
+    if (starter === undefined) {
+      return { ok: false, output: null, reason: "no_env" };
     }
-    if (env === undefined || env.cwd.trim().length === 0) return null;
-
-    const bin = await this.resolveFireclickBinary(env, context);
-    const fullPayload = JSON.stringify({
-      ...payload,
-      cwd: env.cwd,
-      session_id: formatRoamSessionId(this.#runtime.sessionId, conversationId),
-    });
-
-    const stdoutChunks: Uint8Array[] = [];
-    let stdoutBytes = 0;
-    let proc: RoamMachineProcess;
-    try {
-      proc = await starter.start(
-        env,
-        {
-          argv: [bin, "--cwd", env.cwd, "hook", "pi"],
-          onStdout: (bytes) => {
-            if (stdoutBytes >= MAX_HOOK_STDOUT_BYTES) return;
-            const remaining = MAX_HOOK_STDOUT_BYTES - stdoutBytes;
-            const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
-            stdoutChunks.push(new Uint8Array(slice));
-            stdoutBytes += slice.byteLength;
-          },
-          onStderr: () => {},
-        },
-        context,
-      );
-    } catch {
-      return null;
+    if (timeoutMs <= 0) {
+      return { ok: false, output: null, reason: "timeout" };
     }
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancelHandle = this.#runtime.withCancel?.(context);
+    const opCtx = cancelHandle !== undefined ? cancelHandle.context : context;
+
     let timedOut = false;
-    try {
-      proc.write(fullPayload);
-      proc.closeStdin();
-
-      const exitCode = await Promise.race([
-        proc.exited,
-        new Promise<number>((resolveTimeout) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            proc.close();
-            resolveTimeout(-1);
-          }, timeoutMs);
-        }),
-      ]);
-      if (timedOut || exitCode !== 0) {
-        return null;
+    let activeProc: RoamMachineProcess | undefined;
+    let resolveDeadline!: (sentinel: typeof TIMEOUT_SENTINEL) => void;
+    const deadlinePromise = new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
+      resolveDeadline = resolve;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      cancelHandle?.cancel(new Error(`fireclick hook timed out after ${String(timeoutMs)}ms`));
+      try {
+        activeProc?.close();
+      } catch {
+        // Ignore cleanup errors during timeout abort.
       }
-    } catch {
-      proc.close();
-      return null;
+      resolveDeadline(TIMEOUT_SENTINEL);
+    }, timeoutMs);
+
+    try {
+      let env: RoamExecutionEnv<TContext> | undefined;
+      try {
+        const resolved = await raceWithDeadline(
+          this.#runtime.resolveEnv(conversationId, opCtx),
+          deadlinePromise,
+        );
+        if (resolved === TIMEOUT_SENTINEL) {
+          return { ok: false, output: null, reason: "timeout" };
+        }
+        env = resolved;
+      } catch {
+        return { ok: false, output: null, reason: timedOut ? "timeout" : "no_env" };
+      }
+      if (env === undefined || env.cwd.trim().length === 0) {
+        return { ok: false, output: null, reason: "no_env" };
+      }
+
+      const binOrTimeout = await this.resolveFireclickBinary(env, opCtx, deadlinePromise);
+      if (binOrTimeout === TIMEOUT_SENTINEL) {
+        return { ok: false, output: null, reason: "timeout" };
+      }
+      let bin = binOrTimeout;
+
+      const fullPayload = JSON.stringify({
+        ...payload,
+        cwd: env.cwd,
+        session_id: formatRoamSessionId(this.#runtime.sessionId, conversationId),
+      });
+
+      const stdoutChunks: Uint8Array[] = [];
+      let stdoutBytes = 0;
+
+      const startProcess = async (
+        binaryPath: string,
+      ): Promise<RoamMachineProcess | typeof TIMEOUT_SENTINEL> => {
+        const startPromise = starter.start(
+          env,
+          {
+            argv: [binaryPath, "--cwd", env.cwd, "hook", "pi"],
+            onStdout: (bytes) => {
+              if (stdoutBytes >= MAX_HOOK_STDOUT_BYTES) return;
+              const remaining = MAX_HOOK_STDOUT_BYTES - stdoutBytes;
+              const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
+              stdoutChunks.push(new Uint8Array(slice));
+              stdoutBytes += slice.byteLength;
+            },
+            onStderr: () => {},
+          },
+          opCtx,
+        );
+        // Ensure a late-resolving process started before timeout is immediately closed.
+        void startPromise.then(
+          (lateProc) => {
+            if (timedOut) {
+              try {
+                lateProc.close();
+              } catch {
+                // Ignore late cleanup errors.
+              }
+            }
+          },
+          () => {},
+        );
+        return raceWithDeadline(startPromise, deadlinePromise);
+      };
+
+      let proc: RoamMachineProcess | undefined;
+      try {
+        const started = await startProcess(bin);
+        if (started === TIMEOUT_SENTINEL) {
+          return { ok: false, output: null, reason: "timeout" };
+        }
+        proc = started;
+      } catch {
+        if (timedOut) {
+          return { ok: false, output: null, reason: "timeout" };
+        }
+        // Invalidate stale cached binary path and retry once before failing open.
+        this.#binaryByEnvId.delete(env.id);
+        stdoutChunks.length = 0;
+        stdoutBytes = 0;
+        const rediscovered = await this.resolveFireclickBinary(env, opCtx, deadlinePromise);
+        if (rediscovered === TIMEOUT_SENTINEL) {
+          return { ok: false, output: null, reason: "timeout" };
+        }
+        const retryBin = rediscovered === bin ? FALLBACK_BINARY_NAME : rediscovered;
+        if (retryBin === bin) {
+          return { ok: false, output: null, reason: "error" };
+        }
+        bin = retryBin;
+        try {
+          const restarted = await startProcess(bin);
+          if (restarted === TIMEOUT_SENTINEL) {
+            return { ok: false, output: null, reason: "timeout" };
+          }
+          proc = restarted;
+        } catch {
+          return { ok: false, output: null, reason: timedOut ? "timeout" : "error" };
+        }
+      }
+
+      activeProc = proc;
+      try {
+        proc.write(fullPayload);
+        proc.closeStdin();
+        const exitCode = await raceWithDeadline(proc.exited, deadlinePromise);
+        if (exitCode === TIMEOUT_SENTINEL || timedOut) {
+          proc.close();
+          return { ok: false, output: null, reason: "timeout" };
+        }
+        if (exitCode !== 0) {
+          return { ok: false, output: null, reason: "error" };
+        }
+      } catch {
+        try {
+          proc.close();
+        } catch {
+          // Ignore close errors.
+        }
+        return { ok: false, output: null, reason: timedOut ? "timeout" : "error" };
+      }
+
+      if (stdoutBytes === 0) {
+        return { ok: true, output: null, reason: "ok" };
+      }
+      const merged = new Uint8Array(stdoutBytes);
+      let offset = 0;
+      for (const chunk of stdoutChunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const rawText = new TextDecoder().decode(merged).trim();
+      if (rawText.length === 0) {
+        return { ok: true, output: null, reason: "ok" };
+      }
+      try {
+        return { ok: true, output: JSON.parse(rawText) as unknown, reason: "ok" };
+      } catch {
+        return { ok: false, output: null, reason: "error" };
+      }
     } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-    }
-
-    if (stdoutBytes === 0) return null;
-    const merged = new Uint8Array(stdoutBytes);
-    let offset = 0;
-    for (const chunk of stdoutChunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    const rawText = new TextDecoder().decode(merged).trim();
-    if (rawText.length === 0) return null;
-    try {
-      return JSON.parse(rawText) as unknown;
-    } catch {
-      return null;
+      clearTimeout(timer);
     }
   }
 
   #rememberBrief(conversationId: string, userKey: string, additionalContext: string): void {
-    let convMap = this.#briefsByConversation.get(conversationId);
-    if (convMap === undefined) {
-      convMap = new Map<string, string>();
-      this.#briefsByConversation.set(conversationId, convMap);
-    }
+    const existing = this.#briefsByConversation.get(conversationId);
+    const convMap = existing ?? new Map<string, string>();
+    setBoundedMap(this.#briefsByConversation, conversationId, convMap, MAX_TRACKED_CONVERSATIONS);
     setBoundedMap(convMap, userKey, additionalContext, MAX_CACHED_BRIEF_TURNS);
   }
 
   #stageNotice(conversationId: string, callId: string, notice: string): void {
+    const trimmed = notice.trim();
+    if (trimmed.length === 0) return;
     const key = `${conversationId}:${callId}`;
     const existing = this.#stagedToolNotices.get(key) ?? [];
-    existing.push(notice);
+    if (existing.includes(trimmed)) {
+      setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
+      return;
+    }
+    if (existing.length >= MAX_NOTICES_PER_CALL) {
+      setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
+      return;
+    }
+    let totalChars = 0;
+    for (const item of existing) {
+      totalChars += item.length;
+    }
+    const remainingChars = MAX_NOTICES_CHARS_PER_CALL - totalChars;
+    if (remainingChars <= 0) {
+      setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
+      return;
+    }
+    const candidate =
+      trimmed.length > remainingChars
+        ? `${truncateUnicodeSafe(trimmed, remainingChars)}\n...[truncated]`
+        : trimmed;
+    existing.push(candidate);
     setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
   }
 
@@ -689,9 +925,22 @@ export class FireclickRoamBridge<TContext = unknown> {
     if (latestUser === undefined) return undefined;
 
     const userKey = computeUserMessageKey(latestUser.message);
-    const existingMemo = parseTurnMemo(await api.memo(this.#runtime.memoKey, context));
+    const currentEpoch = this.#compactionEpochByConversation.get(api.conversationId) ?? 0;
+    const ackedEpoch = this.#ackedCompactionEpochByConversation.get(api.conversationId) ?? 0;
+    const needsCompactionReset = currentEpoch > ackedEpoch;
 
-    if (existingMemo !== undefined) {
+    const memoName =
+      currentEpoch === 0
+        ? this.#runtime.memoKey
+        : `${this.#runtime.memoKey}:e${String(currentEpoch)}`;
+    const existingMemo = parseTurnMemo(await api.memo(memoName, context));
+    const memoMatches =
+      existingMemo !== undefined &&
+      existingMemo.userKey === userKey &&
+      (existingMemo.compactionEpoch ?? 0) >= currentEpoch &&
+      !needsCompactionReset;
+
+    if (memoMatches) {
       if (existingMemo.additionalContext !== null) {
         this.#rememberBrief(
           api.conversationId,
@@ -700,10 +949,9 @@ export class FireclickRoamBridge<TContext = unknown> {
         );
       }
     } else {
-      const prompt = extractUserMessageText(latestUser.message);
-      const isFirstTurn = !this.#seenConversations.has(api.conversationId);
-      this.#seenConversations.add(api.conversationId);
-      const isCompacted = this.#pendingCompactionReset.delete(api.conversationId);
+      const prompt = replaceLoneSurrogates(extractUserMessageText(latestUser.message));
+      const totalTimeoutMs = this.#runtime.timeouts?.beforeRequestMs ?? 12_000;
+      const deadlineAt = this.#now() + totalTimeoutMs;
 
       let modelStr: string | undefined;
       try {
@@ -715,25 +963,87 @@ export class FireclickRoamBridge<TContext = unknown> {
         // Model metadata is advisory only.
       }
 
-      const out = await this.invokeHook(
+      const isFirstTurn = !this.#seenConversations.has(api.conversationId);
+      let sessionContext: string | null = null;
+      let compactionDelivered = false;
+
+      if (isFirstTurn) {
+        const sessionTimeoutMs = Math.max(0, deadlineAt - this.#now());
+        const sessionRes = await this.#invokeHookDetailed(
+          api.conversationId,
+          {
+            hook_event_name: "SessionStart",
+            hookEventName: "SessionStart",
+            ...(needsCompactionReset ? { source: "compact" } : {}),
+            ...(modelStr !== undefined ? { model: modelStr } : {}),
+          },
+          sessionTimeoutMs,
+          context,
+        );
+        if (sessionRes.ok) {
+          setBoundedMap(
+            this.#seenConversations,
+            api.conversationId,
+            true,
+            MAX_TRACKED_CONVERSATIONS,
+          );
+          sessionContext = parseAdditionalContext(sessionRes.output);
+          if (needsCompactionReset) {
+            setBoundedMap(
+              this.#ackedCompactionEpochByConversation,
+              api.conversationId,
+              currentEpoch,
+              MAX_TRACKED_CONVERSATIONS,
+            );
+            compactionDelivered = true;
+          }
+        }
+      }
+
+      const turnTimeoutMs = Math.max(0, deadlineAt - this.#now());
+      const turnRes = await this.#invokeHookDetailed(
         api.conversationId,
         {
           hook_event_name: "before_agent_start",
-          hookEventName: isFirstTurn ? "SessionStart" : "UserPromptSubmit",
-          ...(isCompacted ? { source: "compact" } : {}),
+          hookEventName: "UserPromptSubmit",
+          ...(needsCompactionReset && !compactionDelivered ? { source: "compact" } : {}),
           ...(modelStr !== undefined ? { model: modelStr } : {}),
           prompt,
         },
-        this.#runtime.timeouts?.beforeRequestMs ?? 12_000,
+        turnTimeoutMs,
         context,
       );
 
-      const additionalContext = parseAdditionalContext(out);
-      await api.memo(
-        this.#runtime.memoKey,
-        { userKey, additionalContext } satisfies RoamTurnMemo,
-        context,
-      );
+      const turnContext = turnRes.ok ? parseAdditionalContext(turnRes.output) : null;
+      const mergedParts: string[] = [];
+      if (sessionContext !== null) {
+        mergedParts.push(sessionContext);
+      }
+      if (turnContext !== null && turnContext !== sessionContext) {
+        mergedParts.push(turnContext);
+      }
+      const additionalContext = mergedParts.length > 0 ? mergedParts.join("\n\n") : null;
+
+      if (turnRes.ok) {
+        if (needsCompactionReset && !compactionDelivered) {
+          setBoundedMap(
+            this.#ackedCompactionEpochByConversation,
+            api.conversationId,
+            currentEpoch,
+            MAX_TRACKED_CONVERSATIONS,
+          );
+        }
+        await api.memo(
+          memoName,
+          {
+            userKey,
+            additionalContext,
+            compactionEpoch: currentEpoch,
+          } satisfies RoamTurnMemo,
+          context,
+        );
+      }
+
       if (additionalContext !== null) {
         this.#rememberBrief(api.conversationId, userKey, additionalContext);
       }
@@ -877,7 +1187,15 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   beforeCompact(conversationId: string): void {
-    this.#pendingCompactionReset.add(conversationId);
+    const nextEpoch = (this.#compactionEpochByConversation.get(conversationId) ?? 0) + 1;
+    setBoundedMap(
+      this.#compactionEpochByConversation,
+      conversationId,
+      nextEpoch,
+      MAX_TRACKED_CONVERSATIONS,
+    );
+    // Drop pre-compaction cached turn briefs so stale text is never re-injected post-compaction.
+    this.#briefsByConversation.delete(conversationId);
   }
 
   async onRunEnd(
@@ -886,46 +1204,92 @@ export class FireclickRoamBridge<TContext = unknown> {
     context: TContext,
   ): Promise<void> {
     if (this.#isDisabled()) return;
+    if (end.first === undefined || end.last === undefined) return;
 
-    const entries: RoamEntryRecord[] = [];
-    if (end.first !== undefined && end.last !== undefined) {
-      let cursor: string | undefined;
-      while (entries.length < MAX_RUN_END_ENTRIES) {
+    const perBatchTimeoutMs = this.#runtime.timeouts?.onRunEndMs ?? 20_000;
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    let pageCount = 0;
+    let batchCount = 0;
+    let latestAssistantMessage = "";
+    let pendingBatch:
+      | {
+          readonly batchIndex: number;
+          readonly messages: readonly FireclickTranscriptMessage[];
+        }
+      | undefined;
+
+    const flushBatch = async (
+      batch: { readonly batchIndex: number; readonly messages: readonly FireclickTranscriptMessage[] },
+      lastAssistantMessage: string,
+    ): Promise<HookCallOutcome> => {
+      const eventId =
+        batch.batchIndex === 0
+          ? `pi-roam-run-end-${end.taskId}`
+          : `pi-roam-run-end-${end.taskId}-p${String(batch.batchIndex)}`;
+      return this.#invokeHookDetailed(
+        api.conversationId,
+        {
+          hook_event_name: "agent_end",
+          hookEventName: "Stop",
+          event_id: eventId,
+          messages_mode: "incremental",
+          messages: batch.messages,
+          last_assistant_message: lastAssistantMessage,
+        },
+        perBatchTimeoutMs,
+        context,
+      );
+    };
+
+    try {
+      while (pageCount < MAX_RUN_END_PAGES) {
+        pageCount += 1;
         const page = await api.entries(
           {
             minEntryId: end.first,
             maxEntryId: end.last,
             order: "ascending",
           },
-          Math.min(100, MAX_RUN_END_ENTRIES - entries.length),
+          RUN_END_PAGE_SIZE,
           cursor,
           context,
         );
-        entries.push(...page.items);
-        if (page.nextCursor === undefined || page.items.length === 0) {
+        if (page.items.length > 0) {
+          const sanitized = sanitizeMessagesForStopHook(page.items);
+          if (sanitized.lastAssistantMessage.length > 0) {
+            latestAssistantMessage = sanitized.lastAssistantMessage;
+          }
+          if (sanitized.messages.length > 0) {
+            if (pendingBatch !== undefined) {
+              const res = await flushBatch(pendingBatch, "");
+              if (!res.ok && res.reason === "no_env") {
+                return;
+              }
+            }
+            pendingBatch = {
+              batchIndex: batchCount,
+              messages: sanitized.messages,
+            };
+            batchCount += 1;
+          }
+        }
+        if (
+          page.nextCursor === undefined ||
+          page.items.length === 0 ||
+          seenCursors.has(page.nextCursor)
+        ) {
           break;
         }
+        seenCursors.add(page.nextCursor);
         cursor = page.nextCursor;
       }
+    } catch {
+      // Fail open on entry pagination errors while preserving any already-fetched batch.
     }
 
-    const { messages, lastAssistantMessage } = sanitizeMessagesForStopHook(entries);
-    if (messages.length === 0 && lastAssistantMessage.length === 0) {
-      return;
+    if (pendingBatch !== undefined) {
+      await flushBatch(pendingBatch, latestAssistantMessage);
     }
-
-    await this.invokeHook(
-      api.conversationId,
-      {
-        hook_event_name: "agent_end",
-        hookEventName: "Stop",
-        event_id: `pi-roam-run-end-${end.taskId}`,
-        messages_mode: "incremental",
-        messages,
-        last_assistant_message: lastAssistantMessage,
-      },
-      this.#runtime.timeouts?.onRunEndMs ?? 20_000,
-      context,
-    );
   }
 }

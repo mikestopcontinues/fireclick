@@ -1,9 +1,9 @@
 // Native Pi Roam worker facet for FireClick (`fireclick.harness`).
 // Routes every lifecycle hook (`beforeRequest`, `beforeTool`, `afterTool`, `beforeCompact`,
 // `onRunEnd`) through `SessionHarness` + `MachineProcesses` onto the conversation's active
-// `ExecutionEnv`, so both local and SSH sessions (`mike@cosmo`, containers, etc.) invoke the
-// working machine's `fireclick` binary and project store directly.
-import { type Context, contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+// `ExecutionEnv`, so both local and remote SSH sessions (containers, remote dev boxes, etc.)
+// invoke the working machine's `fireclick` binary and project store directly.
+import { type Context, contribute, defineFacet, withCancel } from "@earendil-works/pi-roam/v1";
 import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   CompactionTask,
@@ -35,6 +35,7 @@ export default defineFacet((host) => {
     const bridge = new FireclickRoamBridge<Context>({
       sessionId,
       memoKey: TURN_BRIEF_MEMO,
+      withCancel,
       resolveEnv: async (conversationId, context) => {
         const open = harnesses.value;
         if (open === undefined || open.closing) return undefined;

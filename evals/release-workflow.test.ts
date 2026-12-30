@@ -420,7 +420,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
             mkdir -p "$1/plugins-pkg/.claude-plugin" "$1/plugins-pkg/.agents/plugins" "$1/plugins-pkg/plugins"
             cp "$2/.claude-plugin/marketplace.json" "$1/plugins-pkg/.claude-plugin/marketplace.json"
             cp "$2/.agents/plugins/marketplace.json" "$1/plugins-pkg/.agents/plugins/marketplace.json"
-            for dir in antigravity claude-code codex grok pi; do
+            for dir in antigravity claude-code codex grok pi pi-roam; do
               cp -R "$2/plugins/$dir" "$1/plugins-pkg/plugins/$dir"
             done
             find "$1/plugins-pkg" -name '.DS_Store' -delete
@@ -449,6 +449,49 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         0,
         `Plugin bundle packaging failed:\n${pluginsPkgStep.stderr}`,
       );
+
+      // Extract the packaged plugin archive and verify Pi Roam bundle integrity + clean-room hygiene.
+      const extractDir = join(sandbox, "plugins-verify");
+      mkdirSync(extractDir, { recursive: true });
+      const extractStep = spawnSync(
+        "tar",
+        ["-xzf", join(distDir, "fireclick-plugins.tar.gz"), "-C", extractDir],
+        { encoding: "utf8" },
+      );
+      assert.equal(extractStep.status, 0, `Plugin bundle extract failed: ${extractStep.stderr}`);
+      const expectedPiRoamFiles = [
+        "package.json",
+        "plugin.json",
+        "plugin.ts",
+        "core.ts",
+        "worker.ts",
+        "tsconfig.json",
+        "README.md",
+      ];
+      for (const rel of expectedPiRoamFiles) {
+        const full = join(extractDir, "plugins", "pi-roam", rel);
+        assert.equal(existsSync(full), true, `Missing plugins/pi-roam/${rel} in release bundle`);
+        const body = readFileSync(full, "utf8");
+        assert.doesNotMatch(
+          body,
+          /\/Users\/|\/home\/|mike@|cosmo|ethership/i,
+          `Clean-room violation in packaged plugins/pi-roam/${rel}`,
+        );
+      }
+      assert.equal(
+        existsSync(join(extractDir, "plugins", "pi-roam", "node_modules")),
+        false,
+        "plugins/pi-roam must ship without node_modules",
+      );
+      const piRoamPkg = JSON.parse(
+        readFileSync(join(extractDir, "plugins", "pi-roam", "package.json"), "utf8"),
+      ) as { version?: string; dependencies?: Record<string, string> };
+      const piRoamManifest = JSON.parse(
+        readFileSync(join(extractDir, "plugins", "pi-roam", "plugin.json"), "utf8"),
+      ) as { version?: string; name?: string };
+      assert.equal(piRoamPkg.dependencies, undefined);
+      assert.equal(piRoamManifest.name, "fireclick.harness");
+      assert.equal(piRoamPkg.version, piRoamManifest.version);
 
       // Assemble and verify consolidated SHA256SUMS across all 4 release archives (3 binaries + plugins bundle).
       const sumsStep = spawnSync(
