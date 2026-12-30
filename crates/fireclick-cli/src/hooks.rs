@@ -12755,19 +12755,24 @@ fn normalize_directive_text_lower(line: &str) -> String {
 }
 
 /// Strict fail-closed classifier for `Stop ...` / `Please stop ...` directives before promoting
-/// text to `Authority::HumanStated` (R8-H3).
+/// text to `Authority::HumanStated` (R8-H3 + R9-H1).
 ///
 /// Bare `Stop <gerund> ...` phrases in English are structurally ambiguous between an imperative
-/// command and a declarative technical sentence where `"Stop <gerund> ..."` is a singular subject
-/// followed by a finite predicate (`"Stop shrinking with compression starts at the 8000-token floor."`,
-/// `"Stop using inline styles causes rendering failures."`). Therefore:
-/// - **Bare `stop ...` lines** default to NO automatic `HumanStated` capture unless the line
-///   carries an explicit standing prohibition after `:` / `;` (`must never `, `never shrink`,
-///   `do not `, `don't `) AND its leading `stop <gerund> ...` clause is strictly free of any
-///   finite-verb morphology or compound-subject conjunctions.
-/// - **Explicit grammatical `"please stop <gerund> ..."` lines** (where `"please"` is an
-///   unambiguous imperative marker in English) qualify when the pre-subordinator main clause is
-///   free of finite auxiliaries, contractions, negation/frequency adverbs, and declarative verbs.
+/// command and a declarative technical sentence where `"Stop <gerund> ..."` (including temporal
+/// modifiers like `before upload`, `after startup`, `when idle`) is a subject followed by a finite
+/// predicate. Therefore:
+/// - **Explicit grammatical `"please stop <agent_gerund> ..."` lines** (where `"please"` is an
+///   unambiguous imperative marker in English) allow plural noun objects (`tabs`, `files`,
+///   `secrets`) while still rejecting finite auxiliaries/contractions or declarative predicates.
+/// - **Bare `stop ...` lines** default to NO automatic `HumanStated` capture unless BOTH:
+///   1. The trailing clause after `:` / `;` is an **anchored standing prohibition** (starts
+///      directly with imperative `do not ` / `don't ` / `never `, or contains a normative deontic
+///      prohibition `must never ` / `must not ` / `shall never ` / `shall not ` — never descriptive
+///      clauses like `"tests do not exercise it"`), AND
+///   2. The **entire** leading `stop <gerund> ...` clause (never stopping early at `before` /
+///      `after` / `when`!) is free of finite verbs, auxiliaries, contractions, adverbs, `-ed`
+///      verbs, compound-subject `and`/`or`, and unquantified `-s` predicates (allowing plural
+///      objects explicitly introduced by a plural determiner/quantifier/number like `these files`).
 fn is_imperative_stop_directive(low: &str) -> bool {
     let (explicit_please, rest) = if let Some(r) = low.strip_prefix("please stop ") {
         (true, r)
@@ -12833,27 +12838,20 @@ fn is_imperative_stop_directive(low: &str) -> bool {
         return false;
     }
 
-    let is_subordinator = |w: &str| -> bool {
+    // Strict clause-only subordinators (never nominal temporal prepositions like `before`/`after`/`when`).
+    let is_strict_clause_subordinator = |w: &str| -> bool {
         matches!(
             w,
             "until"
                 | "because"
-                | "when"
                 | "while"
                 | "since"
                 | "unless"
-                | "before"
-                | "after"
                 | "whereas"
                 | "although"
                 | "though"
-                | "whenever"
-                | "wherever"
                 | "whether"
                 | "if"
-                | "that"
-                | "which"
-                | "who"
         )
     };
     let is_finite_aux_or_adverb = |w: &str| -> bool {
@@ -12991,61 +12989,111 @@ fn is_imperative_stop_directive(low: &str) -> bool {
         )
     };
 
-    // Scan the ENTIRE pre-subordinator main clause (`words[1..]`).
-    let mut main_tail: Vec<&str> = Vec::new();
-    for &w in &words[1..] {
-        if is_subordinator(w) {
-            break;
+    if explicit_please {
+        // Explicit grammatical imperative (`Please stop <agent_gerund> ...`): allow ordinary
+        // plural noun direct objects (`tabs`, `files`, `secrets`) while rejecting malformed
+        // declarative finite auxiliaries, contractions, adverbs, or irregular past verbs in the
+        // pre-subordinator main clause.
+        let mut saw_any = false;
+        for &w in &words[1..] {
+            if is_strict_clause_subordinator(w) {
+                break;
+            }
+            if is_finite_aux_or_adverb(w) || is_irregular_past_verb(w) {
+                return false;
+            }
+            saw_any = true;
         }
-        if is_finite_aux_or_adverb(w) || is_irregular_past_verb(w) {
-            return false;
-        }
-        main_tail.push(w);
+        return saw_any;
     }
-    if main_tail.is_empty() {
+
+    // Bare `stop ...` lines MUST carry an anchored standing prohibition in `trailing_clause`
+    // (never matching descriptive negative statements like `"tests do not exercise it."`).
+    let has_anchored_prohibition = trailing_clause.is_some_and(|raw_t| {
+        let t = raw_t.trim();
+        t.starts_with("do not ")
+            || t.starts_with("don't ")
+            || t.starts_with("never ")
+            || t.starts_with("must never ")
+            || t.starts_with("must not ")
+            || t.starts_with("shall never ")
+            || t.starts_with("shall not ")
+            || t.contains(" must never ")
+            || t.contains(" must not ")
+            || t.contains(" shall never ")
+            || t.contains(" shall not ")
+    });
+    if !has_anchored_prohibition {
         return false;
     }
 
-    if explicit_please {
-        // `"Please stop <agent_gerund> ..."` is an explicit grammatical imperative; still guard
-        // against malformed declarative `-s` verbs directly after the gerund (`please stop using
-        // starts...`) or finite `-ed` verbs directly after the gerund.
-        let second = main_tail[0];
-        if (second.ends_with('s')
-            && !second.ends_with("ss")
-            && !second.ends_with("us")
-            && !matches!(second, "this" | "these" | "those" | "as" | "vs"))
-            || second.ends_with("ed")
+    // Scan 100% of `main_clause` (`words[1..]`) without stopping at `before`/`after`/`when`:
+    // any finite auxiliary/copula/modal/contraction, adverb, irregular past verb, `-ed` verb,
+    // compound-subject joiner (`and`/`or`), or unquantified `-s` predicate rejects.
+    let main_tail = &words[1..];
+    let is_plural_determiner_or_num = |w: &str| -> bool {
+        w.bytes().all(|b| b.is_ascii_digit())
+            || matches!(
+                w,
+                "these"
+                    | "those"
+                    | "all"
+                    | "any"
+                    | "many"
+                    | "several"
+                    | "both"
+                    | "few"
+                    | "multiple"
+                    | "extra"
+                    | "more"
+                    | "other"
+                    | "some"
+                    | "no"
+                    | "my"
+                    | "our"
+                    | "your"
+            )
+    };
+    let is_adjunct_preposition = |w: &str| -> bool {
+        matches!(
+            w,
+            "for"
+                | "in"
+                | "on"
+                | "of"
+                | "with"
+                | "without"
+                | "below"
+                | "above"
+                | "under"
+                | "over"
+                | "outside"
+                | "inside"
+                | "from"
+                | "to"
+                | "into"
+                | "during"
+        )
+    };
+    for (idx, &w) in main_tail.iter().enumerate() {
+        if is_finite_aux_or_adverb(w)
+            || is_irregular_past_verb(w)
+            || matches!(w, "and" | "or")
+            || w.ends_with("ed")
         {
             return false;
         }
-        return true;
-    }
-
-    // Bare `stop ...` lines require BOTH:
-    // 1. An explicit standing prohibition clause after `:` / `;` (`must never `, `never shrink`,
-    //    `do not `, `don't `), AND
-    // 2. A strictly finite-verb-free leading clause (zero `-s` verbs, zero `-ed` verbs, zero
-    //    coordinating `and`/`or` plural-subject joiners).
-    let has_explicit_prohibition_clause = trailing_clause.is_some_and(|t| {
-        t.contains("must never ")
-            || t.contains("never shrink")
-            || t.contains("do not ")
-            || t.contains("don't ")
-    });
-    if !has_explicit_prohibition_clause {
-        return false;
-    }
-    for &w in &main_tail {
-        if matches!(w, "and" | "or") || w.ends_with("ed") {
-            return false;
-        }
-        if w.ends_with('s')
+        let looks_like_s_verb = w.ends_with('s')
             && !w.ends_with("ss")
             && !w.ends_with("us")
-            && !matches!(w, "this" | "these" | "those" | "as" | "vs")
-        {
-            return false;
+            && !matches!(w, "this" | "these" | "those" | "as" | "vs");
+        if looks_like_s_verb {
+            let preceded_by_plural_det = idx > 0 && is_plural_determiner_or_num(main_tail[idx - 1]);
+            let followed_by_end_or_prep =
+                idx + 1 == main_tail.len() || is_adjunct_preposition(main_tail[idx + 1]);
+            if !(preceded_by_plural_det && followed_by_end_or_prep) {
+                return false;
+            }
         }
     }
     true
@@ -19006,6 +19054,14 @@ Unindented continuation detail that must not be dropped.
             "Stop shrinking the buffer and the cache reduce latency below the 8000-token floor.",
             "Stop asking about deployment fails.",
             "Stop shrinking is disabled below the 8000-token floor: it must never run.",
+            "Stop shrinking the buffer before upload is disabled at the 8000-token floor: tests do not exercise it.",
+            "Stop\tshrinking the buffer before upload is disabled at the 8000-token floor: tests do not exercise it.",
+            "Stop\u{00A0}shrinking the buffer before upload is disabled at the 8000-token floor: tests do not exercise it.",
+            "Stop using the cache after startup reduces latency: tests do not show any regressions.",
+            "Stop shrinking the buffer when idle starts at the 8000-token floor: logs do not explain the delay.",
+            "Stop shrinking the buffer before upload is disabled at the 8000-token floor: do not change it.",
+            "Stop using the cache after startup reduces latency: do not disable it.",
+            "Stop shrinking the buffer when idle starts at the 8000-token floor: must never fail.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -19041,15 +19097,15 @@ Unindented continuation detail that must not be dropped.
         );
 
         // Positive controls through real hook entrypoint: genuine technical directives with `::`,
-        // explicit grammatical `Please stop ...` imperatives, `Stop ...: <prohibition>` lines,
-        // and real Markdown bullet items MUST still be captured.
+        // explicit grammatical `Please stop ...` imperatives (including plural direct objects like
+        // `tabs`, `files`, `secrets`), `Stop ...: <anchored prohibition>` lines, and Markdown bullets.
         let _ = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "before_agent_start",
                 "session_id": "sess-positive-corr",
-                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nPlease stop asking about going public until the audit completes.\nPlease stop asking about deployment approvals.\nPlease stop using inline styles for these components.\nPlease stop shrinking the token budget below 8000 tokens.\nStop shrinking card text below 12px: cards must never shrink below 12px."
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nPlease stop asking about going public until the audit completes.\nPlease stop asking about deployment approvals.\nPlease stop using inline styles for these components.\nPlease stop shrinking the token budget below 8000 tokens.\nPlease stop using tabs for indentation.\nPlease stop editing files outside the workspace.\nPlease stop printing secrets in the build log.\nStop editing these files: do not change their contents.\nStop shrinking card text below 12px: cards must never shrink below 12px."
             }),
         )
         .expect("positive correction hook turn");
@@ -19060,48 +19116,26 @@ Unindented continuation detail that must not be dropped.
             .into_iter()
             .filter(|e| e.id.starts_with("rule-user-corr-"))
             .collect();
-        assert!(
-            positive_captured
-                .iter()
-                .any(|e| e.body.contains("std::process::exit")),
-            "technical directive containing :: must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured
-                .iter()
-                .any(|e| e.body.contains("Always run cargo test before merging.")),
-            "Markdown bullet directive must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured
-                .iter()
-                .any(|e| e.body.contains("Please stop asking about going public")),
-            "explicit grammatical imperative Please stop asking must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured.iter().any(|e| e
-                .body
-                .contains("Please stop asking about deployment approvals.")),
-            "explicit Please stop asking about deployment approvals must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured.iter().any(|e| e
-                .body
-                .contains("Please stop using inline styles for these components.")),
-            "explicit Please stop using inline styles must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured
-                .iter()
-                .any(|e| e.body.contains("Please stop shrinking the token budget")),
-            "explicit Please stop shrinking directive must be captured: {positive_captured:?}"
-        );
-        assert!(
-            positive_captured
-                .iter()
-                .any(|e| e.body.contains("Stop shrinking card text below 12px")),
-            "Stop shrinking card text with explicit prohibition clause must be captured: {positive_captured:?}"
-        );
+        for expected_snippet in [
+            "std::process::exit",
+            "Always run cargo test before merging.",
+            "Please stop asking about going public",
+            "Please stop asking about deployment approvals.",
+            "Please stop using inline styles for these components.",
+            "Please stop shrinking the token budget",
+            "Please stop using tabs for indentation.",
+            "Please stop editing files outside the workspace.",
+            "Please stop printing secrets in the build log.",
+            "Stop editing these files: do not change their contents.",
+            "Stop shrinking card text below 12px",
+        ] {
+            assert!(
+                positive_captured
+                    .iter()
+                    .any(|e| e.body.contains(expected_snippet)),
+                "expected directive containing `{expected_snippet}` to be captured: {positive_captured:?}"
+            );
+        }
 
         // R3-H3: Replaying an older finalized Stop event MUST NOT retire newer unanswered
         // decisions from a subsequent generation, while an event previously ingested only as
