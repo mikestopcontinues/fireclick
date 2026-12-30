@@ -275,6 +275,8 @@ pub struct IncrementalIngestResult {
     pub from_turn: usize,
     pub to_turn: usize,
     pub bytes_read: u64,
+    pub consumed_bytes: u64,
+    pub had_incomplete_tail: bool,
     pub cursor: TranscriptTailCursor,
     pub was_reset: bool,
     pub session: Option<SessionMetadata>,
@@ -695,6 +697,8 @@ impl SessionArchive {
                     from_turn: existing_turns,
                     to_turn: existing_turns,
                     bytes_read: 0,
+                    consumed_bytes: 0,
+                    had_incomplete_tail: false,
                     cursor: cur.clone(),
                     was_reset: false,
                     session: None,
@@ -790,6 +794,8 @@ impl SessionArchive {
                 from_turn,
                 to_turn,
                 bytes_read: delta.bytes_read,
+                consumed_bytes: delta.consumed_bytes,
+                had_incomplete_tail: delta.consumed_bytes < delta.bytes_read,
                 cursor: updated_cursor,
                 was_reset: delta.was_reset,
                 session: session_meta,
@@ -1395,6 +1401,36 @@ impl SessionArchive {
             params![session_id, event_key, ts],
         )?;
         Ok(inserted > 0)
+    }
+
+    /// Returns `true` when `event_id` was archived earlier (recorded under `evt:<event_id>`) and
+    /// a *different* generation has already been finalized later (`fin:*` with a higher monotonic
+    /// SQLite `rowid`). Prevents delayed out-of-order finalization of an older archived generation
+    /// from retiring newer unanswered decisions while still allowing normal `archive_only -> final`
+    /// promotion when no newer finalization intervened.
+    pub fn is_stop_event_superseded_by_newer_finalization(
+        &self,
+        session_id: &str,
+        event_id: &str,
+    ) -> CoreResult<bool> {
+        let evt_key = format!("evt:{event_id}");
+        let fin_key = format!("fin:{event_id}");
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM inline_stop_events AS a
+                 JOIN inline_stop_events AS f
+                   ON f.session_id = a.session_id
+                  AND f.event_key LIKE 'fin:%'
+                  AND f.event_key != ?3
+                  AND f.rowid > a.rowid
+                 WHERE a.session_id = ?1 AND a.event_key = ?2
+                 LIMIT 1",
+                params![session_id, evt_key, fin_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Permanently records disclosure taint for `(session_id, workspace_root)` in `sessions.db`
@@ -2923,6 +2959,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 struct TranscriptDelta {
     parsed_turns: Vec<TurnInput>,
     bytes_read: u64,
+    consumed_bytes: u64,
     new_byte_offset: u64,
     was_reset: bool,
 }
@@ -3024,6 +3061,7 @@ fn read_transcript_delta(
     Ok(TranscriptDelta {
         parsed_turns,
         bytes_read,
+        consumed_bytes,
         new_byte_offset: seek_offset.saturating_add(consumed_bytes),
         was_reset,
     })

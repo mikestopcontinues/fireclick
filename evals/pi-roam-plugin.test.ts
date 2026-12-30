@@ -1642,6 +1642,120 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         ),
         `replaying older Gen A Stop must preserve Gen B's open decision: ${openDecSearch.stdout}`,
       );
+
+      // 8. R5-H4 live control: fresh session (no cached prompt) with a thinking-only / image-only
+      //    page 1 followed by real pages 2 & 3 -> page 1 spawns 0 subprocesses, pages 2 & 3 commit
+      //    in strict order with no fabricated fallback turn, and final Needs you is captured once!
+      const thinkingPages: RoamEntryRecord[][] = [
+        [
+          {
+            id: "th-1",
+            kind: "pi.assistant",
+            model: [
+              {
+                role: "assistant",
+                content: [{ type: "thinking", thinking: "private chain of thought only" }],
+                timestamp: 7000,
+              },
+            ],
+          },
+          {
+            id: "th-img",
+            kind: "pi.user",
+            model: [
+              {
+                role: "user",
+                content: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+                timestamp: 7001,
+              },
+            ],
+          },
+        ],
+        [
+          {
+            id: "th-2",
+            kind: "pi.user",
+            model: [
+              { role: "user", content: "Real user turn after thinking page", timestamp: 7002 },
+            ],
+          },
+        ],
+        [
+          {
+            id: "th-3",
+            kind: "pi.assistant",
+            model: [
+              {
+                role: "assistant",
+                content: [
+                  {
+                    type: "text",
+                    text: "### Needs you\n1. **Approve thinking-page rollout?**\n   - A. Ship.",
+                  },
+                ],
+                timestamp: 7003,
+              },
+            ],
+          },
+        ],
+      ];
+      const thinkingApi: RoamRunEndApiLike<undefined> = {
+        conversationId: "conv-thinking-fresh",
+        entries: async (_query, _limit, cursor) => {
+          const idx = cursor !== undefined ? Number(cursor) : 0;
+          return {
+            items: thinkingPages[idx] ?? [],
+            nextCursor: idx + 1 < thinkingPages.length ? String(idx + 1) : undefined,
+          };
+        },
+      };
+      const runsBeforeThinking = observedLiveRuns.length;
+      await bridge.onRunEnd(
+        { kind: "answered", taskId: "gen-thinking", first: "th-1", last: "th-3" },
+        thinkingApi,
+        undefined,
+      );
+      const thinkingRuns = observedLiveRuns.slice(runsBeforeThinking);
+      assert.equal(
+        thinkingRuns.length,
+        2,
+        `thinking-only page 1 must be skipped before batching (expected 2 subprocesses, got ${String(thinkingRuns.length)})`,
+      );
+      assert.deepEqual(JSON.parse(thinkingRuns[0]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "committed",
+      });
+      assert.deepEqual(JSON.parse(thinkingRuns[1]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "committed",
+      });
+      const thinkingSid = formatRoamSessionId("roam-live-1", "conv-thinking-fresh");
+      const thinkingTurns = readTurns(thinkingSid);
+      assert.deepEqual(
+        thinkingTurns.map((t) => t.content),
+        [
+          "Real user turn after thinking page",
+          "### Needs you\n1. **Approve thinking-page rollout?**\n   - A. Ship.",
+        ],
+        "thinking-only/image-only page must not block subsequent pages or fabricate fallback turns",
+      );
+      const thinkingDecSearch = spawnSync(
+        fcBin,
+        ["--cwd", repo, "--json", "kb", "query", "Approve thinking-page rollout"],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(thinkingDecSearch.status, 0, thinkingDecSearch.stderr);
+      const thinkingDecHits = JSON.parse(thinkingDecSearch.stdout) as {
+        entries: Array<{ title: string; open_decision: boolean; status: string }>;
+      };
+      assert.equal(
+        thinkingDecHits.entries.filter(
+          (e) =>
+            e.title.includes("Approve thinking-page rollout") &&
+            e.status === "active" &&
+            e.open_decision === true,
+        ).length,
+        1,
+        `expected final Needs you decision captured exactly once: ${thinkingDecSearch.stdout}`,
+      );
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

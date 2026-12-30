@@ -6669,13 +6669,9 @@ fn handle_trusted_remote_hook(
                     &dest_url,
                 ) {
                     Ok(inc) => {
-                        if !inc.ingested_turns.is_empty() {
-                            handled_by_transcript = true;
-                            archive_outcome = Some(ArchiveAckOutcome::Committed);
-                        } else if inc.cursor.turn_seq > 0 || inc.bytes_read > 0 {
-                            handled_by_transcript = true;
-                            archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
-                        }
+                        let (handled, outcome) = classify_transcript_ingest_outcome(&inc);
+                        handled_by_transcript = handled;
+                        archive_outcome = outcome;
                     }
                     Err(err) => {
                         append_remote_sync_error_log(
@@ -10304,6 +10300,24 @@ impl ArchiveAckOutcome {
     }
 }
 
+/// Maps an incremental transcript read result to `(handled_by_transcript, archive_outcome)`
+/// using durable record consumption rather than raw `bytes_read`, so an incomplete trailing UTF-8
+/// or JSONL write NEVER receives a false `already_committed` acknowledgment.
+fn classify_transcript_ingest_outcome(
+    res: &fc_core::IncrementalIngestResult,
+) -> (bool, Option<ArchiveAckOutcome>) {
+    if res.had_incomplete_tail {
+        return (true, Some(ArchiveAckOutcome::Failed));
+    }
+    if !res.ingested_turns.is_empty() {
+        return (true, Some(ArchiveAckOutcome::Committed));
+    }
+    if res.cursor.turn_seq > 0 || res.consumed_bytes > 0 {
+        return (true, Some(ArchiveAckOutcome::AlreadyCommitted));
+    }
+    (false, None)
+}
+
 /// Composes durable archival status orthogonally with any computed Stop validation/drain block
 /// so an archive failure NEVER discards an already-computed policy block or its nudge reason.
 fn stop_output_with_ack(
@@ -10721,14 +10735,12 @@ fn handle_stop_inner(
                     dest_url,
                 ) {
                 Ok(res) => {
+                    let (handled, outcome) = classify_transcript_ingest_outcome(&res);
+                    handled_by_transcript = handled;
+                    archive_outcome = outcome;
                     if !res.ingested_turns.is_empty() {
-                        handled_by_transcript = true;
                         remote_enqueued_atomically = true;
                         ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
-                        archive_outcome = Some(ArchiveAckOutcome::Committed);
-                    } else if res.cursor.turn_seq > 0 || res.bytes_read > 0 {
-                        handled_by_transcript = true;
-                        archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
                     }
                 }
                 Err(err) => {
@@ -10747,13 +10759,11 @@ fn handle_stop_inner(
             .ingest_transcript_incremental(build_meta(), tp)
         {
             // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
+            let (handled, outcome) = classify_transcript_ingest_outcome(&res);
+            handled_by_transcript = handled;
+            archive_outcome = outcome;
             if !res.ingested_turns.is_empty() {
-                handled_by_transcript = true;
                 ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
-                archive_outcome = Some(ArchiveAckOutcome::Committed);
-            } else if res.cursor.turn_seq > 0 || res.bytes_read > 0 {
-                handled_by_transcript = true;
-                archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
             }
         } else {
             handled_by_transcript = true;
@@ -10967,17 +10977,31 @@ fn handle_stop_inner(
         }
     }
 
-    // Durable, unbounded SQLite finalization ledger (`fin:<event_id>` in `sessions.db`, separate
-    // from archival `evt:<event_id>`): guarantees an already-finalized Stop event NEVER repeats
-    // consolidation or retires newer unanswered decisions even after >64 intervening events or
-    // ephemeral `hook-state-*.json` pruning, while still allowing an `archive_only: true` event
-    // to finalize once when its final Stop arrives.
+    // Durable, generation-ordered SQLite finalization ledger (`fin:<event_id>` in `sessions.db`,
+    // separate from archival `evt:<event_id>`):
+    // 1. Already-finalized `fin:<eid>` is skipped (even after >64 events or hook-state pruning).
+    // 2. Delayed first finalization of an older archived generation (`evt:<eid>` rowid earlier
+    //    than a newer `fin:*` rowid) is superseded and MUST NOT retire newer unanswered decisions.
+    // 3. Normal `archive_only -> final` promotion with no newer intervening finalization runs once,
+    //    and records `fin:<eid>` only after finalization executes.
     let stop_event_id = extract_inline_stop_event_id(payload);
     let should_finalize = match stop_event_id.as_deref() {
-        Some(eid) => runtime
-            .sessions
-            .record_inline_stop_event(session_id, &format!("fin:{eid}"))
-            .unwrap_or(false),
+        Some(eid) => {
+            let fin_key = format!("fin:{eid}");
+            let already_done = runtime
+                .sessions
+                .has_inline_stop_event(session_id, &fin_key)
+                .unwrap_or(true);
+            let superseded = if already_done {
+                true
+            } else {
+                runtime
+                    .sessions
+                    .is_stop_event_superseded_by_newer_finalization(session_id, eid)
+                    .unwrap_or(true)
+            };
+            !already_done && !superseded
+        }
         None => true,
     };
 
@@ -11010,6 +11034,12 @@ fn handle_stop_inner(
                     state.last_prompt.as_deref(),
                 );
             }
+        }
+
+        if let Some(eid) = stop_event_id.as_deref() {
+            let _ = runtime
+                .sessions
+                .record_inline_stop_event(session_id, &format!("fin:{eid}"));
         }
     }
 
@@ -12652,18 +12682,20 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
 
 /// Conservative positive-allowlist classifier for `Stop ...` directives before promoting text
 /// to `Authority::HumanStated`. Because `Stop` is also a lifecycle hook/event name in engineering
-/// prose (`"Stop batching reduces contention"`, `"Stop archiving improves reliability"`), only
-/// unambiguous imperative agent-behavior gerunds (`"Stop asking ..."`, `"Stop using ..."`,
-/// `"Stop shrinking ..."`, `"Stop doing ..."`) or explicit `"Stop that/this/it"` commands qualify,
-/// and never when immediately followed by a declarative auxiliary/linking verb.
+/// prose (`"Stop batching reduces contention"`, `"Stop polling runs every 30 seconds"`, `"Stop
+/// shrinking is disabled in this build"`), ALL `stop ...` phrases route exclusively through this
+/// single classifier: only unambiguous imperative agent-behavior gerunds or `stop that/this/it`
+/// qualify, and never when followed by a declarative finite/auxiliary predicate (directly or after
+/// a frequency/status adverb like `now`/`always`/`still`/`already`).
 fn is_imperative_stop_directive(low: &str) -> bool {
     let Some(rest) = low.strip_prefix("stop ") else {
         return false;
     };
-    let mut words = rest
+    let words: Vec<&str> = rest
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
-        .filter(|w| !w.is_empty());
-    let Some(first) = words.next() else {
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(&first) = words.first() else {
         return false;
     };
     let is_allowed_imperative_target = matches!(
@@ -12675,7 +12707,6 @@ fn is_imperative_stop_directive(low: &str) -> bool {
             | "prompting"
             | "nagging"
             | "mentioning"
-            | "pushing"
             | "trying"
             | "doing"
             | "using"
@@ -12687,7 +12718,6 @@ fn is_imperative_stop_directive(low: &str) -> bool {
             | "touching"
             | "deleting"
             | "removing"
-            | "writing"
             | "printing"
             | "shrinking"
             | "truncating"
@@ -12700,24 +12730,10 @@ fn is_imperative_stop_directive(low: &str) -> bool {
             | "inventing"
             | "repeating"
             | "re-asking"
-            | "calling"
-            | "running"
-            | "spawning"
-            | "opening"
-            | "polling"
             | "overwriting"
-            | "committing"
-            | "deploying"
-            | "merging"
             | "reformatting"
             | "rewriting"
-            | "refactoring"
             | "auto-capturing"
-            | "injecting"
-            | "including"
-            | "showing"
-            | "displaying"
-            | "hiding"
             | "that"
             | "this"
             | "it"
@@ -12725,9 +12741,9 @@ fn is_imperative_stop_directive(low: &str) -> bool {
     if !is_allowed_imperative_target {
         return false;
     }
-    if let Some(second) = words.next()
-        && matches!(
-            second,
+    let is_declarative_verb = |w: &str| -> bool {
+        matches!(
+            w,
             "is" | "are"
                 | "was"
                 | "were"
@@ -12746,9 +12762,56 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                 | "must"
                 | "does"
                 | "did"
+                | "runs"
+                | "reduces"
+                | "improves"
+                | "prevents"
+                | "preserves"
+                | "causes"
+                | "fails"
+                | "returns"
+                | "works"
+                | "happens"
+                | "occurs"
+                | "remains"
+                | "stays"
+                | "becomes"
+                | "breaks"
+                | "needs"
+                | "requires"
+                | "supports"
+                | "enforces"
+                | "tracks"
+                | "takes"
+                | "gives"
+                | "keeps"
+                | "allows"
+                | "enables"
+                | "helps"
+                | "makes"
+                | "means"
         )
-    {
-        return false;
+    };
+    if let Some(&second) = words.get(1) {
+        if is_declarative_verb(second) {
+            return false;
+        }
+        if matches!(
+            second,
+            "now"
+                | "always"
+                | "never"
+                | "still"
+                | "only"
+                | "already"
+                | "currently"
+                | "automatically"
+                | "usually"
+                | "often"
+        ) && words.get(2).is_some_and(|w| is_declarative_verb(w))
+        {
+            return false;
+        }
     }
     true
 }
@@ -12837,7 +12900,6 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
             || low.contains("forget that")
             || low.contains("must never ")
             || low.contains("never shrink")
-            || low.contains("stop shrinking")
             || (low.contains("cap ")
                 && (low.contains(" at ") || low.contains("per hour") || low.contains("per day")))
             || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
@@ -17974,6 +18036,79 @@ Unindented continuation detail that must not be dropped.
                 transcript_fail.contains("\"failed\""),
                 "local transcript SQLite error must report failed ack, never committed: {transcript_fail}"
             );
+
+            // R5-H1: Partial UTF-8 transcript write on a WRITABLE DB MUST NOT receive a false
+            // `already_committed` ack; once completed, it commits 1 turn and replay acks `already_committed`.
+            let partial_file = tmp.path().join("partial-utf8.jsonl");
+            let full_line = "{\"role\":\"user\",\"content\":\"Hello 🚀 world\"}\n";
+            let rocket_pos = full_line.find('🚀').expect("rocket byte index");
+            // Truncate strictly mid-4-byte UTF-8 sequence of '🚀' (first 2 bytes only, no newline).
+            fs::write(&partial_file, &full_line.as_bytes()[..rocket_pos + 2])
+                .expect("write partial utf8");
+            let mut partial_state = SessionHookState::default();
+            let partial_out = handle_stop_inner(
+                &mut rt,
+                &mut partial_state,
+                HookTarget::Pi,
+                "sess-partial-utf8",
+                &json!({
+                    "require_archive_ack": true,
+                    "transcript_path": partial_file.to_string_lossy()
+                }),
+                None,
+                true,
+                false,
+            )
+            .expect("partial utf8 stop ack");
+            assert!(
+                partial_out.contains("\"failed\""),
+                "incomplete UTF-8 transcript record must return failed ack, never already_committed: {partial_out}"
+            );
+            // Complete the transcript record -> commits exact 1 turn.
+            fs::write(&partial_file, full_line.as_bytes()).expect("complete utf8 line");
+            let complete_out = handle_stop_inner(
+                &mut rt,
+                &mut partial_state,
+                HookTarget::Pi,
+                "sess-partial-utf8",
+                &json!({
+                    "require_archive_ack": true,
+                    "transcript_path": partial_file.to_string_lossy()
+                }),
+                None,
+                true,
+                false,
+            )
+            .expect("completed utf8 stop ack");
+            assert!(
+                complete_out.contains("\"committed\""),
+                "completed transcript record must commit cleanly: {complete_out}"
+            );
+            let replay_partial_out = handle_stop_inner(
+                &mut rt,
+                &mut partial_state,
+                HookTarget::Pi,
+                "sess-partial-utf8",
+                &json!({
+                    "require_archive_ack": true,
+                    "transcript_path": partial_file.to_string_lossy()
+                }),
+                None,
+                true,
+                false,
+            )
+            .expect("replay completed utf8 stop ack");
+            assert!(
+                replay_partial_out.contains("\"already_committed\""),
+                "replaying completed transcript must ack already_committed: {replay_partial_out}"
+            );
+            let sctx_p = rt.session_query_context(None, Some("sess-partial-utf8".to_string()));
+            let partial_turns = rt
+                .sessions
+                .read_session_turns(&sctx_p, "sess-partial-utf8", 0, 10)
+                .expect("read partial-utf8 turns");
+            assert_eq!(partial_turns.len(), 1);
+            assert!(partial_turns[0].content.contains("Hello 🚀 world"));
         }
 
         // Now record a CODE PASS on `fp.diff_sha` — Stop MUST allow cleanly!
@@ -18482,6 +18617,8 @@ Unindented continuation detail that must not be dropped.
             "Stop batching reduces SQLite contention.",
             "Stop archiving improves recovery reliability.",
             "Stop batching now preserves chronological order.",
+            "Stop polling runs every 30 seconds.",
+            "Stop shrinking is disabled in this build.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -18524,7 +18661,7 @@ Unindented continuation detail that must not be dropped.
             &json!({
                 "hook_event_name": "before_agent_start",
                 "session_id": "sess-positive-corr",
-                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nStop asking about going public until the audit completes."
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nStop asking about going public until the audit completes.\nStop shrinking the token budget below 8000 tokens."
             }),
         )
         .expect("positive correction hook turn");
@@ -18552,6 +18689,12 @@ Unindented continuation detail that must not be dropped.
                 .iter()
                 .any(|e| e.body.contains("Stop asking about going public")),
             "imperative Stop <gerund> directive must be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured
+                .iter()
+                .any(|e| e.body.contains("Stop shrinking the token budget")),
+            "imperative Stop shrinking directive must still be captured: {positive_captured:?}"
         );
 
         // R3-H3: Replaying an older finalized Stop event MUST NOT retire newer unanswered
@@ -18748,6 +18891,73 @@ Unindented continuation detail that must not be dropped.
             open_after_finalize_c.len(),
             1,
             "event previously ingested only with archive_only:true must still finalize once"
+        );
+
+        // 5. R5-H2: Out-of-order delayed FIRST finalization (`archive_only` D1 -> final D2 with
+        //    unanswered decision -> delayed final D1) MUST NOT retire D2's newer unanswered decision!
+        let sid_ooo = "sess-stop-ooo-finalize";
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_ooo,
+                "event_id": "pi-roam-run-end-D1",
+                "archive_only": true,
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Archive D1" }],
+                "last_assistant_message": ""
+            }),
+        )
+        .expect("D1 archive_only");
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_ooo,
+                "event_id": "pi-roam-run-end-D2",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [
+                    { "role": "user", "content": "Run D2" },
+                    { "role": "assistant", "content": "### Needs you\n1. **Approve out-of-order D2 cutover?**\n   - A. Ship." }
+                ],
+                "last_assistant_message": "### Needs you\n1. **Approve out-of-order D2 cutover?**\n   - A. Ship."
+            }),
+        )
+        .expect("D2 final");
+        // Now delayed FIRST final Stop of older D1 arrives with a non-empty reply and NO decision.
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_ooo,
+                "event_id": "pi-roam-run-end-D1",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Archive D1" }],
+                "last_assistant_message": "D1 finished earlier with no questions."
+            }),
+        )
+        .expect("delayed D1 final");
+        let open_d2_after_delayed_d1: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after delayed D1")
+            .into_iter()
+            .filter(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve out-of-order D2 cutover")
+            })
+            .collect();
+        assert_eq!(
+            open_d2_after_delayed_d1.len(),
+            1,
+            "delayed first finalization of older archived generation D1 must NOT retire newer unanswered decision D2"
         );
 
         // R3-H1: Real SQLite write failure (dropping required table / read-only DB) MUST return

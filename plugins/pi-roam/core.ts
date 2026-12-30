@@ -620,15 +620,17 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
     for (const msg of entry.model) {
       if (msg.role === "user") {
         const text = extractUserMessageText(msg as RoamUserMessage);
-        const userPrefixBudget = MAX_TRANSCRIPT_TEXT_CHARS - TRUNCATION_SUFFIX.length;
-        messages.push({
-          role: "user",
-          content:
-            text.length > MAX_TRANSCRIPT_TEXT_CHARS
-              ? `${truncateUnicodeSafe(text, userPrefixBudget)}${TRUNCATION_SUFFIX}`
-              : replaceLoneSurrogates(text),
-          timestamp: msg.timestamp,
-        });
+        if (text.trim().length > 0) {
+          const userPrefixBudget = MAX_TRANSCRIPT_TEXT_CHARS - TRUNCATION_SUFFIX.length;
+          messages.push({
+            role: "user",
+            content:
+              text.length > MAX_TRANSCRIPT_TEXT_CHARS
+                ? `${truncateUnicodeSafe(text, userPrefixBudget)}${TRUNCATION_SUFFIX}`
+                : replaceLoneSurrogates(text),
+            timestamp: msg.timestamp,
+          });
+        }
       } else if (msg.role === "assistant") {
         const blocks: RoamContentBlock[] = [];
         const rawAssistantTexts: string[] = [];
@@ -640,7 +642,7 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
             if (rawText.trim().length > 0) {
               rawAssistantTexts.push(rawText);
             }
-            if (remaining > 0) {
+            if (remaining > 0 && rawText.trim().length > 0) {
               const clipped =
                 rawText.length > remaining
                   ? truncateUnicodeSafe(rawText, remaining)
@@ -664,21 +666,28 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         if (rawAssistantTexts.length > 0) {
           lastAssistantMessage = clipLastAssistantPreservingTail(rawAssistantTexts.join("\n"));
         }
-        messages.push({
-          role: "assistant",
-          content: blocks,
-          timestamp: msg.timestamp,
-        });
+        // Skip semantically empty assistant turns (e.g. thinking-only entries) so intermediate
+        // pages without archivable content never produce empty/noop Stop batches.
+        if (blocks.length > 0) {
+          messages.push({
+            role: "assistant",
+            content: blocks,
+            timestamp: msg.timestamp,
+          });
+        }
       } else if (msg.role === "toolResult") {
         const tr = msg as RoamToolResultMessage;
-        messages.push({
-          role: "toolResult",
-          content: summarizeToolOutputForHook(tr.content),
-          toolName: tr.toolName,
-          toolCallId: tr.toolCallId,
-          isError: tr.isError,
-          timestamp: tr.timestamp,
-        });
+        const summarized = summarizeToolOutputForHook(tr.content);
+        if (summarized.length > 0) {
+          messages.push({
+            role: "toolResult",
+            content: summarized,
+            toolName: tr.toolName,
+            toolCallId: tr.toolCallId,
+            isError: tr.isError,
+            timestamp: tr.timestamp,
+          });
+        }
       }
     }
   }
