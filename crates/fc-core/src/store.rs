@@ -5741,7 +5741,7 @@ fn strip_inline_fences_from_line(line: &str) -> (String, Option<(u8, usize)>) {
 /// Removes all fenced code blocks (```` ```...``` ```` and `~~~...~~~`, including indented,
 /// inline/single-line, and unclosed trailing fences) from `prompt` while preserving non-fenced
 /// lines and single/double inline backtick identifiers.
-fn strip_fenced_code_blocks(prompt: &str) -> String {
+pub fn strip_fenced_code_blocks(prompt: &str) -> String {
     let norm = prompt.replace("\r\n", "\n").replace('\r', "\n");
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_fence: Option<(u8, usize)> = None;

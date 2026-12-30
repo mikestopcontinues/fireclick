@@ -201,8 +201,12 @@ const BINARY_FALLBACK_TTL_MS = 60_000;
 const MAX_HOOK_STDOUT_BYTES = 512 * 1024;
 const MAX_TOOL_RESPONSE_CHARS = 16_384;
 const MAX_TRANSCRIPT_TEXT_CHARS = 16_384;
+const MAX_LAST_ASSISTANT_CHARS = 32_768;
+const LAST_ASSISTANT_HEAD_CHARS = 8_192;
+const LAST_ASSISTANT_TAIL_CHARS = 24_576;
 const RUN_END_PAGE_SIZE = 100;
 const MAX_RUN_END_PAGES = 100;
+const TRUNCATION_SUFFIX = "\n...[truncated]";
 
 const TIMEOUT_SENTINEL = Symbol("fireclick.roam.timeout");
 
@@ -281,6 +285,108 @@ export function truncateUnicodeSafe(text: string, maxUnits: number): string {
   }
   const sliced = end === text.length ? text : text.slice(0, end);
   return replaceLoneSurrogates(sliced);
+}
+
+/**
+ * Keeps the final `maxUnits` UTF-16 code units of `text` without ever starting on a
+ * trailing low surrogate or returning unpaired surrogates.
+ */
+export function truncateTailUnicodeSafe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0 || text.length === 0) return "";
+  if (text.length <= maxUnits) return replaceLoneSurrogates(text);
+  let start = text.length - maxUnits;
+  const firstCodeUnit = text.charCodeAt(start);
+  if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) {
+    start += 1;
+  }
+  return replaceLoneSurrogates(text.slice(start));
+}
+
+/**
+ * Bounds `lastAssistantMessage` while preserving both opening context and the trailing tail
+ * (where `### Needs you` decision sections live in long responses).
+ */
+export function clipLastAssistantPreservingTail(text: string): string {
+  const clean = replaceLoneSurrogates(text).trim();
+  if (clean.length <= MAX_LAST_ASSISTANT_CHARS) return clean;
+  const head = truncateUnicodeSafe(clean, LAST_ASSISTANT_HEAD_CHARS);
+  const tail = truncateTailUnicodeSafe(clean, LAST_ASSISTANT_TAIL_CHARS);
+  return `${head}\n...[truncated]\n${tail}`;
+}
+
+function sanitizeJsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === "string") {
+    return replaceLoneSurrogates(value);
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = value.map((item) => sanitizeJsonValue(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    out[replaceLoneSurrogates(k)] = sanitizeJsonValue(v, seen);
+  }
+  seen.delete(value);
+  return out;
+}
+
+/**
+ * Wire-boundary JSON serializer guaranteeing zero unpaired UTF-16 surrogates across the entire
+ * nested payload (including `tool_input`, `toolCall.arguments`, keys, and array entries).
+ */
+export function serializeHookPayloadJson(payload: Readonly<Record<string, unknown>>): string {
+  return JSON.stringify(sanitizeJsonValue(payload));
+}
+
+/**
+ * Deduplicates and bounds a sequence of tool notices so the final assembled string
+ * (`result.join("\n\n")`) strictly respects both `maxCount` and `maxChars` (including separators
+ * and any truncation marker).
+ */
+export function assembleBoundedNotices(
+  items: readonly string[],
+  maxCount = MAX_NOTICES_PER_CALL,
+  maxChars = MAX_NOTICES_CHARS_PER_CALL,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let usedChars = 0;
+
+  for (const raw of items) {
+    if (out.length >= maxCount) break;
+    const trimmed = replaceLoneSurrogates(raw).trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+
+    const sepLen = out.length > 0 ? 2 : 0; // "\n\n"
+    const budget = maxChars - usedChars - sepLen;
+    if (budget <= 0) break;
+
+    if (trimmed.length <= budget) {
+      out.push(trimmed);
+      seen.add(trimmed);
+      usedChars += sepLen + trimmed.length;
+    } else if (budget > TRUNCATION_SUFFIX.length) {
+      const prefix = truncateUnicodeSafe(trimmed, budget - TRUNCATION_SUFFIX.length);
+      const clipped = `${prefix}${TRUNCATION_SUFFIX}`;
+      out.push(clipped);
+      seen.add(trimmed);
+      usedChars += sepLen + clipped.length;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  return out;
 }
 
 export function isTruthyEnvFlag(raw: string | undefined): boolean {
@@ -460,7 +566,7 @@ export function summarizeToolOutputForHook(
         const prefix = truncateUnicodeSafe(text, remaining);
         out.push({
           type: "text",
-          text: prefix.length > 0 ? `${prefix}\n...[truncated]` : "...[truncated]",
+          text: prefix.length > 0 ? `${prefix}${TRUNCATION_SUFFIX}` : "...[truncated]",
         });
         remaining = 0;
       } else {
@@ -501,28 +607,32 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
           role: "user",
           content:
             text.length > MAX_TRANSCRIPT_TEXT_CHARS
-              ? `${truncateUnicodeSafe(text, MAX_TRANSCRIPT_TEXT_CHARS)}\n...[truncated]`
+              ? `${truncateUnicodeSafe(text, MAX_TRANSCRIPT_TEXT_CHARS)}${TRUNCATION_SUFFIX}`
               : replaceLoneSurrogates(text),
           timestamp: msg.timestamp,
         });
       } else if (msg.role === "assistant") {
         const blocks: RoamContentBlock[] = [];
-        const assistantTexts: string[] = [];
+        const rawAssistantTexts: string[] = [];
         const rawBlocks = Array.isArray(msg.content) ? msg.content : [];
         let remaining = MAX_TRANSCRIPT_TEXT_CHARS;
         for (const blk of rawBlocks) {
           if (blk.type === "text" && typeof blk["text"] === "string") {
             const rawText = blk["text"];
-            const clipped =
-              rawText.length > remaining
-                ? truncateUnicodeSafe(rawText, remaining)
-                : replaceLoneSurrogates(rawText);
-            if (clipped.length > 0) {
-              blocks.push({ type: "text", text: clipped });
-              assistantTexts.push(clipped);
-              remaining = Math.max(0, remaining - clipped.length);
-            } else if (rawText.length > remaining) {
-              remaining = 0;
+            if (rawText.trim().length > 0) {
+              rawAssistantTexts.push(rawText);
+            }
+            if (remaining > 0) {
+              const clipped =
+                rawText.length > remaining
+                  ? truncateUnicodeSafe(rawText, remaining)
+                  : replaceLoneSurrogates(rawText);
+              if (clipped.length > 0) {
+                blocks.push({ type: "text", text: clipped });
+                remaining = Math.max(0, remaining - clipped.length);
+              } else if (rawText.length > remaining) {
+                remaining = 0;
+              }
             }
           } else if (blk.type === "toolCall" && typeof blk["name"] === "string") {
             blocks.push({
@@ -533,8 +643,8 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
             });
           }
         }
-        if (assistantTexts.length > 0) {
-          lastAssistantMessage = assistantTexts.join("\n").trim();
+        if (rawAssistantTexts.length > 0) {
+          lastAssistantMessage = clipLastAssistantPreservingTail(rawAssistantTexts.join("\n"));
         }
         messages.push({
           role: "assistant",
@@ -556,6 +666,15 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
   }
 
   return { messages, lastAssistantMessage };
+}
+
+function getLruMap<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const val = map.get(key);
+  if (val !== undefined) {
+    map.delete(key);
+    map.set(key, val);
+  }
+  return val;
 }
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
@@ -617,6 +736,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   readonly #compactionEpochByConversation = new Map<string, number>();
   readonly #ackedCompactionEpochByConversation = new Map<string, number>();
   readonly #seenConversations = new Map<string, true>();
+  readonly #pendingSessionContext = new Map<string, string>();
 
   constructor(runtime: RoamHookRuntime<TContext>) {
     this.#runtime = runtime;
@@ -636,20 +756,23 @@ export class FireclickRoamBridge<TContext = unknown> {
     deadline?: Promise<typeof TIMEOUT_SENTINEL>,
   ): Promise<string | typeof TIMEOUT_SENTINEL> {
     const now = this.#now();
-    const cached = this.#binaryByEnvId.get(env.id);
+    const cached = getLruMap(this.#binaryByEnvId, env.id);
     if (cached !== undefined && now < cached.expiresAtMs) {
       return cached.command;
     }
 
     try {
       const absPromise = env.absolutePath(DEFAULT_BINARY_RELATIVE, context);
-      const absRes = deadline !== undefined ? await raceWithDeadline(absPromise, deadline) : await absPromise;
+      const absRes =
+        deadline !== undefined ? await raceWithDeadline(absPromise, deadline) : await absPromise;
       if (absRes === TIMEOUT_SENTINEL) return TIMEOUT_SENTINEL;
 
       if (absRes.ok) {
         const infoPromise = env.fileInfo(absRes.value, context);
         const infoRes =
-          deadline !== undefined ? await raceWithDeadline(infoPromise, deadline) : await infoPromise;
+          deadline !== undefined
+            ? await raceWithDeadline(infoPromise, deadline)
+            : await infoPromise;
         if (infoRes === TIMEOUT_SENTINEL) return TIMEOUT_SENTINEL;
 
         if (infoRes.ok && (infoRes.value.kind === "file" || infoRes.value.kind === "symlink")) {
@@ -746,7 +869,7 @@ export class FireclickRoamBridge<TContext = unknown> {
       }
       let bin = binOrTimeout;
 
-      const fullPayload = JSON.stringify({
+      const fullPayload = serializeHookPayloadJson({
         ...payload,
         cwd: env.cwd,
         session_id: formatRoamSessionId(this.#runtime.sessionId, conversationId),
@@ -869,40 +992,19 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   #rememberBrief(conversationId: string, userKey: string, additionalContext: string): void {
-    const existing = this.#briefsByConversation.get(conversationId);
+    const existing = getLruMap(this.#briefsByConversation, conversationId);
     const convMap = existing ?? new Map<string, string>();
     setBoundedMap(this.#briefsByConversation, conversationId, convMap, MAX_TRACKED_CONVERSATIONS);
     setBoundedMap(convMap, userKey, additionalContext, MAX_CACHED_BRIEF_TURNS);
   }
 
   #stageNotice(conversationId: string, callId: string, notice: string): void {
-    const trimmed = notice.trim();
-    if (trimmed.length === 0) return;
     const key = `${conversationId}:${callId}`;
     const existing = this.#stagedToolNotices.get(key) ?? [];
-    if (existing.includes(trimmed)) {
-      setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
-      return;
+    const next = assembleBoundedNotices([...existing, notice]);
+    if (next.length > 0) {
+      setBoundedMap(this.#stagedToolNotices, key, next, MAX_STAGED_NOTICES);
     }
-    if (existing.length >= MAX_NOTICES_PER_CALL) {
-      setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
-      return;
-    }
-    let totalChars = 0;
-    for (const item of existing) {
-      totalChars += item.length;
-    }
-    const remainingChars = MAX_NOTICES_CHARS_PER_CALL - totalChars;
-    if (remainingChars <= 0) {
-      setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
-      return;
-    }
-    const candidate =
-      trimmed.length > remainingChars
-        ? `${truncateUnicodeSafe(trimmed, remainingChars)}\n...[truncated]`
-        : trimmed;
-    existing.push(candidate);
-    setBoundedMap(this.#stagedToolNotices, key, existing, MAX_STAGED_NOTICES);
   }
 
   #consumeNotices(conversationId: string, callId: string): string[] {
@@ -925,8 +1027,9 @@ export class FireclickRoamBridge<TContext = unknown> {
     if (latestUser === undefined) return undefined;
 
     const userKey = computeUserMessageKey(latestUser.message);
-    const currentEpoch = this.#compactionEpochByConversation.get(api.conversationId) ?? 0;
-    const ackedEpoch = this.#ackedCompactionEpochByConversation.get(api.conversationId) ?? 0;
+    const currentEpoch = getLruMap(this.#compactionEpochByConversation, api.conversationId) ?? 0;
+    const ackedEpoch =
+      getLruMap(this.#ackedCompactionEpochByConversation, api.conversationId) ?? 0;
     const needsCompactionReset = currentEpoch > ackedEpoch;
 
     const memoName =
@@ -941,6 +1044,8 @@ export class FireclickRoamBridge<TContext = unknown> {
       !needsCompactionReset;
 
     if (memoMatches) {
+      // Refresh recency on active conversations even on memoized mid-turn rounds.
+      getLruMap(this.#seenConversations, api.conversationId);
       if (existingMemo.additionalContext !== null) {
         this.#rememberBrief(
           api.conversationId,
@@ -963,8 +1068,9 @@ export class FireclickRoamBridge<TContext = unknown> {
         // Model metadata is advisory only.
       }
 
-      const isFirstTurn = !this.#seenConversations.has(api.conversationId);
-      let sessionContext: string | null = null;
+      const isFirstTurn = getLruMap(this.#seenConversations, api.conversationId) === undefined;
+      let sessionContext: string | null =
+        getLruMap(this.#pendingSessionContext, api.conversationId) ?? null;
       let compactionDelivered = false;
 
       if (isFirstTurn) {
@@ -988,6 +1094,14 @@ export class FireclickRoamBridge<TContext = unknown> {
             MAX_TRACKED_CONVERSATIONS,
           );
           sessionContext = parseAdditionalContext(sessionRes.output);
+          if (sessionContext !== null) {
+            setBoundedMap(
+              this.#pendingSessionContext,
+              api.conversationId,
+              sessionContext,
+              MAX_TRACKED_CONVERSATIONS,
+            );
+          }
           if (needsCompactionReset) {
             setBoundedMap(
               this.#ackedCompactionEpochByConversation,
@@ -1025,6 +1139,7 @@ export class FireclickRoamBridge<TContext = unknown> {
       const additionalContext = mergedParts.length > 0 ? mergedParts.join("\n\n") : null;
 
       if (turnRes.ok) {
+        this.#pendingSessionContext.delete(api.conversationId);
         if (needsCompactionReset && !compactionDelivered) {
           setBoundedMap(
             this.#ackedCompactionEpochByConversation,
@@ -1049,7 +1164,7 @@ export class FireclickRoamBridge<TContext = unknown> {
       }
     }
 
-    const convBriefs = this.#briefsByConversation.get(api.conversationId);
+    const convBriefs = getLruMap(this.#briefsByConversation, api.conversationId);
     if (convBriefs === undefined || convBriefs.size === 0) {
       return undefined;
     }
@@ -1126,12 +1241,13 @@ export class FireclickRoamBridge<TContext = unknown> {
 
     // Never delay abort handlers or hook synthetic harness errors / FireClick's own tools.
     if (isFireclickSelfTool(call.name) || hasHarnessSynthesisDiagnostic(result.diagnostics)) {
-      if (staged.length === 0 || call.parent !== undefined) {
+      const bounded = assembleBoundedNotices(staged);
+      if (bounded.length === 0 || call.parent !== undefined) {
         return undefined;
       }
       return {
         ...result,
-        output: appendContextToToolOutput(result.output, staged.join("\n\n")),
+        output: appendContextToToolOutput(result.output, bounded.join("\n\n")),
       };
     }
 
@@ -1177,7 +1293,10 @@ export class FireclickRoamBridge<TContext = unknown> {
       return undefined;
     }
 
-    const extras = [...staged, ...(postExtra !== null ? [postExtra] : [])];
+    const extras = assembleBoundedNotices([
+      ...staged,
+      ...(postExtra !== null ? [postExtra] : []),
+    ]);
     if (extras.length === 0) return undefined;
 
     return {
@@ -1187,15 +1306,16 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   beforeCompact(conversationId: string): void {
-    const nextEpoch = (this.#compactionEpochByConversation.get(conversationId) ?? 0) + 1;
+    const nextEpoch = (getLruMap(this.#compactionEpochByConversation, conversationId) ?? 0) + 1;
     setBoundedMap(
       this.#compactionEpochByConversation,
       conversationId,
       nextEpoch,
       MAX_TRACKED_CONVERSATIONS,
     );
-    // Drop pre-compaction cached turn briefs so stale text is never re-injected post-compaction.
+    // Drop pre-compaction cached turn briefs & partial Turn-1 state so stale text is never reused.
     this.#briefsByConversation.delete(conversationId);
+    this.#pendingSessionContext.delete(conversationId);
   }
 
   async onRunEnd(
@@ -1212,6 +1332,7 @@ export class FireclickRoamBridge<TContext = unknown> {
     let pageCount = 0;
     let batchCount = 0;
     let latestAssistantMessage = "";
+    let reachedEnd = false;
     let pendingBatch:
       | {
           readonly batchIndex: number;
@@ -1222,6 +1343,7 @@ export class FireclickRoamBridge<TContext = unknown> {
     const flushBatch = async (
       batch: { readonly batchIndex: number; readonly messages: readonly FireclickTranscriptMessage[] },
       lastAssistantMessage: string,
+      archiveOnly: boolean,
     ): Promise<HookCallOutcome> => {
       const eventId =
         batch.batchIndex === 0
@@ -1234,6 +1356,7 @@ export class FireclickRoamBridge<TContext = unknown> {
           hookEventName: "Stop",
           event_id: eventId,
           messages_mode: "incremental",
+          ...(archiveOnly ? { archive_only: true } : {}),
           messages: batch.messages,
           last_assistant_message: lastAssistantMessage,
         },
@@ -1262,8 +1385,10 @@ export class FireclickRoamBridge<TContext = unknown> {
           }
           if (sanitized.messages.length > 0) {
             if (pendingBatch !== undefined) {
-              const res = await flushBatch(pendingBatch, "");
-              if (!res.ok && res.reason === "no_env") {
+              // Ordered archival acknowledgment invariant: never advance past an unacknowledged
+              // batch, so incremental SQLite turn ordering stays strictly chronological across retries.
+              const res = await flushBatch(pendingBatch, "", true);
+              if (!res.ok) {
                 return;
               }
             }
@@ -1274,22 +1399,30 @@ export class FireclickRoamBridge<TContext = unknown> {
             batchCount += 1;
           }
         }
-        if (
-          page.nextCursor === undefined ||
-          page.items.length === 0 ||
-          seenCursors.has(page.nextCursor)
-        ) {
+        if (page.nextCursor === undefined || page.items.length === 0) {
+          reachedEnd = true;
+          break;
+        }
+        if (seenCursors.has(page.nextCursor)) {
           break;
         }
         seenCursors.add(page.nextCursor);
         cursor = page.nextCursor;
       }
     } catch {
-      // Fail open on entry pagination errors while preserving any already-fetched batch.
+      // Incomplete traversal: preserve cleanly fetched ordered prefix without premature finalization.
+      if (pendingBatch !== undefined) {
+        await flushBatch(pendingBatch, "", true);
+      }
+      return;
     }
 
     if (pendingBatch !== undefined) {
-      await flushBatch(pendingBatch, latestAssistantMessage);
+      await flushBatch(
+        pendingBatch,
+        reachedEnd ? latestAssistantMessage : "",
+        !reachedEnd,
+      );
     }
   }
 }

@@ -10279,15 +10279,26 @@ fn handle_stop_inner(
         && runtime.config.backend.url_trusted
         && runtime.config.backend.url.is_some();
 
+    let archive_only = payload
+        .get("archive_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let mut stop_block_output: Option<String> = None;
 
     // Phase 15 bounded diff-SHA validation gate (`<= 2` nudges per session):
     // never fires on read-only turns (`edited_files.is_empty()`), Tier-0 trivial edits,
-    // remote-mounted workspaces, or ephemeral subagent/critic stops.
+    // remote-mounted workspaces, intermediate `archive_only` batches, observe-only Stop harnesses
+    // (Pi / Antigravity), or ephemeral subagent/critic stops.
     // Note: compute the block decision here without returning early so L2 session turns
     // are ALWAYS archived idempotently below even when the Stop gate nudges the agent.
-    if !is_trusted_remote
+    if !archive_only
+        && !is_trusted_remote
         && validation_gate_enabled
+        && matches!(
+            target,
+            HookTarget::ClaudeCode | HookTarget::Codex | HookTarget::Grok
+        )
         && !state.edited_files.is_empty()
         && !is_ephemeral_subagent_stop(payload)
         && state.validation_gate_nudges < 2
@@ -10343,7 +10354,8 @@ fn handle_stop_inner(
     // remind AT MOST ONCE per session ONLY for tasks owned by this session, overlapping files edited
     // in this session, or when the session prompt explicitly requested draining ready/backlog work —
     // never hijacking narrow unrelated edits or another peer session's `in_progress` task.
-    if stop_block_output.is_none()
+    if !archive_only
+        && stop_block_output.is_none()
         && !is_trusted_remote
         && crate::runtime::exp_r3_consensus_enabled()
         && !state.stop_drain_reminded
@@ -10357,7 +10369,8 @@ fn handle_stop_inner(
     {
         runtime.refresh_external_intake();
     }
-    if stop_block_output.is_none()
+    if !archive_only
+        && stop_block_output.is_none()
         && !is_trusted_remote
         && crate::runtime::exp_r3_consensus_enabled()
         && !state.stop_drain_reminded
@@ -10688,6 +10701,13 @@ fn handle_stop_inner(
                 ingested_delta = Some((from_turn, to_turn, redacted_turns));
             }
         }
+    }
+
+    if archive_only {
+        if remote_push_url.is_some() && remote_enqueued_atomically {
+            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
+        }
+        return neutral_allow_output(target, HookEventKind::Stop);
     }
 
     if let Some(block_json) = stop_block_output {
@@ -12423,12 +12443,15 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
         || raw_trimmed.starts_with("//")
         || raw_trimmed.starts_with("/*")
         || raw_trimmed.starts_with('#')
+        || raw_trimmed.starts_with('|')
+        || raw_trimmed.starts_with("**")
         || raw_trimmed.starts_with('{')
         || raw_trimmed.starts_with('[')
         || raw_trimmed.starts_with('<')
         || trimmed_line.starts_with('"')
         || trimmed_line.starts_with('\'')
         || trimmed_line.starts_with('`')
+        || trimmed_line.starts_with("**")
     {
         return true;
     }
@@ -12446,9 +12469,58 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
         || trimmed_line.ends_with("\");")
 }
 
+/// Distinguishes genuine imperative user corrections (`"Stop asking ..."`, `"Stop using ..."`,
+/// `"Stop shrinking ..."`) from descriptive technical prose about the `Stop` hook/gate/batch
+/// (`"Stop validation/drain gate L2 archival preservation in ..."`).
+fn is_imperative_stop_directive(low: &str) -> bool {
+    let Some(rest) = low.strip_prefix("stop ") else {
+        return false;
+    };
+    let next_word = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+        .next()
+        .unwrap_or("");
+    if next_word.is_empty() {
+        return false;
+    }
+    if matches!(
+        next_word,
+        "hook"
+            | "hooks"
+            | "gate"
+            | "gates"
+            | "validation"
+            | "drain"
+            | "archival"
+            | "archive"
+            | "batch"
+            | "batches"
+            | "worker"
+            | "workers"
+            | "event"
+            | "events"
+            | "payload"
+            | "payloads"
+            | "handler"
+            | "handlers"
+            | "capture"
+            | "block"
+            | "blocks"
+            | "decision"
+            | "decisions"
+            | "nudge"
+            | "nudges"
+            | "lifecycle"
+            | "pagination"
+    ) {
+        return false;
+    }
+    next_word.ends_with("ing") || matches!(next_word, "that" | "this" | "it")
+}
+
 /// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
-/// constraints (`no, ...`, `forget that`, `stop ...`, `never ...`, `cap ... at ...`) directly from
-/// live user turns with `Authority::HumanStated` and verbatim `source_quote`.
+/// constraints (`no, ...`, `forget that`, `stop <gerund> ...`, `never ...`, `cap ... at ...`)
+/// directly from live user turns with `Authority::HumanStated` and verbatim `source_quote`.
 fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     let trimmed_whole = prompt.trim();
     if trimmed_whole.len() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
@@ -12462,14 +12534,16 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     {
         return;
     }
+    // Reuse `fc_core::store::strip_fenced_code_blocks` so nested multi-length fences (e.g. ````
+    // enclosing ```), inline fences, blockquotes, and 4-space/tab indented code blocks are stripped
+    // by ONE CommonMark-aware parser rather than an ad-hoc boolean toggle.
+    let prose_only = fc_core::store::strip_fenced_code_blocks(prompt);
     let mut existing = runtime.store.list_active_entries().unwrap_or_default();
     let mut captured_any = false;
-    let mut in_fence = false;
     let mut in_system_block = false;
     let mut in_diff_hunk = false;
 
-    for raw_line in prompt.lines() {
-        let fence_probe = raw_line.trim_start();
+    for raw_line in prose_only.lines() {
         if in_system_block {
             if raw_line.contains("</SYSTEM_MESSAGE>") {
                 in_system_block = false;
@@ -12480,13 +12554,6 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
             if !raw_line.contains("</SYSTEM_MESSAGE>") {
                 in_system_block = true;
             }
-            continue;
-        }
-        if fence_probe.starts_with("```") || fence_probe.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
             continue;
         }
         if raw_line.starts_with("diff --git ")
@@ -12529,7 +12596,7 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
             continue;
         }
         let is_explicit_correction = low.starts_with("no,")
-            || low.starts_with("stop ")
+            || is_imperative_stop_directive(&low)
             || low.starts_with("never ")
             || low.starts_with("always ")
             || low.contains("forget that")
@@ -17485,6 +17552,61 @@ Unindented continuation detail that must not be dropped.
         state.edited_files.insert("src/a.rs".to_string());
         state.edited_files.insert("src/b.rs".to_string());
 
+        // Intermediate paginated `archive_only` batch MUST archive L2 turns WITHOUT burning
+        // `validation_gate_nudges` or returning a block decision.
+        let archive_batch = handle_stop_inner(
+            &mut rt,
+            &mut state,
+            HookTarget::ClaudeCode,
+            "sess-stop-gate",
+            &json!({
+                "archive_only": true,
+                "event_id": "evt-stop-gate-page-0",
+                "messages_mode": "incremental",
+                "messages": [
+                    { "role": "user", "content": "Batch 0 prompt before validation" }
+                ]
+            }),
+            None,
+            true,
+            true,
+        );
+        assert!(
+            archive_batch
+                .as_deref()
+                .is_none_or(|s| !s.contains("fc_validation_gate")),
+            "archive_only batch must not trigger Stop validation gate: {archive_batch:?}"
+        );
+        assert_eq!(
+            state.validation_gate_nudges, 0,
+            "archive_only batch must not consume validation_gate_nudges"
+        );
+
+        // Observe-only Pi Stop MUST archive L2 turns without consuming validation_gate_nudges.
+        let pi_stop = handle_stop_inner(
+            &mut rt,
+            &mut state,
+            HookTarget::Pi,
+            "sess-stop-gate",
+            &json!({
+                "event_id": "evt-stop-gate-pi-final",
+                "messages_mode": "incremental",
+                "messages": [
+                    { "role": "assistant", "content": "Observe-only Pi run end." }
+                ]
+            }),
+            None,
+            true,
+            true,
+        );
+        assert!(
+            pi_stop
+                .as_deref()
+                .is_none_or(|s| !s.contains("fc_validation_gate")),
+            "observe-only Pi Stop must not emit discarded validation block: {pi_stop:?}"
+        );
+        assert_eq!(state.validation_gate_nudges, 0);
+
         let blocked = handle_stop_inner(
             &mut rt,
             &mut state,
@@ -17515,8 +17637,8 @@ Unindented continuation detail that must not be dropped.
             .expect("read archived turns after blocked stop");
         assert_eq!(
             archived_on_block.len(),
-            2,
-            "Stop validation gate block must not drop inline L2 archival: {archived_on_block:?}"
+            4,
+            "archive_only + Pi Stop + blocked Claude Stop must preserve all 4 turns in order: {archived_on_block:?}"
         );
 
         // Now record a CODE PASS on `fp.diff_sha` — Stop MUST allow cleanly!
@@ -18009,13 +18131,19 @@ Unindented continuation detail that must not be dropped.
             .expect("correction row exists");
         assert_eq!(corr_after.status, fc_core::EntryStatus::Withdrawn);
 
-        // Negative controls: system messages (start or mid-prompt), fenced code blocks,
-        // quoted assertion strings, unified diff hunks & `-` lines, indented line-1 code,
-        // and blockquotes must NEVER be auto-captured as human_stated rules.
+        // Negative controls: system messages (start or mid-prompt), fenced code blocks (including
+        // nested 4-backtick / 3-backtick fences), quoted assertion strings, unified diff hunks &
+        // `-` lines, indented line-1 code, descriptive Stop-hook prose, bold headings, and
+        // blockquotes must NEVER be auto-captured as human_stated rules.
         let noisy_prompts = [
             "<SYSTEM_MESSAGE>\nTask id \"t-1\" finished with result:\n\"isolated HostPaths update must never signal unrelated host MCP processes\"\n</SYSTEM_MESSAGE>",
             "Thanks for checking.\n<SYSTEM_MESSAGE>\nNever deploy directly to production without passing CI.\n</SYSTEM_MESSAGE>\nProceed.",
             "Here is the test snippet:\n```rust\nassert!(\n    !seen_a.is_empty(),\n    \"non-MCP subcommand must never match MCP inspection\"\n);\n```",
+            "Outer markdown example:\n````markdown\n```rust\nlet x = 1;\n```\nNever deploy directly to production inside an outer 4-backtick fence.\n````",
+            "4. Stop validation/drain gate L2 archival preservation in `crates/fireclick-cli/src/hooks.rs` (always archive L2 turns idempotently before returning Stop block decisions).",
+            "Stop hook runs on agent_end and archives turns cleanly.",
+            "**Never commit generated artifacts to the repo.**",
+            "| Stop batch | 1-100 | Never skip |",
             "    Never deploy directly to production from indented code line 1.",
             "-Never deploy directly to production from a removed diff line.",
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n- Never deploy directly to production from diff hunk.\n+ Always deploy carefully from diff hunk.",
@@ -18043,18 +18171,18 @@ Unindented continuation detail that must not be dropped.
             .collect();
         assert!(
             noisy_captured.is_empty(),
-            "code/system/diff/indented lines must not be captured as human rules: {noisy_captured:?}"
+            "code/system/diff/nested-fence/stop-hook-noun lines must not be captured as human rules: {noisy_captured:?}"
         );
 
-        // Positive controls through real hook entrypoint: genuine technical directives with `::`
-        // and real Markdown bullet items MUST still be captured.
+        // Positive controls through real hook entrypoint: genuine technical directives with `::`,
+        // imperative `Stop <gerund>...` directives, and real Markdown bullet items MUST still be captured.
         let _ = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "before_agent_start",
                 "session_id": "sess-positive-corr",
-                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging."
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nStop asking about going public until the audit completes."
             }),
         )
         .expect("positive correction hook turn");
@@ -18076,6 +18204,12 @@ Unindented continuation detail that must not be dropped.
                 .iter()
                 .any(|e| e.body.contains("Always run cargo test before merging.")),
             "Markdown bullet directive must be captured: {positive_captured:?}"
+        );
+        assert!(
+            positive_captured
+                .iter()
+                .any(|e| e.body.contains("Stop asking about going public")),
+            "imperative Stop <gerund> directive must be captured: {positive_captured:?}"
         );
     }
 
