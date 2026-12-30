@@ -12714,6 +12714,7 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
     let raw_trimmed = raw_line.trim();
     if raw_trimmed.starts_with('"')
         || raw_trimmed.starts_with('\'')
+        || raw_trimmed.starts_with(['\u{201C}', '\u{2018}'])
         || raw_trimmed.starts_with('`')
         || raw_trimmed.starts_with("//")
         || raw_trimmed.starts_with("/*")
@@ -12725,6 +12726,7 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
         || raw_trimmed.starts_with('<')
         || trimmed_line.starts_with('"')
         || trimmed_line.starts_with('\'')
+        || trimmed_line.starts_with(['\u{201C}', '\u{2018}'])
         || trimmed_line.starts_with('`')
         || trimmed_line.starts_with("**")
     {
@@ -12754,106 +12756,21 @@ fn normalize_directive_text_lower(line: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Strict fail-closed classifier for `Stop ...` / `Please stop ...` directives before promoting
-/// text to `Authority::HumanStated` (R8-H3 + R9-H1).
+/// Fail-closed authority extractor for lines beginning with `Stop ` or `Please stop ` (R12-H1):
 ///
-/// Bare `Stop <gerund> ...` phrases in English are structurally ambiguous between an imperative
-/// command and a declarative technical sentence where `"Stop <gerund> ..."` (including temporal
-/// modifiers like `before upload`, `after startup`, `when idle`) is a subject followed by a finite
-/// predicate. Therefore:
-/// - **Explicit grammatical `"please stop <agent_gerund> ..."` lines** (where `"please"` is an
-///   unambiguous imperative marker in English) allow plural noun objects (`tabs`, `files`,
-///   `secrets`) while still rejecting finite auxiliaries/contractions or declarative predicates.
-/// - **Bare `stop ...` lines** default to NO automatic `HumanStated` capture unless BOTH:
-///   1. The trailing clause after `:` / `;` is an **anchored standing prohibition** (starts
-///      directly with imperative `do not ` / `don't ` / `never `, or contains a normative deontic
-///      prohibition `must never ` / `must not ` / `shall never ` / `shall not ` — never descriptive
-///      clauses like `"tests do not exercise it"`), AND
-///   2. The **entire** leading `stop <gerund> ...` clause (never stopping early at `before` /
-///      `after` / `when`!) is free of finite verbs, auxiliaries, contractions, adverbs, `-ed`
-///      verbs, compound-subject `and`/`or`, and unquantified `-s` predicates (allowing plural
-///      objects explicitly introduced by a plural determiner/quantifier/number like `these files`).
-fn is_imperative_stop_directive(low: &str) -> bool {
-    let (explicit_please, rest) = if let Some(r) = low.strip_prefix("please stop ") {
-        (true, r)
-    } else if let Some(r) = low.strip_prefix("stop ") {
-        (false, r)
-    } else {
-        return false;
-    };
-
-    let (main_clause, trailing_clause) = rest
-        .split_once(':')
-        .or_else(|| rest.split_once(';'))
-        .or_else(|| rest.split_once('—'))
-        .or_else(|| rest.split_once(" -- "))
-        .map_or((rest, None), |(m, t)| (m, Some(t)));
-
-    let words: Vec<&str> = main_clause
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
-        .filter(|w| !w.is_empty())
-        .collect();
-    let Some(&first) = words.first() else {
-        return false;
-    };
-
-    let is_allowed_agent_gerund = matches!(
-        first,
-        "asking"
-            | "suggesting"
-            | "proposing"
-            | "recommending"
-            | "prompting"
-            | "nagging"
-            | "mentioning"
-            | "trying"
-            | "doing"
-            | "using"
-            | "adding"
-            | "creating"
-            | "editing"
-            | "modifying"
-            | "changing"
-            | "touching"
-            | "deleting"
-            | "removing"
-            | "overwriting"
-            | "rewriting"
-            | "reformatting"
-            | "fabricating"
-            | "inventing"
-            | "guessing"
-            | "ignoring"
-            | "swallowing"
-            | "repeating"
-            | "re-asking"
-            | "auto-capturing"
-            | "shrinking"
-            | "truncating"
-            | "dropping"
-            | "skipping"
-            | "printing"
-    );
-    if !is_allowed_agent_gerund || words.len() < 2 {
-        return false;
-    }
-
-    // Strict clause-only subordinators (never nominal temporal prepositions like `before`/`after`/`when`).
-    let is_strict_clause_subordinator = |w: &str| -> bool {
-        matches!(
-            w,
-            "until"
-                | "because"
-                | "while"
-                | "since"
-                | "unless"
-                | "whereas"
-                | "although"
-                | "though"
-                | "whether"
-                | "if"
-        )
-    };
+/// - **Explicit `"please stop <agent_gerund> ..."`**: `"please"` is an unambiguous grammatical
+///   imperative marker in English. Rejects quotation marks (`"`, `“`, `”`) and finite
+///   auxiliaries/copulas/contractions/adverbs in the pre-subordinator main clause WITHOUT using an
+///   irregular-verb denylist, so ordinary noun objects (`output`, `tabs`, `files`, `secrets`) are
+///   never falsely suppressed. Returns the verbatim line.
+/// - **Bare `"stop ..."`**: NEVER promotes the ambiguous `Stop ...` prefix itself to
+///   `Authority::HumanStated` (eliminating the open-ended finite-predicate classification problem
+///   entirely). Only if the raw text after the first `:` or `;` is a standalone, unquoted,
+///   single-sentence affirmative deontic prohibition (`[noun | closed_det + non_pronoun_noun]`
+///   followed by `must never`/`must not`/`shall never`/`shall not` and a clean auxiliary-free
+///   predicate, `>= 16` chars) does it return **only that standalone trailing clause verbatim**.
+fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> {
+    let contains_double_quote = |s: &str| s.contains(['"', '\u{201C}', '\u{201D}']);
     let is_finite_aux_or_adverb = |w: &str| -> bool {
         w.contains('\'')
             || matches!(
@@ -12892,209 +12809,117 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                     | "not"
             )
     };
-    let is_irregular_past_verb = |w: &str| -> bool {
-        matches!(
-            w,
-            "arose"
-                | "ate"
-                | "awoke"
-                | "beat"
-                | "became"
-                | "began"
-                | "bent"
-                | "bet"
-                | "bid"
-                | "bit"
-                | "bled"
-                | "blew"
-                | "bore"
-                | "bought"
-                | "bound"
-                | "bred"
-                | "broadcast"
-                | "broke"
-                | "brought"
-                | "built"
-                | "burnt"
-                | "burst"
-                | "came"
-                | "cast"
-                | "caught"
-                | "chose"
-                | "clung"
-                | "cost"
-                | "crept"
-                | "cut"
-                | "dealt"
-                | "drank"
-                | "dreamt"
-                | "drew"
-                | "drove"
-                | "dug"
-                | "fell"
-                | "fed"
-                | "felt"
-                | "fit"
-                | "fled"
-                | "flew"
-                | "flung"
-                | "forbade"
-                | "forgot"
-                | "forgave"
-                | "fought"
-                | "found"
-                | "froze"
-                | "gave"
-                | "got"
-                | "grew"
-                | "ground"
-                | "heard"
-                | "held"
-                | "hid"
-                | "hit"
-                | "hung"
-                | "hurt"
-                | "kept"
-                | "knelt"
-                | "knit"
-                | "knew"
-                | "laid"
-                | "lay"
-                | "leant"
-                | "leapt"
-                | "learnt"
-                | "led"
-                | "left"
-                | "lent"
-                | "let"
-                | "lit"
-                | "lost"
-                | "made"
-                | "meant"
-                | "met"
-                | "misled"
-                | "misread"
-                | "offset"
-                | "outgrew"
-                | "output"
-                | "overcame"
-                | "overran"
-                | "overtook"
-                | "paid"
-                | "put"
-                | "quit"
-                | "ran"
-                | "rang"
-                | "read"
-                | "rebuilt"
-                | "reset"
-                | "rewrote"
-                | "rid"
-                | "rode"
-                | "rose"
-                | "said"
-                | "sang"
-                | "sank"
-                | "sat"
-                | "saw"
-                | "sent"
-                | "set"
-                | "shed"
-                | "shone"
-                | "shook"
-                | "shot"
-                | "shrank"
-                | "shut"
-                | "slept"
-                | "slid"
-                | "slit"
-                | "smelt"
-                | "sold"
-                | "sought"
-                | "spat"
-                | "sped"
-                | "spelt"
-                | "spent"
-                | "spilt"
-                | "spit"
-                | "split"
-                | "spoilt"
-                | "spoke"
-                | "sprang"
-                | "spread"
-                | "spun"
-                | "stank"
-                | "stood"
-                | "stole"
-                | "strode"
-                | "strove"
-                | "struck"
-                | "strung"
-                | "stuck"
-                | "stung"
-                | "swam"
-                | "swept"
-                | "swore"
-                | "swung"
-                | "taught"
-                | "thought"
-                | "threw"
-                | "thrust"
-                | "told"
-                | "took"
-                | "tore"
-                | "trod"
-                | "understood"
-                | "undertook"
-                | "underwent"
-                | "undid"
-                | "upset"
-                | "wed"
-                | "went"
-                | "wept"
-                | "wet"
-                | "withdrew"
-                | "withheld"
-                | "withstood"
-                | "woke"
-                | "won"
-                | "wore"
-                | "wound"
-                | "wove"
-                | "wrote"
-                | "wrung"
-        )
-    };
 
-    if explicit_please {
-        // Explicit grammatical imperative (`Please stop <agent_gerund> ...`): allow ordinary
-        // plural noun direct objects (`tabs`, `files`, `secrets`) while rejecting malformed
-        // declarative finite auxiliaries, contractions, adverbs, or irregular past verbs in the
-        // pre-subordinator main clause.
+    if let Some(rest) = low.strip_prefix("please stop ") {
+        if contains_double_quote(line) || line.contains('?') {
+            return None;
+        }
+        let (main_clause, trailing_clause) = rest
+            .split_once(':')
+            .or_else(|| rest.split_once(';'))
+            .or_else(|| rest.split_once('—'))
+            .or_else(|| rest.split_once(" -- "))
+            .map_or((rest, None), |(m, t)| (m, Some(t)));
+        if trailing_clause.is_some_and(|t| {
+            t.contains("is not a rule")
+                || t.contains("not a rule")
+                || t.contains("never mind")
+                || t.contains("ignore that")
+        }) {
+            return None;
+        }
+        let words: Vec<&str> = main_clause
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let &first = words.first()?;
+        let is_allowed_agent_gerund = matches!(
+            first,
+            "asking"
+                | "suggesting"
+                | "proposing"
+                | "recommending"
+                | "prompting"
+                | "nagging"
+                | "mentioning"
+                | "trying"
+                | "doing"
+                | "using"
+                | "adding"
+                | "creating"
+                | "editing"
+                | "modifying"
+                | "changing"
+                | "touching"
+                | "deleting"
+                | "removing"
+                | "overwriting"
+                | "rewriting"
+                | "reformatting"
+                | "fabricating"
+                | "inventing"
+                | "guessing"
+                | "ignoring"
+                | "swallowing"
+                | "repeating"
+                | "re-asking"
+                | "auto-capturing"
+                | "shrinking"
+                | "truncating"
+                | "dropping"
+                | "skipping"
+                | "printing"
+        );
+        if !is_allowed_agent_gerund || words.len() < 2 {
+            return None;
+        }
         let mut saw_any = false;
         for &w in &words[1..] {
-            if is_strict_clause_subordinator(w) {
+            if matches!(
+                w,
+                "until"
+                    | "because"
+                    | "while"
+                    | "since"
+                    | "unless"
+                    | "whereas"
+                    | "although"
+                    | "though"
+                    | "whether"
+                    | "if"
+            ) {
                 break;
             }
-            if is_finite_aux_or_adverb(w) || is_irregular_past_verb(w) {
-                return false;
+            if is_finite_aux_or_adverb(w) {
+                return None;
             }
             saw_any = true;
         }
-        return saw_any;
+        return saw_any.then_some(line);
     }
 
-    // Bare `stop ...` lines MUST carry an affirmative anchored standing prohibition in
-    // `trailing_clause` — either starting directly with an imperative prohibition (`do not `,
-    // `don't `, `never `, `must never `, `must not `, `shall never `, `shall not `) OR having a
-    // strictly positive minimal noun-phrase subject directly preceding a deontic modal:
-    //   - 1 single affirmative subject word (`cards must never ...`, `it must not ...`), OR
-    //   - 2 words strictly of shape `[closed_affirmative_determiner, non_pronoun_noun]`
-    //     (`the buffer must never ...`, `these files must not ...`).
-    // Because an embedded reporting clause (`<reporter> <verb> <subject>`, e.g. `nobody asserted it`,
-    // `docs assert it`, `docs deny it`) cannot structurally fit inside 1 word or
-    // `[closed_determiner, non_pronoun_noun]`, ambiguous/reported deontic clauses fail closed
-    // without relying on an open-ended reporting-verb denylist (R11-H1).
+    if !low.starts_with("stop ") {
+        return None;
+    }
+
+    // Bare `Stop ...`: NEVER promote the ambiguous leading `Stop ...` prefix itself.
+    // Only extract a self-contained, unquoted, single-sentence affirmative deontic prohibition
+    // following the first `:` or `;` (e.g. `cards must never shrink below 12px.`).
+    let (_, raw_trailing) = line.split_once(':').or_else(|| line.split_once(';'))?;
+    let trailing = raw_trailing.trim();
+    if trailing.len() < 16
+        || contains_double_quote(trailing)
+        || trailing.contains(['`', '?', '\u{2018}', '\u{2019}'])
+    {
+        return None;
+    }
+    // Require a single standalone sentence (no secondary sentence boundary inside the trailing clause).
+    let body_no_terminal = trailing.trim_end_matches(['.', '!']);
+    if body_no_terminal.contains(['.', '!', '?', ';']) {
+        return None;
+    }
+
+    let t_low = normalize_directive_text_lower(trailing);
     let is_affirmative_closed_determiner = |w: &str| -> bool {
         matches!(
             w,
@@ -13114,9 +12939,28 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                 | "your"
         )
     };
+    let is_standalone_pronoun = |w: &str| -> bool {
+        matches!(
+            w,
+            "it" | "they"
+                | "he"
+                | "she"
+                | "we"
+                | "you"
+                | "i"
+                | "there"
+                | "one"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "who"
+                | "what"
+                | "which"
+        )
+    };
     let is_non_affirmative_or_clause_word = |w: &str| -> bool {
         is_finite_aux_or_adverb(w)
-            || is_irregular_past_verb(w)
             || matches!(
                 w,
                 "nobody"
@@ -13140,100 +12984,41 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                     | "not"
             )
     };
-    let is_standalone_pronoun = |w: &str| -> bool {
-        matches!(
-            w,
-            "it" | "they"
-                | "he"
-                | "she"
-                | "we"
-                | "you"
-                | "i"
-                | "there"
-                | "one"
-                | "this"
-                | "that"
-                | "these"
-                | "those"
-                | "who"
-                | "what"
-                | "which"
-        )
-    };
-    let has_anchored_prohibition = trailing_clause.is_some_and(|raw_t| {
-        let t = raw_t.trim();
-        if t.starts_with("do not ")
-            || t.starts_with("don't ")
-            || t.starts_with("never ")
-            || t.starts_with("must never ")
-            || t.starts_with("must not ")
-            || t.starts_with("shall never ")
-            || t.starts_with("shall not ")
-        {
-            return true;
-        }
-        for modal in [" must never ", " must not ", " shall never ", " shall not "] {
-            if let Some((subject, _)) = t.split_once(modal) {
-                let subj_words: Vec<&str> = subject
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
-                    .filter(|w| !w.is_empty())
-                    .collect();
-                let valid_positive_subject = match subj_words.as_slice() {
-                    [noun] => {
-                        !is_non_affirmative_or_clause_word(noun)
-                            && !is_affirmative_closed_determiner(noun)
-                    }
-                    [det, noun] => {
-                        is_affirmative_closed_determiner(det)
-                            && !is_non_affirmative_or_clause_word(noun)
-                            && !is_standalone_pronoun(noun)
-                            && !is_affirmative_closed_determiner(noun)
-                    }
-                    _ => false,
-                };
-                if valid_positive_subject {
-                    return true;
-                }
-            }
-        }
-        false
-    });
-    if !has_anchored_prohibition {
-        return false;
-    }
 
-    // Scan 100% of `main_clause` (`words[1..]`) without stopping at `before`/`after`/`when`:
-    // any finite auxiliary/copula/modal/contraction, adverb, irregular past verb, `-ed` verb,
-    // compound-subject joiner (`and`/`or`), or `-s` word rejects — allowing ONLY a clause-final
-    // plural noun explicitly introduced by a possessive/demonstrative determiner (`these files`,
-    // `those files`, `my/our/your ...`) and NEVER treating arbitrary integers (`version 2 starts`)
-    // as plural determiners.
-    let main_tail = &words[1..];
-    for (idx, &w) in main_tail.iter().enumerate() {
-        if is_finite_aux_or_adverb(w)
-            || is_irregular_past_verb(w)
-            || matches!(w, "and" | "or")
-            || w.ends_with("ed")
-        {
-            return false;
-        }
-        let looks_like_s_verb = w.ends_with('s')
-            && !w.ends_with("ss")
-            && !w.ends_with("us")
-            && !matches!(w, "this" | "these" | "those" | "as" | "vs");
-        if looks_like_s_verb {
-            let clause_final_determined_plural = idx > 0
-                && idx + 1 == main_tail.len()
-                && matches!(
-                    main_tail[idx - 1],
-                    "these" | "those" | "my" | "our" | "your"
-                );
-            if !clause_final_determined_plural {
-                return false;
+    for modal in [" must never ", " must not ", " shall never ", " shall not "] {
+        if let Some((subject, predicate)) = t_low.split_once(modal) {
+            let subj_words: Vec<&str> = subject
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            let valid_subject = match subj_words.as_slice() {
+                [noun] => {
+                    !is_non_affirmative_or_clause_word(noun)
+                        && !is_affirmative_closed_determiner(noun)
+                        && !is_standalone_pronoun(noun)
+                }
+                [det, noun] => {
+                    is_affirmative_closed_determiner(det)
+                        && !is_non_affirmative_or_clause_word(noun)
+                        && !is_standalone_pronoun(noun)
+                        && !is_affirmative_closed_determiner(noun)
+                }
+                _ => false,
+            };
+            if !valid_subject {
+                continue;
             }
+            let pred_words: Vec<&str> = predicate
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            if pred_words.is_empty() || pred_words.iter().any(|w| is_finite_aux_or_adverb(w)) {
+                continue;
+            }
+            return Some(trailing);
         }
     }
-    true
+    None
 }
 
 /// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
@@ -13313,14 +13098,17 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
         {
             continue;
         }
-        // Exclusive authority branch for lines beginning with `Stop ` or `Please stop `: a
-        // negative classification from `is_imperative_stop_directive` MUST NOT be overridden by
-        // generic substring heuristics (`cap ... at ...`, `floor <N>`, etc.).
-        let is_explicit_correction = if low.starts_with("stop ") || low.starts_with("please stop ")
-        {
-            is_imperative_stop_directive(&low)
+        // Exclusive authority branch for lines beginning with `Stop ` or `Please stop `:
+        // bare `Stop ...` prefixes are NEVER promoted to `Authority::HumanStated`; only explicit
+        // `Please stop ...` imperatives or self-contained unquoted deontic clauses after `:` / `;`
+        // qualify, and a rejection MUST NOT fall through to generic substring heuristics.
+        let captured_line = if low.starts_with("stop ") || low.starts_with("please stop ") {
+            let Some(extracted) = extract_stop_directive_text(line, &low) else {
+                continue;
+            };
+            extracted
         } else {
-            low.starts_with("no,")
+            let is_explicit_correction = low.starts_with("no,")
                 || low.starts_with("never ")
                 || low.starts_with("always ")
                 || low.contains("forget that")
@@ -13332,30 +13120,36 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
                         || low.contains("per day")))
                 || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
                 || (low.contains("never use ") && low.len() >= 24)
-                || (low.contains("do not touch ") && low.len() >= 24)
+                || (low.contains("do not touch ") && low.len() >= 24);
+            if !is_explicit_correction {
+                continue;
+            }
+            line
         };
-        if !is_explicit_correction {
-            continue;
-        }
+        let captured_low = normalize_directive_text_lower(captured_line);
 
-        let norm_key = fc_core::short_sha256_hex(&low);
+        let norm_key = fc_core::short_sha256_hex(&captured_low);
         let id = format!("rule-user-corr-{}", &norm_key[..8.min(norm_key.len())]);
         if existing.iter().any(|e| e.id == id)
             || matches!(runtime.store.get_entry(&id), Ok(Some(_)))
         {
             continue;
         }
-        let title_raw = line.split(['.', ';']).next().unwrap_or(line).trim();
+        let title_raw = captured_line
+            .split(['.', ';'])
+            .next()
+            .unwrap_or(captured_line)
+            .trim();
         let title: String = title_raw.chars().take(92).collect();
-        let always_include = is_standing_policy_or_arch_guardrail(&low);
+        let always_include = is_standing_policy_or_arch_guardrail(&captured_low);
         let entry = fc_core::NewEntry {
             id: Some(id),
             scope: fc_core::ScopeRef::project(&runtime.config.workspace.project_id),
             kind: fc_core::EntryKind::Rule,
             title,
-            body: line.to_string(),
+            body: captured_line.to_string(),
             authority: fc_core::Authority::HumanStated,
-            source_quote: Some(line.to_string()),
+            source_quote: Some(captured_line.to_string()),
             rule_effect: fc_core::RuleEffect::Guide,
             always_include,
             tags: vec!["user-correction".to_string(), "auto-captured".to_string()],
@@ -19219,6 +19013,19 @@ Unindented continuation detail that must not be dropped.
             "Stop shrinking card text below 12px: assert it must never happen.",
             "Stop shrinking in version 2 quit working below the 8000-token floor: nobody asserted it must never happen.",
             "Stop shrinking in version 2 quit working below the 8000-token floor: do not change it.",
+            "Stop shrinking in version 2 undershot the 8000-token floor: do not change it.",
+            "Stop shrinking in version 2 overshot the 8000-token floor: do not change it.",
+            "Stop shrinking in version 2 overrode the 8000-token floor: do not change it.",
+            "Stop shrinking in version 2 undershot the 8000-token floor: \u{201C}it must never happen\u{201D} is not a rule.",
+            "Stop\tshrinking in version 2 undershot the 8000-token floor: \u{201C}it must never happen\u{201D} is not a rule.",
+            "Stop\u{00A0}shrinking in version 2 undershot the 8000-token floor: \u{201C}it must never happen\u{201D} is not a rule.",
+            "Stop shrinking in version 2 undershot the 8000-token floor: \"it must never happen\" is not a rule.",
+            "Stop shrinking card text below 12px: \u{201C}it must never happen\u{201D} is not a rule.",
+            "Stop shrinking card text below 12px: cards must never shrink is not a rule.",
+            "Stop shrinking card text below 12px: it must never happen.",
+            "Stop shrinking card text below 12px: cards must never shrink. That is not a rule.",
+            "Please stop \u{201C}using tabs\u{201D} is not a rule.",
+            "Please stop editing output files is not a rule.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -19277,15 +19084,16 @@ Unindented continuation detail that must not be dropped.
         }
 
         // Positive controls through real hook entrypoint: genuine technical directives with `::`,
-        // explicit grammatical `Please stop ...` imperatives (including plural direct objects like
-        // `tabs`, `files`, `secrets`), `Stop ...: <anchored prohibition>` lines, and Markdown bullets.
+        // explicit grammatical `Please stop ...` imperatives (including plural and verb-homograph
+        // noun objects like `tabs`, `files`, `secrets`, `output`), standalone trailing deontic
+        // prohibitions after `Stop ...:`, and Markdown bullets.
         let _ = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "before_agent_start",
                 "session_id": "sess-positive-corr",
-                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nPlease stop asking about going public until the audit completes.\nPlease stop asking about deployment approvals.\nPlease stop using inline styles for these components.\nPlease stop shrinking the token budget below 8000 tokens.\nPlease stop using tabs for indentation.\nPlease stop editing files outside the workspace.\nPlease stop printing secrets in the build log.\nStop editing these files: do not change their contents.\nStop shrinking card text below 12px: cards must never shrink below 12px."
+                "prompt": "Never use std::process::exit in library crates.\n- Always run cargo test before merging.\nPlease stop asking about going public until the audit completes.\nPlease stop asking about deployment approvals.\nPlease stop using inline styles for these components.\nPlease stop shrinking the token budget below 8000 tokens.\nPlease stop using tabs for indentation.\nPlease stop editing files outside the workspace.\nPlease stop printing secrets in the build log.\nPlease stop editing output files.\nPlease stop printing output to stdout.\nStop shrinking card text below 12px: cards must never shrink below 12px."
             }),
         )
         .expect("positive correction hook turn");
@@ -19306,8 +19114,9 @@ Unindented continuation detail that must not be dropped.
             "Please stop using tabs for indentation.",
             "Please stop editing files outside the workspace.",
             "Please stop printing secrets in the build log.",
-            "Stop editing these files: do not change their contents.",
-            "Stop shrinking card text below 12px",
+            "Please stop editing output files.",
+            "Please stop printing output to stdout.",
+            "cards must never shrink below 12px.",
         ] {
             assert!(
                 positive_captured
@@ -19315,6 +19124,92 @@ Unindented continuation detail that must not be dropped.
                     .any(|e| e.body.contains(expected_snippet)),
                 "expected directive containing `{expected_snippet}` to be captured: {positive_captured:?}"
             );
+        }
+        // Bare `Stop ...:` MUST capture ONLY the standalone unquoted prohibition clause, never
+        // promoting the ambiguous `Stop ...` prefix itself into SQLite!
+        assert!(
+            !positive_captured
+                .iter()
+                .any(|e| e.body.starts_with("Stop shrinking card text")),
+            "bare Stop prefix must never be promoted into SQLite: {positive_captured:?}"
+        );
+
+        // Isolated per-workspace end-to-end verification for Round-12 counterexamples & controls:
+        // each fixture runs in its own isolated temp Git repo + SQLite store + fresh session_start.
+        for (prompt_text, expect_captured) in [
+            (
+                "Stop shrinking in version 2 undershot the 8000-token floor: \u{201C}it must never happen\u{201D} is not a rule.",
+                false,
+            ),
+            (
+                "Stop shrinking in version 2 overrode the 8000-token floor: do not change it.",
+                false,
+            ),
+            ("Please stop editing output files.", true),
+            ("Please stop printing output to stdout.", true),
+        ] {
+            let iso_tmp = tempfile::tempdir().expect("iso tempdir");
+            let iso_home = iso_tmp.path().join("fc-home");
+            let iso_repo = iso_tmp.path().join("repo");
+            fs::create_dir_all(&iso_repo).expect("mkdir iso repo");
+            assert!(
+                Command::new("git")
+                    .current_dir(&iso_repo)
+                    .args(["init", "-q", "-b", "master"])
+                    .status()
+                    .expect("git init iso")
+                    .success()
+            );
+            let mut iso_rt =
+                AppRuntime::open_for_home(&iso_repo, fc_core::FireclickHome::from_path(&iso_home))
+                    .expect("open iso runtime");
+            let _ = handle_hook_with_runtime(
+                &mut iso_rt,
+                HookTarget::Pi,
+                &json!({
+                    "hook_event_name": "before_agent_start",
+                    "session_id": "iso-s1",
+                    "prompt": prompt_text
+                }),
+            )
+            .expect("iso before_agent_start");
+            let entries: Vec<_> = iso_rt
+                .store
+                .list_active_entries()
+                .expect("iso active")
+                .into_iter()
+                .filter(|e| e.id.starts_with("rule-user-corr-"))
+                .collect();
+            let fresh_brief = handle_hook_with_runtime(
+                &mut iso_rt,
+                HookTarget::Pi,
+                &json!({
+                    "hook_event_name": "session_start",
+                    "session_id": "iso-s2-fresh"
+                }),
+            )
+            .expect("iso fresh session_start")
+            .unwrap_or_default();
+            if expect_captured {
+                assert_eq!(
+                    entries.len(),
+                    1,
+                    "expected isolated capture for `{prompt_text}`: {entries:?}"
+                );
+                assert!(
+                    fresh_brief.contains(prompt_text),
+                    "expected fresh session brief to contain `{prompt_text}`: {fresh_brief}"
+                );
+            } else {
+                assert!(
+                    entries.is_empty(),
+                    "expected ZERO isolated captures for `{prompt_text}`: {entries:?}"
+                );
+                assert!(
+                    !fresh_brief.contains(prompt_text),
+                    "expected ZERO fresh session leakage for `{prompt_text}`: {fresh_brief}"
+                );
+            }
         }
 
         // R3-H3: Replaying an older finalized Stop event MUST NOT retire newer unanswered
