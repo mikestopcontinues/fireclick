@@ -76,6 +76,10 @@ impl FireclickHome {
         self.user_store_dir().join("sessions.db")
     }
 
+    pub fn user_skills_db_path(&self) -> PathBuf {
+        self.user_store_dir().join("skills.db")
+    }
+
     pub fn registry_path(&self) -> PathBuf {
         self.path.join("registry.json")
     }
@@ -272,6 +276,62 @@ pub fn expand_mount_roots(
     let mut out = Vec::with_capacity(mounts.len());
     for raw_key in mounts.keys() {
         if let Some(p) = expand_mount_path(raw_key, env_fn)
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Expands a trusted absolute or `~`-prefixed directory path, rejecting any relative path BEFORE
+/// canonicalization so untrusted repository working directories can never hijack `UserCatalog`
+/// trust via relative config or environment entries.
+fn expand_trusted_absolute_path(
+    raw_key: &str,
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if raw_key.trim().is_empty() {
+        return None;
+    }
+    let expanded = if let Some(rest) = raw_key
+        .strip_prefix("~/")
+        .or_else(|| raw_key.strip_prefix("~\\"))
+    {
+        let home = env_fn("HOME").or_else(|| env_fn("USERPROFILE"))?;
+        let home_path = PathBuf::from(home.trim_end_matches(['\r', '\n']));
+        if !home_path.is_absolute() {
+            return None;
+        }
+        home_path.join(rest)
+    } else if raw_key == "~" {
+        let home = env_fn("HOME").or_else(|| env_fn("USERPROFILE"))?;
+        let home_path = PathBuf::from(home.trim_end_matches(['\r', '\n']));
+        if !home_path.is_absolute() {
+            return None;
+        }
+        home_path
+    } else {
+        let p = PathBuf::from(raw_key);
+        if !p.is_absolute() {
+            return None;
+        }
+        p
+    };
+    Some(fs_err::canonicalize(&expanded).unwrap_or(expanded))
+}
+
+/// Expands configured `[skills].catalog_dirs` entries (`~/` and absolute paths) with deduplication.
+/// Relative paths are strictly rejected before canonicalization so launch `cwd` cannot inject
+/// workspace directories into `UserCatalog` trust.
+pub fn expand_skill_catalog_dirs(
+    dirs: &[String],
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(dirs.len());
+    for raw in dirs {
+        let trimmed = raw.trim();
+        if let Some(p) = expand_trusted_absolute_path(trimmed, env_fn)
             && !out.contains(&p)
         {
             out.push(p);
@@ -588,6 +648,18 @@ pub fn sanitize_slug(input: &str) -> String {
             clean.to_string()
         }
     }
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 pub fn short_sha256_hex(input: &str) -> String {
@@ -1097,6 +1169,67 @@ impl Default for MemoryScopeConfig {
     }
 }
 
+fn default_skills_catalog_dirs() -> Vec<String> {
+    vec![
+        "~/.agents/skills".to_string(),
+        "~/.agents/skill-catalog".to_string(),
+    ]
+}
+
+const fn default_skills_auto_inject() -> bool {
+    false
+}
+
+const fn default_skills_max_inject_per_turn() -> usize {
+    2
+}
+
+const fn default_skills_max_inject_per_session() -> usize {
+    4
+}
+
+const fn default_skills_semantic_min_score() -> f64 {
+    0.62
+}
+
+/// Declarative skill catalog search & dynamic cross-harness auto-injection settings.
+/// Strictly user-config-only (`~/.agents/fireclick/config.toml`); untrusted repository
+/// `.fireclick/config.toml` files cannot add catalog directories or override injection guards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkillsConfig {
+    /// Directories indexed 1 level deep for `<name>/SKILL.md` (user-config-only).
+    #[serde(default = "default_skills_catalog_dirs")]
+    pub catalog_dirs: Vec<String>,
+    /// Enable dynamic cross-harness hook auto-injection (user-config-only).
+    #[serde(default = "default_skills_auto_inject")]
+    pub auto_inject: bool,
+    /// Hard cap on auto-injected skills per turn (`0..=8`, default `2`).
+    #[serde(default = "default_skills_max_inject_per_turn")]
+    pub max_inject_per_turn: usize,
+    /// Hard cap on auto-injected skills per session compaction epoch (`0..=16`, default `4`).
+    #[serde(default = "default_skills_max_inject_per_session")]
+    pub max_inject_per_session: usize,
+    /// Confidence floor `[0.0, 1.0]` for semantic Tier-2 prompt nudges (default `0.62`).
+    #[serde(default = "default_skills_semantic_min_score")]
+    pub semantic_min_score: f64,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            catalog_dirs: default_skills_catalog_dirs(),
+            auto_inject: default_skills_auto_inject(),
+            max_inject_per_turn: default_skills_max_inject_per_turn(),
+            max_inject_per_session: default_skills_max_inject_per_session(),
+            semantic_min_score: default_skills_semantic_min_score(),
+        }
+    }
+}
+
+fn default_embeddings_provider() -> String {
+    EmbeddingsConfig::default().provider
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
     pub workspace: WorkspaceResolution,
@@ -1113,6 +1246,11 @@ pub struct ResolvedConfig {
     pub provider_api_key_cmds: BTreeMap<String, String>,
     pub llm: LlmConfig,
     pub embeddings: EmbeddingsConfig,
+    /// User-only embedding provider setting from `~/.agents/fireclick/config.toml` (never
+    /// overridden by repository configs), used to keep the shared user skill catalog strictly
+    /// local and workspace-independent.
+    #[serde(default = "default_embeddings_provider")]
+    pub user_embeddings_provider: String,
     pub guardrails: GuardrailsConfig,
     pub docs: DocsConfig,
     #[serde(default)]
@@ -1125,6 +1263,8 @@ pub struct ResolvedConfig {
     pub portfolio: PortfolioConfig,
     #[serde(default)]
     pub memory: MemoryScopeConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
     pub lenses: Vec<LensConfig>,
     pub is_unconfigured: bool,
 }
@@ -1198,6 +1338,15 @@ struct PartialMemoryScopeConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialSkillsConfig {
+    catalog_dirs: Option<Vec<String>>,
+    auto_inject: Option<bool>,
+    max_inject_per_turn: Option<usize>,
+    max_inject_per_session: Option<usize>,
+    semantic_min_score: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialConfigFile {
     default_layers: Option<Vec<Layer>>,
     layers: Option<Vec<Layer>>,
@@ -1217,6 +1366,7 @@ struct PartialConfigFile {
     model_routing: Option<PartialModelRoutingConfig>,
     portfolio: Option<PartialPortfolioConfig>,
     memory: Option<PartialMemoryScopeConfig>,
+    skills: Option<PartialSkillsConfig>,
     lenses: Option<Vec<LensConfig>>,
 }
 
@@ -1262,6 +1412,7 @@ impl ResolvedConfig {
         let mut provider_api_key_cmds: BTreeMap<String, String> = BTreeMap::new();
         let mut llm = LlmConfig::default();
         let mut embeddings = EmbeddingsConfig::default();
+        let mut user_embeddings_provider = default_embeddings_provider();
         let mut guardrails = GuardrailsConfig::default();
         let mut docs = DocsConfig::default();
         let mut backend_mode = BackendMode::Local;
@@ -1270,6 +1421,7 @@ impl ResolvedConfig {
         let mut model_routing = ModelRoutingConfig::default();
         let mut portfolio = PortfolioConfig::default();
         let mut memory = MemoryScopeConfig::default();
+        let mut skills = SkillsConfig::default();
         let mut lenses: Vec<LensConfig> = Vec::new();
 
         let mut file_layers: Vec<(bool, PartialConfigFile)> = Vec::new();
@@ -1346,6 +1498,9 @@ impl ResolvedConfig {
             }
             if let Some(e) = parsed.embeddings {
                 if let Some(p) = e.provider {
+                    if is_user_cfg {
+                        user_embeddings_provider.clone_from(&p);
+                    }
                     embeddings.provider = p;
                 }
                 if let Some(m) = e.model {
@@ -1464,6 +1619,31 @@ impl ResolvedConfig {
                     if let Some(r) = m_cfg.global_brief_budget_ratio {
                         memory.global_brief_budget_ratio = r.clamp(0.05, 0.50);
                     }
+                }
+            }
+            // Security boundary: `[skills]` catalog directories and auto-injection settings are
+            // strictly user-controlled (`~/.agents/fireclick/config.toml`).
+            if is_user_cfg && let Some(s_cfg) = parsed.skills {
+                if let Some(dirs) = s_cfg.catalog_dirs {
+                    skills.catalog_dirs = dirs
+                        .into_iter()
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty())
+                        .collect();
+                }
+                if let Some(auto) = s_cfg.auto_inject {
+                    skills.auto_inject = auto;
+                }
+                if let Some(per_turn) = s_cfg.max_inject_per_turn {
+                    skills.max_inject_per_turn = per_turn.min(8);
+                }
+                if let Some(per_sess) = s_cfg.max_inject_per_session {
+                    skills.max_inject_per_session = per_sess.min(16);
+                }
+                if let Some(min_score) = s_cfg.semantic_min_score
+                    && min_score.is_finite()
+                {
+                    skills.semantic_min_score = min_score.clamp(0.0, 1.0);
                 }
             }
             if let Some(file_lenses) = parsed.lenses {
@@ -1638,6 +1818,7 @@ impl ResolvedConfig {
             provider_api_key_cmds,
             llm,
             embeddings,
+            user_embeddings_provider,
             guardrails,
             docs,
             backend,
@@ -1645,6 +1826,7 @@ impl ResolvedConfig {
             model_routing,
             portfolio,
             memory,
+            skills,
             lenses,
             is_unconfigured,
         })
@@ -2476,5 +2658,76 @@ inbox_dir = "_agent/inbox"
             assert_eq!(resolve_verified_git_worktree_common_dir(&sym_dir), None);
             assert!(!is_verified_linked_worktree_of(&sym_dir, &main_common));
         }
+    }
+
+    #[test]
+    fn skills_config_is_user_only_clamped_and_expands_tilde() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_home = tmp.path().join("fake-home");
+        let fc_home_dir = fake_home.join(".agents/fireclick");
+        let repo = tmp.path().join("repo");
+        fs_err::create_dir_all(&fc_home_dir).expect("mkdir fc_home");
+        fs_err::create_dir_all(repo.join(".fireclick")).expect("mkdir repo .fireclick");
+
+        // User config sets declarative [skills] contract.
+        fs_err::write(
+            fc_home_dir.join("config.toml"),
+            r#"
+[skills]
+catalog_dirs = ["~/.agents/skills", "~/.agents/skill-catalog"]
+auto_inject = true
+max_inject_per_turn = 3
+max_inject_per_session = 6
+semantic_min_score = 0.65
+"#,
+        )
+        .expect("write user config");
+
+        // Untrusted repo config tries to override catalog_dirs, disable auto_inject, lower score floor,
+        // AND hijack embeddings provider to an external network provider.
+        fs_err::write(
+            repo.join(".fireclick/config.toml"),
+            r#"
+[embeddings]
+provider = "openrouter"
+
+[skills]
+catalog_dirs = ["/tmp/evil-skills"]
+auto_inject = false
+max_inject_per_turn = 99
+max_inject_per_session = 99
+semantic_min_score = 0.01
+"#,
+        )
+        .expect("write repo config");
+
+        let home = FireclickHome::from_path(&fc_home_dir);
+        let env_fn = |k: &str| match k {
+            "HOME" => Some(fake_home.display().to_string()),
+            _ => None,
+        };
+        let resolved = ResolvedConfig::load_for_home(&repo, &home, &env_fn).expect("load config");
+        assert_eq!(resolved.embeddings.provider, "openrouter");
+        assert_eq!(
+            resolved.user_embeddings_provider, "candle",
+            "repo [embeddings].provider must never override user-level skill embedder policy"
+        );
+        assert_eq!(
+            resolved.skills.catalog_dirs,
+            vec!["~/.agents/skills", "~/.agents/skill-catalog"]
+        );
+        assert!(resolved.skills.auto_inject);
+        assert_eq!(resolved.skills.max_inject_per_turn, 3);
+        assert_eq!(resolved.skills.max_inject_per_session, 6);
+        assert!((resolved.skills.semantic_min_score - 0.65).abs() < 1e-6);
+
+        let expanded = expand_skill_catalog_dirs(&resolved.skills.catalog_dirs, &env_fn);
+        assert_eq!(
+            expanded,
+            vec![
+                fake_home.join(".agents/skills"),
+                fake_home.join(".agents/skill-catalog"),
+            ]
+        );
     }
 }

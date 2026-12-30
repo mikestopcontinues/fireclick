@@ -183,6 +183,13 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         requires_docs: false,
     },
     ToolSpec {
+        name: "fc_skills_search",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
+    },
+    ToolSpec {
         name: "fc_status",
         safety: ToolSafety::ReadOnly,
         idempotent: true,
@@ -325,6 +332,15 @@ fn authorize_space_adapter_rpc_op(op: &SkillOp) -> Result<(), CliError> {
             Ok(())
         }
         SkillOp::Search { payload } => {
+            if let Some(target) =
+                first_non_empty_str(payload, &["target"]).map(|s| s.to_ascii_lowercase())
+                && matches!(target.as_str(), "skills" | "skill")
+            {
+                return Err(CliError::Usage(
+                    "[fc_authz] Host skill catalog search is not permitted over /v1/space RPC"
+                        .into(),
+                ));
+            }
             if first_non_empty_str(payload, &["project", "project_id", "projectId"]).is_some() {
                 return Err(CliError::Usage(
                     "[fc_authz] Cross-project peek is not permitted over /v1/space RPC".into(),
@@ -340,6 +356,9 @@ fn authorize_space_adapter_rpc_op(op: &SkillOp) -> Result<(), CliError> {
             }
             Ok(())
         }
+        SkillOp::SkillsSearch { .. } => Err(CliError::Usage(
+            "[fc_authz] Host skill catalog search is not permitted over /v1/space RPC".into(),
+        )),
         SkillOp::KbQuery { scope, project, .. } => {
             if project.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                 return Err(CliError::Usage(
@@ -691,7 +710,8 @@ fn authorize_consumer_personal_op(
         | SkillOp::SessionsIngest { .. }
         | SkillOp::DocsIndex { .. }
         | SkillOp::DocsSearch { .. }
-        | SkillOp::DocsInboxWrite { .. }) => {
+        | SkillOp::DocsInboxWrite { .. }
+        | SkillOp::SkillsSearch { .. }) => {
             let (tool_name, _) = other.to_mcp_call();
             Err(CliError::Usage(format!(
                 "[fc_authz] Operation '{tool_name}' is not permitted on the consumer /mcp gateway"
@@ -875,7 +895,7 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
     ));
 
     if has_kb {
-        let mut targets = vec!["kb", "sessions", "ref", "brief", "session_read"];
+        let mut targets = vec!["kb", "sessions", "ref", "brief", "session_read", "skills"];
         if include_docs {
             targets.insert(0, "docs");
         }
@@ -884,9 +904,9 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                 "type": "string",
                 "enum": targets,
                 "description": if include_docs {
-                    "Search target: 'docs' (default: Markdown docs + L1 memories), 'kb' (L1 entries), 'ref' (on-demand playbook '#anchor'), 'brief' (L0 brief), 'sessions' (L2 search/list/episodes), or 'session_read' (read archived session turns)."
+                    "Search target: 'docs' (default: Markdown docs + L1 memories), 'kb' (L1 entries), 'skills' (local skill catalog hybrid search), 'ref' (on-demand playbook '#anchor'), 'brief' (L0 brief), 'sessions' (L2 search/list/episodes), or 'session_read' (read archived session turns)."
                 } else {
-                    "Search target: 'kb' (default: L1 entries), 'ref' (on-demand playbook '#anchor'), 'brief' (L0 brief), 'sessions' (L2 search/list/episodes), or 'session_read' (read archived session turns)."
+                    "Search target: 'kb' (default: L1 entries), 'skills' (local skill catalog hybrid search), 'ref' (on-demand playbook '#anchor'), 'brief' (L0 brief), 'sessions' (L2 search/list/episodes), or 'session_read' (read archived session turns)."
                 }
             },
             "query": { "type": "string", "description": "Natural-language, keyword, or '<doc>#<anchor>' query." },
@@ -938,7 +958,7 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
         }
         tools.push(build_tool_schema_entry(
             "fc_search",
-            "Unified read-only search across L1 knowledge (with global user memory and sibling project peeks), on-demand `#anchor` playbooks, L0 briefs, L2 redacted session archives, and indexed Markdown documents.",
+            "Unified read-only search across L1 knowledge (with global user memory and sibling project peeks), local skill catalogs (`target: 'skills'`), on-demand `#anchor` playbooks, L0 briefs, L2 redacted session archives, and indexed Markdown documents.",
             &[],
             search_props,
         ));
@@ -1597,6 +1617,64 @@ mod tests {
                 true
             )
             .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::SpaceAdapterRpc,
+                &SkillOp::SkillsSearch {
+                    query: "svelte".into(),
+                    limit: 8,
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::SpaceAdapterRpc,
+                &SkillOp::Search {
+                    payload: json!({ "target": "skills", "query": "svelte" }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::SkillsSearch {
+                    query: "svelte".into(),
+                    limit: 8,
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Search {
+                    payload: json!({ "target": "skills", "query": "svelte" }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::CodingCore4,
+                &SkillOp::SkillsSearch {
+                    query: "svelte".into(),
+                    limit: 8,
+                },
+                &kb_tasks,
+                true
+            )
+            .is_ok()
         );
 
         // Allowed consumer calls pass cleanly.

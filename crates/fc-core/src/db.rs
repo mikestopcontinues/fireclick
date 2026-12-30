@@ -314,6 +314,23 @@ async fn exec_raw(conn: &mut SqliteConnection, sql: &str) -> DbResult<()> {
     Ok(())
 }
 
+fn is_sqlite_cantopen_or_readonly(err: &DbError) -> bool {
+    if let DbError::Database(db_err) = err
+        && let Some(code) = db_err.code()
+    {
+        return matches!(
+            code.as_ref(),
+            "3" | "8" | "14" | "264" | "520" | "776" | "1032" | "1288" | "1544"
+        );
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("(code: 14)")
+        || msg.contains("(code: 8)")
+        || msg.contains("(code: 3)")
+        || msg.contains("unable to open database file")
+        || msg.contains("readonly database")
+}
+
 /// Async-backed SQLite connection powered by `sqlx::SqliteConnection` on `tokio`.
 pub struct DbConn {
     inner: Mutex<SqliteConnection>,
@@ -341,11 +358,18 @@ impl DbConn {
     }
 
     pub async fn open_read_only_async(path: &Path) -> DbResult<Self> {
+        Self::open_read_only_with_timeout_async(path, Duration::from_millis(5000)).await
+    }
+
+    pub async fn open_read_only_with_timeout_async(
+        path: &Path,
+        busy_timeout: Duration,
+    ) -> DbResult<Self> {
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .read_only(true)
             .create_if_missing(false)
-            .busy_timeout(Duration::from_millis(5000));
+            .busy_timeout(busy_timeout);
         let conn = SqliteConnection::connect_with(&opts).await?;
         Ok(Self {
             inner: Mutex::new(conn),
@@ -357,6 +381,72 @@ impl DbConn {
     pub fn open_read_only(path: impl AsRef<Path>) -> DbResult<Self> {
         let pb = path.as_ref().to_path_buf();
         block_on_db(async move { Self::open_read_only_async(&pb).await })
+    }
+
+    pub fn open_read_only_with_timeout(
+        path: impl AsRef<Path>,
+        busy_timeout: Duration,
+    ) -> DbResult<Self> {
+        let pb = path.as_ref().to_path_buf();
+        block_on_db(async move { Self::open_read_only_with_timeout_async(&pb, busy_timeout).await })
+    }
+
+    /// Narrow, strictly gated read-only opener for self-contained catalog snapshots (e.g.
+    /// `skills.db`) when standard read-only access fails specifically due to a read-only
+    /// filesystem/sandbox rejecting WAL `-shm` creation (`SQLITE_CANTOPEN` / code 14,
+    /// `SQLITE_READONLY` / code 8, or `SQLITE_PERM` / code 3) AND the DB is confirmed stable on
+    /// disk (no non-empty active `-wal` sidecar). Never used for `SQLITE_BUSY` / `SQLITE_CORRUPT`
+    /// or for live mutable `KnowledgeStore`/`SessionArchive` handles.
+    pub fn open_read_only_sandbox_fallback(
+        path: impl AsRef<Path>,
+        busy_timeout: Duration,
+    ) -> DbResult<Self> {
+        let pb = path.as_ref().to_path_buf();
+        block_on_db(async move {
+            let opts = SqliteConnectOptions::new()
+                .filename(&pb)
+                .read_only(true)
+                .create_if_missing(false)
+                .busy_timeout(busy_timeout);
+            let probe_err = match SqliteConnection::connect_with(&opts).await {
+                Ok(mut c) => match c.execute("SELECT 1 FROM sqlite_master LIMIT 1").await {
+                    Ok(_) => {
+                        return Ok(Self {
+                            inner: Mutex::new(c),
+                            sql_tracing: AtomicBool::new(false),
+                            last_rowid: AtomicI64::new(0),
+                        });
+                    }
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+
+            let is_readonly_fs_err = is_sqlite_cantopen_or_readonly(&probe_err);
+            let wal_path = std::path::PathBuf::from(format!("{}-wal", pb.display()));
+            // Fail closed on unknown metadata errors, symlinks, non-regular files, or non-zero WAL:
+            // ONLY an explicit `NotFound` or a regular 0-byte `-wal` file qualifies for `immutable=1`.
+            let wal_empty_or_absent = match std::fs::symlink_metadata(&wal_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(meta) => meta.is_file() && meta.len() == 0,
+                Err(_) => false,
+            };
+            if is_readonly_fs_err && wal_empty_or_absent {
+                let imm_opts = SqliteConnectOptions::new()
+                    .filename(&pb)
+                    .read_only(true)
+                    .immutable(true)
+                    .create_if_missing(false);
+                let conn = SqliteConnection::connect_with(&imm_opts).await?;
+                return Ok(Self {
+                    inner: Mutex::new(conn),
+                    sql_tracing: AtomicBool::new(false),
+                    last_rowid: AtomicI64::new(0),
+                });
+            }
+
+            Err(probe_err)
+        })
     }
 
     pub async fn open_in_memory_async() -> DbResult<Self> {

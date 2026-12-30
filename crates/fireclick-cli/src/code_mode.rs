@@ -20,11 +20,15 @@ const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
 
 pub const CODE_MODE_CORE_DTS: &str = r#"// Global `fc` SDK in capability-isolated sandbox (no fs/net/env; atomic SQLite SAVEPOINT rollback on error).
 // Supports JS/TS, `await`, `console.log(...)`, `return value`, or trailing expression.
+type FcRefCatalogResult = { mode: "ref_catalog"; count: number; references: Array<{ doc: string; title: string; anchors: string[] }> };
+type FcRefSectionResult = { mode: "ref"; doc: string; anchor: string | null; matched: boolean; available_anchors: string[]; content: string };
+type FcRefResult = FcRefCatalogResult | FcRefSectionResult;
+type FcSkillReadResult = { name: string; path: string; description: string; source: string; references: string[]; section?: string; content: string; truncated: boolean; total_chars: number; returned_chars: number };
 declare const fc: {
   status(taskIdOrOpts?: string | { task_id?: string; stream?: string; orient?: boolean; mode?: "wake" | "validate" | "portfolio" }): FrontierStatus;
   validate(): { ok: boolean; files_scanned: number; issue_count: number; issues: Array<{ file: string; line: number; link: string; reason: string; detail: string }> };
   portfolio(opts?: { scan_dir?: string; stall_hours?: number; live?: boolean }): any;
-  ref(spec: string): { spec: string; doc: string; anchor?: string; content: string };
+  ref(spec: string): FcRefResult;
   help(topic?: "kb" | "tasks" | "decisions" | "sessions" | "leases" | "batch" | "all"): string;
   search(keyword: string): Array<{ method: string; signature: string; summary: string }>;
   batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; reanchors?: Array<{ id: string; anchors: string[] }>; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; validations?: ValidationRunInput[]; transitions?: TaskTransition[] }): BatchResult;
@@ -91,8 +95,8 @@ declare const fc: {
     reconcile(operationId: string, outcome: "committed" | "failed", note?: string): any;
   };
   skills: {
-    list(): Array<{ name: string; description: string }>;
-    read(name: string, sectionQuery?: string): { name: string; section?: string; content: string };
+    list(): Array<{ name: string; path: string; description: string; source: string; globs: string[]; tags: string[] }>;
+    read(name: string, sectionQuery?: string): FcSkillReadResult | FcRefResult;
   };
   cas: {
     read(casId: string): any;
@@ -299,6 +303,7 @@ impl<'a> RuntimeLeaseGuard<'a> {
             defer_projection_sync: true,
             in_transaction: true,
             suppress_global_memory: caller_slot.suppress_global_memory || ctx.single_workspace_only,
+            skill_catalog_cache: std::sync::Mutex::new(None),
         };
         let mut live = std::mem::replace(caller_slot, placeholder);
         live.defer_projection_sync = true;
@@ -1731,43 +1736,6 @@ fn load_bridged_mcp_tools_cached(rt: &AppRuntime, filter_server: Option<&str>) -
     all_tools
 }
 
-fn discover_skill_files(rt: &AppRuntime) -> Vec<(String, String, std::path::PathBuf)> {
-    let dirs = crate::references::candidate_skill_dirs(&rt.config.workspace.workspace_root);
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for d in dirs {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let skill_md = ent.path().join("SKILL.md");
-            if !skill_md.is_file() {
-                continue;
-            }
-            let name = ent.file_name().to_string_lossy().to_string();
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let desc = std::fs::read_to_string(&skill_md)
-                .ok()
-                .and_then(|raw| {
-                    raw.lines()
-                        .find(|l| l.trim_start().starts_with("description:"))
-                        .map(|l| {
-                            l.trim_start()
-                                .trim_start_matches("description:")
-                                .trim()
-                                .trim_matches('"')
-                                .to_string()
-                        })
-                })
-                .unwrap_or_default();
-            out.push((name, desc, skill_md));
-        }
-    }
-    out
-}
-
 fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let first = arg_to_json(args, 0, context)?;
     let second = arg_to_json(args, 1, context)?;
@@ -1801,19 +1769,31 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
         .filter(|t| t.len() >= 2)
         .map(ToString::to_string)
         .collect();
+    let q_denom = f64::from(u32::try_from(q_tokens.len().max(1)).unwrap_or(1));
 
     with_runtime_call(false, context, |rt| {
-        let mut scored: Vec<(usize, Value)> = Vec::new();
-        let score_hay = |hay: &str| -> usize {
+        let mut scored: Vec<(f64, Value)> = Vec::new();
+        let score_hay = |hay: &str| -> f64 {
             if q_tokens.is_empty() {
-                return 1;
+                return 1.0;
             }
             let low = hay.to_ascii_lowercase();
-            q_tokens.iter().filter(|t| low.contains(t.as_str())).count()
+            let hits = q_tokens.iter().filter(|t| low.contains(t.as_str())).count();
+            if hits == 0 {
+                0.0
+            } else {
+                f64::from(u32::try_from(hits).unwrap_or(u32::MAX)) / q_denom
+            }
         };
 
         if kind_filter.as_deref() == Some("mcp") {
             require_host_admin_in_code("fc.catalog.search({ kind: 'mcp' })")?;
+        }
+        if kind_filter
+            .as_deref()
+            .is_some_and(|k| k == "skill" || k == "skills")
+        {
+            require_host_admin_in_code("fc.catalog.search({ kind: 'skill' })")?;
         }
 
         if kind_filter.as_deref().is_none_or(|k| k == "mcp") {
@@ -1828,9 +1808,9 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                     .map_or_default(|m| m.keys().cloned().collect());
                 let hay = format!("{srv} {name} {desc} {}", props.join(" "));
                 let sc = score_hay(&hay);
-                if sc > 0 {
+                if sc > 0.0 {
                     scored.push((
-                        sc * 3,
+                        sc * 3.0,
                         json!({
                             "kind": "mcp",
                             "server": srv,
@@ -1847,29 +1827,36 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
         if kind_filter
             .as_deref()
             .is_none_or(|k| k == "skill" || k == "skills")
+            && require_host_admin_in_code("fc.catalog.search({ kind: 'skill' })").is_ok()
+            && !crate::backend::is_serve_process_active()
         {
-            for (name, desc, _) in discover_skill_files(rt) {
-                let hay = format!("{name} {desc}");
-                let sc = score_hay(&hay);
-                if sc > 0 {
-                    scored.push((
-                        sc * 2,
-                        json!({
-                            "kind": "skill",
-                            "name": name,
-                            "signature": format!("fc.skills.read('{name}', section?)"),
-                            "summary": desc,
-                            "method": format!("fc.skills.read('{name}')"),
-                        }),
-                    ));
-                }
+            let (hits, _stats) =
+                rt.search_skills_hybrid(&query, limit.min(50), true, usize::MAX, None)?;
+            for h in hits {
+                let name = h.name;
+                let desc = h.description;
+                scored.push((
+                    h.score * 2.5,
+                    json!({
+                        "kind": "skill",
+                        "name": name,
+                        "path": h.path,
+                        "score": h.score,
+                        "source": h.source.as_str(),
+                        "signature": format!("fc.skills.read('{name}', section?)"),
+                        "summary": desc,
+                        "method": format!("fc.skills.read('{name}')"),
+                        "globs": h.globs,
+                        "tags": h.tags,
+                    }),
+                ));
             }
         }
 
         if crate::runtime::exp_p5_anchor_refs_enabled()
             && kind_filter
                 .as_deref()
-                .is_none_or(|k| matches!(k, "ref" | "refs" | "reference" | "skill" | "skills"))
+                .is_none_or(|k| matches!(k, "ref" | "refs" | "reference"))
         {
             for item in crate::references::list_reference_catalog(rt) {
                 let doc = item.get("doc").and_then(Value::as_str).unwrap_or("");
@@ -1880,9 +1867,9 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                     .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
                 let hay = format!("{doc} {title} {}", anchors.join(" "));
                 let sc = score_hay(&hay);
-                if sc > 0 {
+                if sc > 0.0 {
                     scored.push((
-                        sc * 2,
+                        sc * 2.0,
                         json!({
                             "kind": "ref",
                             "name": doc,
@@ -1902,9 +1889,9 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
                     item.namespace, item.method, item.signature, item.summary
                 );
                 let sc = score_hay(&hay);
-                if sc > 0 {
+                if sc > 0.0 {
                     scored.push((
-                        sc * 2,
+                        sc * 2.0,
                         json!({
                             "kind": "sdk",
                             "namespace": item.namespace,
@@ -1918,7 +1905,7 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
             }
         }
 
-        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         let out: Vec<Value> = scored.into_iter().take(limit).map(|(_, v)| v).collect();
         Ok(Value::Array(out))
     })
@@ -2467,9 +2454,20 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 
 fn host_skills_list(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(false, context, |rt| {
-        let items: Vec<Value> = discover_skill_files(rt)
+        require_host_admin_in_code("fc.skills.list")?;
+        let all_records = rt.list_all_skills_combined(true)?;
+        let items: Vec<Value> = all_records
             .into_iter()
-            .map(|(name, description, _)| json!({ "name": name, "description": description }))
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "path": s.canonical_path,
+                    "description": s.description,
+                    "source": s.source_kind.as_str(),
+                    "globs": s.globs,
+                    "tags": s.tags,
+                })
+            })
             .collect();
         Ok(Value::Array(items))
     })
@@ -2499,33 +2497,15 @@ fn host_skills_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .to_string();
     let section_q = arg_to_json(args, 1, context)?
         .as_str()
-        .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
+        .map(|s| s.trim().trim_start_matches('#').to_string())
         .filter(|s| !s.is_empty());
 
     with_runtime_call(false, context, |rt| {
         if name.starts_with("ref:") || name.contains('#') {
             return crate::references::resolve_reference_query(rt, &name, section_q.as_deref());
         }
-        let found = discover_skill_files(rt)
-            .into_iter()
-            .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| CliError::Usage(format!("Skill '{name}' not found")))?;
-        let raw = std::fs::read_to_string(&found.2)?;
-        if let Some(ref sq) = section_q
-            && let Some((matched_slug, section_md)) =
-                crate::references::slice_markdown_section_by_anchor(&raw, sq)
-        {
-            return Ok(json!({
-                "name": found.0,
-                "section": format!("#{matched_slug}"),
-                "content": section_md,
-            }));
-        }
-        let capped: String = raw.chars().take(6_144).collect();
-        Ok(json!({
-            "name": found.0,
-            "content": capped,
-        }))
+        require_host_admin_in_code("fc.skills.read")?;
+        crate::references::read_skill_document(rt, &name, section_q.as_deref())
     })
 }
 
@@ -4488,6 +4468,7 @@ mod tests {
             defer_projection_sync: false,
             in_transaction: false,
             suppress_global_memory: false,
+            skill_catalog_cache: std::sync::Mutex::new(None),
         };
         (tmp, rt)
     }

@@ -465,6 +465,181 @@ pub fn resolve_reference_query(
     }))
 }
 
+/// Canonical staged plugin skill subdirectories under `<fireclick_home>/plugins` matching
+/// `fireclick update`'s atomic staging layout across all 5 harnesses (uniform across plain CLI
+/// and every harness launch so alternating harnesses never prune each other's plugin skills).
+pub const CANONICAL_STAGED_PLUGIN_SKILL_RELPATHS: &[&str] = &[
+    "plugins/antigravity/skills",
+    "plugins/claude-code/skills",
+    "plugins/codex/skills",
+    "plugins/grok/skills",
+    "plugins/pi/skills",
+    "antigravity/skills",
+    "claude-code/skills",
+    "codex/skills",
+    "grok/skills",
+    "pi/skills",
+    "skills",
+];
+
+/// Discover trusted skill directories (user-configured `[skills].catalog_dirs`, optional
+/// `FIRECLICK_SKILLS_DIRS`, and canonically staged plugin skill bundles) with canonical
+/// deduplication and strict precedence (`UserCatalog` before `Plugin`). Never includes workspace
+/// `.agents/skills` or per-harness transient env-var plugin roots that could cause alternating
+/// harnesses to prune each other's records from the shared user catalog.
+pub fn candidate_trusted_skill_dirs(
+    home: &fc_core::FireclickHome,
+    skills_cfg: &fc_core::SkillsConfig,
+) -> Vec<(PathBuf, fc_core::SkillSourceKind)> {
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut out: Vec<(PathBuf, fc_core::SkillSourceKind)> = Vec::new();
+    let mut push_unique = |path: PathBuf, kind: fc_core::SkillSourceKind| {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or(path);
+        if seen.insert(canon.clone()) {
+            out.push((canon, kind));
+        }
+    };
+
+    for dir in fc_core::expand_skill_catalog_dirs(&skills_cfg.catalog_dirs, &|k| env::var(k).ok()) {
+        push_unique(dir, fc_core::SkillSourceKind::UserCatalog);
+    }
+
+    if let Ok(extra) = env::var("FIRECLICK_SKILLS_DIRS") {
+        let parts: Vec<String> = extra
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        for dir in fc_core::expand_skill_catalog_dirs(&parts, &|k| env::var(k).ok()) {
+            push_unique(dir, fc_core::SkillSourceKind::UserCatalog);
+        }
+    }
+
+    let staged_root = home.as_path().join("plugins");
+    for rel in CANONICAL_STAGED_PLUGIN_SKILL_RELPATHS {
+        let candidate = staged_root.join(rel);
+        if candidate.is_dir() {
+            push_unique(candidate, fc_core::SkillSourceKind::Plugin);
+        }
+    }
+
+    out
+}
+
+/// Discover untrusted, ephemeral workspace-local skill directories (searchable on demand, never
+/// persisted into user `skills.db` and never shadowing trusted skills or auto-injecting).
+pub fn candidate_workspace_skill_dirs(
+    workspace_root: &Path,
+) -> Vec<(PathBuf, fc_core::SkillSourceKind)> {
+    vec![(
+        workspace_root.join(".agents/skills"),
+        fc_core::SkillSourceKind::Workspace,
+    )]
+}
+
+/// Read a skill's `SKILL.md` (or a single `#section` heading slice) from the trusted catalog first,
+/// falling back to ephemeral workspace skills without allowing workspace skills to shadow trusted ones.
+pub fn read_skill_document(
+    rt: &AppRuntime,
+    name: &str,
+    section: Option<&str>,
+) -> Result<Value, CliError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CliError::Usage(format!("Invalid skill name '{name}'")));
+    }
+
+    let allowed_roots = rt.active_trusted_catalog_roots();
+
+    let rec = rt.with_skill_store_read_only_fallback(|store| {
+        if let Some(found) = store.get_skill_by_name_in_roots(trimmed, Some(&allowed_roots))? {
+            Ok(found)
+        } else {
+            let trusted_all = store.list_skills_in_roots(Some(&allowed_roots))?;
+            if let Some(by_dir) = trusted_all.iter().find(|r| {
+                Path::new(&r.canonical_path)
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|dir| dir.eq_ignore_ascii_case(trimmed))
+            }) {
+                Ok(by_dir.clone())
+            } else {
+                let trusted_names: std::collections::BTreeSet<String> = trusted_all
+                    .into_iter()
+                    .map(|s| s.name.to_ascii_lowercase())
+                    .collect();
+                let ws_dirs = candidate_workspace_skill_dirs(&rt.config.workspace.workspace_root);
+                fc_core::scan_ephemeral_skills(&ws_dirs, &trusted_names)
+                    .into_iter()
+                    .find(|s| {
+                        s.name.eq_ignore_ascii_case(trimmed)
+                            || Path::new(&s.canonical_path)
+                                .parent()
+                                .and_then(Path::file_name)
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|dir| dir.eq_ignore_ascii_case(trimmed))
+                    })
+                    .ok_or_else(|| CliError::Usage(format!("Skill '{trimmed}' not found")))
+            }
+        }
+    })?;
+
+    let raw = fs::read_to_string(&rec.canonical_path)?;
+    let references = fc_core::list_skill_reference_files(Path::new(&rec.canonical_path));
+
+    if let Some(sec) = section
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('#'))
+        .filter(|s| !s.is_empty())
+        && let Some((matched_slug, section_md)) = slice_markdown_section_by_anchor(&raw, sec)
+    {
+        let sec_chars = section_md.chars().count();
+        return Ok(json!({
+            "name": rec.name,
+            "path": rec.canonical_path,
+            "description": rec.description,
+            "source": rec.source_kind.as_str(),
+            "references": references,
+            "section": format!("#{matched_slug}"),
+            "content": section_md,
+            "truncated": false,
+            "total_chars": sec_chars,
+            "returned_chars": sec_chars,
+        }));
+    }
+
+    let max_skill_read_chars = 65_536usize;
+    let total_chars = raw.chars().count();
+    let truncated = total_chars > max_skill_read_chars;
+    let content: String = if truncated {
+        raw.chars().take(max_skill_read_chars).collect()
+    } else {
+        raw
+    };
+    let returned_chars = content.chars().count();
+    Ok(json!({
+        "name": rec.name,
+        "path": rec.canonical_path,
+        "description": rec.description,
+        "source": rec.source_kind.as_str(),
+        "references": references,
+        "content": content,
+        "truncated": truncated,
+        "total_chars": total_chars,
+        "returned_chars": returned_chars,
+    }))
+}
+
 /// Discover plugin/workspace skill directories across both workspace checkouts and installed plugin roots.
 pub fn candidate_skill_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
@@ -581,5 +756,126 @@ Other text.
         assert!(!is_safe_doc_slug(""));
         assert!(is_safe_doc_slug("empirical-analysis"));
         assert!(is_safe_doc_slug("dag_and_peers_2"));
+    }
+
+    #[test]
+    fn trusted_and_workspace_skill_dirs_preserve_precedence_and_isolation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_cat = tmp.path().join("user-skills");
+        let plugin_skills = tmp.path().join("fc-home/plugins/antigravity/skills");
+        let ws_root = tmp.path().join("repo");
+        fs::create_dir_all(&user_cat).expect("mkdir user_cat");
+        fs::create_dir_all(&plugin_skills).expect("mkdir plugin_skills");
+        fs::create_dir_all(ws_root.join(".agents/skills")).expect("mkdir ws skills");
+
+        let home = fc_core::FireclickHome::from_path(tmp.path().join("fc-home"));
+        let cfg = fc_core::SkillsConfig {
+            catalog_dirs: vec![
+                user_cat.display().to_string(),
+                plugin_skills.display().to_string(),
+            ],
+            ..fc_core::SkillsConfig::default()
+        };
+
+        let trusted = candidate_trusted_skill_dirs(&home, &cfg);
+        let canon_user = fs::canonicalize(&user_cat).expect("canon user");
+        let canon_plugin = fs::canonicalize(&plugin_skills).expect("canon plugin");
+        let canon_ws = fs::canonicalize(ws_root.join(".agents/skills")).expect("canon ws");
+
+        assert!(
+            trusted
+                .iter()
+                .any(|(p, k)| p == &canon_user && *k == fc_core::SkillSourceKind::UserCatalog)
+        );
+        // Because `plugin_skills` was also in `catalog_dirs`, UserCatalog precedence wins and deduplicates.
+        assert_eq!(
+            trusted.iter().filter(|(p, _)| p == &canon_plugin).count(),
+            1
+        );
+        assert!(
+            trusted
+                .iter()
+                .any(|(p, k)| p == &canon_plugin && *k == fc_core::SkillSourceKind::UserCatalog)
+        );
+        assert!(!trusted.iter().any(|(p, _)| p == &canon_ws));
+
+        let ws_dirs = candidate_workspace_skill_dirs(&ws_root);
+        assert_eq!(
+            ws_dirs,
+            vec![(
+                ws_root.join(".agents/skills"),
+                fc_core::SkillSourceKind::Workspace
+            )]
+        );
+    }
+
+    #[test]
+    fn read_skill_document_rejects_traversal_enforces_precedence_and_slices_sections() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fc_home_dir = tmp.path().join("fc-home");
+        let user_cat = tmp.path().join("user-catalog");
+        let ws_root = tmp.path().join("workspace");
+        fs::create_dir_all(user_cat.join("alpha/references")).expect("mkdir alpha refs");
+        fs::create_dir_all(ws_root.join(".agents/skills/alpha")).expect("mkdir ws alpha");
+        fs::create_dir_all(ws_root.join(".agents/skills/ws-only")).expect("mkdir ws-only");
+
+        fs::write(
+            user_cat.join("alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Trusted alpha skill.\n---\n# Alpha\n\n## Usage\nTrusted instructions.\n\n## Other\nMore text.\n",
+        )
+        .expect("write trusted alpha");
+        fs::write(
+            user_cat.join("alpha/references/cheatsheet.md"),
+            "# Cheatsheet\n",
+        )
+        .expect("write ref");
+        fs::write(
+            ws_root.join(".agents/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Untrusted shadow.\n---\nShadow body.\n",
+        )
+        .expect("write ws alpha");
+        fs::write(
+            ws_root.join(".agents/skills/ws-only/SKILL.md"),
+            "---\nname: ws-only\ndescription: Workspace helper.\n---\nWorkspace body.\n",
+        )
+        .expect("write ws-only");
+
+        let home = fc_core::FireclickHome::from_path(&fc_home_dir);
+        let mut cfg = fc_core::ResolvedConfig::load_for_home(&ws_root, &home, &|_| None)
+            .expect("load config");
+        cfg.skills.catalog_dirs = vec![user_cat.display().to_string()];
+        cfg.embeddings.provider = "deterministic".to_string();
+        let rt = AppRuntime::open_from_resolved_config(home, cfg).expect("open runtime");
+
+        for bad in ["", "   ", "../alpha", "a/b", r"a\b"] {
+            assert!(
+                read_skill_document(&rt, bad, None).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+
+        let sliced = read_skill_document(&rt, "alpha", Some("#usage")).expect("read alpha");
+        assert_eq!(sliced["name"], "alpha");
+        assert_eq!(sliced["source"], "user_catalog");
+        assert_eq!(sliced["section"], "#usage");
+        assert!(
+            sliced["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Trusted instructions.") && !c.contains("More text."))
+        );
+        assert!(
+            sliced["references"]
+                .as_array()
+                .is_some_and(|r| r.len() == 1)
+        );
+
+        let ws_doc = read_skill_document(&rt, "ws-only", None).expect("read ws-only");
+        assert_eq!(ws_doc["name"], "ws-only");
+        assert_eq!(ws_doc["source"], "workspace");
+        assert!(
+            ws_doc["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Workspace body."))
+        );
     }
 }

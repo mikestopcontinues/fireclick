@@ -281,6 +281,10 @@ pub enum SkillOp {
         content: String,
         append: bool,
     },
+    SkillsSearch {
+        query: String,
+        limit: usize,
+    },
 }
 
 impl SkillOp {
@@ -304,6 +308,7 @@ impl SkillOp {
                 | Self::SessionsRead { .. }
                 | Self::DocsSearch { .. }
                 | Self::DocsRead { .. }
+                | Self::SkillsSearch { .. }
         )
     }
 
@@ -834,6 +839,13 @@ impl SkillOp {
                     "append": append,
                 }),
             ),
+            Self::SkillsSearch { query, limit } => (
+                "fc_skills_search".to_string(),
+                json!({
+                    "query": query,
+                    "limit": limit,
+                }),
+            ),
         }
     }
 
@@ -1171,6 +1183,10 @@ impl SkillOp {
                     .ok_or_else(|| CliError::Usage("missing 'content'".into()))?,
                 append: bool_arg(args, &["append"]).unwrap_or(false),
             })),
+            "fc_skills_search" => Ok(Some(Self::SkillsSearch {
+                query: str_arg_keep_empty(args, &["query", "q"]).unwrap_or_default(),
+                limit: usize_arg(args, &["limit"]).unwrap_or(8).clamp(1, 50),
+            })),
             _ => Ok(None),
         }
     }
@@ -1213,6 +1229,7 @@ pub enum SkillOut {
     DocsSearch(Value),
     DocsRead(Value),
     DocsInboxWrite(Value),
+    SkillsSearch(Value),
 }
 
 impl SkillOut {
@@ -1249,7 +1266,8 @@ impl SkillOut {
             | Self::DocsIndex(v)
             | Self::DocsSearch(v)
             | Self::DocsRead(v)
-            | Self::DocsInboxWrite(v) => v,
+            | Self::DocsInboxWrite(v)
+            | Self::SkillsSearch(v) => v,
         }
     }
 
@@ -1286,7 +1304,8 @@ impl SkillOut {
             | Self::DocsIndex(v)
             | Self::DocsSearch(v)
             | Self::DocsRead(v)
-            | Self::DocsInboxWrite(v) => v,
+            | Self::DocsInboxWrite(v)
+            | Self::SkillsSearch(v) => v,
         }
     }
 
@@ -1324,6 +1343,7 @@ impl SkillOut {
             "fc_docs_search" => Ok(Self::DocsSearch(val)),
             "fc_docs_read" => Ok(Self::DocsRead(val)),
             "fc_docs_inbox_write" => Ok(Self::DocsInboxWrite(val)),
+            "fc_skills_search" => Ok(Self::SkillsSearch(val)),
             other => Err(CliError::Usage(format!(
                 "cannot decode SkillOut for unknown tool '{other}'"
             ))),
@@ -1665,6 +1685,26 @@ impl SkillOut {
                 out["bytes_written"].as_u64().unwrap_or(0),
                 out["mode"].as_str().unwrap_or("created"),
             ),
+            Self::SkillsSearch(val) => {
+                let Some(skills) = val.get("skills").and_then(Value::as_array) else {
+                    return format!("{}\n", pretty_json(val));
+                };
+                if skills.is_empty() {
+                    return "No matching skills found.\n".to_string();
+                }
+                let mut out = String::new();
+                for s in skills {
+                    let name = s["name"].as_str().unwrap_or("");
+                    let source = s["source"].as_str().unwrap_or("user_catalog");
+                    let score = s["score"].as_f64().unwrap_or(0.0);
+                    let desc = s["description"].as_str().unwrap_or("");
+                    let path = s["path"].as_str().unwrap_or("");
+                    out.push_str(&format!(
+                        "- [{source}] {name} (score={score:.3}) — {desc}\n  {path}\n"
+                    ));
+                }
+                out
+            }
         }
     }
 }
@@ -1740,6 +1780,16 @@ fn render_doctor_human_str(doc: &Value) -> String {
         doc["counts"]["archived_sessions"],
         doc["counts"]["archived_turns"]
     ));
+    if let Some(sk) = doc.get("skills") {
+        out.push_str(&format!(
+            "Skills catalog: {} indexed ({} embedded, {} missing, auto_inject={}, healthy={})\n",
+            sk["indexed_count"],
+            sk["embedded_count"],
+            sk["stale_or_missing_embeddings"],
+            sk["auto_inject"],
+            sk["healthy"],
+        ));
+    }
     if let Some(ih) = doc.get("install_health")
         && let Ok(parsed) = serde_json::from_value::<crate::update::HostInstallHealth>(ih.clone())
     {
@@ -2202,9 +2252,13 @@ mod tests {
                 content: "# Weekly Bake\n".into(),
                 append: false,
             },
+            SkillOp::SkillsSearch {
+                query: "svelte runes".into(),
+                limit: 8,
+            },
         ];
 
-        assert_eq!(samples.len(), 32);
+        assert_eq!(samples.len(), 33);
         for op in samples {
             let (tool_name, args) = op.to_mcp_call();
             let decoded = SkillOp::from_mcp_call(&tool_name, &args).expect("valid parse");

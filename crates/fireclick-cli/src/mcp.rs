@@ -495,6 +495,13 @@ struct BackendMountFingerprint {
     projection_format: fc_core::ProjectionFormat,
     projection_dir: String,
     workspace_kind: fc_core::WorkspaceKind,
+    skills_catalog_dirs: Vec<String>,
+    skills_extra_dirs_env: Option<String>,
+    skills_auto_inject: bool,
+    skills_max_inject_per_turn: usize,
+    skills_max_inject_per_session: usize,
+    skills_semantic_min_score_bits: u64,
+    user_embeddings_provider: String,
 }
 
 fn fingerprint_from_resolved_config(
@@ -531,6 +538,13 @@ fn fingerprint_from_resolved_config(
         projection_format: cfg.projection.format,
         projection_dir: cfg.projection.dir.clone(),
         workspace_kind: cfg.workspace.kind,
+        skills_catalog_dirs: cfg.skills.catalog_dirs.clone(),
+        skills_extra_dirs_env: std::env::var("FIRECLICK_SKILLS_DIRS").ok(),
+        skills_auto_inject: cfg.skills.auto_inject,
+        skills_max_inject_per_turn: cfg.skills.max_inject_per_turn,
+        skills_max_inject_per_session: cfg.skills.max_inject_per_session,
+        skills_semantic_min_score_bits: cfg.skills.semantic_min_score.to_bits(),
+        user_embeddings_provider: cfg.user_embeddings_provider.clone(),
     }
 }
 
@@ -569,21 +583,11 @@ impl<'a> McpSessionState<'a> {
             std::fs::canonicalize(&default_runtime.config.workspace.workspace_root)
                 .unwrap_or_else(|_| default_runtime.config.workspace.workspace_root.clone())
         });
-        let default_backend_fp = Some(BackendMountFingerprint {
-            mode: default_runtime.config.backend.mode,
-            url: default_runtime
-                .config
-                .backend
-                .url
-                .as_deref()
-                .map(fc_core::normalize_remote_base_url),
-            url_trusted: default_runtime.config.backend.url_trusted,
-            layers: default_runtime.config.layers.clone(),
-            docs_enabled: default_runtime.config.docs.enabled,
-            projection_format: default_runtime.config.projection.format,
-            projection_dir: default_runtime.config.projection.dir.clone(),
-            workspace_kind: default_runtime.config.workspace.kind,
-        });
+        let overrides = BackendSelectionOverrides::default();
+        let default_backend_fp = Some(fingerprint_from_resolved_config(
+            &default_runtime.config,
+            &overrides,
+        ));
         Self {
             default_slot: DefaultBackendSlot::BorrowedLocal(default_runtime),
             default_workspace_dir,
@@ -591,7 +595,7 @@ impl<'a> McpSessionState<'a> {
             default_is_plugin_dir,
             initial_plugin_dir,
             bound_from_roots: false,
-            overrides: BackendSelectionOverrides::default(),
+            overrides,
             workspace_roots: Vec::new(),
             cached_backends: BTreeMap::new(),
             cache_order: VecDeque::new(),
@@ -1620,7 +1624,14 @@ fn dispatch_rpc_request_session(
                         raw_val
                     };
                     if exp_subtractive_diet_enabled() {
-                        let slim = compact_mcp_value(&val);
+                        let slim = if tool_name == "fc_code" {
+                            // Preserve user-returned `fc_code` SDK payloads verbatim (including
+                            // required `null` / empty-array fields like `anchor: null` or `globs: []`),
+                            // compacting only empty outer envelope fields (`logs`).
+                            compact_fc_code_envelope(&val)
+                        } else {
+                            compact_mcp_value(&val)
+                        };
                         let compact =
                             serde_json::to_string(&slim).unwrap_or_else(|_| slim.to_string());
                         Some(json!({
@@ -2126,6 +2137,24 @@ fn bool_arg(args: &Value, keys: &[&str]) -> Option<bool> {
         }
     }
     None
+}
+
+fn compact_fc_code_envelope(val: &Value) -> Value {
+    let Value::Object(map) = val else {
+        return val.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        if k == "result" {
+            out.insert(k.clone(), v.clone());
+            continue;
+        }
+        if k == "logs" && v.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
 }
 
 fn compact_mcp_value(val: &Value) -> Value {

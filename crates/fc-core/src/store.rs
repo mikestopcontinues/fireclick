@@ -307,14 +307,11 @@ impl Entry {
         format!("{}@sha256:{hex_digest}", self.updated_at)
     }
 
-    /// Returns `true` when `self` matches an expected CAS version token (either a composite
-    /// `cas_version_token()` containing `@sha256:` or a legacy bare `updated_at` timestamp).
+    /// Returns `true` strictly when `self` matches a composite content-addressed
+    /// `cas_version_token()` (`<updated_at>@sha256:<hex>`). Bare timestamps without `@sha256:`
+    /// are rejected so no caller can silently lose equal-timestamp content-swap protection.
     pub fn matches_expected_version(&self, expected: &str) -> bool {
-        if expected.contains("@sha256:") {
-            self.cas_version_token() == expected
-        } else {
-            self.updated_at == expected
-        }
+        expected.contains("@sha256:") && self.cas_version_token() == expected
     }
 }
 
@@ -13257,7 +13254,7 @@ mod tests {
         let fact_ver = store
             .get_entry("fact-agent-normal")?
             .expect("source present")
-            .updated_at;
+            .cas_version_token();
         for dest_id in [
             "rule-human-protected",
             "rule-verify-protected",
@@ -13379,6 +13376,7 @@ mod tests {
         assert!(err_bypass.to_string().contains("[fc_monotonic_policy]"));
 
         // 3. Verified human authorization on source (with distinct new ID) succeeds!
+        let still_human_tok = still_human.cas_version_token();
         let sup_ok = store.supersede_entry_for_caller(
             "rule-human-protected",
             SupersedeEntry {
@@ -13397,7 +13395,7 @@ mod tests {
                 open_decision: Some(false),
             },
             true,
-            Some(still_human.updated_at.as_str()),
+            Some(still_human_tok.as_str()),
         )?;
         assert_eq!(sup_ok.id, "rule-human-protected-v2");
         assert_eq!(
@@ -17414,7 +17412,7 @@ mod tests {
         let fact_block_ver = store
             .get_entry("fact-r11-block")?
             .expect("fact-r11-block present")
-            .updated_at;
+            .cas_version_token();
         let relaxed_ok = store.supersede_entry_for_caller(
             "fact-r11-block",
             SupersedeEntry {
@@ -17529,6 +17527,7 @@ mod tests {
         );
 
         // 4. Positive control: verified human authorization CAN supersede human_stated!
+        let intact_tok = intact.cas_version_token();
         let updated = store.supersede_entry_for_caller(
             "fact-r11-stated",
             SupersedeEntry {
@@ -17540,7 +17539,7 @@ mod tests {
                 ..SupersedeEntry::default()
             },
             true,
-            Some(intact.updated_at.as_str()),
+            Some(intact_tok.as_str()),
         )?;
         assert_eq!(updated.id, "fact-r11-stated-v2");
         assert_eq!(updated.authority, Authority::HumanStated);
@@ -17635,7 +17634,7 @@ mod tests {
         let hd_ver = s1
             .get_entry("e-r11-hd")?
             .expect("e-r11-hd present")
-            .updated_at;
+            .cas_version_token();
         let wd_hd = s1.withdraw_entry_for_caller("e-r11-hd", true, Some(hd_ver.as_str()))?;
         assert_eq!(wd_hd.status, EntryStatus::Withdrawn);
 
@@ -18307,12 +18306,10 @@ mod tests {
             EntryStatus::Active
         );
 
-        // Positive control: passing fresh v2 updated_at succeeds on both!
-        let ok_wd = store.withdraw_entry_for_caller(
-            "rule-r12-ver-wd",
-            true,
-            Some(v2_wd.updated_at.as_str()),
-        )?;
+        // Positive control: passing fresh v2 cas_version_token succeeds on both!
+        let v2_wd_tok = v2_wd.cas_version_token();
+        let ok_wd =
+            store.withdraw_entry_for_caller("rule-r12-ver-wd", true, Some(v2_wd_tok.as_str()))?;
         assert_eq!(ok_wd.status, EntryStatus::Withdrawn);
         Ok(())
     }
@@ -18956,12 +18953,13 @@ mod tests {
         assert_eq!(intact_ans.body, "A: lz4\nB: brotli");
 
         // Fresh version succeeds!
+        let v2_ans_tok = v2_ans.cas_version_token();
         let answered = store.answer_decision_versioned(
             "dec-r13-ver-ans",
             "Use lz4",
             "Use lz4",
             Some(Authority::HumanDecided),
-            Some(v2_ans.updated_at.as_str()),
+            Some(v2_ans_tok.as_str()),
         )?;
         assert!(!answered.open_decision);
         assert_eq!(answered.body, "Use lz4");
@@ -19007,6 +19005,7 @@ mod tests {
             "expected concurrent modification detected, got: {err_stale_pa}"
         );
 
+        let v2_pa_tok = v2_pa.cas_version_token();
         let ok_pa = store.record_decision_preanswer_atomic(
             "dec-r13-ver-pa",
             "Use jittered exponential",
@@ -19014,7 +19013,7 @@ mod tests {
             Authority::HumanStated,
             true,
             true,
-            Some(v2_pa.updated_at.as_str()),
+            Some(v2_pa_tok.as_str()),
         )?;
         assert!(ok_pa.body.contains("Use jittered exponential"));
         Ok(())
@@ -19093,11 +19092,20 @@ mod tests {
         );
 
         // 3. Positive control: matching version + tags on unmodified open AgentObserved decision
-        //    returns Ok(true) and withdraws atomically!
+        //    returns Ok(true) and withdraws atomically! Bare timestamp MUST fail closed.
+        assert!(
+            !store.retire_auto_captured_decision_atomic(
+                "dec-r13-auto-ok",
+                &v1_ok.updated_at,
+                "session:sess-r13",
+            )?,
+            "bare timestamp without @sha256: must fail closed"
+        );
+        let v1_ok_tok = v1_ok.cas_version_token();
         assert!(
             store.retire_auto_captured_decision_atomic(
                 "dec-r13-auto-ok",
-                &v1_ok.updated_at,
+                &v1_ok_tok,
                 "session:sess-r13",
             )?,
             "R13-H6: unmodified auto-captured open decision must retire cleanly"
@@ -19278,7 +19286,7 @@ mod tests {
 
         // 5. Verified in-place Rule supersede preserves `override_global`, while reclassifying to
         //    Fact strips it!
-        let verified_ver = unverified_explicit.updated_at.clone();
+        let verified_ver = unverified_explicit.cas_version_token();
         let verified_rule = store.supersede_entry_for_caller(
             "rule-r13-og-agent",
             SupersedeEntry {
@@ -19548,8 +19556,27 @@ mod tests {
             "R14: supersede_entry_for_caller must reject equal-timestamp content swap"
         );
 
+        // Negative control (Round 15): bare timestamp without `@sha256:` MUST be rejected!
+        assert!(
+            !swapped.matches_expected_version(&swapped.updated_at),
+            "matches_expected_version must reject bare timestamp tokens lacking @sha256:"
+        );
+        assert!(
+            store
+                .answer_decision_versioned(
+                    "dec-r14-cas",
+                    "Answer A",
+                    "Use A",
+                    Some(Authority::HumanDecided),
+                    Some(swapped.updated_at.as_str()),
+                )
+                .is_err(),
+            "answer_decision_versioned must reject bare timestamp tokens lacking @sha256:"
+        );
+
         // Positive control: supplying the fresh `cas_version_token()` succeeds!
         let fresh_token = swapped.cas_version_token();
+        assert!(swapped.matches_expected_version(&fresh_token));
         let answered = store.answer_decision_versioned(
             "dec-r14-cas",
             "Answer A",

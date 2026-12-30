@@ -1892,8 +1892,9 @@ fn round2_hardening_global_user_serve_space_rpc_multi_workspace_and_fifo_redacte
     )?;
     let hook_state_ws_tag =
         fc_core::short_sha256_hex(&fc_core::canonical_workspace_key(&canon_client_notes));
+    let hook_state_sess_tag = fc_core::short_sha256_hex("remote-fifo-sess-1");
     let hook_state_file = client_cfg_dir.join(format!(
-        "hook-state-{hook_state_ws_tag}-remote-fifo-sess-1.json"
+        "hook-state-{hook_state_ws_tag}-{hook_state_sess_tag}.json"
     ));
     if hook_state_file.is_file() {
         let hs_raw = fs::read_to_string(&hook_state_file)?;
@@ -2712,9 +2713,10 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
         );
         let b_ws_tag =
             fc_core::short_sha256_hex(&fc_core::canonical_workspace_key(&b_res.workspace_root));
+        let mw_sess_tag = fc_core::short_sha256_hex(mw_session);
         let b_hook_state_path = b_res
             .store_dir
-            .join(format!("hook-state-{b_ws_tag}-{mw_session}.json"));
+            .join(format!("hook-state-{b_ws_tag}-{mw_sess_tag}.json"));
         let b_hook_state_raw = fs::read_to_string(&b_hook_state_path)?;
         assert!(
             !b_hook_state_raw.contains(secret_fname_canary),
@@ -4340,7 +4342,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
         );
         let h2_state_path = wt_x_cfg.workspace.store_dir.join(format!(
             "hook-state-{wt_x_tag}-{}.json",
-            fc_core::sanitize_slug(r6_h2_sid)
+            fc_core::short_sha256_hex(r6_h2_sid)
         ));
         let stale_pre_foreign_json = fs::read_to_string(&h2_state_path)?;
         // Concurrent foreign PostToolUse sets foreign taint!
@@ -4778,7 +4780,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
             .code,
             0
         );
-        let h1_slug = fc_core::sanitize_slug(r7_h1_sid);
+        let h1_slug = fc_core::short_sha256_hex(r7_h1_sid);
         let _ = fs::remove_file(
             wt_x_cfg
                 .workspace
@@ -5269,7 +5271,7 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
             client_wt_x_sessions.has_workspace_touch(r8_m1_sid, &wt_x_key)?,
             "R8-M1: permitted in-workspace Read must persist row in session_workspace_touches"
         );
-        let r8_m1_slug = fc_core::sanitize_slug(r8_m1_sid);
+        let r8_m1_slug = fc_core::short_sha256_hex(r8_m1_sid);
         let _ = fs::remove_file(
             wt_x_cfg
                 .workspace

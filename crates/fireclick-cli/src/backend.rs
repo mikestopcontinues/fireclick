@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
@@ -2139,6 +2139,44 @@ fn execute_local_op_inner(
             let outcome = runtime.docs_write_inbox_command(&title, &content, append)?;
             Ok(SkillOut::DocsInboxWrite(serde_json::to_value(outcome)?))
         }
+
+        SkillOp::SkillsSearch { query, limit } => {
+            if !knowledge_on {
+                return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
+            }
+            if !ctx.allow_host_admin || ctx.single_workspace_only || is_serve_process_active() {
+                return Err(CliError::Usage(
+                    "[fc_authz] Host skill catalog search is not permitted over server RPC".into(),
+                ));
+            }
+            let capped_limit = limit.clamp(1, 50);
+            let t0 = Instant::now();
+            let (hits, _stats) =
+                runtime.search_skills_hybrid(&query, capped_limit, true, usize::MAX, None)?;
+            let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let skills: Vec<Value> = hits
+                .into_iter()
+                .map(|h| {
+                    let read_hint = format!("fc.skills.read('{}')", h.name);
+                    json!({
+                        "name": h.name,
+                        "path": h.path,
+                        "description": h.description,
+                        "score": h.score,
+                        "source": h.source.as_str(),
+                        "globs": h.globs,
+                        "tags": h.tags,
+                        "read_hint": read_hint,
+                    })
+                })
+                .collect();
+            Ok(SkillOut::SkillsSearch(json!({
+                "mode": "skills",
+                "count": skills.len(),
+                "elapsed_ms": elapsed_ms,
+                "skills": skills,
+            })))
+        }
     }
 }
 
@@ -2220,6 +2258,11 @@ fn execute_search_op(
         "brief" => {
             let op = SkillOp::from_mcp_call("fc_kb_brief", args)?
                 .ok_or_else(|| CliError::Usage("invalid brief arguments".into()))?;
+            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+        }
+        "skills" | "skill" => {
+            let op = SkillOp::from_mcp_call("fc_skills_search", args)?
+                .ok_or_else(|| CliError::Usage("invalid skills search arguments".into()))?;
             Ok(execute_local_op(runtime, &ctx, op)?.into_json())
         }
         _ => {
@@ -4537,6 +4580,8 @@ impl SpaceAdapter for RemoteSpaceAdapter {
     }
 
     fn execute(&mut self, ctx: &ExecutionContext, op: SkillOp) -> Result<SkillOut, CliError> {
+        let is_kb_brief_op = matches!(op, SkillOp::KbBrief { .. });
+        let expects_brief_str = matches!(op, SkillOp::KbBrief { role: None, .. });
         let req_body = serde_json::to_value(SpaceOpRequest {
             op,
             caller: Some(ctx.caller),
@@ -4556,6 +4601,19 @@ impl SpaceAdapter for RemoteSpaceAdapter {
         let mut out: SkillOut = serde_json::from_value(out_val).map_err(|e| {
             CliError::Usage(format!("Remote /v1/space returned malformed SkillOut: {e}"))
         })?;
+        if is_kb_brief_op {
+            if let SkillOut::KbBrief(ref val) = out {
+                if expects_brief_str && val.get("brief").and_then(Value::as_str).is_none() {
+                    return Err(CliError::Usage(
+                        "Remote /v1/space returned malformed kb_brief payload (expected string `brief` field)".into(),
+                    ));
+                }
+            } else {
+                return Err(CliError::Usage(
+                    "Remote /v1/space returned unexpected SkillOut variant for kb_brief".into(),
+                ));
+            }
+        }
         if let SkillOut::Doctor(ref mut doc) = out
             && let Some(obj) = doc.as_object_mut()
         {

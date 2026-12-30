@@ -177,6 +177,12 @@ enum Commands {
     #[command(subcommand)]
     Docs(DocsCommand),
 
+    /// Search, index, list, and read skills from the local user/plugin/workspace skill catalog.
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommands,
+    },
+
     /// Import external memory exports (such as a Claude.ai account ZIP or memory prompt dump).
     #[command(subcommand)]
     Import(ImportCommand),
@@ -1136,6 +1142,30 @@ enum DocsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum SkillsCommands {
+    /// Hybrid FTS5 + semantic search over the local skill catalog (user catalog, plugins, and workspace skills).
+    Search {
+        /// Natural-language or keyword query.
+        query: String,
+        /// Maximum number of skill hits to return.
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+    },
+    /// Synchronize trusted skill directories and compute any missing local embeddings in `skills.db`.
+    Index,
+    /// List available skills across trusted catalog directories, installed plugins, and workspace `.agents/skills`.
+    List,
+    /// Read a skill's `SKILL.md` (or a specific `#section` heading) and list its sibling `references/` files.
+    Read {
+        /// Skill name (directory or frontmatter name).
+        name: String,
+        /// Optional Markdown `#heading-anchor` section to slice.
+        #[arg(long)]
+        section: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ImportCommand {
     /// Import a Claude.ai account export `.zip`, extracted directory, or verbatim memory Markdown dump.
     Claude {
@@ -1393,6 +1423,10 @@ fn run_command(
             SkillOp::Sync { pull_models },
         ),
         Commands::Docs(docs_cmd) => run_docs_command(docs_cmd, explicit_cwd, overrides, as_json),
+        Commands::Skills { command } => {
+            ensure_local_backend("skills", explicit_cwd, overrides)?;
+            run_skills_command(command, explicit_cwd, as_json)
+        }
         Commands::Import(import_cmd) => {
             ensure_local_backend("import", explicit_cwd, overrides)?;
             run_import_command(import_cmd, explicit_cwd, as_json)
@@ -3001,6 +3035,147 @@ fn run_docs_command(
                 }
             }
             Ok(())
+        }
+    }
+}
+
+fn run_skills_command(
+    cmd: SkillsCommands,
+    explicit_cwd: Option<&Path>,
+    as_json: bool,
+) -> Result<(), CliError> {
+    let cwd = resolve_effective_cwd(explicit_cwd, None);
+    let mut rt = AppRuntime::open_catalog_only(&cwd)?;
+    match cmd {
+        SkillsCommands::Search { query, limit } => {
+            let out = fireclick_cli::backend::execute_local_op(
+                &mut rt,
+                &ExecutionContext::detect_cli(),
+                SkillOp::SkillsSearch { query, limit },
+            )?;
+            present_skill_out(&out, as_json)
+        }
+        SkillsCommands::Index => {
+            let is_background = std::env::var("FIRECLICK_SKILL_INDEX_BACKGROUND")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+            let _lease = if is_background {
+                match fireclick_cli::runtime::try_acquire_skill_indexer_lease(&rt.home) {
+                    Ok(Some(lease)) => lease,
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        fireclick_cli::runtime::record_skill_indexer_backoff(&rt.home);
+                        return Err(err);
+                    }
+                }
+            } else {
+                let Some(l) = fireclick_cli::runtime::acquire_skill_indexer_lease_blocking(
+                    &rt.home,
+                    std::time::Duration::from_secs(1),
+                )?
+                else {
+                    return Err(CliError::Usage(
+                        "Another skill catalog indexer holds the exclusive lease; retry shortly."
+                            .to_string(),
+                    ));
+                };
+                l
+            };
+            let t0 = std::time::Instant::now();
+            let stats = match rt.sync_skill_catalog_explicit(usize::MAX, false) {
+                Ok(s) => {
+                    fireclick_cli::runtime::clear_skill_indexer_backoff(&rt.home);
+                    s
+                }
+                Err(err) => {
+                    fireclick_cli::runtime::record_skill_indexer_backoff(&rt.home);
+                    return Err(err);
+                }
+            };
+            let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let health = rt.skill_catalog_health();
+            let payload = json!({
+                "stats": stats,
+                "health": health,
+                "elapsed_ms": elapsed_ms,
+            });
+            if as_json {
+                print_json(&payload)
+            } else {
+                println!(
+                    "Indexed {} skill(s) across {} dir(s) in {elapsed_ms}ms (upserted={}, unchanged={}, removed={}, embedded={}/{}, model={}, healthy={})",
+                    stats.total_skills,
+                    stats.scanned_dirs,
+                    stats.upserted_skills,
+                    stats.unchanged_skills,
+                    stats.removed_skills,
+                    health.embedded_count,
+                    health.indexed_count,
+                    health.embedding_model,
+                    health.healthy,
+                );
+                Ok(())
+            }
+        }
+        SkillsCommands::List => {
+            let all_records = rt.list_all_skills_combined(true)?;
+            if as_json {
+                let items: Vec<Value> = all_records
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "name": s.name,
+                            "path": s.canonical_path,
+                            "description": s.description,
+                            "source": s.source_kind.as_str(),
+                            "globs": s.globs,
+                            "tags": s.tags,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({
+                    "count": items.len(),
+                    "skills": items,
+                }))
+            } else {
+                if all_records.is_empty() {
+                    println!("No skills found in configured catalog directories.");
+                    return Ok(());
+                }
+                for s in &all_records {
+                    println!(
+                        "- [{}] {} — {}\n  {}",
+                        s.source_kind.as_str(),
+                        s.name,
+                        s.description,
+                        s.canonical_path
+                    );
+                }
+                Ok(())
+            }
+        }
+        SkillsCommands::Read { name, section } => {
+            let doc =
+                fireclick_cli::references::read_skill_document(&rt, &name, section.as_deref())?;
+            if as_json {
+                print_json(&doc)
+            } else {
+                let title = doc["name"].as_str().unwrap_or(&name);
+                let path = doc["path"].as_str().unwrap_or("");
+                let source = doc["source"].as_str().unwrap_or("");
+                let content = doc["content"].as_str().unwrap_or("");
+                println!("# {title} [{source}] ({path})");
+                if let Some(sec) = doc.get("section").and_then(Value::as_str) {
+                    println!("Section: {sec}");
+                }
+                println!("\n{content}");
+                if let Some(refs) = doc.get("references").and_then(Value::as_array)
+                    && !refs.is_empty()
+                {
+                    let list: Vec<&str> = refs.iter().filter_map(Value::as_str).collect();
+                    println!("\nReferences: {}", list.join(", "));
+                }
+                Ok(())
+            }
         }
     }
 }

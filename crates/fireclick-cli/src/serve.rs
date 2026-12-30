@@ -2962,6 +2962,7 @@ mod tests {
             defer_projection_sync: false,
             in_transaction: false,
             suppress_global_memory: true,
+            skill_catalog_cache: Mutex::new(None),
         };
         let _ = rt.docs_index_command(false, false)?;
 
@@ -3921,6 +3922,7 @@ mod tests {
             defer_projection_sync: false,
             in_transaction: false,
             suppress_global_memory: true,
+            skill_catalog_cache: Mutex::new(None),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

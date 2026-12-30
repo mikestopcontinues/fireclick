@@ -1193,14 +1193,14 @@ function buildToolDefinitions(
   );
   const core4SearchTool = def(
     "fc_search",
-    "Search KB, Docs & Sessions",
-    "Read-only search/read across `kb` (project + damped global user memory, exact `id`/`ids` lookup, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `docs` (indexed workspace Markdown documents), and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`).",
+    "Search KB, Docs, Skills & Sessions",
+    "Read-only search/read across `kb` (project + damped global user memory, exact `id`/`ids` lookup, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `docs` (indexed workspace Markdown documents), `skills` (fast local hybrid FTS5 + vector search over user & staged plugin skill catalogs), and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`).",
     {
       type: "object",
       properties: {
         target: {
           type: "string",
-          enum: ["kb", "docs", "sessions", "ref", "brief", "session_read"],
+          enum: ["kb", "docs", "sessions", "skills", "ref", "brief", "session_read"],
         },
         query: { type: "string" },
         id: {
@@ -1641,28 +1641,17 @@ export function isPureReadOnlySearchCommand(cmd: string): boolean {
     const cleaned = seg.replace(/^[(\s]+/, "").replace(/[)\s]+$/, "");
     if (cleaned.length === 0) return false;
     const tokens = tokenizeShellSegment(cleaned);
-    let pos = 0;
-    while (pos < tokens.length) {
-      const tok = tokens[pos] ?? "";
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-        pos += 1;
-        continue;
-      }
-      if (tok === "env") {
-        // Reject `env -S` or any flags that could inject arbitrary commands.
-        const next = tokens[pos + 1];
-        if (next !== undefined && next.startsWith("-")) return false;
-        pos += 1;
-        continue;
-      }
-      break;
+    const firstTok = tokens[0] ?? "";
+    // Reject any leading `VAR=value` assignment or `env` wrapper (`GIT_EXTERNAL_DIFF=...`,
+    // `LD_PRELOAD=...`, `PAGER=...`) so env-driven execution hooks never classify as read-only.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(firstTok) || firstTok === "env") {
+      return false;
     }
-    const firstTok = tokens[pos] ?? "";
     const baseCmd = firstTok.includes("/")
       ? firstTok.slice(firstTok.lastIndexOf("/") + 1)
       : firstTok;
     if (baseCmd.length === 0) return false;
-    const args = tokens.slice(pos + 1);
+    const args = tokens.slice(1);
 
     if (baseCmd === "git") {
       if (!isReadOnlyGitArgs(args)) return false;
@@ -1973,6 +1962,7 @@ export function createFireclickPiExtension(
     let routeBoundaryReason: "turn0" | "post-compaction" | "cache-expired" | "manual" | null =
       managedPeerId !== undefined && !isDirectorInitial ? null : "turn0";
     let userPinnedModel = false;
+    let pendingCompactionReset = false;
     let internalModelSwitchInFlight = false;
     let lastAgentEndMs = 0;
     let lastRouteSummary = "not routed yet";
@@ -2416,8 +2406,10 @@ export function createFireclickPiExtension(
     pi.on?.("session_compact", (_event, ctx) => {
       userPinnedModel = false;
       routeBoundaryReason = "post-compaction";
+      pendingCompactionReset = true;
+      seenFullReads.clear();
       ctx.ui?.notify?.(
-        "[fireclick] Compaction complete — auto-routing armed for next turn.",
+        "[fireclick] Compaction complete — auto-routing, full-read cache & skill dedup reset armed for next turn.",
         "info",
       );
     });
@@ -2597,6 +2589,8 @@ export function createFireclickPiExtension(
       maybeUpdateAmbientRepo(ctx.cwd, event.prompt);
       const effCwd = resolveEffectiveCwd(ctx.cwd);
       const meta = extractSessionMeta(ctx, fallbackSessionId);
+      const compactionResetSource = pendingCompactionReset ? { source: "compact" } : {};
+      pendingCompactionReset = false;
       const out = runSyncHook(
         launcher,
         effCwd,
@@ -2604,6 +2598,7 @@ export function createFireclickPiExtension(
         {
           hook_event_name: "before_agent_start",
           hookEventName: "UserPromptSubmit",
+          ...compactionResetSource,
           cwd: effCwd,
           session_id: meta.sessionId,
           ...(meta.model !== undefined ? { model: meta.model } : {}),

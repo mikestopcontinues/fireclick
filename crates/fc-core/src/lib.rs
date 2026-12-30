@@ -13,6 +13,7 @@ pub mod projection;
 pub mod redact;
 pub mod registry;
 pub mod sessions;
+pub mod skills;
 pub mod store;
 pub mod tasks;
 pub mod types;
@@ -25,14 +26,14 @@ pub use config::{
     BackendConfig, BackendMode, DocsConfig, EmbeddingsConfig, FireclickHome, GuardrailsConfig,
     KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, MemoryScopeConfig, ModelRoutingConfig,
     PortfolioConfig, ProjectionConfig, ProjectionFormat, ResolvedConfig, ResolvedSecret,
-    SecretSource, WorkspaceKind, WorkspaceMountConfig, WorkspaceResolution, expand_mount_roots,
-    glob_matches_case_insensitive, is_path_owned_by_workspace, is_repo_remote_url_trusted,
-    is_verified_linked_worktree_of, load_expanded_mount_roots, normalize_remote_base_url,
-    paths_overlap_dir, resolve_physical_workspace_root_fast, resolve_secret,
-    resolve_secret_with_options, resolve_verified_git_worktree_common_dir,
-    sanitize_docs_dir_prefix, sanitize_docs_rel_path, sanitize_projection_dir_prefix,
-    sanitize_slug, short_sha256_hex, store_file_secret, store_keychain_secret,
-    store_secret_with_options,
+    SecretSource, SkillsConfig, WorkspaceKind, WorkspaceMountConfig, WorkspaceResolution,
+    expand_mount_roots, expand_skill_catalog_dirs, glob_matches_case_insensitive,
+    is_path_owned_by_workspace, is_repo_remote_url_trusted, is_verified_linked_worktree_of,
+    load_expanded_mount_roots, normalize_remote_base_url, paths_overlap_dir,
+    resolve_physical_workspace_root_fast, resolve_secret, resolve_secret_with_options,
+    resolve_verified_git_worktree_common_dir, sanitize_docs_dir_prefix, sanitize_docs_rel_path,
+    sanitize_projection_dir_prefix, sanitize_slug, short_sha256_hex, store_file_secret,
+    store_keychain_secret, store_secret_with_options,
 };
 pub use contracts::{
     ContractFieldKind, ContractFieldSpec, WORKER_OUTPUT_CONTRACT_SCHEMA_VERSION,
@@ -69,6 +70,13 @@ pub use sessions::{
     SessionEnvelope, SessionEpisode, SessionMetadata, SessionQueryContext, SessionSearchHit,
     TranscriptTailCursor, TurnInput, canonical_workspace_key, diversify_session_hits,
     parse_transcript_jsonl, redact_turn_input, redact_turns,
+};
+pub use skills::{
+    DeterministicSkillMatch, SkillCatalogHealth, SkillCatalogStore, SkillFrontmatter, SkillRecord,
+    SkillSearchHit, SkillSourceKind, SkillStackRule, SkillSyncStats, WorkspaceStackFingerprint,
+    detect_workspace_stack_fingerprint, extract_skill_name_from_read_path,
+    list_skill_reference_files, match_deterministic_skills_for_files, parse_skill_markdown,
+    render_tier1_skill_context, render_tier2_skill_nudge, scan_ephemeral_skills,
 };
 pub use store::{
     ActiveLens, ActivePeerSession, BriefRenderOptions, BriefRequest, DriftedAnchorReport,

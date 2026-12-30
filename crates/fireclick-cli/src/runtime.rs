@@ -1,18 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use fc_ai::{
     AiError, AutoDecisionEngine, AutoSessionExtractor, BGE_RERANKER_BASE_MODEL_ID,
     BGE_SMALL_MODEL_ID, CandleBertEmbedder, DEFAULT_EMBED_DIM, DEFAULT_LOCAL_RERANK_MIN_PROB,
-    DEFAULT_LOCAL_RERANK_TOP_K, DecisionCallStats, DecisionEngine, DeterministicHashEmbedder,
-    Embedder, HarnessCliExtractor, HttpChatExtractor, HttpDecisionsEngine, HttpEmbedder,
-    LexicalCosineDecisionEngine, MODEL_GEMINI_DECISION_1, MODEL_GEMINI_DECISION_2, MODEL_JEV_1_14,
-    MacOsFoundationDecisionEngine, MacOsFoundationExtractor, ProposedEntry, SessionExtractor,
-    cached_local_reranker, deterministic_ai_enabled, ensure_bge_reranker_base_cached,
-    ensure_bge_small_cached, is_bge_reranker_base_cached, is_bge_small_cached, macos_fm_available,
-    rerank_entries, rerank_entries_with_cross_encoder, verify_drifted_entries,
+    DEFAULT_LOCAL_RERANK_TOP_K, DETERMINISTIC_MODEL_ID, DecisionCallStats, DecisionEngine,
+    DeterministicHashEmbedder, Embedder, HarnessCliExtractor, HttpChatExtractor,
+    HttpDecisionsEngine, HttpEmbedder, LexicalCosineDecisionEngine, MODEL_GEMINI_DECISION_1,
+    MODEL_GEMINI_DECISION_2, MODEL_JEV_1_14, MacOsFoundationDecisionEngine,
+    MacOsFoundationExtractor, ProposedEntry, SessionExtractor, cached_local_reranker,
+    deterministic_ai_enabled, ensure_bge_reranker_base_cached, ensure_bge_small_cached,
+    is_bge_reranker_base_cached, is_bge_small_cached, macos_fm_available, rerank_entries,
+    rerank_entries_with_cross_encoder, verify_drifted_entries,
 };
 use fc_core::{
     AccessScope, Anchor, AnchorKind, Authority, BriefRenderOptions, BriefRequest,
@@ -786,6 +789,64 @@ pub fn resolve_effective_cwd(explicit_cwd: Option<&Path>, hook_cwd: Option<&Path
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+struct SharedCandleEmbedder(Arc<CandleBertEmbedder>);
+
+impl Embedder for SharedCandleEmbedder {
+    fn model_id(&self) -> &str {
+        self.0.model_id()
+    }
+
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, AiError> {
+        self.0.embed_batch(texts)
+    }
+
+    fn embed_one(&self, text: &str) -> Result<Vec<f32>, AiError> {
+        self.0.embed_one(text)
+    }
+}
+
+static CANDLE_EMBEDDER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CandleBertEmbedder>>>> =
+    OnceLock::new();
+
+fn cached_candle_embedder(
+    cache_dir: &Path,
+    allow_download: bool,
+) -> Result<Arc<CandleBertEmbedder>, AiError> {
+    let key = fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
+    let cache = CANDLE_EMBEDDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+
+    let loaded = if allow_download {
+        CandleBertEmbedder::from_cache(cache_dir)?
+    } else {
+        CandleBertEmbedder::from_cached_only(cache_dir)?
+    };
+    let arc = Arc::new(loaded);
+    let final_key = fs::canonicalize(cache_dir).unwrap_or_else(|_| key.clone());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard
+        .entry(final_key.clone())
+        .or_insert_with(|| Arc::clone(&arc));
+    let result = Arc::clone(entry);
+    if final_key != key {
+        guard.entry(key).or_insert_with(|| Arc::clone(&result));
+    }
+    Ok(result)
+}
+
 /// Resolves the model cache directory, preferring `<FIRECLICK_HOME>` and falling back to a
 /// pre-cached read-only user cache under `$HOME/.agents/fireclick` so isolated test/eval sandboxes
 /// reuse immutable BGE weights without re-downloading 133 MB.
@@ -817,6 +878,177 @@ pub fn resolve_reranker_cache_dir(home: &FireclickHome) -> PathBuf {
     home.as_path().to_path_buf()
 }
 
+const SKILL_INDEX_BACKOFF_SECS: u64 = 60;
+const SKILL_INDEX_LAUNCH_DEBOUNCE_SECS: u64 = 3;
+
+/// Exclusive OS-enforced advisory lock (`std::fs::File::try_lock`) on a persistent, never-unlinked
+/// lock file under `<fireclick_home>/stores/user/`. Kernel ownership guarantees zero TOCTOU
+/// reclamation races, zero PID-file truncation hazards, and automatic release on process exit or
+/// `SIGKILL`.
+pub struct SkillIndexerLease {
+    file: fs::File,
+}
+
+impl Drop for SkillIndexerLease {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn skill_indexer_lock_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("stores/user/.skills-index.lock")
+}
+
+fn skill_publish_lock_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("stores/user/.skills-publish.lock")
+}
+
+fn skill_indexer_launch_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("stores/user/.skills-index.launch")
+}
+
+fn skill_indexer_backoff_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("stores/user/skills-index.backoff")
+}
+
+fn try_lock_persistent_file(lock_path: &Path) -> Result<Option<fs::File>, CliError> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.is_dir()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+/// Non-blocking acquisition of the exclusive skill catalog indexer kernel lease.
+/// Returns `Ok(Some(lease))` if acquired, `Ok(None)` if another live process currently holds it,
+/// or `Err(e)` if the lock file cannot be opened or locked.
+pub fn try_acquire_skill_indexer_lease(
+    home: &FireclickHome,
+) -> Result<Option<SkillIndexerLease>, CliError> {
+    let lock_path = skill_indexer_lock_path(home);
+    Ok(try_lock_persistent_file(&lock_path)?.map(|file| SkillIndexerLease { file }))
+}
+
+/// Bounded blocking acquisition of the exclusive skill catalog indexer kernel lease.
+pub fn acquire_skill_indexer_lease_blocking(
+    home: &FireclickHome,
+    timeout: Duration,
+) -> Result<Option<SkillIndexerLease>, CliError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(lease) = try_acquire_skill_indexer_lease(home)? {
+            return Ok(Some(lease));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn acquire_skill_publish_lock(
+    home: &FireclickHome,
+    timeout: Duration,
+) -> Result<Option<fs::File>, CliError> {
+    let lock_path = skill_publish_lock_path(home);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(file) = try_lock_persistent_file(&lock_path)? {
+            return Ok(Some(file));
+        }
+        if timeout.is_zero() || std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+pub fn skill_indexer_in_backoff(home: &FireclickHome) -> bool {
+    let path = skill_indexer_backoff_path(home);
+    std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(SKILL_INDEX_BACKOFF_SECS))
+}
+
+pub fn record_skill_indexer_backoff(home: &FireclickHome) {
+    let path = skill_indexer_backoff_path(home);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = std::fs::write(&path, format!("{now_secs}\n"));
+}
+
+pub fn clear_skill_indexer_backoff(home: &FireclickHome) {
+    let _ = std::fs::remove_file(skill_indexer_backoff_path(home));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let (mtime_secs, mtime_nanos) = match meta.modified() {
+        Ok(st) => match st.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                d.subsec_nanos(),
+            ),
+            Err(_) => (0, 0),
+        },
+        Err(_) => (0, 0),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileStamp {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+        })
+    }
+}
+
+pub(crate) struct CachedSkillCatalog {
+    store: fc_core::SkillCatalogStore,
+    read_only: bool,
+    rw_error: Option<String>,
+    stamp: Option<FileStamp>,
+}
+
 pub struct AppRuntime {
     pub home: FireclickHome,
     pub config: ResolvedConfig,
@@ -826,6 +1058,7 @@ pub struct AppRuntime {
     pub defer_projection_sync: bool,
     pub in_transaction: bool,
     pub suppress_global_memory: bool,
+    pub(crate) skill_catalog_cache: Mutex<Option<CachedSkillCatalog>>,
 }
 
 impl AppRuntime {
@@ -839,10 +1072,7 @@ impl AppRuntime {
         Self::open_from_resolved_config(home, config)
     }
 
-    pub fn open_from_resolved_config(
-        home: FireclickHome,
-        mut config: ResolvedConfig,
-    ) -> Result<Self, CliError> {
+    fn apply_runtime_env_overrides(config: &mut ResolvedConfig) {
         if env_flag_truthy("FIRECLICK_OFFLINE") {
             config.llm.mode = LlmMode::Offline;
         }
@@ -855,13 +1085,22 @@ impl AppRuntime {
             match ret_mode.as_str() {
                 "fts5-only" | "fts5" | "bm25" => {
                     config.embeddings.provider = "fts5-only".to_string();
+                    config.user_embeddings_provider = "fts5-only".to_string();
                 }
                 "candle" | "candle+rerank" | "candle+local-rerank" | "local-rerank" => {
                     config.embeddings.provider = "candle".to_string();
+                    config.user_embeddings_provider = "candle".to_string();
                 }
                 _ => {}
             }
         }
+    }
+
+    pub fn open_from_resolved_config(
+        home: FireclickHome,
+        mut config: ResolvedConfig,
+    ) -> Result<Self, CliError> {
+        Self::apply_runtime_env_overrides(&mut config);
 
         let store = KnowledgeStore::open(&config.workspace.store_db_path)?
             .with_lenses(config.lenses.clone());
@@ -876,10 +1115,33 @@ impl AppRuntime {
             defer_projection_sync: false,
             in_transaction: false,
             suppress_global_memory: false,
+            skill_catalog_cache: Mutex::new(None),
         };
 
         rt.sync_projection_on_open()?;
         Ok(rt)
+    }
+
+    /// Opens a catalog-only runtime backed by in-memory `store`/`sessions` handles so host skill
+    /// catalog operations (`fireclick skills ...`) can never create local project `store.db` /
+    /// `sessions.db` files or import workspace projections.
+    pub fn open_catalog_only(cwd: &Path) -> Result<Self, CliError> {
+        let home = FireclickHome::resolve()?;
+        let mut config = ResolvedConfig::load_for_home(cwd, &home, &|k| env::var(k).ok())?;
+        Self::apply_runtime_env_overrides(&mut config);
+        let store = KnowledgeStore::open_in_memory()?.with_lenses(config.lenses.clone());
+        let sessions = SessionArchive::open_in_memory()?;
+        Ok(Self {
+            home,
+            config,
+            store,
+            sessions,
+            embed_warning: None,
+            defer_projection_sync: true,
+            in_transaction: false,
+            suppress_global_memory: false,
+            skill_catalog_cache: Mutex::new(None),
+        })
     }
 
     pub fn sync_projection_on_open(&mut self) -> Result<(), CliError> {
@@ -1094,7 +1356,7 @@ impl AppRuntime {
         if AgentRole::resolve(None) == AgentRole::Worker && !force {
             return None;
         }
-        let sid_key = sanitize_slug(session_id.unwrap_or("default"));
+        let sid_key = fc_core::short_sha256_hex(session_id.unwrap_or("default"));
         let marker = self
             .config
             .workspace
@@ -1230,15 +1492,761 @@ impl AppRuntime {
         }
 
         let cache_dir = resolve_model_cache_dir(&self.home);
-        let candle_res = if allow_download && self.config.llm.mode != LlmMode::Offline {
-            CandleBertEmbedder::from_cache(&cache_dir)
+        let can_download = allow_download && self.config.llm.mode != LlmMode::Offline;
+        match cached_candle_embedder(&cache_dir, can_download) {
+            Ok(emb) => Some(Box::new(SharedCandleEmbedder(emb))),
+            Err(_) => Some(Box::new(DeterministicHashEmbedder::new())),
+        }
+    }
+
+    pub fn current_embed_model_id(&self) -> String {
+        let provider = self.config.embeddings.provider.trim().to_ascii_lowercase();
+        if matches!(
+            provider.as_str(),
+            "fts5-only" | "fts5" | "bm25" | "off" | "none"
+        ) {
+            return BGE_SMALL_MODEL_ID.to_string();
+        }
+        if provider == "deterministic" || deterministic_ai_enabled() {
+            return DETERMINISTIC_MODEL_ID.to_string();
+        }
+        if matches!(provider.as_str(), "openrouter" | "openai" | "ollama")
+            && self.config.llm.mode != LlmMode::Offline
+            && (provider == "ollama" || self.resolve_provider_secret(&provider).is_some())
+        {
+            return self.config.embeddings.model.clone();
+        }
+        let cache_dir = resolve_model_cache_dir(&self.home);
+        if is_bge_small_cached(&cache_dir) {
+            BGE_SMALL_MODEL_ID.to_string()
         } else {
-            CandleBertEmbedder::from_cached_only(&cache_dir)
+            DETERMINISTIC_MODEL_ID.to_string()
+        }
+    }
+
+    /// Strictly local, user-level embedding model identity for the shared user skill catalog
+    /// (`~/.agents/fireclick/stores/user/skills.db`). Never inherits workspace `.fireclick/config.toml`
+    /// embedding settings and never routes skill catalog content through network/HTTP providers.
+    /// Returns `None` in explicit lexical-only mode (`fts5-only`/`off`/`none`) or when local Candle
+    /// weights are unavailable offline.
+    pub fn skill_embed_model_id(&self) -> Option<String> {
+        let provider = self
+            .config
+            .user_embeddings_provider
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            provider.as_str(),
+            "fts5-only" | "fts5" | "bm25" | "off" | "none"
+        ) {
+            return None;
+        }
+        if provider == "deterministic" || deterministic_ai_enabled() {
+            return Some(DETERMINISTIC_MODEL_ID.to_string());
+        }
+        let cache_dir = resolve_model_cache_dir(&self.home);
+        if is_bge_small_cached(&cache_dir) {
+            Some(BGE_SMALL_MODEL_ID.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Dedicated local-only embedder resolver for the shared user skill catalog (Candle BGE-small
+    /// or deterministic test embedder; never HTTP/network providers).
+    pub fn resolve_skill_embedder(&self, allow_download: bool) -> Option<Box<dyn Embedder>> {
+        let provider = self
+            .config
+            .user_embeddings_provider
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            provider.as_str(),
+            "fts5-only" | "fts5" | "bm25" | "off" | "none"
+        ) {
+            return None;
+        }
+        if provider == "deterministic" || deterministic_ai_enabled() {
+            return Some(Box::new(DeterministicHashEmbedder::new()));
+        }
+        let cache_dir = resolve_model_cache_dir(&self.home);
+        let can_download = allow_download && self.config.llm.mode != LlmMode::Offline;
+        cached_candle_embedder(&cache_dir, can_download)
+            .ok()
+            .map(|emb| Box::new(SharedCandleEmbedder(emb)) as Box<dyn Embedder>)
+    }
+
+    /// Opens or reuses the runtime-cached `SkillCatalogStore` (caching BOTH read-write handles and
+    /// read-only sandbox fallbacks with `(dev, ino, len, mtime)` validation to eliminate per-call
+    /// SQLite reopen/thread churn; warm FTS5 search stays `< 5 ms` and warm hybrid search is
+    /// bounded primarily by local Candle BGE-small query inference, typically ~15–32 ms across
+    /// 138+ skills depending on host CPU load), serializes cross-process catalog publication via a
+    /// kernel lock, and always supplies the caller with `allowed_roots` so every query stays
+    /// strictly root-scoped.
+    fn with_skill_catalog<T>(
+        &self,
+        max_inline_embeds: usize,
+        allow_download: bool,
+        force_watermark: bool,
+        allow_ro_fallback: bool,
+        f: impl FnOnce(
+            &fc_core::SkillCatalogStore,
+            fc_core::SkillSyncStats,
+            Option<String>,
+            &BTreeSet<String>,
+            Option<&str>,
+        ) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        let db_path = self.home.user_skills_db_path();
+        let trusted =
+            crate::references::candidate_trusted_skill_dirs(&self.home, &self.config.skills);
+        let allowed_roots: BTreeSet<String> = trusted
+            .iter()
+            .filter(|(_, k)| k.trusted_for_auto_inject())
+            .map(|(p, _)| {
+                fs::canonicalize(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string()
+            })
+            .collect();
+
+        let mut cache_guard = self
+            .skill_catalog_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_stamp = file_stamp(&db_path);
+        let needs_reopen = match cache_guard.as_ref() {
+            None => true,
+            Some(cached) => {
+                if cached.read_only && (!allow_ro_fallback || force_watermark) {
+                    true
+                } else if cached.read_only {
+                    // Revalidate read-only cached handle whenever the DB file changes on disk.
+                    cached.stamp.is_none() || cached.stamp != current_stamp
+                } else {
+                    #[cfg(unix)]
+                    {
+                        match (&cached.stamp, &current_stamp) {
+                            (Some(a), Some(b)) => a.dev != b.dev || a.ino != b.ino,
+                            _ => true,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        !db_path.is_file()
+                    }
+                }
+            }
         };
 
-        match candle_res {
-            Ok(emb) => Some(Box::new(emb)),
-            Err(_) => Some(Box::new(DeterministicHashEmbedder::new())),
+        if needs_reopen {
+            *cache_guard = None;
+            match fc_core::SkillCatalogStore::open(&db_path) {
+                Ok(store) => {
+                    *cache_guard = Some(CachedSkillCatalog {
+                        store,
+                        read_only: false,
+                        rw_error: None,
+                        stamp: file_stamp(&db_path),
+                    });
+                }
+                Err(rw_err) => {
+                    if allow_ro_fallback && db_path.is_file() {
+                        let ro = fc_core::SkillCatalogStore::open_read_only_bounded(
+                            &db_path,
+                            Duration::from_millis(250),
+                            true,
+                        )?;
+                        *cache_guard = Some(CachedSkillCatalog {
+                            store: ro,
+                            read_only: true,
+                            rw_error: Some(rw_err.to_string()),
+                            stamp: file_stamp(&db_path),
+                        });
+                    } else {
+                        return Err(rw_err.into());
+                    }
+                }
+            }
+        }
+
+        let Some(cached) = cache_guard.as_ref() else {
+            return Err(CliError::Usage(
+                "Skill catalog store failed to initialize".into(),
+            ));
+        };
+        let store = &cached.store;
+        let mut model_id = if !cached.read_only && max_inline_embeds > 0 && allow_download {
+            self.resolve_skill_embedder(true)
+                .map(|e| e.model_id().to_string())
+                .or_else(|| self.skill_embed_model_id())
+        } else {
+            self.skill_embed_model_id()
+        };
+
+        if cached.read_only {
+            let health = store.health_in_roots(
+                model_id.as_deref().unwrap_or("fts5-only"),
+                self.config.skills.catalog_dirs.clone(),
+                Some(&allowed_roots),
+            )?;
+            let ro_stats = fc_core::SkillSyncStats {
+                scanned_dirs: 0,
+                total_skills: health.indexed_count,
+                upserted_skills: 0,
+                unchanged_skills: health.indexed_count,
+                removed_skills: 0,
+                missing_embeddings: health.stale_or_missing_embeddings,
+                unreadable_skills: 0,
+            };
+            return f(
+                store,
+                ro_stats,
+                model_id,
+                &allowed_roots,
+                cached.rw_error.as_deref(),
+            );
+        }
+
+        // Cross-process serialized catalog publication: hold `.skills-publish.lock` around atomic
+        // `sync_trusted_dirs_with_options` + inline embeddings + `checkpoint_wal`. If another
+        // process holds the publish lock during a warm read-only lookup, skip mutating and serve
+        // the current committed generation filtered to `allowed_roots`.
+        let lock_wait = if force_watermark || max_inline_embeds > 0 {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        let publish_lock = match acquire_skill_publish_lock(&self.home, lock_wait) {
+            Ok(opt) => opt,
+            Err(err) if allow_ro_fallback && db_path.is_file() => {
+                *cache_guard = None;
+                let ro = fc_core::SkillCatalogStore::open_read_only_bounded(
+                    &db_path,
+                    Duration::from_millis(250),
+                    true,
+                )?;
+                let health = ro.health_in_roots(
+                    model_id.as_deref().unwrap_or("fts5-only"),
+                    self.config.skills.catalog_dirs.clone(),
+                    Some(&allowed_roots),
+                )?;
+                let ro_stats = fc_core::SkillSyncStats {
+                    scanned_dirs: 0,
+                    total_skills: health.indexed_count,
+                    upserted_skills: 0,
+                    unchanged_skills: health.indexed_count,
+                    removed_skills: 0,
+                    missing_embeddings: health.stale_or_missing_embeddings,
+                    unreadable_skills: 0,
+                };
+                let err_str = err.to_string();
+                let res = f(&ro, ro_stats, model_id, &allowed_roots, Some(&err_str));
+                *cache_guard = Some(CachedSkillCatalog {
+                    store: ro,
+                    read_only: true,
+                    rw_error: Some(err_str),
+                    stamp: file_stamp(&db_path),
+                });
+                return res;
+            }
+            Err(err) => return Err(err),
+        };
+
+        let stats = if let Some(_pub_guard) = publish_lock {
+            let mut stats = match store.sync_trusted_dirs_with_options(
+                &trusted,
+                model_id.as_deref(),
+                force_watermark,
+            ) {
+                Ok(s) => s,
+                Err(sync_err) if allow_ro_fallback && db_path.is_file() => {
+                    *cache_guard = None;
+                    let ro = fc_core::SkillCatalogStore::open_read_only_bounded(
+                        &db_path,
+                        Duration::from_millis(250),
+                        true,
+                    )?;
+                    let health = ro.health_in_roots(
+                        model_id.as_deref().unwrap_or("fts5-only"),
+                        self.config.skills.catalog_dirs.clone(),
+                        Some(&allowed_roots),
+                    )?;
+                    let ro_stats = fc_core::SkillSyncStats {
+                        scanned_dirs: 0,
+                        total_skills: health.indexed_count,
+                        upserted_skills: 0,
+                        unchanged_skills: health.indexed_count,
+                        removed_skills: 0,
+                        missing_embeddings: health.stale_or_missing_embeddings,
+                        unreadable_skills: 0,
+                    };
+                    let err_str = sync_err.to_string();
+                    let res = f(&ro, ro_stats, model_id, &allowed_roots, Some(&err_str));
+                    *cache_guard = Some(CachedSkillCatalog {
+                        store: ro,
+                        read_only: true,
+                        rw_error: Some(err_str),
+                        stamp: file_stamp(&db_path),
+                    });
+                    return res;
+                }
+                Err(sync_err) => return Err(sync_err.into()),
+            };
+
+            if max_inline_embeds > 0
+                && stats.missing_embeddings > 0
+                && let Some(embedder) = self.resolve_skill_embedder(allow_download)
+            {
+                let active_model_id = embedder.model_id().to_string();
+                if model_id.as_deref() != Some(active_model_id.as_str()) {
+                    model_id = Some(active_model_id.clone());
+                    stats.missing_embeddings = store.count_missing_embeddings(&active_model_id)?;
+                }
+                if stats.missing_embeddings > 0 {
+                    let mut missing = store
+                        .list_records_missing_embeddings(&active_model_id, max_inline_embeds)?;
+                    // Length-bucket batches of 16 to minimize attention padding overhead under
+                    // `PaddingStrategy::BatchLongest` during cold catalog indexing.
+                    let mut keyed: Vec<(fc_core::SkillRecord, String)> = missing
+                        .drain(..)
+                        .map(|rec| {
+                            let text = rec.embed_text();
+                            (rec, text)
+                        })
+                        .collect();
+                    keyed.sort_by_key(|(_, text)| text.len());
+                    for chunk in keyed.chunks(16) {
+                        let refs: Vec<&str> = chunk.iter().map(|(_, text)| text.as_str()).collect();
+                        let vectors = embedder.embed_batch(&refs)?;
+                        let batch: Vec<(String, String, Vec<f32>)> = chunk
+                            .iter()
+                            .zip(vectors)
+                            .map(|((rec, _), vec)| {
+                                (rec.canonical_path.clone(), rec.content_hash.clone(), vec)
+                            })
+                            .collect();
+                        let _ = store.upsert_embeddings(&active_model_id, &batch)?;
+                    }
+                    stats.missing_embeddings = store.count_missing_embeddings(&active_model_id)?;
+                }
+            }
+            let _ = store.checkpoint_wal();
+            stats
+        } else if force_watermark {
+            return Err(CliError::Usage(
+                "Skill catalog publication lock is busy; retry shortly.".into(),
+            ));
+        } else {
+            let health = store.health_in_roots(
+                model_id.as_deref().unwrap_or("fts5-only"),
+                self.config.skills.catalog_dirs.clone(),
+                Some(&allowed_roots),
+            )?;
+            fc_core::SkillSyncStats {
+                scanned_dirs: 0,
+                total_skills: health.indexed_count,
+                upserted_skills: 0,
+                unchanged_skills: health.indexed_count,
+                removed_skills: 0,
+                missing_embeddings: health.stale_or_missing_embeddings,
+                unreadable_skills: 0,
+            }
+        };
+
+        f(store, stats, model_id, &allowed_roots, None)
+    }
+
+    /// Canonical string set of currently active trusted skill catalog roots (`UserCatalog` +
+    /// canonical staged `Plugin` roots), used to ensure BOTH writable and read-only queries never
+    /// serve rows from discontinued roots when `HOME`, `[skills].catalog_dirs`, or another process
+    /// changes roots.
+    pub fn active_trusted_catalog_roots(&self) -> BTreeSet<String> {
+        crate::references::candidate_trusted_skill_dirs(&self.home, &self.config.skills)
+            .into_iter()
+            .filter(|(_, k)| k.trusted_for_auto_inject())
+            .map(|(p, _)| fs::canonicalize(&p).unwrap_or(p).display().to_string())
+            .collect()
+    }
+
+    /// Deterministic ordered fingerprint over the active trusted catalog root paths + directory mtimes.
+    pub fn current_trusted_roots_fingerprint(&self) -> String {
+        let trusted =
+            crate::references::candidate_trusted_skill_dirs(&self.home, &self.config.skills);
+        fc_core::skills::compute_roots_fingerprint(&trusted)
+    }
+
+    /// Runs a closure against the cached synced skill catalog when writable, falling back cleanly
+    /// to cached bounded read-only SQLite access when the user store is on a read-only filesystem
+    /// or sandbox.
+    pub fn with_skill_store_read_only_fallback<T>(
+        &self,
+        f: impl FnOnce(&fc_core::SkillCatalogStore) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        self.with_skill_catalog(0, false, false, true, |store, _, _, _, _| f(store))
+    }
+
+    pub fn sync_skill_catalog_fast(
+        &self,
+        max_inline_embeds: usize,
+        allow_download: bool,
+    ) -> Result<fc_core::SkillSyncStats, CliError> {
+        self.with_skill_catalog(
+            max_inline_embeds,
+            allow_download,
+            false,
+            false,
+            |_store, stats, _, _, _| Ok(stats),
+        )
+    }
+
+    /// Explicit indexing sync (`fireclick skills index`): always updates `last_sync_at` watermark
+    /// atomically even when no skill files changed.
+    pub fn sync_skill_catalog_explicit(
+        &self,
+        max_inline_embeds: usize,
+        allow_download: bool,
+    ) -> Result<fc_core::SkillSyncStats, CliError> {
+        self.with_skill_catalog(
+            max_inline_embeds,
+            allow_download,
+            true,
+            false,
+            |_store, stats, _, _, _| Ok(stats),
+        )
+    }
+
+    pub fn search_skills_hybrid(
+        &self,
+        query: &str,
+        limit: usize,
+        include_workspace: bool,
+        max_inline_embeds: usize,
+        precomputed_query_vec: Option<&[f32]>,
+    ) -> Result<(Vec<fc_core::SkillSearchHit>, fc_core::SkillSyncStats), CliError> {
+        self.with_skill_catalog(
+            max_inline_embeds,
+            false,
+            false,
+            true,
+            |store, stats, synced_model_id, allowed_roots, _ro_err| {
+                let root_scope = Some(allowed_roots);
+                let (model_id, query_vec) = if let Some(v) = precomputed_query_vec {
+                    (synced_model_id, Some(v.to_vec()))
+                } else if !query.trim().is_empty()
+                    && synced_model_id.is_some()
+                    && stats.total_skills > stats.missing_embeddings
+                {
+                    self.resolve_skill_embedder(false).map_or_else(
+                        || (synced_model_id.clone(), None),
+                        |embedder| {
+                            let mid = embedder.model_id().to_string();
+                            let qv = embedder.embed_one(query).ok();
+                            (Some(mid), qv)
+                        },
+                    )
+                } else {
+                    (synced_model_id, None)
+                };
+
+                let existing_ws_dirs: Vec<(PathBuf, fc_core::SkillSourceKind)> =
+                    if include_workspace {
+                        crate::references::candidate_workspace_skill_dirs(
+                            &self.config.workspace.workspace_root,
+                        )
+                        .into_iter()
+                        .filter(|(p, _)| p.is_dir())
+                        .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                let ws_skills = if existing_ws_dirs.is_empty() {
+                    Vec::new()
+                } else {
+                    let trusted_names = store.list_skill_names_lower_in_roots(root_scope)?;
+                    fc_core::scan_ephemeral_skills(&existing_ws_dirs, &trusted_names)
+                };
+
+                let hits = store.hybrid_search_in_roots(
+                    query,
+                    query_vec.as_deref(),
+                    model_id.as_deref(),
+                    &ws_skills,
+                    root_scope,
+                    limit,
+                )?;
+                Ok((hits, stats))
+            },
+        )
+    }
+
+    /// Strictly read-only, non-blocking hook snapshot search: opens `skills.db` with a bounded
+    /// `20 ms` SQLite wait, scopes rows strictly to currently active trusted roots, checks the
+    /// persisted `roots_fingerprint` (preventing repeated refreshes on empty/unchanged/deleted
+    /// catalogs), and enforces `deadline` before invoking the local embedder.
+    pub fn search_skills_hook_snapshot(
+        &self,
+        query: &str,
+        limit: usize,
+        deadline: Duration,
+    ) -> Result<(Vec<fc_core::SkillSearchHit>, bool), CliError> {
+        let started = std::time::Instant::now();
+        let db_path = self.home.user_skills_db_path();
+        if !db_path.is_file() {
+            return Ok((Vec::new(), true));
+        }
+        let Ok(store) = fc_core::SkillCatalogStore::open_read_only_bounded(
+            &db_path,
+            Duration::from_millis(20),
+            true,
+        ) else {
+            return Ok((Vec::new(), false));
+        };
+        let allowed_roots = self.active_trusted_catalog_roots();
+        let expected_fp = self.current_trusted_roots_fingerprint();
+        let model_id = self.skill_embed_model_id();
+        let health = store.health_in_roots(
+            model_id.as_deref().unwrap_or("fts5-only"),
+            self.config.skills.catalog_dirs.clone(),
+            Some(&allowed_roots),
+        )?;
+        let roots_stale = health.roots_fingerprint.as_deref() != Some(expected_fp.as_str());
+        let needs_bg = health.stale_or_missing_embeddings > 0 || roots_stale;
+        if health.indexed_count == 0 {
+            return Ok((Vec::new(), needs_bg));
+        }
+        // Skip semantic hook nudges when local embeddings are configured but the catalog has 0
+        // embedded vectors yet (cold first run) — trigger background indexing instead of blocking.
+        if model_id.is_some() && health.embedded_count == 0 {
+            return Ok((Vec::new(), true));
+        }
+        if started.elapsed() >= deadline {
+            return Ok((Vec::new(), needs_bg));
+        }
+        let (active_model, query_vec) = if !query.trim().is_empty() && model_id.is_some() {
+            if started.elapsed() >= deadline {
+                (model_id.clone(), None)
+            } else {
+                self.resolve_skill_embedder(false).map_or_else(
+                    || (model_id.clone(), None),
+                    |embedder| {
+                        let mid = embedder.model_id().to_string();
+                        let qv = if started.elapsed() < deadline {
+                            embedder.embed_one(query).ok()
+                        } else {
+                            None
+                        };
+                        (Some(mid), qv)
+                    },
+                )
+            }
+        } else {
+            (model_id, None)
+        };
+        if query_vec.is_none() && started.elapsed() >= deadline {
+            return Ok((Vec::new(), needs_bg));
+        }
+        let hits = store.hybrid_search_in_roots(
+            query,
+            query_vec.as_deref(),
+            active_model.as_deref(),
+            &[],
+            Some(&allowed_roots),
+            limit,
+        )?;
+        Ok((hits, needs_bg))
+    }
+
+    /// Strictly read-only, bounded (`20 ms`), root-scoped snapshot of trusted skills for
+    /// `PostToolUse` deterministic matching. Returns `(trusted_skills, needs_background_refresh)`.
+    pub fn list_trusted_skills_hook_snapshot(
+        &self,
+    ) -> Result<(Vec<fc_core::SkillRecord>, bool), CliError> {
+        let db_path = self.home.user_skills_db_path();
+        if !db_path.is_file() {
+            return Ok((Vec::new(), true));
+        }
+        let Ok(store) = fc_core::SkillCatalogStore::open_read_only_bounded(
+            &db_path,
+            Duration::from_millis(20),
+            true,
+        ) else {
+            return Ok((Vec::new(), false));
+        };
+        let allowed_roots = self.active_trusted_catalog_roots();
+        let expected_fp = self.current_trusted_roots_fingerprint();
+        let model_id = self.skill_embed_model_id();
+        let health = store.health_in_roots(
+            model_id.as_deref().unwrap_or("fts5-only"),
+            self.config.skills.catalog_dirs.clone(),
+            Some(&allowed_roots),
+        )?;
+        let roots_stale = health.roots_fingerprint.as_deref() != Some(expected_fp.as_str());
+        let needs_bg = health.stale_or_missing_embeddings > 0 || roots_stale;
+        let skills = store.list_skills_in_roots(Some(&allowed_roots))?;
+        Ok((skills, needs_bg))
+    }
+
+    pub fn list_trusted_skills_cached(
+        &self,
+    ) -> Result<(Vec<fc_core::SkillRecord>, fc_core::SkillSyncStats), CliError> {
+        self.with_skill_catalog(
+            0,
+            false,
+            false,
+            true,
+            |store, stats, _model_id, allowed_roots, _ro_err| {
+                let skills = store.list_skills_in_roots(Some(allowed_roots))?;
+                Ok((skills, stats))
+            },
+        )
+    }
+
+    /// Complete enumeration of all trusted catalog skills plus optional non-shadowing ephemeral
+    /// workspace skills, with read-only fallback and zero artificial 50-item cap.
+    pub fn list_all_skills_combined(
+        &self,
+        include_workspace: bool,
+    ) -> Result<Vec<fc_core::SkillRecord>, CliError> {
+        let (mut all_records, _stats) = self.list_trusted_skills_cached()?;
+        if include_workspace {
+            let ws_dirs: Vec<(PathBuf, fc_core::SkillSourceKind)> =
+                crate::references::candidate_workspace_skill_dirs(
+                    &self.config.workspace.workspace_root,
+                )
+                .into_iter()
+                .filter(|(p, _)| p.is_dir())
+                .collect();
+            if !ws_dirs.is_empty() {
+                let trusted_names: BTreeSet<String> = all_records
+                    .iter()
+                    .map(|s| s.name.to_ascii_lowercase())
+                    .collect();
+                all_records.extend(fc_core::scan_ephemeral_skills(&ws_dirs, &trusted_names));
+            }
+        }
+        all_records.sort_by(|a, b| {
+            a.source_kind.cmp(&b.source_kind).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        });
+        Ok(all_records)
+    }
+
+    pub fn spawn_background_skill_indexer(&self) {
+        if is_subprocess_guarded() || env_flag_truthy("FIRECLICK_NO_BG_WORKERS") || cfg!(test) {
+            return;
+        }
+        if skill_indexer_in_backoff(&self.home) {
+            return;
+        }
+        // Probe the kernel-enforced exclusive indexer lock + launch debounce while holding the
+        // lock, write the launch stamp atomically, release the kernel lock, and spawn the worker
+        // (which immediately acquires the same kernel lock for its entire indexing lifetime).
+        let Ok(Some(probe_lease)) = try_acquire_skill_indexer_lease(&self.home) else {
+            return;
+        };
+        let launch_path = skill_indexer_launch_path(&self.home);
+        if std::fs::metadata(&launch_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| mt.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(SKILL_INDEX_LAUNCH_DEBOUNCE_SECS))
+        {
+            return;
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut launch_tmp = launch_path.as_os_str().to_os_string();
+        launch_tmp.push(".tmp");
+        let launch_tmp_path = PathBuf::from(launch_tmp);
+        if fs::write(&launch_tmp_path, format!("{now_secs}\n")).is_err()
+            || fs::rename(&launch_tmp_path, &launch_path).is_err()
+        {
+            let _ = fs::remove_file(&launch_tmp_path);
+            return;
+        }
+        let Ok(exe) = env::current_exe() else {
+            return;
+        };
+        // Release probe lock cleanly BEFORE spawning so the child immediately acquires the kernel
+        // lock without parent/child file-truncation handoff races.
+        drop(probe_lease);
+        let _ = std::process::Command::new(exe)
+            .arg("--cwd")
+            .arg(&self.config.workspace.workspace_root)
+            .arg("skills")
+            .arg("index")
+            .env("FIRECLICK_SUBPROCESS", "1")
+            .env("FIRECLICK_HOME", self.home.as_path())
+            .env("FIRECLICK_SKILL_INDEX_BACKGROUND", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    pub fn skill_catalog_health(&self) -> fc_core::SkillCatalogHealth {
+        let dirs = self.config.skills.catalog_dirs.clone();
+        let db_path = self.home.user_skills_db_path();
+        let expected_model = self
+            .skill_embed_model_id()
+            .unwrap_or_else(|| "fts5-only".to_string());
+        match self.with_skill_catalog(
+            0,
+            false,
+            false,
+            true,
+            |store, stats, model_id, allowed_roots, ro_err| {
+                let mid = model_id.as_deref().unwrap_or("fts5-only");
+                let mut h = store
+                    .health_in_roots(mid, dirs.clone(), Some(allowed_roots))
+                    .unwrap_or_else(|err| fc_core::SkillCatalogHealth {
+                        db_path: Some(db_path.display().to_string()),
+                        catalog_dirs: dirs.clone(),
+                        indexed_count: 0,
+                        embedded_count: 0,
+                        stale_or_missing_embeddings: 0,
+                        embedding_model: mid.to_string(),
+                        healthy: false,
+                        read_only: ro_err.is_some(),
+                        refresh_error: Some(err.to_string()),
+                        last_indexed_at: None,
+                        roots_fingerprint: None,
+                    });
+                if let Some(err_msg) = ro_err {
+                    h.read_only = true;
+                    h.healthy = false;
+                    h.refresh_error = Some(err_msg.to_string());
+                } else if stats.unreadable_skills > 0 {
+                    h.healthy = false;
+                    h.refresh_error = Some(format!(
+                        "{} skill file(s) failed to read or decode as UTF-8 during sync",
+                        stats.unreadable_skills
+                    ));
+                }
+                Ok(h)
+            },
+        ) {
+            Ok(h) => h,
+            Err(rw_err) => fc_core::SkillCatalogHealth {
+                db_path: Some(db_path.display().to_string()),
+                catalog_dirs: dirs,
+                indexed_count: 0,
+                embedded_count: 0,
+                stale_or_missing_embeddings: 0,
+                embedding_model: expected_model,
+                healthy: false,
+                read_only: true,
+                refresh_error: Some(rw_err.to_string()),
+                last_indexed_at: None,
+                roots_fingerprint: None,
+            },
         }
     }
 
@@ -1651,6 +2659,7 @@ impl AppRuntime {
             .len();
 
         let harness_cli = HarnessCliExtractor::detect().map(|h| h.name().to_string());
+        let skills_health = self.skill_catalog_health();
 
         let mut doc = json!({
             "name": "fireclick",
@@ -1686,6 +2695,22 @@ impl AppRuntime {
                 "enabled": self.docs_is_active(),
                 "inbox_dir": self.config.docs.inbox_dir,
                 "writable_dirs": self.config.docs.writable_dirs,
+            },
+            "skills": {
+                "auto_inject": self.config.skills.auto_inject,
+                "catalog_dirs": skills_health.catalog_dirs,
+                "max_inject_per_turn": self.config.skills.max_inject_per_turn,
+                "max_inject_per_session": self.config.skills.max_inject_per_session,
+                "semantic_min_score": self.config.skills.semantic_min_score,
+                "indexed_count": skills_health.indexed_count,
+                "embedded_count": skills_health.embedded_count,
+                "stale_or_missing_embeddings": skills_health.stale_or_missing_embeddings,
+                "embedding_model": skills_health.embedding_model,
+                "healthy": skills_health.healthy,
+                "read_only": skills_health.read_only,
+                "refresh_error": skills_health.refresh_error,
+                "db_path": skills_health.db_path,
+                "last_indexed_at": skills_health.last_indexed_at,
             },
             "is_unconfigured": self.config.is_unconfigured,
             "macos_foundation_models": {
@@ -5317,7 +6342,7 @@ impl AppRuntime {
             }
         }
 
-        let shown_key = fc_core::sanitize_slug(session_id.unwrap_or("default"));
+        let shown_key = fc_core::short_sha256_hex(session_id.unwrap_or("default"));
         let shown_path = self
             .config
             .workspace
@@ -5788,7 +6813,7 @@ impl AppRuntime {
 
         let mut read_back = Vec::new();
         if let Some(paths) = show_paths.filter(|p| !p.is_empty()) {
-            let shown_key = fc_core::sanitize_slug(session_id.unwrap_or("default"));
+            let shown_key = fc_core::short_sha256_hex(session_id.unwrap_or("default"));
             let shown_path = self
                 .config
                 .workspace
@@ -13410,15 +14435,16 @@ mod tests {
         );
 
         // Matching version succeeds cleanly.
+        let opened_tok = opened.cas_version_token();
         let (answered, _) = rt
             .answer_decision_command_versioned_with_warning(
                 "dec-r13-h5",
                 "Use zstd",
                 Some("Use zstd"),
                 Some(fc_core::Authority::HumanDecided),
-                Some(opened.updated_at.as_str()),
+                Some(opened_tok.as_str()),
             )
-            .expect("R13-H5 positive control: matching expected_updated_at must succeed");
+            .expect("R13-H5 positive control: matching cas_version_token must succeed");
         assert!(!answered.open_decision);
         assert_eq!(answered.authority, fc_core::Authority::HumanDecided);
     }

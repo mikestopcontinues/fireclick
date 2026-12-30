@@ -2,6 +2,22 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.9.0]
+
+### Added
+- **Hidden Skill Catalog Search — Mechanism A (`crates/fc-core/src/skills.rs`, `config.rs`, `references.rs`, `runtime.rs`, `ops.rs`, `registry.rs`, `backend.rs`, `code_mode.rs`, `main.rs`):**
+  - Added user-config-only `[skills]` contract (`catalog_dirs`, `auto_inject`, `max_inject_per_turn`, `max_inject_per_session`, `semantic_min_score`) in `~/.agents/fireclick/config.toml` so untrusted repo configs cannot override catalog directories or injection guards.
+  - Added persistent mtime-cached SQLite skill catalog index (`~/.agents/fireclick/stores/user/skills.db`) with YAML frontmatter parsing (`name`, `description`, `globs`/`paths`, `tags`), FTS5 + Candle `bge-small-en-v1.5` hybrid search, process-local `SharedCandleEmbedder` weight caching (`< 15 ms` warm), strict precedence (`user_catalog` > `plugin` > ephemeral `workspace`), and `.trash`/`synced`/dotdir exclusion.
+  - Exposed first-class `fc_search({ target: "skills", query })`, upgraded `fc.catalog.search(query, { kind: "skill" })` and `fc.skills.read(name, section?)` (with sibling `references/` paths), added `fireclick skills {search,index,list,read}`, enforced host-admin isolation over remote `/v1/space` & `/mcp`, and added `"skills"` index health reporting to `fireclick doctor --json`.
+- **Cross-Harness Dynamic Skill Auto-Injection — Mechanism B (`crates/fireclick-cli/src/hooks.rs`):**
+  - Added 3-layer dynamic routing across Antigravity, Claude Code, Codex, Grok, and Pi: `SessionStart` workspace stack fingerprinting (cached without blind Turn-0 dumps), `PreInvocation`/`UserPromptSubmit`/`before_agent_start` Tier-2 2-line semantic pointer nudges, and `PostToolUse`/`tool_result` Tier-1 `<skill_context>` full-body injection for deterministic stack/file-glob matches.
+  - Enforced session-wide deduplication, manual `SKILL.md` read suppression (preventing skill-reading loops without consuming budget), hard per-turn/per-session caps, compaction re-injection reset, background non-blocking indexing on cold catalogs, and strict trusted-source-only auto-injection.
+
+### Fixed
+- **Round 15 Hardening Cleanups (`crates/fc-core/src/store.rs`, `plugins/pi/index.ts`):**
+  - Removed the legacy bare-timestamp branch in `Entry::matches_expected_version`, strictly requiring content-addressed `@sha256:` `cas_version_token()` tokens.
+  - Hardened Pi's `isPureReadOnlySearchCommand` classifier to reject leading `VAR=value` environment assignments and `env` prefixes.
+
 ## [0.8.1]
 
 ### Changed

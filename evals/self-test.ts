@@ -434,6 +434,14 @@ exit 2
       for (const expected of ["fc_status", "fc_search", "fc_batch", "fc_code"]) {
         assert.ok(tools.has(expected), `Missing promoted Pi default tool ${expected}`);
       }
+      // V6 parity: Pi `fc_search` tool schema MUST advertise `"skills"` matching Rust MCP registry.
+      const searchParams = tools.get("fc_search")!.parameters as {
+        properties?: { target?: { enum?: string[] } };
+      };
+      assert.ok(
+        searchParams.properties?.target?.enum?.includes("skills"),
+        `Pi fc_search target enum must include "skills", got: ${JSON.stringify(searchParams.properties?.target?.enum)}`,
+      );
 
       // Direct CLI tool call (status --json)
       const statusRes = await tools
@@ -568,13 +576,15 @@ exit 2
     const sandbox = mkdtempSync(join(tmpdir(), "as-pi-autoroute-director-"));
     try {
       const logFile = join(sandbox, "calls.log");
+      const hookPayloadsFile = join(sandbox, "hooks.jsonl");
       const mockLauncher = join(sandbox, "mock-launcher.sh");
       writeFileSync(
         mockLauncher,
         `#!/bin/sh
 echo "$*" >> "${logFile}"
 if [ "$1" = "hook" ]; then
-  cat >/dev/null
+  cat >> "${hookPayloadsFile}"
+  printf '\\n' >> "${hookPayloadsFile}"
   printf '%s\\n' '{}'
   exit 0
 fi
@@ -663,16 +673,76 @@ printf '%s\\n' '{"ok":true}'
       );
       assert.equal(switchedModels.length, 1);
 
-      // Compaction re-arms auto-route
+      // Compaction re-arms auto-route, clears seenFullReads (R3-M4), AND forwards `source: "compact"` on next before_agent_start (V7)
+      const skillReadEvent = {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "read-1",
+        input: { path: "SKILL.md" },
+        isError: false,
+        content: [{ type: "text", text: "# Defuddle Skill\n".repeat(40) }],
+      };
+      const firstRead = (await handlers.get("tool_result")!(skillReadEvent, mkCtx())) as
+        | { content?: Array<{ text?: string }> }
+        | undefined;
+      assert.equal(firstRead, undefined, "first full read should pass through verbatim");
+      const dupRead = (await handlers.get("tool_result")!(
+        { ...skillReadEvent, toolCallId: "read-2" },
+        mkCtx(),
+      )) as { content?: Array<{ text?: string }> } | undefined;
+      assert.match(
+        dupRead?.content?.[0]?.text ?? "",
+        /unchanged since earlier full read/,
+        "duplicate full read in same compaction epoch should compact to digest",
+      );
+
       await handlers.get("session_compact")!(
         { type: "session_compact", reason: "threshold" },
         mkCtx(),
+      );
+      const postCompactRead = (await handlers.get("tool_result")!(
+        { ...skillReadEvent, toolCallId: "read-3" },
+        mkCtx(),
+      )) as { content?: Array<{ text?: string }> } | undefined;
+      assert.equal(
+        postCompactRead,
+        undefined,
+        "first full reread after session_compact must pass through verbatim (seenFullReads cleared)",
       );
       await handlers.get("before_agent_start")!(
         { type: "before_agent_start", prompt: "Post-compact turn", systemPrompt: "sys" },
         mkCtx(),
       );
       assert.equal(switchedModels.length, 2);
+      const hookEventsAfterCompact = readFileSync(hookPayloadsFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(
+          (line) =>
+            JSON.parse(line) as { hook_event_name?: string; source?: string; prompt?: string },
+        )
+        .filter((ev) => ev.hook_event_name === "before_agent_start");
+      assert.equal(hookEventsAfterCompact.length, 3);
+      assert.equal(hookEventsAfterCompact[0]?.source, undefined);
+      assert.equal(hookEventsAfterCompact[1]?.source, undefined);
+      assert.equal(
+        hookEventsAfterCompact[2]?.source,
+        "compact",
+        "Pi session_compact must propagate source='compact' to Rust hook lifecycle on next before_agent_start",
+      );
+      // Subsequent turn without compaction consumes the one-shot reset marker cleanly.
+      await handlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Normal follow-up turn", systemPrompt: "sys" },
+        mkCtx(),
+      );
+      const hookEventsAfterFollowup = readFileSync(hookPayloadsFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { hook_event_name?: string; source?: string })
+        .filter((ev) => ev.hook_event_name === "before_agent_start");
+      assert.equal(hookEventsAfterFollowup[3]?.source, undefined);
 
       // Manual model selection pins model so post-pin turn does not override
       await handlers.get("session_compact")!(

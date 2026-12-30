@@ -299,6 +299,9 @@ test("6. Pi isPureReadOnlySearchCommand rejects sort pipelines (including abbrev
   assert.equal(isPureReadOnlySearchCommand("cat input | sort --compress-prog=sh"), false);
   assert.equal(isPureReadOnlySearchCommand("cat input | sort"), false);
   assert.equal(isPureReadOnlySearchCommand("file --co magic"), false);
+  assert.equal(isPureReadOnlySearchCommand("GIT_EXTERNAL_DIFF=touch_pwn git diff"), false);
+  assert.equal(isPureReadOnlySearchCommand("LD_PRELOAD=./x.so ls"), false);
+  assert.equal(isPureReadOnlySearchCommand("env git status"), false);
   assert.equal(isPureReadOnlySearchCommand("rg -l keyrouter ~/Code/repo ~/.pi/agent"), true);
   assert.equal(isPureReadOnlySearchCommand("rg -l keyrouter ~/Code/repo | head -n 20"), true);
 });
