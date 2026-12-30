@@ -5738,6 +5738,13 @@ fn strip_inline_fences_from_line(line: &str) -> (String, Option<(u8, usize)>) {
     (out, None)
 }
 
+fn leading_indent_cols(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
 /// Removes all fenced code blocks (```` ```...``` ```` and `~~~...~~~`, including indented,
 /// inline/single-line, and unclosed trailing fences) from `prompt` while preserving non-fenced
 /// lines and single/double inline backtick identifiers.
@@ -5753,14 +5760,20 @@ pub fn strip_fenced_code_blocks(prompt: &str) -> String {
 
     for line in norm.split('\n') {
         if let Some((fc, flen)) = in_fence {
-            let trimmed = line.trim_start();
-            if let Some((close_fc, close_len)) = count_leading_fence_bytes(trimmed)
-                && close_fc == fc
-                && close_len >= flen
-                && trimmed[close_len..].trim().is_empty()
-            {
-                in_fence = None;
-                prev_line_blank = true;
+            // CommonMark §4.5: a closing code fence may be indented at most 3 spaces.
+            // Lines indented >= 4 spaces (or starting with a tab) are literal code content.
+            if leading_indent_cols(line) <= 3 {
+                let trimmed = line.trim_start();
+                if let Some((close_fc, close_len)) = count_leading_fence_bytes(trimmed)
+                    && close_fc == fc
+                    && close_len >= flen
+                    && trimmed[close_len..].trim().is_empty()
+                {
+                    in_fence = None;
+                    prev_line_blank = true;
+                } else {
+                    prev_line_blank = false;
+                }
             } else {
                 prev_line_blank = false;
             }
@@ -5787,9 +5800,13 @@ pub fn strip_fenced_code_blocks(prompt: &str) -> String {
                 // Inside a `>` blockquote line, track any nested code fence strictly locally to
                 // the blockquote so `> ```\n> ...\n> ```\n\nPlease...` never leaks `in_fence`
                 // past the blockquote and closes cleanly as a complete quoted block.
-                let bq_inner = trimmed.trim_start_matches('>').trim_start();
+                let after_gt = trimmed.trim_start_matches('>');
+                let bq_raw = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+                let bq_indent = leading_indent_cols(bq_raw);
+                let bq_inner = bq_raw.trim_start();
                 if let Some((bfc, bflen)) = blockquote_in_fence {
-                    if let Some((close_fc, close_len)) = count_leading_fence_bytes(bq_inner)
+                    if bq_indent <= 3
+                        && let Some((close_fc, close_len)) = count_leading_fence_bytes(bq_inner)
                         && close_fc == bfc
                         && close_len >= bflen
                         && bq_inner[close_len..].trim().is_empty()
@@ -5799,7 +5816,8 @@ pub fn strip_fenced_code_blocks(prompt: &str) -> String {
                     } else {
                         blockquote_ended_sentence = false;
                     }
-                } else if let Some((bfc, bflen)) = count_leading_fence_bytes(bq_inner)
+                } else if bq_indent <= 3
+                    && let Some((bfc, bflen)) = count_leading_fence_bytes(bq_inner)
                     && find_fence_run(&bq_inner[bflen..], bfc, bflen).is_none()
                 {
                     blockquote_in_fence = Some((bfc, bflen));

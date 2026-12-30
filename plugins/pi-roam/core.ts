@@ -202,8 +202,10 @@ const MAX_HOOK_STDOUT_BYTES = 512 * 1024;
 const MAX_TOOL_RESPONSE_CHARS = 16_384;
 const MAX_TRANSCRIPT_TEXT_CHARS = 16_384;
 const MAX_LAST_ASSISTANT_CHARS = 32_768;
+const LAST_ASSISTANT_TRUNC_MARKER = "\n...[truncated]\n";
 const LAST_ASSISTANT_HEAD_CHARS = 8_192;
-const LAST_ASSISTANT_TAIL_CHARS = 24_576;
+const LAST_ASSISTANT_TAIL_CHARS =
+  MAX_LAST_ASSISTANT_CHARS - LAST_ASSISTANT_HEAD_CHARS - LAST_ASSISTANT_TRUNC_MARKER.length;
 const RUN_END_PAGE_SIZE = 100;
 const MAX_RUN_END_PAGES = 100;
 const TRUNCATION_SUFFIX = "\n...[truncated]";
@@ -311,7 +313,7 @@ export function clipLastAssistantPreservingTail(text: string): string {
   if (clean.length <= MAX_LAST_ASSISTANT_CHARS) return clean;
   const head = truncateUnicodeSafe(clean, LAST_ASSISTANT_HEAD_CHARS);
   const tail = truncateTailUnicodeSafe(clean, LAST_ASSISTANT_TAIL_CHARS);
-  return `${head}\n...[truncated]\n${tail}`;
+  return `${head}${LAST_ASSISTANT_TRUNC_MARKER}${tail}`;
 }
 
 function sanitizeJsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
@@ -330,10 +332,16 @@ function sanitizeJsonValue(value: unknown, seen = new WeakSet<object>()): unknow
     seen.delete(value);
     return out;
   }
-  const out: Record<string, unknown> = {};
+  // Use a null-prototype object + Object.defineProperty so own `__proto__` keys survive cleanly.
+  const out = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (v === undefined) continue;
-    out[replaceLoneSurrogates(k)] = sanitizeJsonValue(v, seen);
+    Object.defineProperty(out, replaceLoneSurrogates(k), {
+      value: sanitizeJsonValue(v, seen),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   seen.delete(value);
   return out;
@@ -1139,7 +1147,6 @@ export class FireclickRoamBridge<TContext = unknown> {
       const additionalContext = mergedParts.length > 0 ? mergedParts.join("\n\n") : null;
 
       if (turnRes.ok) {
-        this.#pendingSessionContext.delete(api.conversationId);
         if (needsCompactionReset && !compactionDelivered) {
           setBoundedMap(
             this.#ackedCompactionEpochByConversation,
@@ -1157,6 +1164,8 @@ export class FireclickRoamBridge<TContext = unknown> {
           } satisfies RoamTurnMemo,
           context,
         );
+        // Clear pending Turn-1 SessionStart context ONLY after durable memo write settles.
+        this.#pendingSessionContext.delete(api.conversationId);
       }
 
       if (additionalContext !== null) {
@@ -1240,8 +1249,13 @@ export class FireclickRoamBridge<TContext = unknown> {
     const staged = this.#consumeNotices(api.conversationId, call.id);
 
     // Never delay abort handlers or hook synthetic harness errors / FireClick's own tools.
+    const hasBaseOutput = result.output !== undefined && result.output.length > 0;
+    const noticeMaxChars = hasBaseOutput
+      ? MAX_NOTICES_CHARS_PER_CALL - 2
+      : MAX_NOTICES_CHARS_PER_CALL;
+
     if (isFireclickSelfTool(call.name) || hasHarnessSynthesisDiagnostic(result.diagnostics)) {
-      const bounded = assembleBoundedNotices(staged);
+      const bounded = assembleBoundedNotices(staged, MAX_NOTICES_PER_CALL, noticeMaxChars);
       if (bounded.length === 0 || call.parent !== undefined) {
         return undefined;
       }
@@ -1293,10 +1307,11 @@ export class FireclickRoamBridge<TContext = unknown> {
       return undefined;
     }
 
-    const extras = assembleBoundedNotices([
-      ...staged,
-      ...(postExtra !== null ? [postExtra] : []),
-    ]);
+    const extras = assembleBoundedNotices(
+      [...staged, ...(postExtra !== null ? [postExtra] : [])],
+      MAX_NOTICES_PER_CALL,
+      noticeMaxChars,
+    );
     if (extras.length === 0) return undefined;
 
     return {
@@ -1340,22 +1355,29 @@ export class FireclickRoamBridge<TContext = unknown> {
         }
       | undefined;
 
+    const isDurableArchiveAck = (res: HookCallOutcome): boolean => {
+      if (!res.ok || !isRecord(res.output)) return false;
+      const ack = res.output["fireclick_archive_ack"];
+      return ack === "committed" || ack === "already_committed" || ack === "disabled";
+    };
+
     const flushBatch = async (
       batch: { readonly batchIndex: number; readonly messages: readonly FireclickTranscriptMessage[] },
       lastAssistantMessage: string,
       archiveOnly: boolean,
-    ): Promise<HookCallOutcome> => {
+    ): Promise<boolean> => {
       const eventId =
         batch.batchIndex === 0
           ? `pi-roam-run-end-${end.taskId}`
           : `pi-roam-run-end-${end.taskId}-p${String(batch.batchIndex)}`;
-      return this.#invokeHookDetailed(
+      const res = await this.#invokeHookDetailed(
         api.conversationId,
         {
           hook_event_name: "agent_end",
           hookEventName: "Stop",
           event_id: eventId,
           messages_mode: "incremental",
+          require_archive_ack: true,
           ...(archiveOnly ? { archive_only: true } : {}),
           messages: batch.messages,
           last_assistant_message: lastAssistantMessage,
@@ -1363,6 +1385,7 @@ export class FireclickRoamBridge<TContext = unknown> {
         perBatchTimeoutMs,
         context,
       );
+      return isDurableArchiveAck(res);
     };
 
     try {
@@ -1385,10 +1408,11 @@ export class FireclickRoamBridge<TContext = unknown> {
           }
           if (sanitized.messages.length > 0) {
             if (pendingBatch !== undefined) {
-              // Ordered archival acknowledgment invariant: never advance past an unacknowledged
-              // batch, so incremental SQLite turn ordering stays strictly chronological across retries.
-              const res = await flushBatch(pendingBatch, "", true);
-              if (!res.ok) {
+              // Ordered archival acknowledgment invariant: advance ONLY after a durable
+              // `fireclick_archive_ack` ("committed" | "already_committed" | "disabled"), so
+              // SQLite write failures can never silently commit batch N+1 ahead of batch N.
+              const acked = await flushBatch(pendingBatch, "", true);
+              if (!acked) {
                 return;
               }
             }
@@ -1399,7 +1423,7 @@ export class FireclickRoamBridge<TContext = unknown> {
             batchCount += 1;
           }
         }
-        if (page.nextCursor === undefined || page.items.length === 0) {
+        if (page.nextCursor === undefined) {
           reachedEnd = true;
           break;
         }

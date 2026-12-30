@@ -20,12 +20,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   accessSync,
+  chmodSync,
   constants,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -193,11 +195,17 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
     assert.equal(truncateUnicodeSafe("🚀", 1), "");
     assert.equal(replaceLoneSurrogates(`ok\uD83Dmid\uDE80end`), "ok\uFFFDmid\uFFFDend");
 
-    // Full-wire JSON sanitization strips lone surrogates inside deeply nested objects, keys, and arrays.
+    // Full-wire JSON sanitization strips lone surrogates inside deeply nested objects, keys, and arrays,
+    // and preserves own `__proto__` keys losslessly without prototype mutation.
+    const protoObj = JSON.parse('{"__proto__":{"role":"admin"},"ok":"v"}') as Record<
+      string,
+      unknown
+    >;
     const serialized = serializeHookPayloadJson({
       tool_input: {
         path: "src/locked.ts",
         nested: { [`k\uD83D`]: ["a\uDE80b", { deep: "x\uD83Dy" }] },
+        protoObj,
       },
     });
     assert.doesNotMatch(
@@ -206,6 +214,7 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
       "wire payload must never emit escaped lone surrogates",
     );
     assert.equal(hasLoneSurrogate(serialized), false);
+    assert.match(serialized, /"__proto__":\{"role":"admin"\}/);
 
     // Exact 16,384 code-unit boundary truncation.
     const boundaryStr = `${"x".repeat(16_383)}🚀tail`;
@@ -240,10 +249,13 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
     assert.match(stopSanitized.lastAssistantMessage, /Header summary line/);
     assert.match(stopSanitized.lastAssistantMessage, /### Needs you/);
     assert.match(stopSanitized.lastAssistantMessage, /Approve canary rollout\?/);
-    assert.equal(
-      hasLoneSurrogate(clipLastAssistantPreservingTail(`a${"🚀".repeat(20_000)}z`)),
-      false,
+    assert.ok(
+      stopSanitized.lastAssistantMessage.length <= 32_768,
+      "clipped lastAssistantMessage must strictly respect nominal 32 KiB cap including marker",
     );
+    const emojiClipped = clipLastAssistantPreservingTail(`a${"🚀".repeat(20_000)}z`);
+    assert.equal(hasLoneSurrogate(emojiClipped), false);
+    assert.ok(emojiClipped.length <= 32_768);
 
     // Strict assembled notice budget accounts for separators and truncation suffix.
     const assembled = assembleBoundedNotices(["alpha", "alpha", "b".repeat(100), "gamma"], 16, 60);
@@ -502,6 +514,43 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "retry after partial Turn-1 failure must preserve pending SessionStart brief",
     );
 
+    // Asymmetric case A2: TurnStart succeeds, but durable api.memo() rejects -> pending SessionStart
+    // context MUST still survive until a retry commits api.memo() cleanly!
+    let rejectMemoOnce = true;
+    const memosA2 = new Map<string, unknown>();
+    const flakyMemoApi: RoamHookApiLike<undefined> = {
+      taskId: "gen-flaky-memo",
+      conversationId: "conv-flaky-memo",
+      agent: async () => ({ model: { provider: "anthropic", modelId: "claude-sonnet-5" } }),
+      memo: async (name: string, candidateOrCtx?: unknown, maybeCtx?: unknown) => {
+        if (maybeCtx !== undefined || candidateOrCtx !== undefined) {
+          if (rejectMemoOnce) {
+            rejectMemoOnce = false;
+            throw new Error("transient memo store unavailable");
+          }
+          if (!memosA2.has(name)) {
+            memosA2.set(name, candidateOrCtx);
+          }
+        }
+        return memosA2.get(name);
+      },
+    };
+    const msgFlaky: RoamMessage = { role: "user", content: "Start flaky", timestamp: 3005 };
+    await assert.rejects(
+      () => bridge.beforeRequest({ messages: [msgFlaky] }, flakyMemoApi, undefined),
+      /transient memo store unavailable/,
+    );
+    const recoveredFlaky = await bridge.beforeRequest(
+      { messages: [msgFlaky] },
+      flakyMemoApi,
+      undefined,
+    );
+    assert.equal(
+      recoveredFlaky?.messages[0]?.content,
+      "Start flaky\n\n[S1-BRIEF]\n\n[TURN-OK]",
+      "pending SessionStart context must survive failed api.memo write",
+    );
+
     // Asymmetric case B: SessionStart fails, TurnStart succeeds -> Turn 1 still delivers [TURN-OK]!
     failSessionStart = true;
     failTurnStart = false;
@@ -698,12 +747,14 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     assert.equal(lateProcClosed, true);
   });
 
-  it("paginates onRunEnd with strict ordered acknowledgment and never finalizes prematurely on failure or incomplete traversal", async () => {
+  it("paginates onRunEnd with strict durable archive acknowledgment, handles empty continuation pages, and never finalizes prematurely", async () => {
     const dispatched: Array<Record<string, unknown>> = [];
     let failEventId: string | null = null;
+    let ackOverrideEventId: string | null = null;
+    let ackOverrideBody: Record<string, unknown> = {};
     const env = createMockEnv("local:pages", "/tmp/ws", "/bin/fc");
     const starter: RoamMachineProcessStarter<undefined> = {
-      start: async () => {
+      start: async (_env, options) => {
         let stdinBuf = "";
         let resolveExit!: (code: number) => void;
         const exited = new Promise<number>((res) => {
@@ -716,7 +767,16 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           closeStdin() {
             const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
             dispatched.push(parsed);
-            resolveExit(parsed["event_id"] === failEventId ? 1 : 0);
+            if (parsed["event_id"] === failEventId) {
+              resolveExit(1);
+              return;
+            }
+            const reply =
+              parsed["event_id"] === ackOverrideEventId
+                ? ackOverrideBody
+                : { fireclick_archive_ack: "committed" };
+            options.onStdout(new TextEncoder().encode(JSON.stringify(reply)));
+            resolveExit(0);
           },
           close() {
             resolveExit(-1);
@@ -757,10 +817,14 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     }
 
     let throwOnPage3 = false;
+    let insertEmptyContinuationPage = false;
     const runEndApi: RoamRunEndApiLike<undefined> = {
       conversationId: "conv-pages",
       entries: async (_query, limit, cursor) => {
-        const start = cursor !== undefined ? Number(cursor) : 0;
+        if (insertEmptyContinuationPage && cursor === "100") {
+          return { items: [], nextCursor: "100-real" };
+        }
+        const start = cursor === "100-real" ? 100 : cursor !== undefined ? Number(cursor) : 0;
         if (throwOnPage3 && start >= 200) {
           throw new Error("transient storage failure");
         }
@@ -773,15 +837,19 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       },
     };
 
-    // 1. Complete 250-entry run -> 3 batches, intermediate pages marked `archive_only: true`, final page carries `answer-250`.
+    // 1. Complete 250-entry run (even with an empty continuation page in the middle!) -> 3 batches,
+    //    intermediate pages marked `archive_only: true`, final page carries `answer-250`.
+    insertEmptyContinuationPage = true;
     await bridge.onRunEnd(
       { kind: "answered", taskId: "gen-250", first: "e1", last: "e250" },
       runEndApi,
       undefined,
     );
+    insertEmptyContinuationPage = false;
     assert.equal(dispatched.length, 3);
     assert.equal(dispatched[0]?.["event_id"], "pi-roam-run-end-gen-250");
     assert.equal(dispatched[0]?.["archive_only"], true);
+    assert.equal(dispatched[0]?.["require_archive_ack"], true);
     assert.equal(dispatched[0]?.["last_assistant_message"], "");
     assert.equal(dispatched[1]?.["event_id"], "pi-roam-run-end-gen-250-p1");
     assert.equal(dispatched[1]?.["archive_only"], true);
@@ -790,7 +858,38 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     assert.equal(dispatched[2]?.["archive_only"], undefined);
     assert.equal(dispatched[2]?.["last_assistant_message"], "answer-250");
 
-    // 2. If batch 2 fails, batch 3 MUST NOT be dispatched (ordered ack invariant!).
+    // 2. If batch 2 returns exit 0 with `{ fireclick_archive_ack: "failed" }` (or missing ack `{}`),
+    //    batch 3 MUST NOT be dispatched!
+    dispatched.length = 0;
+    ackOverrideEventId = "pi-roam-run-end-gen-db-fail-p1";
+    ackOverrideBody = { fireclick_archive_ack: "failed" };
+    await bridge.onRunEnd(
+      { kind: "answered", taskId: "gen-db-fail", first: "e1", last: "e250" },
+      runEndApi,
+      undefined,
+    );
+    assert.deepEqual(
+      dispatched.map((b) => b["event_id"]),
+      ["pi-roam-run-end-gen-db-fail", "pi-roam-run-end-gen-db-fail-p1"],
+      "must halt immediately on fireclick_archive_ack=failed even with exit code 0",
+    );
+
+    dispatched.length = 0;
+    ackOverrideEventId = "pi-roam-run-end-gen-no-ack-p1";
+    ackOverrideBody = {};
+    await bridge.onRunEnd(
+      { kind: "answered", taskId: "gen-no-ack", first: "e1", last: "e250" },
+      runEndApi,
+      undefined,
+    );
+    assert.deepEqual(
+      dispatched.map((b) => b["event_id"]),
+      ["pi-roam-run-end-gen-no-ack", "pi-roam-run-end-gen-no-ack-p1"],
+      "must halt immediately when exit 0 lacks explicit durable archive ack",
+    );
+    ackOverrideEventId = null;
+
+    // 3. Transport failure (exit 1) also halts immediately.
     dispatched.length = 0;
     failEventId = "pi-roam-run-end-gen-fail-p1";
     await bridge.onRunEnd(
@@ -801,10 +900,9 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     assert.deepEqual(
       dispatched.map((b) => b["event_id"]),
       ["pi-roam-run-end-gen-fail", "pi-roam-run-end-gen-fail-p1"],
-      "must halt immediately on unacknowledged batch and never dispatch p2 out of order",
     );
 
-    // 3. If pagination throws on page 3, fetched prefix is flushed with archive_only=true and empty last_assistant_message!
+    // 4. If pagination throws on page 3, fetched prefix is flushed with archive_only=true and empty last_assistant_message!
     dispatched.length = 0;
     failEventId = null;
     throwOnPage3 = true;
@@ -1149,12 +1247,10 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       );
       assert.equal(seedRes.status, 0, `seed failed: ${seedRes.stderr}`);
 
-      let failEventIdLive: string | null = null;
       const liveStarter: RoamMachineProcessStarter<undefined> = {
         start: async (env, options) => {
           const [cmd, ...args] = options.argv;
           assert.ok(cmd !== undefined);
-          let interceptedStdin = "";
           const child = spawn(cmd, args, {
             cwd: env.cwd,
             env: { ...envVars, ...options.env },
@@ -1167,31 +1263,21 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
             }
           });
           child.stderr.on("data", (chunk: Buffer) => options.onStderr?.(new Uint8Array(chunk)));
-          const realExited = new Promise<number>((res, rej) => {
+          const exited = new Promise<number>((res, rej) => {
             child.once("error", rej);
             child.once("close", (code) => res(code ?? -1));
           });
-          let forceFail = false;
           return {
             write(data) {
-              const s = typeof data === "string" ? data : new TextDecoder().decode(data);
-              interceptedStdin += s;
-              if (failEventIdLive !== null && interceptedStdin.includes(failEventIdLive)) {
-                forceFail = true;
-                child.kill("SIGTERM");
-                return;
-              }
               child.stdin.write(data);
             },
             closeStdin() {
-              if (!forceFail) {
-                child.stdin.end();
-              }
+              child.stdin.end();
             },
             close() {
               child.kill("SIGTERM");
             },
-            exited: realExited.then((code) => (forceFail ? 1 : code)),
+            exited,
           };
         },
       };
@@ -1364,9 +1450,22 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       );
       assert.equal(readTurns(expectedSessionId).length, 2);
 
-      // 6. Real SQLite 3-page failure + replay ordering proof!
-      //    Page 1 commits ("turn-01"), Page 2 fails -> Page 3 MUST NOT commit.
-      //    Replay succeeds -> SQLite holds ["turn-01", "turn-02", "turn-03"] in EXACT order!
+      // 6. Real SQLite write-failure + replay ordering proof (NOT a forced exit code — actual
+      //    read-only SQLite DB inside the compiled Rust binary returning exit 0 + `fireclick_archive_ack: "failed"`!).
+      const findSessionsDb = (): string => {
+        const storesDir = join(fcHome, "stores");
+        for (const projEntry of readdirSync(storesDir)) {
+          const candidate = join(storesDir, projEntry, "sessions.db");
+          try {
+            statSync(candidate);
+            return candidate;
+          } catch {
+            // continue
+          }
+        }
+        throw new Error("sessions.db not found under FIRECLICK_HOME/stores");
+      };
+
       const orderedEntries: RoamEntryRecord[] = [
         { id: "p1", kind: "pi.user", model: [{ role: "user", content: "turn-01", timestamp: 1 }] },
         {
@@ -1378,10 +1477,17 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         },
         { id: "p3", kind: "pi.user", model: [{ role: "user", content: "turn-03", timestamp: 3 }] },
       ];
+      const sessionsDbPath = findSessionsDb();
+      const origMode = statSync(sessionsDbPath).mode;
+      let toggleReadOnlyBeforePage2 = true;
       const threePageApi: RoamRunEndApiLike<undefined> = {
         conversationId: "conv-ordered",
         entries: async (_query, _limit, cursor) => {
           const idx = cursor !== undefined ? Number(cursor) : 0;
+          // After page 1 has been committed, make `sessions.db` read-only right before page 2 flushes!
+          if (toggleReadOnlyBeforePage2 && idx === 2) {
+            chmodSync(sessionsDbPath, 0o444);
+          }
           return {
             items: orderedEntries.slice(idx, idx + 1),
             nextCursor: idx + 1 < orderedEntries.length ? String(idx + 1) : undefined,
@@ -1390,21 +1496,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       };
       const orderedSessionId = formatRoamSessionId("roam-live-1", "conv-ordered");
 
-      failEventIdLive = "pi-roam-run-end-gen-ord-p1";
-      await bridge.onRunEnd(
-        { kind: "answered", taskId: "gen-ord", first: "p1", last: "p3" },
-        threePageApi,
-        undefined,
-      );
-      const afterPartialFail = readTurns(orderedSessionId);
+      try {
+        await bridge.onRunEnd(
+          { kind: "answered", taskId: "gen-ord", first: "p1", last: "p3" },
+          threePageApi,
+          undefined,
+        );
+      } finally {
+        chmodSync(sessionsDbPath, origMode);
+      }
+      const afterDbFail = readTurns(orderedSessionId);
       assert.deepEqual(
-        afterPartialFail.map((t) => t.content),
+        afterDbFail.map((t) => t.content),
         ["turn-01"],
-        "after page-2 failure, only page 1 may be committed to SQLite (never page 3 out of order)",
+        "real SQLite write failure on page 2 must return fireclick_archive_ack=failed and halt before page 3",
       );
 
-      // Replay with page 2 now healthy -> all 3 pages commit in strict chronological order!
-      failEventIdLive = null;
+      // Replay with sessions.db writable -> all 3 pages commit in exact chronological order!
+      toggleReadOnlyBeforePage2 = false;
       await bridge.onRunEnd(
         { kind: "answered", taskId: "gen-ord", first: "p1", last: "p3" },
         threePageApi,
@@ -1415,6 +1524,66 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         afterReplay.map((t) => t.content),
         ["turn-01", "turn-02", "turn-03"],
         "replay must commit remaining pages in strict chronological order without duplicates",
+      );
+
+      // 7. Real Gen A -> Gen B (unanswered Needs you) -> Gen A replay proof:
+      //    replaying older Gen A MUST NOT retire Gen B's open decision!
+      const genBApi: RoamRunEndApiLike<undefined> = {
+        conversationId: "conv-live",
+        entries: async () => ({
+          items: [
+            {
+              id: "b1",
+              kind: "pi.user",
+              model: [{ role: "user", content: "Prepare release B", timestamp: 6000 }],
+            },
+            {
+              id: "b2",
+              kind: "pi.assistant",
+              model: [
+                {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "text",
+                      text: "### Needs you\n1. **Approve live release cutover B?**\n   - A. Ship now.\n   - B. Hold.",
+                    },
+                  ],
+                  timestamp: 6001,
+                },
+              ],
+            },
+          ],
+        }),
+      };
+      await bridge.onRunEnd(
+        { kind: "answered", taskId: "gen-live-2", first: "b1", last: "b2" },
+        genBApi,
+        undefined,
+      );
+      // Replay older Gen A (`gen-live-1`, which had no Needs you).
+      await bridge.onRunEnd(
+        { kind: "answered", taskId: "gen-live-1", first: "e1", last: "e2" },
+        runEndApi,
+        undefined,
+      );
+      const openDecSearch = spawnSync(
+        fcBin,
+        ["--cwd", repo, "--json", "kb", "query", "Approve live release cutover B"],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(openDecSearch.status, 0, openDecSearch.stderr);
+      const decHits = JSON.parse(openDecSearch.stdout) as {
+        entries: Array<{ title: string; open_decision: boolean; status: string }>;
+      };
+      assert.ok(
+        decHits.entries.some(
+          (e) =>
+            e.title.includes("Approve live release cutover B") &&
+            e.status === "active" &&
+            e.open_decision === true,
+        ),
+        `replaying older Gen A Stop must preserve Gen B's open decision: ${openDecSearch.stdout}`,
       );
     } finally {
       rmSync(tmp, { recursive: true, force: true });
