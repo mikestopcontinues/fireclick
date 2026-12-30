@@ -50,6 +50,7 @@ rm -rf "${stage}"
 
 ```sh
 fireclick update                          # update binary + staged plugins + all detected harnesses
+fireclick update --stage-only             # stage binary + plugins + recycle MCP only (leave harness configs to tack/fleet managers)
 fireclick update --harness claude,codex   # update specific harness(es) only
 fireclick update --check                  # read-only freshness + per-harness health check (exits 2 if behind/drifted)
 fireclick doctor --check-updates          # full workspace, model, and harness health + latest release check

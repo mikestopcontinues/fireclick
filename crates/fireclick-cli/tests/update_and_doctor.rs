@@ -576,3 +576,252 @@ fn update_never_downgrades_newer_local_build_against_older_remote_release() {
     assert!(rep.health.all_ok);
     assert_eq!(rep.target_version, "0.7.0");
 }
+
+#[test]
+fn update_stage_only_stages_binary_and_plugins_without_touching_harness_configs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    let fake_bin_dir = tmp.path().join("fake-path");
+    fs::create_dir_all(home.join(".gemini/config/plugins")).expect("mkdir agy");
+    fs::create_dir_all(home.join(".pi/agent")).expect("mkdir pi");
+    fs::create_dir_all(home.join(".codex")).expect("mkdir codex");
+    fs::create_dir_all(&fake_bin_dir).expect("mkdir fake bin");
+
+    let pi_settings_path = home.join(".pi/agent/settings.json");
+    let pi_settings_orig = "{\n  \"packages\": [\"npm:example\"]\n}\n";
+    fs::write(&pi_settings_path, pi_settings_orig).expect("write pi settings");
+
+    let codex_cfg_path = home.join(".codex/config.toml");
+    let codex_cfg_orig = "# managed by fleet tool\nmodel = \"gpt-6.3\"\n";
+    fs::write(&codex_cfg_path, codex_cfg_orig).expect("write codex cfg");
+
+    // Stage mock v0.9.2 release archives.
+    let dist_stage = tmp.path().join("dist-stage");
+    let bin_stage = dist_stage.join("bin-pkg");
+    let plugins_stage = dist_stage.join("plugins-pkg");
+    fs::create_dir_all(&bin_stage).expect("mkdir bin_stage");
+    write_executable_script(
+        &bin_stage.join("fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.2\"}'\n",
+    );
+    seed_plugin_tree(&plugins_stage, "0.9.2");
+
+    let bin_asset = platform_binary_asset().expect("supported platform");
+    let bin_tar = build_test_tar_gz(&bin_stage, &dist_stage.join(bin_asset), &["fireclick"]);
+    let bin_sha = format!("{}  {bin_asset}\n", sha256_hex(&bin_tar));
+    let plugins_tar = build_test_tar_gz(
+        &plugins_stage,
+        &dist_stage.join(PLUGINS_ARCHIVE_ASSET),
+        &[".claude-plugin", ".agents", "plugins"],
+    );
+    let plugins_sha = format!("{}  {PLUGINS_ARCHIVE_ASSET}\n", sha256_hex(&plugins_tar));
+
+    let mut routes: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+    routes.insert(
+        "/api/latest".to_string(),
+        (200, br#"{"tag_name":"v0.9.2"}"#.to_vec()),
+    );
+    routes.insert(format!("/ok/{bin_asset}"), (200, bin_tar));
+    routes.insert(
+        format!("/ok/{bin_asset}.sha256"),
+        (200, bin_sha.into_bytes()),
+    );
+    routes.insert(format!("/ok/{PLUGINS_ARCHIVE_ASSET}"), (200, plugins_tar));
+    routes.insert(
+        format!("/ok/{PLUGINS_ARCHIVE_ASSET}.sha256"),
+        (200, plugins_sha.into_bytes()),
+    );
+    let server = MockHttpServer::start(routes);
+
+    let paths = HostPaths {
+        home_dir: home.clone(),
+        fireclick_home: fc_home.clone(),
+        path_env: format!("{}:/usr/bin:/bin", fake_bin_dir.display()),
+    };
+
+    // 1. Contradictory flags `--stage-only` + `--harness` MUST fail with usage error.
+    let conflict_err = run_update(
+        &paths,
+        &UpdateOptions {
+            stage_only: true,
+            harnesses: vec![HarnessKind::Pi],
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    );
+    assert!(
+        conflict_err.is_err(),
+        "--stage-only + --harness must be rejected"
+    );
+
+    // 2. `--check --stage-only` reports not-ok before staging without modifying disk.
+    let pre_check = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("pre check stage-only");
+    assert!(pre_check.stage_only);
+    assert!(!pre_check.health.all_ok);
+    assert!(!fc_home.join("bin/fireclick").exists());
+
+    // 3. `--stage-only` installs binary + stages plugins, reports `all_ok: true` even when
+    //    harnesses are unmanaged/uninstalled, and leaves every harness config untouched.
+    let rep = run_update(
+        &paths,
+        &UpdateOptions {
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("stage-only update ok");
+    assert!(rep.stage_only);
+    assert!(rep.binary_updated);
+    assert!(rep.plugins_updated);
+    assert!(
+        rep.health.all_ok,
+        "stage-only must report all_ok=true once staged binary + plugins match target version even if harness configs are managed externally: {:?}",
+        rep.health
+    );
+    assert_eq!(
+        rep.health.installed_binary_version.as_deref(),
+        Some("0.9.2")
+    );
+    assert_eq!(rep.health.staged_plugins_version.as_deref(), Some("0.9.2"));
+    assert!(
+        rep.actions
+            .iter()
+            .any(|a| a.target == "harnesses" && a.status == "skipped"),
+        "expected skipped harnesses action, got: {:?}",
+        rep.actions
+    );
+    assert!(!home.join(".gemini/config/plugins/fireclick").exists());
+    assert_eq!(
+        fs::read_to_string(&pi_settings_path).expect("read pi settings"),
+        pi_settings_orig,
+        "Pi settings.json must remain byte-for-byte untouched under --stage-only"
+    );
+    assert_eq!(
+        fs::read_to_string(&codex_cfg_path).expect("read codex cfg"),
+        codex_cfg_orig,
+        "Codex config.toml must remain byte-for-byte untouched under --stage-only"
+    );
+
+    // 4. Post-staging `--check --stage-only` reports `all_ok: true` even while harnesses stay unwired.
+    let post_check = run_update(
+        &paths,
+        &UpdateOptions {
+            check_only: true,
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("post check stage-only");
+    assert!(post_check.stage_only);
+    assert!(post_check.health.all_ok);
+
+    // 5. Re-running `--stage-only` is an idempotent no-op.
+    let noop = run_update(
+        &paths,
+        &UpdateOptions {
+            stage_only: true,
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            release_base_url: Some(format!("{}/ok", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("noop stage-only");
+    assert!(!noop.binary_updated);
+    assert!(!noop.plugins_updated);
+    assert!(noop.health.all_ok);
+}
+
+#[test]
+fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    seed_plugin_tree(&repo, "0.9.2");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.9.2\"\n",
+    )
+    .expect("write Cargo.toml");
+    write_executable_script(
+        &repo.join("target/release/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.2\"}'\n",
+    );
+    write_executable_script(
+        &repo.join("plugins/antigravity/scripts/fireclick.sh"),
+        "#!/bin/sh\necho ok\n",
+    );
+
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    fs::create_dir_all(home.join(".gemini/config/plugins")).expect("mkdir agy");
+    fs::create_dir_all(home.join(".pi/agent")).expect("mkdir pi");
+    let pi_settings_path = home.join(".pi/agent/settings.json");
+    fs::write(&pi_settings_path, "{\"packages\":[]}\n").expect("write pi");
+
+    let fc_bin = env!("CARGO_BIN_EXE_fireclick");
+
+    // 1. CLI `--stage-only --harness pi` must exit 2 with JSON error.
+    let conflict = Command::new(fc_bin)
+        .args([
+            "--json",
+            "update",
+            "--from-repo",
+            &repo.display().to_string(),
+            "--stage-only",
+            "--harness",
+            "pi",
+        ])
+        .env("HOME", &home)
+        .env("FIRECLICK_HOME", &fc_home)
+        .output()
+        .expect("run conflict cli");
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!fc_home.join("bin/fireclick").exists());
+
+    // 2. CLI `--from-repo <path> --stage-only --json` exits 0, stages binary + plugins, and
+    //    leaves Antigravity and Pi untouched.
+    let ok = Command::new(fc_bin)
+        .args([
+            "--json",
+            "update",
+            "--from-repo",
+            &repo.display().to_string(),
+            "--stage-only",
+        ])
+        .env("HOME", &home)
+        .env("FIRECLICK_HOME", &fc_home)
+        .output()
+        .expect("run stage-only cli");
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok.stdout).expect("parse json report");
+    assert_eq!(parsed["stage_only"], json!(true));
+    assert_eq!(parsed["binary_updated"], json!(true));
+    assert_eq!(parsed["plugins_updated"], json!(true));
+    assert_eq!(parsed["health"]["all_ok"], json!(true));
+    assert_eq!(parsed["health"]["staged_plugins_version"], json!("0.9.2"));
+    assert!(!home.join(".gemini/config/plugins/fireclick").exists());
+    assert_eq!(
+        fs::read_to_string(&pi_settings_path).expect("read pi"),
+        "{\"packages\":[]}\n"
+    );
+}

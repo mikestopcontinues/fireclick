@@ -2,6 +2,11 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.9.2]
+
+### Added
+- **Single-Owner Fleet Provisioning Seam (`fireclick update --stage-only`):** Added `--stage-only` to `fireclick update` (compatible with GitHub Releases, `--from-repo`, `--plugins-only`, `--check`, `--dry-run`, and `--force`) so fleet/dotfile managers like `tack` can download, SHA-256-verify, atomically stage `~/.agents/fireclick/{bin,plugins}`, and recycle stale local `fireclick mcp` processes while remaining the sole editor of harness config files. Rejects contradictory `--stage-only --harness` combinations and evaluates `health.all_ok` strictly against staged binary/plugins rather than unmanaged harness configs.
+
 ## [0.9.1]
 
 ### Changed

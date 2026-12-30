@@ -154,6 +154,8 @@ pub struct UpdateReport {
     pub target_version: String,
     pub target_tag: String,
     pub check_only: bool,
+    #[serde(default)]
+    pub stage_only: bool,
     pub dry_run: bool,
     pub binary_updated: bool,
     pub plugins_updated: bool,
@@ -199,6 +201,7 @@ pub struct UpdateOptions {
     pub check_only: bool,
     pub binary_only: bool,
     pub plugins_only: bool,
+    pub stage_only: bool,
     pub version: Option<String>,
     pub from_repo: Option<PathBuf>,
     pub force: bool,
@@ -1697,6 +1700,11 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
             "cannot pass both `--binary-only` and `--plugins-only`".into(),
         ));
     }
+    if opts.stage_only && !opts.harnesses.is_empty() {
+        return Err(CliError::Usage(
+            "cannot pass both `--stage-only` and `--harness` (`--stage-only` skips harness reconciliation)".into(),
+        ));
+    }
 
     let previous_health = inspect_host_health(
         paths,
@@ -1758,16 +1766,24 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
             .harnesses
             .iter()
             .all(|h| matches!(h.status, HarnessStatus::Ok | HarnessStatus::NotInstalled));
-        let bin_matches = health.installed_binary_exists
-            && health.installed_binary_version.as_deref() == Some(target_version.as_str());
+        let bin_matches = opts.plugins_only
+            || (health.installed_binary_exists
+                && health.installed_binary_version.as_deref() == Some(target_version.as_str()));
+        let plugins_match = opts.binary_only
+            || health.staged_plugins_version.as_deref() == Some(target_version.as_str());
         let remote_up_to_date = health.remote.as_ref().is_none_or(|r| !r.update_available);
-        health.all_ok = bin_matches && harnesses_ok && remote_up_to_date;
+        health.all_ok = if opts.stage_only {
+            bin_matches && plugins_match && remote_up_to_date
+        } else {
+            bin_matches && harnesses_ok && remote_up_to_date
+        };
 
         return Ok(UpdateReport {
             previous_version,
             target_version,
             target_tag,
             check_only: true,
+            stage_only: opts.stage_only,
             dry_run: true,
             binary_updated: false,
             plugins_updated: false,
@@ -1992,8 +2008,8 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
     }
     let effective_plugin_root = staged_dir;
 
-    // 3. Reconcile selected (or all detected) harnesses.
-    if !opts.binary_only {
+    // 3. Reconcile selected (or all detected) harnesses unless `--binary-only` or `--stage-only`.
+    if !opts.binary_only && !opts.stage_only {
         let explicit_targets = !opts.harnesses.is_empty();
         let selected: Vec<HarnessKind> = if explicit_targets {
             opts.harnesses.clone()
@@ -2053,6 +2069,12 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
             };
             actions.push(res);
         }
+    } else if opts.stage_only && !opts.binary_only {
+        actions.push(UpdateActionResult {
+            target: "harnesses".to_string(),
+            status: "skipped".to_string(),
+            detail: "skipped harness config reconciliation (--stage-only)".to_string(),
+        });
     }
 
     // 4. Gracefully signal stale local MCP processes ONLY when the installed binary actually changed.
@@ -2074,7 +2096,15 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
     }
 
     let failed_action = actions.iter().any(|a| a.status == "failed");
-    if failed_action {
+    if opts.stage_only {
+        let bin_ok = opts.plugins_only
+            || (final_health.installed_binary_exists
+                && final_health.installed_binary_version.as_deref()
+                    == Some(target_version.as_str()));
+        let plugins_ok = opts.binary_only
+            || final_health.staged_plugins_version.as_deref() == Some(target_version.as_str());
+        final_health.all_ok = bin_ok && plugins_ok && !failed_action;
+    } else if failed_action {
         final_health.all_ok = false;
     }
 
@@ -2083,6 +2113,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         target_version,
         target_tag,
         check_only: false,
+        stage_only: opts.stage_only,
         dry_run: opts.dry_run,
         binary_updated,
         plugins_updated,
@@ -2152,20 +2183,38 @@ pub fn render_install_health_human(health: &HostInstallHealth) -> String {
 pub fn render_update_human(report: &UpdateReport) -> String {
     let mut out = String::new();
     if report.check_only {
+        let stage_flag = if report.stage_only {
+            " --stage-only"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "fireclick update --check (local v{}, target v{})\n",
+            "fireclick update --check{stage_flag} (local v{}, target v{})\n",
             report.previous_version, report.target_version
         ));
         out.push_str(&render_install_health_human(&report.health));
         if report.health.all_ok {
-            out.push_str("Status: up-to-date and all detected harnesses healthy.\n");
+            if report.stage_only {
+                out.push_str("Status: staged binary and plugins are up-to-date.\n");
+            } else {
+                out.push_str("Status: up-to-date and all detected harnesses healthy.\n");
+            }
+        } else if report.stage_only {
+            out.push_str(
+                "Status: staged binary or plugins need update (run `fireclick update --stage-only`).\n",
+            );
         } else {
             out.push_str("Status: update or harness repair needed (run `fireclick update`).\n");
         }
         return out;
     }
 
-    let mode = if report.dry_run { " [dry-run]" } else { "" };
+    let mode = match (report.stage_only, report.dry_run) {
+        (true, true) => " [stage-only, dry-run]",
+        (true, false) => " [stage-only]",
+        (false, true) => " [dry-run]",
+        (false, false) => "",
+    };
     out.push_str(&format!(
         "fireclick update{mode}: v{} -> v{} ({})\n",
         report.previous_version, report.target_version, report.target_tag

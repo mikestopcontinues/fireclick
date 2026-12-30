@@ -793,6 +793,9 @@ struct UpdateArgs {
     /// Only update staged plugins and harnesses (skip binary installation).
     #[arg(long)]
     plugins_only: bool,
+    /// Stage the binary and plugin bundle into `~/.agents/fireclick/{bin,plugins}` and recycle stale MCP processes without modifying harness config files (for fleet/dotfile managers).
+    #[arg(long)]
+    stage_only: bool,
     /// Install a specific release version tag (e.g. `v0.6.0` or `0.6.0`) instead of the latest GitHub Release.
     #[arg(long)]
     version: Option<String>,
@@ -1300,6 +1303,7 @@ fn run_update_cli(args: UpdateArgs, as_json: bool) -> ExitCode {
             check_only: args.check,
             binary_only: args.binary_only,
             plugins_only: args.plugins_only,
+            stage_only: args.stage_only,
             version: args.version,
             from_repo: args.from_repo,
             force: args.force,
