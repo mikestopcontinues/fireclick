@@ -571,11 +571,15 @@ export function summarizeToolOutputForHook(
     if (block.type === "text" && typeof block["text"] === "string") {
       const text = block["text"];
       if (text.length > remaining) {
-        const prefix = truncateUnicodeSafe(text, remaining);
-        out.push({
-          type: "text",
-          text: prefix.length > 0 ? `${prefix}${TRUNCATION_SUFFIX}` : "...[truncated]",
-        });
+        const prefixBudget = Math.max(0, remaining - TRUNCATION_SUFFIX.length);
+        const prefix = truncateUnicodeSafe(text, prefixBudget);
+        const clipped =
+          prefix.length > 0
+            ? `${prefix}${TRUNCATION_SUFFIX}`
+            : truncateUnicodeSafe("...[truncated]", remaining);
+        if (clipped.length > 0) {
+          out.push({ type: "text", text: clipped });
+        }
         remaining = 0;
       } else {
         const safe = replaceLoneSurrogates(text);
@@ -583,8 +587,13 @@ export function summarizeToolOutputForHook(
         remaining -= safe.length;
       }
     } else if (block.type === "image") {
-      out.push({ type: "text", text: "[image omitted]" });
-      remaining -= 15;
+      const imgTag = "[image omitted]";
+      if (remaining >= imgTag.length) {
+        out.push({ type: "text", text: imgTag });
+        remaining -= imgTag.length;
+      } else {
+        remaining = 0;
+      }
     }
   }
   return out;
@@ -611,11 +620,12 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
     for (const msg of entry.model) {
       if (msg.role === "user") {
         const text = extractUserMessageText(msg as RoamUserMessage);
+        const userPrefixBudget = MAX_TRANSCRIPT_TEXT_CHARS - TRUNCATION_SUFFIX.length;
         messages.push({
           role: "user",
           content:
             text.length > MAX_TRANSCRIPT_TEXT_CHARS
-              ? `${truncateUnicodeSafe(text, MAX_TRANSCRIPT_TEXT_CHARS)}${TRUNCATION_SUFFIX}`
+              ? `${truncateUnicodeSafe(text, userPrefixBudget)}${TRUNCATION_SUFFIX}`
               : replaceLoneSurrogates(text),
           timestamp: msg.timestamp,
         });

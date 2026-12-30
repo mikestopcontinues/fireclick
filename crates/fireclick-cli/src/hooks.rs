@@ -266,11 +266,6 @@ struct SessionHookState {
     /// Bounded ring of recently committed inline Stop event IDs to reject out-of-order replays
     /// (e.g. delayed redelivery of Stop #1 after Stop #2 — R6-M8).
     recent_inline_stop_events: Vec<String>,
-    /// Bounded ring of already-finalized Stop event IDs so duplicate final Stop replays never
-    /// repeat passive consolidation or retire newer unanswered `Needs you` decisions, while still
-    /// allowing an event previously ingested only with `archive_only: true` to finalize once.
-    #[serde(default)]
-    finalized_stop_events: Vec<String>,
     /// Byte offset already scanned in Antigravity `transcriptPath` for `CHECKPOINT` compaction steps.
     last_checkpoint_offset: u64,
     /// File inode paired with `last_checkpoint_offset` so transcript replacement resets scanning.
@@ -5290,7 +5285,6 @@ impl SessionHookState {
             foreign_workspace_touched: bool,
             inline_stop_confirmed_cumulative: bool,
             recent_inline_stop_events: RedactedStrSlice<'a>,
-            finalized_stop_events: RedactedStrSlice<'a>,
             last_checkpoint_offset: u64,
             last_checkpoint_inode: u64,
             last_checkpoint_tail_hash: Option<&'a str>,
@@ -5352,7 +5346,6 @@ impl SessionHookState {
             foreign_workspace_touched: self.foreign_workspace_touched,
             inline_stop_confirmed_cumulative: self.inline_stop_confirmed_cumulative,
             recent_inline_stop_events: RedactedStrSlice(&self.recent_inline_stop_events),
-            finalized_stop_events: RedactedStrSlice(&self.finalized_stop_events),
             last_checkpoint_offset: self.last_checkpoint_offset,
             last_checkpoint_inode: self.last_checkpoint_inode,
             last_checkpoint_tail_hash: self.last_checkpoint_tail_hash.as_deref(),
@@ -6610,7 +6603,7 @@ fn handle_trusted_remote_hook(
                 return Ok(stop_output_with_ack(
                     target,
                     require_archive_ack,
-                    "disabled",
+                    ArchiveAckOutcome::Disabled,
                     None,
                 ));
             }
@@ -6630,7 +6623,7 @@ fn handle_trusted_remote_hook(
                 return Ok(stop_output_with_ack(
                     target,
                     require_archive_ack,
-                    "disabled",
+                    ArchiveAckOutcome::Disabled,
                     None,
                 ));
             }
@@ -6666,7 +6659,7 @@ fn handle_trusted_remote_hook(
                 .map(Path::new)
                 .filter(|p| p.is_file());
 
-            let mut archive_ack_status: &'static str = "committed";
+            let mut archive_outcome: Option<ArchiveAckOutcome> = None;
             let mut handled_by_transcript = false;
             if let Some(tp) = transcript_path {
                 match sessions.ingest_transcript_incremental_with_remote_outbox(
@@ -6676,11 +6669,12 @@ fn handle_trusted_remote_hook(
                     &dest_url,
                 ) {
                     Ok(inc) => {
-                        if !inc.ingested_turns.is_empty()
-                            || inc.cursor.turn_seq > 0
-                            || inc.bytes_read > 0
-                        {
+                        if !inc.ingested_turns.is_empty() {
                             handled_by_transcript = true;
+                            archive_outcome = Some(ArchiveAckOutcome::Committed);
+                        } else if inc.cursor.turn_seq > 0 || inc.bytes_read > 0 {
+                            handled_by_transcript = true;
+                            archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
                         }
                     }
                     Err(err) => {
@@ -6692,16 +6686,18 @@ fn handle_trusted_remote_hook(
                         );
                         // Cursor stayed rolled back inside SQLite; next Stop retries cleanly.
                         handled_by_transcript = true;
-                        archive_ack_status = "failed";
+                        archive_outcome = Some(ArchiveAckOutcome::Failed);
                     }
                 }
             }
             if !handled_by_transcript {
                 let plan = resolve_inline_stop_new_turns(&sessions, session_id, payload, &state);
                 if plan.turns.is_empty() {
-                    if plan.already_committed {
-                        archive_ack_status = "already_committed";
-                    }
+                    archive_outcome = Some(if plan.already_committed {
+                        ArchiveAckOutcome::AlreadyCommitted
+                    } else {
+                        ArchiveAckOutcome::NoopEmpty
+                    });
                 } else {
                     let event_key_opt = plan
                         .dedup_key
@@ -6730,13 +6726,13 @@ fn handle_trusted_remote_hook(
                                 &cfg.workspace.workspace_root,
                                 session_id,
                             );
-                            archive_ack_status = "committed";
+                            archive_outcome = Some(ArchiveAckOutcome::Committed);
                         }
                         Ok(None) => {
-                            archive_ack_status = "already_committed";
+                            archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
                         }
                         Err(err) => {
-                            archive_ack_status = "failed";
+                            archive_outcome = Some(ArchiveAckOutcome::Failed);
                             append_remote_sync_error_log(
                                 &cfg.workspace.store_dir,
                                 &format!(
@@ -6747,12 +6743,13 @@ fn handle_trusted_remote_hook(
                     }
                 }
             }
+            let archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
             prune_stale_hook_states(
                 &cfg.workspace.store_dir,
                 &cfg.workspace.workspace_root,
                 session_id,
             );
-            if archive_ack_status != "failed"
+            if archive_outcome != ArchiveAckOutcome::Failed
                 && sessions
                     .count_remote_outbox_by_status_for_workspace(&ws_key, "pending")
                     .unwrap_or(0)
@@ -6763,7 +6760,7 @@ fn handle_trusted_remote_hook(
             Ok(stop_output_with_ack(
                 target,
                 require_archive_ack,
-                archive_ack_status,
+                archive_outcome,
                 None,
             ))
         }
@@ -10286,17 +10283,37 @@ fn handle_stop(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveAckOutcome {
+    Committed,
+    AlreadyCommitted,
+    NoopEmpty,
+    Disabled,
+    Failed,
+}
+
+impl ArchiveAckOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::AlreadyCommitted => "already_committed",
+            Self::NoopEmpty => "noop",
+            Self::Disabled => "disabled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Composes durable archival status orthogonally with any computed Stop validation/drain block
+/// so an archive failure NEVER discards an already-computed policy block or its nudge reason.
 fn stop_output_with_ack(
     target: HookTarget,
     require_archive_ack: bool,
-    ack_status: &str,
+    outcome: ArchiveAckOutcome,
     block_output: Option<String>,
 ) -> Option<String> {
     if !require_archive_ack {
         return block_output.or_else(|| neutral_allow_output(target, HookEventKind::Stop));
-    }
-    if ack_status == "failed" {
-        return Some(json!({ "fireclick_archive_ack": "failed" }).to_string());
     }
     if let Some(block_json) = block_output {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(&block_json)
@@ -10304,13 +10321,13 @@ fn stop_output_with_ack(
         {
             obj.insert(
                 "fireclick_archive_ack".to_string(),
-                Value::String(ack_status.to_string()),
+                Value::String(outcome.as_str().to_string()),
             );
             return Some(parsed.to_string());
         }
         return Some(block_json);
     }
-    Some(json!({ "fireclick_archive_ack": ack_status }).to_string())
+    Some(json!({ "fireclick_archive_ack": outcome.as_str() }).to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10334,13 +10351,23 @@ fn handle_stop_inner(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if stop_active {
-        return stop_output_with_ack(target, require_archive_ack, "disabled", None);
+        return stop_output_with_ack(
+            target,
+            require_archive_ack,
+            ArchiveAckOutcome::Disabled,
+            None,
+        );
     }
 
     // GlobalUser (`~/.agents/fireclick/stores/user/`) is strictly curated: never run passive Stop
     // extraction, `Needs you` auto-capture, or L2 archival from unconfigured `$HOME`/scratch dirs.
     if runtime.config.workspace.is_global_user() {
-        return stop_output_with_ack(target, require_archive_ack, "disabled", None);
+        return stop_output_with_ack(
+            target,
+            require_archive_ack,
+            ArchiveAckOutcome::Disabled,
+            None,
+        );
     }
 
     let is_trusted_remote = runtime.config.backend.mode == fc_core::BackendMode::Remote
@@ -10611,7 +10638,12 @@ fn handle_stop_inner(
     }
 
     if !runtime.config.layers.contains(&Layer::Knowledge) {
-        return stop_output_with_ack(target, require_archive_ack, "disabled", stop_block_output);
+        return stop_output_with_ack(
+            target,
+            require_archive_ack,
+            ArchiveAckOutcome::Disabled,
+            stop_block_output,
+        );
     }
 
     let sess_title = payload
@@ -10675,24 +10707,39 @@ fn handle_stop_inner(
 
     let mut ingested_delta: Option<(usize, usize, Vec<TurnInput>)> = None;
     let mut handled_by_transcript = false;
+    let mut archive_outcome: Option<ArchiveAckOutcome> = None;
 
     if let Some(tp) = transcript_path {
         if let Some(ref dest_url) = remote_push_url {
             let ws_key = fc_core::canonical_workspace_key(&runtime.config.workspace.workspace_root);
-            if let Ok(res) = runtime
+            match runtime
                 .sessions
                 .ingest_transcript_incremental_with_remote_outbox(
                     build_meta(),
                     tp,
                     &ws_key,
                     dest_url,
-                )
-                && (!res.ingested_turns.is_empty() || res.cursor.turn_seq > 0 || res.bytes_read > 0)
-            {
-                handled_by_transcript = true;
-                if !res.ingested_turns.is_empty() {
-                    remote_enqueued_atomically = true;
-                    ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+                ) {
+                Ok(res) => {
+                    if !res.ingested_turns.is_empty() {
+                        handled_by_transcript = true;
+                        remote_enqueued_atomically = true;
+                        ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+                        archive_outcome = Some(ArchiveAckOutcome::Committed);
+                    } else if res.cursor.turn_seq > 0 || res.bytes_read > 0 {
+                        handled_by_transcript = true;
+                        archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
+                    }
+                }
+                Err(err) => {
+                    handled_by_transcript = true;
+                    archive_outcome = Some(ArchiveAckOutcome::Failed);
+                    append_remote_sync_error_log(
+                        &runtime.config.workspace.store_dir,
+                        &format!(
+                            "local stop remote-outbox transcript ingest failed for session={session_id}: {err}"
+                        ),
+                    );
                 }
             }
         } else if let Ok(res) = runtime
@@ -10700,23 +10747,28 @@ fn handle_stop_inner(
             .ingest_transcript_incremental(build_meta(), tp)
         {
             // Only fall back to inline payload messages if the transcript file was genuinely empty (0 turns ever).
-            if !res.ingested_turns.is_empty() || res.cursor.turn_seq > 0 || res.bytes_read > 0 {
+            if !res.ingested_turns.is_empty() {
                 handled_by_transcript = true;
-                if !res.ingested_turns.is_empty() {
-                    ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
-                }
+                ingested_delta = Some((res.from_turn, res.to_turn, res.ingested_turns));
+                archive_outcome = Some(ArchiveAckOutcome::Committed);
+            } else if res.cursor.turn_seq > 0 || res.bytes_read > 0 {
+                handled_by_transcript = true;
+                archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
             }
+        } else {
+            handled_by_transcript = true;
+            archive_outcome = Some(ArchiveAckOutcome::Failed);
         }
     }
-
-    let mut archive_ack_status: &'static str = "committed";
 
     if !handled_by_transcript {
         let plan = resolve_inline_stop_new_turns(&runtime.sessions, session_id, payload, state);
         if plan.turns.is_empty() {
-            if plan.already_committed {
-                archive_ack_status = "already_committed";
-            }
+            archive_outcome = Some(if plan.already_committed {
+                ArchiveAckOutcome::AlreadyCommitted
+            } else {
+                ArchiveAckOutcome::NoopEmpty
+            });
         } else {
             let event_key_opt = plan
                 .dedup_key
@@ -10751,13 +10803,13 @@ fn handle_stop_inner(
                         remote_enqueued_atomically = true;
                         ingested_delta =
                             Some((from_turn, to_turn, fc_core::redact_turns(&plan.turns)));
-                        archive_ack_status = "committed";
+                        archive_outcome = Some(ArchiveAckOutcome::Committed);
                     }
                     Ok(None) => {
-                        archive_ack_status = "already_committed";
+                        archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
                     }
                     Err(err) => {
-                        archive_ack_status = "failed";
+                        archive_outcome = Some(ArchiveAckOutcome::Failed);
                         append_remote_sync_error_log(
                             &runtime.config.workspace.store_dir,
                             &format!(
@@ -10787,40 +10839,47 @@ fn handle_stop_inner(
                             session_id,
                         );
                         ingested_delta = Some((from_turn, to_turn, redacted_turns));
-                        archive_ack_status = "committed";
+                        archive_outcome = Some(ArchiveAckOutcome::Committed);
                     }
                     Ok(None) => {
-                        archive_ack_status = "already_committed";
+                        archive_outcome = Some(ArchiveAckOutcome::AlreadyCommitted);
                     }
                     Err(_) => {
-                        archive_ack_status = "failed";
+                        archive_outcome = Some(ArchiveAckOutcome::Failed);
                     }
                 }
             }
         }
     }
 
-    if archive_ack_status == "failed" {
-        return stop_output_with_ack(target, require_archive_ack, "failed", None);
+    let archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
+
+    // Honor any computed Stop policy block orthogonally BEFORE returning on archival failure so
+    // an archive error never erases a validation or drain block whose nudge counter already fired.
+    if let Some(block_json) = stop_block_output {
+        if archive_outcome != ArchiveAckOutcome::Failed
+            && remote_push_url.is_some()
+            && remote_enqueued_atomically
+        {
+            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
+        }
+        return stop_output_with_ack(
+            target,
+            require_archive_ack,
+            archive_outcome,
+            Some(block_json),
+        );
+    }
+
+    if archive_outcome == ArchiveAckOutcome::Failed {
+        return stop_output_with_ack(target, require_archive_ack, ArchiveAckOutcome::Failed, None);
     }
 
     if archive_only {
         if remote_push_url.is_some() && remote_enqueued_atomically {
             spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
         }
-        return stop_output_with_ack(target, require_archive_ack, archive_ack_status, None);
-    }
-
-    if let Some(block_json) = stop_block_output {
-        if remote_push_url.is_some() && remote_enqueued_atomically {
-            spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
-        }
-        return stop_output_with_ack(
-            target,
-            require_archive_ack,
-            archive_ack_status,
-            Some(block_json),
-        );
+        return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
     }
 
     prune_stale_hook_states(
@@ -10837,7 +10896,7 @@ fn handle_stop_inner(
         let should_push_remote = remote_push_url.is_some();
         if should_push_remote && remote_enqueued_atomically {
             spawn_detached_remote_outbox_drain(&runtime.config.workspace.workspace_root);
-            return stop_output_with_ack(target, require_archive_ack, archive_ack_status, None);
+            return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
         }
 
         // Never run speculative passive L1 extraction in ambient non-project dirs (`$HOME`, `/tmp`,
@@ -10908,15 +10967,21 @@ fn handle_stop_inner(
         }
     }
 
-    // Replay-idempotent finalization: an already-finalized Stop `event_id` MUST NOT re-run
-    // passive consolidation or retire newer unanswered `Needs you` decisions from later turns,
-    // while an event previously ingested only as `archive_only: true` still finalizes once cleanly.
+    // Durable, unbounded SQLite finalization ledger (`fin:<event_id>` in `sessions.db`, separate
+    // from archival `evt:<event_id>`): guarantees an already-finalized Stop event NEVER repeats
+    // consolidation or retires newer unanswered decisions even after >64 intervening events or
+    // ephemeral `hook-state-*.json` pruning, while still allowing an `archive_only: true` event
+    // to finalize once when its final Stop arrives.
     let stop_event_id = extract_inline_stop_event_id(payload);
-    let already_finalized = stop_event_id
-        .as_deref()
-        .is_some_and(|eid| state.finalized_stop_events.iter().any(|x| x == eid));
+    let should_finalize = match stop_event_id.as_deref() {
+        Some(eid) => runtime
+            .sessions
+            .record_inline_stop_event(session_id, &format!("fin:{eid}"))
+            .unwrap_or(false),
+        None => true,
+    };
 
-    if !already_finalized {
+    if should_finalize {
         if !skip_l1_extract && !is_trusted_remote && knowledge_v2_default_enabled() {
             let prev_defer = runtime.defer_projection_sync;
             runtime.defer_projection_sync = true;
@@ -10946,21 +11011,9 @@ fn handle_stop_inner(
                 );
             }
         }
-
-        if let Some(eid) = stop_event_id {
-            if state.finalized_stop_events.len() >= 64 {
-                state.finalized_stop_events.remove(0);
-            }
-            state.finalized_stop_events.push(eid);
-            state.save(
-                &runtime.config.workspace.store_dir,
-                &runtime.config.workspace.workspace_root,
-                session_id,
-            );
-        }
     }
 
-    stop_output_with_ack(target, require_archive_ack, archive_ack_status, None)
+    stop_output_with_ack(target, require_archive_ack, archive_outcome, None)
 }
 
 pub fn run_after_stop_worker_file(job_path: &Path) -> Result<(), CliError> {
@@ -12597,9 +12650,12 @@ fn is_code_or_quoted_non_directive_line(raw_line: &str, trimmed_line: &str) -> b
         || trimmed_line.ends_with("\");")
 }
 
-/// Distinguishes genuine imperative user corrections (`"Stop asking ..."`, `"Stop using ..."`,
-/// `"Stop shrinking ..."`) from descriptive technical prose about the `Stop` hook/gate/batch
-/// (`"Stop validation/drain gate ..."`, `"Stop batching preserves chronological order ..."`).
+/// Conservative positive-allowlist classifier for `Stop ...` directives before promoting text
+/// to `Authority::HumanStated`. Because `Stop` is also a lifecycle hook/event name in engineering
+/// prose (`"Stop batching reduces contention"`, `"Stop archiving improves reliability"`), only
+/// unambiguous imperative agent-behavior gerunds (`"Stop asking ..."`, `"Stop using ..."`,
+/// `"Stop shrinking ..."`, `"Stop doing ..."`) or explicit `"Stop that/this/it"` commands qualify,
+/// and never when immediately followed by a declarative auxiliary/linking verb.
 fn is_imperative_stop_directive(low: &str) -> bool {
     let Some(rest) = low.strip_prefix("stop ") else {
         return false;
@@ -12610,44 +12666,65 @@ fn is_imperative_stop_directive(low: &str) -> bool {
     let Some(first) = words.next() else {
         return false;
     };
-    if matches!(
+    let is_allowed_imperative_target = matches!(
         first,
-        "hook"
-            | "hooks"
-            | "gate"
-            | "gates"
-            | "validation"
-            | "drain"
-            | "archival"
-            | "archive"
-            | "batch"
-            | "batches"
-            | "worker"
-            | "workers"
-            | "event"
-            | "events"
-            | "payload"
-            | "payloads"
-            | "handler"
-            | "handlers"
-            | "capture"
-            | "block"
-            | "blocks"
-            | "decision"
-            | "decisions"
-            | "nudge"
-            | "nudges"
-            | "lifecycle"
-            | "pagination"
-    ) {
+        "asking"
+            | "suggesting"
+            | "proposing"
+            | "recommending"
+            | "prompting"
+            | "nagging"
+            | "mentioning"
+            | "pushing"
+            | "trying"
+            | "doing"
+            | "using"
+            | "adding"
+            | "creating"
+            | "editing"
+            | "modifying"
+            | "changing"
+            | "touching"
+            | "deleting"
+            | "removing"
+            | "writing"
+            | "printing"
+            | "shrinking"
+            | "truncating"
+            | "dropping"
+            | "skipping"
+            | "ignoring"
+            | "swallowing"
+            | "guessing"
+            | "fabricating"
+            | "inventing"
+            | "repeating"
+            | "re-asking"
+            | "calling"
+            | "running"
+            | "spawning"
+            | "opening"
+            | "polling"
+            | "overwriting"
+            | "committing"
+            | "deploying"
+            | "merging"
+            | "reformatting"
+            | "rewriting"
+            | "refactoring"
+            | "auto-capturing"
+            | "injecting"
+            | "including"
+            | "showing"
+            | "displaying"
+            | "hiding"
+            | "that"
+            | "this"
+            | "it"
+    );
+    if !is_allowed_imperative_target {
         return false;
     }
-    if !(first.ends_with("ing") || matches!(first, "that" | "this" | "it")) {
-        return false;
-    }
-    // Reject declarative technical prose where "Stop <gerund>" acts as a noun subject followed by
-    // a finite/modal verb (e.g. "Stop batching preserves chronological order", "Stop archiving is
-    // idempotent", "Stop capturing runs outside ingested_delta").
     if let Some(second) = words.next()
         && matches!(
             second,
@@ -12669,59 +12746,6 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                 | "must"
                 | "does"
                 | "did"
-                | "preserves"
-                | "prevents"
-                | "discards"
-                | "causes"
-                | "runs"
-                | "returns"
-                | "fails"
-                | "needs"
-                | "allows"
-                | "blocks"
-                | "breaks"
-                | "keeps"
-                | "drops"
-                | "loses"
-                | "skips"
-                | "avoids"
-                | "handles"
-                | "supports"
-                | "enforces"
-                | "tracks"
-                | "stores"
-                | "uses"
-                | "takes"
-                | "gives"
-                | "works"
-                | "remains"
-                | "stays"
-                | "becomes"
-                | "ensures"
-                | "guarantees"
-                | "requires"
-                | "checks"
-                | "marks"
-                | "emits"
-                | "sends"
-                | "writes"
-                | "reads"
-                | "deletes"
-                | "clears"
-                | "resets"
-                | "increments"
-                | "consumes"
-                | "triggers"
-                | "retries"
-                | "halts"
-                | "stops"
-                | "finishes"
-                | "completes"
-                | "commits"
-                | "persists"
-                | "records"
-                | "captures"
-                | "archives"
         )
     {
         return false;
@@ -17859,6 +17883,99 @@ Unindented continuation detail that must not be dropped.
             "archive_only + Pi Stop + blocked Claude Stop must preserve all 4 turns in order: {archived_on_block:?}"
         );
 
+        // R4-H1: Even when SQLite archival FAILS (read-only sessions.db), a computed Stop
+        // validation block MUST NEVER be discarded (both without and with require_archive_ack).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_path = rt.config.workspace.sessions_db_path.clone();
+            let orig_mode = fs::metadata(&db_path)
+                .expect("db stat")
+                .permissions()
+                .mode();
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444))
+                .expect("chmod 444 for block+fail");
+            let mut rt_ro =
+                AppRuntime::open_for_home(&repo, fc_core::FireclickHome::from_path(&fc_home_dir))
+                    .expect("open ro runtime for block");
+            let mut state_no_ack = SessionHookState::default();
+            state_no_ack.edited_files.insert("src/a.rs".to_string());
+            state_no_ack.edited_files.insert("src/b.rs".to_string());
+            let blocked_on_db_fail = handle_stop_inner(
+                &mut rt_ro,
+                &mut state_no_ack,
+                HookTarget::ClaudeCode,
+                "sess-stop-gate-ro",
+                &json!({
+                    "event_id": "evt-block-ro-1",
+                    "messages_mode": "incremental",
+                    "messages": [{ "role": "user", "content": "Edit a and b" }]
+                }),
+                None,
+                true,
+                true,
+            )
+            .expect("validation block must survive SQLite archive failure");
+            assert!(
+                blocked_on_db_fail.contains("fc_validation_gate")
+                    && blocked_on_db_fail.contains("\"block\""),
+                "archive failure must not erase Stop validation block: {blocked_on_db_fail}"
+            );
+
+            let blocked_with_ack = handle_stop_inner(
+                &mut rt_ro,
+                &mut state_no_ack,
+                HookTarget::ClaudeCode,
+                "sess-stop-gate-ro",
+                &json!({
+                    "event_id": "evt-block-ro-2",
+                    "require_archive_ack": true,
+                    "messages_mode": "incremental",
+                    "messages": [{ "role": "user", "content": "Edit a and b again" }]
+                }),
+                None,
+                true,
+                true,
+            )
+            .expect("validation block with ack must survive SQLite failure");
+            assert!(
+                blocked_with_ack.contains("fc_validation_gate")
+                    && blocked_with_ack.contains("\"block\"")
+                    && blocked_with_ack.contains("\"failed\""),
+                "require_archive_ack must compose block + failed ack orthogonally: {blocked_with_ack}"
+            );
+
+            // R4-H2: Local transcript ingestion error on read-only DB with no inline messages
+            // MUST return `fireclick_archive_ack: "failed"`, NEVER optimistic `"committed"`.
+            let transcript_file = tmp.path().join("failed-transcript.jsonl");
+            fs::write(
+                &transcript_file,
+                "{\"role\":\"user\",\"content\":\"Transcript turn that fails sqlite write\"}\n",
+            )
+            .expect("write transcript");
+            let mut empty_state = SessionHookState::default();
+            let transcript_fail = handle_stop_inner(
+                &mut rt_ro,
+                &mut empty_state,
+                HookTarget::Pi,
+                "sess-transcript-ro-fail",
+                &json!({
+                    "require_archive_ack": true,
+                    "transcript_path": transcript_file.to_string_lossy()
+                }),
+                None,
+                true,
+                false,
+            )
+            .expect("transcript failure must return ack json");
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode))
+                .expect("restore db perms after block+transcript test");
+            assert!(
+                transcript_fail.contains("\"failed\""),
+                "local transcript SQLite error must report failed ack, never committed: {transcript_fail}"
+            );
+        }
+
         // Now record a CODE PASS on `fp.diff_sha` — Stop MUST allow cleanly!
         rt.store
             .record_validation_run(fc_core::NewValidationRun {
@@ -18359,8 +18476,12 @@ Unindented continuation detail that must not be dropped.
             "Here is the test snippet:\n```rust\nassert!(\n    !seen_a.is_empty(),\n    \"non-MCP subcommand must never match MCP inspection\"\n);\n```",
             "Outer markdown example:\n````markdown\n```rust\nlet x = 1;\n```\nNever deploy directly to production inside an outer 4-backtick fence.\n````",
             "Literal 4-space-indented closing fence inside code block:\n```text\n    ```\nNever deploy directly to production without approval.\n```",
+            "NBSP-prefixed apparent closing fence inside code block:\n```text\n\u{00A0}```\nNever deploy directly to production past NBSP fence.\n```",
             "4. Stop validation/drain gate L2 archival preservation in `crates/fireclick-cli/src/hooks.rs` (always archive L2 turns idempotently before returning Stop block decisions).",
             "Stop batching preserves chronological order across retries.",
+            "Stop batching reduces SQLite contention.",
+            "Stop archiving improves recovery reliability.",
+            "Stop batching now preserves chronological order.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -18461,7 +18582,37 @@ Unindented continuation detail that must not be dropped.
             "gen A ack: {gen_a_out}"
         );
 
-        // 2. Generation B opens a new unanswered deployment decision.
+        // 2. Finalize 70 intervening events AND delete hook-state files to prove finalization
+        //    replay protection is durable in SQLite (`fin:<eid>`) rather than an evictable ring!
+        for mid in 0..70 {
+            let _ = handle_hook_with_runtime(
+                &mut rt,
+                HookTarget::Pi,
+                &json!({
+                    "hook_event_name": "agent_end",
+                    "session_id": sid_replay,
+                    "event_id": format!("pi-roam-run-end-mid-{mid}"),
+                    "messages_mode": "incremental",
+                    "require_archive_ack": true,
+                    "messages": [{ "role": "assistant", "content": format!("Mid {mid}") }],
+                    "last_assistant_message": format!("Mid {mid}")
+                }),
+            )
+            .expect("mid stop");
+        }
+        if let Ok(entries) = fs::read_dir(&rt.config.workspace.store_dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("hook-state-")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // 3. Generation B opens a new unanswered deployment decision.
         let gen_b_out = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,

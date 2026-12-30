@@ -216,14 +216,19 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
     assert.equal(hasLoneSurrogate(serialized), false);
     assert.match(serialized, /"__proto__":\{"role":"admin"\}/);
 
-    // Exact 16,384 code-unit boundary truncation.
-    const boundaryStr = `${"x".repeat(16_383)}🚀tail`;
+    // Exact 16,384 code-unit boundary truncation (total length > 16,384, with emoji straddling
+    // the prefix cutoff `16,384 - 15 = 16,369` -> high surrogate at index 16,368!).
+    const boundaryStr = `${"x".repeat(16_368)}🚀${"tail".repeat(10)}`;
     const toolOut = summarizeToolOutputForHook([{ type: "text", text: boundaryStr }]);
     assert.equal(toolOut.length, 1);
     const firstOut = toolOut[0];
     const clippedText =
       firstOut !== undefined && typeof firstOut["text"] === "string" ? firstOut["text"] : "";
     assert.equal(hasLoneSurrogate(clippedText), false);
+    assert.ok(
+      clippedText.length <= 16_384,
+      `clipped tool output must fit strictly within 16,384 units: ${String(clippedText.length)}`,
+    );
     assert.match(clippedText, /\.\.\.\[truncated\]$/);
 
     // Long 40,000-char assistant reply with trailing `### Needs you` decision MUST preserve the tail!
@@ -245,6 +250,10 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
     assert.equal(
       hasLoneSurrogate(typeof stopUserContent === "string" ? stopUserContent : ""),
       false,
+    );
+    assert.ok(
+      typeof stopUserContent === "string" && stopUserContent.length <= 16_384,
+      "clipped user transcript message must fit strictly within 16,384 units",
     );
     assert.match(stopSanitized.lastAssistantMessage, /Header summary line/);
     assert.match(stopSanitized.lastAssistantMessage, /### Needs you/);
@@ -1247,16 +1256,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       );
       assert.equal(seedRes.status, 0, `seed failed: ${seedRes.stderr}`);
 
+      const observedLiveRuns: Array<{
+        readonly stdin: string;
+        readonly stdout: string;
+        readonly exitCode: number;
+      }> = [];
       const liveStarter: RoamMachineProcessStarter<undefined> = {
         start: async (env, options) => {
           const [cmd, ...args] = options.argv;
           assert.ok(cmd !== undefined);
+          let stdinRec = "";
+          const stdoutRecChunks: Buffer[] = [];
           const child = spawn(cmd, args, {
             cwd: env.cwd,
             env: { ...envVars, ...options.env },
             stdio: ["pipe", "pipe", "pipe"],
           });
           child.stdout.on("data", (chunk: Buffer) => {
+            stdoutRecChunks.push(Buffer.from(chunk));
             // Emit 2-byte slices to split 3-byte CJK & 4-byte emoji UTF-8 sequences across chunks!
             for (let i = 0; i < chunk.length; i += 2) {
               options.onStdout(new Uint8Array(chunk.subarray(i, Math.min(i + 2, chunk.length))));
@@ -1265,10 +1282,19 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           child.stderr.on("data", (chunk: Buffer) => options.onStderr?.(new Uint8Array(chunk)));
           const exited = new Promise<number>((res, rej) => {
             child.once("error", rej);
-            child.once("close", (code) => res(code ?? -1));
+            child.once("close", (code) => {
+              const exitCode = code ?? -1;
+              observedLiveRuns.push({
+                stdin: stdinRec,
+                stdout: Buffer.concat(stdoutRecChunks).toString("utf8").trim(),
+                exitCode,
+              });
+              res(exitCode);
+            });
           });
           return {
             write(data) {
+              stdinRec += typeof data === "string" ? data : new TextDecoder().decode(data);
               child.stdin.write(data);
             },
             closeStdin() {
@@ -1346,7 +1372,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
 
       // 3. PostToolUse with exact 16,383+emoji boundary AND lone surrogate in `tool_input` MUST
       //    parse cleanly in compiled Rust and record `src/open.ts` in persisted `edited_files`!
-      const exactBoundary = `${"a".repeat(16_383)}🚀after`;
+      const exactBoundary = `${"a".repeat(16_368)}🚀${"after".repeat(10)}`;
       await bridge.afterTool(
         { id: "tc-open", name: "edit", arguments: { path: "src/open.ts", bad: `x\uD83Dy` } },
         { output: [{ type: "text", text: exactBoundary }] },
@@ -1496,6 +1522,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       };
       const orderedSessionId = formatRoamSessionId("roam-live-1", "conv-ordered");
 
+      const runsBeforeDbFail = observedLiveRuns.length;
       try {
         await bridge.onRunEnd(
           { kind: "answered", taskId: "gen-ord", first: "p1", last: "p3" },
@@ -1505,6 +1532,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       } finally {
         chmodSync(sessionsDbPath, origMode);
       }
+      const failPhaseRuns = observedLiveRuns.slice(runsBeforeDbFail);
+      assert.equal(
+        failPhaseRuns.length,
+        2,
+        `expected exactly 2 subprocess calls (p0 committed, p1 failed -> p2 never spawned): ${JSON.stringify(failPhaseRuns)}`,
+      );
+      assert.equal(failPhaseRuns[0]?.exitCode, 0);
+      assert.deepEqual(JSON.parse(failPhaseRuns[0]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "committed",
+      });
+      assert.equal(
+        failPhaseRuns[1]?.exitCode,
+        0,
+        "degraded SQLite failure must prove exit-0 handling via fireclick_archive_ack=failed",
+      );
+      assert.deepEqual(JSON.parse(failPhaseRuns[1]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "failed",
+      });
       const afterDbFail = readTurns(orderedSessionId);
       assert.deepEqual(
         afterDbFail.map((t) => t.content),
@@ -1514,11 +1559,23 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
 
       // Replay with sessions.db writable -> all 3 pages commit in exact chronological order!
       toggleReadOnlyBeforePage2 = false;
+      const runsBeforeReplay = observedLiveRuns.length;
       await bridge.onRunEnd(
         { kind: "answered", taskId: "gen-ord", first: "p1", last: "p3" },
         threePageApi,
         undefined,
       );
+      const replayRuns = observedLiveRuns.slice(runsBeforeReplay);
+      assert.equal(replayRuns.length, 3);
+      assert.deepEqual(JSON.parse(replayRuns[0]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "already_committed",
+      });
+      assert.deepEqual(JSON.parse(replayRuns[1]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "committed",
+      });
+      assert.deepEqual(JSON.parse(replayRuns[2]?.stdout ?? "{}"), {
+        fireclick_archive_ack: "committed",
+      });
       const afterReplay = readTurns(orderedSessionId);
       assert.deepEqual(
         afterReplay.map((t) => t.content),

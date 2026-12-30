@@ -5738,11 +5738,22 @@ fn strip_inline_fences_from_line(line: &str) -> (String, Option<(u8, usize)>) {
     (out, None)
 }
 
-fn leading_indent_cols(line: &str) -> usize {
-    line.bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .map(|b| if b == b'\t' { 4 } else { 1 })
-        .sum()
+/// CommonMark §4.5: code fences may only be preceded by 0 to 3 ASCII space characters (`U+0020`).
+/// Tabs, 4+ spaces, and Unicode whitespace (such as NBSP `\u{00A0}`) must NOT be stripped before
+/// recognizing a code fence delimiter.
+fn strip_up_to_3_ascii_spaces(line: &str) -> Option<&str> {
+    let mut spaces = 0usize;
+    for (idx, b) in line.bytes().enumerate() {
+        if b == b' ' {
+            spaces += 1;
+            if spaces > 3 {
+                return None;
+            }
+        } else {
+            return Some(&line[idx..]);
+        }
+    }
+    Some("")
 }
 
 /// Removes all fenced code blocks (```` ```...``` ```` and `~~~...~~~`, including indented,
@@ -5760,20 +5771,16 @@ pub fn strip_fenced_code_blocks(prompt: &str) -> String {
 
     for line in norm.split('\n') {
         if let Some((fc, flen)) = in_fence {
-            // CommonMark §4.5: a closing code fence may be indented at most 3 spaces.
-            // Lines indented >= 4 spaces (or starting with a tab) are literal code content.
-            if leading_indent_cols(line) <= 3 {
-                let trimmed = line.trim_start();
-                if let Some((close_fc, close_len)) = count_leading_fence_bytes(trimmed)
-                    && close_fc == fc
-                    && close_len >= flen
-                    && trimmed[close_len..].trim().is_empty()
-                {
-                    in_fence = None;
-                    prev_line_blank = true;
-                } else {
-                    prev_line_blank = false;
-                }
+            if let Some(after_indent) = strip_up_to_3_ascii_spaces(line)
+                && let Some((close_fc, close_len)) = count_leading_fence_bytes(after_indent)
+                && close_fc == fc
+                && close_len >= flen
+                && after_indent[close_len..]
+                    .bytes()
+                    .all(|b| b == b' ' || b == b'\t')
+            {
+                in_fence = None;
+                prev_line_blank = true;
             } else {
                 prev_line_blank = false;
             }
@@ -5802,23 +5809,25 @@ pub fn strip_fenced_code_blocks(prompt: &str) -> String {
                 // past the blockquote and closes cleanly as a complete quoted block.
                 let after_gt = trimmed.trim_start_matches('>');
                 let bq_raw = after_gt.strip_prefix(' ').unwrap_or(after_gt);
-                let bq_indent = leading_indent_cols(bq_raw);
+                let bq_fence_slice = strip_up_to_3_ascii_spaces(bq_raw);
                 let bq_inner = bq_raw.trim_start();
                 if let Some((bfc, bflen)) = blockquote_in_fence {
-                    if bq_indent <= 3
-                        && let Some((close_fc, close_len)) = count_leading_fence_bytes(bq_inner)
+                    if let Some(after_indent) = bq_fence_slice
+                        && let Some((close_fc, close_len)) = count_leading_fence_bytes(after_indent)
                         && close_fc == bfc
                         && close_len >= bflen
-                        && bq_inner[close_len..].trim().is_empty()
+                        && after_indent[close_len..]
+                            .bytes()
+                            .all(|b| b == b' ' || b == b'\t')
                     {
                         blockquote_in_fence = None;
                         blockquote_ended_sentence = true;
                     } else {
                         blockquote_ended_sentence = false;
                     }
-                } else if bq_indent <= 3
-                    && let Some((bfc, bflen)) = count_leading_fence_bytes(bq_inner)
-                    && find_fence_run(&bq_inner[bflen..], bfc, bflen).is_none()
+                } else if let Some(after_indent) = bq_fence_slice
+                    && let Some((bfc, bflen)) = count_leading_fence_bytes(after_indent)
+                    && find_fence_run(&after_indent[bflen..], bfc, bflen).is_none()
                 {
                     blockquote_in_fence = Some((bfc, bflen));
                     blockquote_ended_sentence = false;
