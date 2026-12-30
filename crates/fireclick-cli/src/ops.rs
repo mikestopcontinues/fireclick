@@ -98,6 +98,13 @@ pub enum SkillOp {
         include_drifted: bool,
         rerank: Option<bool>,
     },
+    KbGet {
+        ids: Vec<String>,
+    },
+    KbReanchor {
+        id: String,
+        anchors: Vec<String>,
+    },
     KbRef {
         spec: String,
         anchor: Option<String>,
@@ -286,6 +293,7 @@ impl SkillOp {
                 | Self::SpaceInfo
                 | Self::KbBrief { .. }
                 | Self::KbQuery { .. }
+                | Self::KbGet { .. }
                 | Self::KbRef { .. }
                 | Self::TaskList { .. }
                 | Self::TaskShow { .. }
@@ -427,6 +435,11 @@ impl SkillOp {
                 }
                 ("fc_kb_query".to_string(), Value::Object(m))
             }
+            Self::KbGet { ids } => ("fc_kb_get".to_string(), json!({ "ids": ids })),
+            Self::KbReanchor { id, anchors } => (
+                "fc_kb_reanchor".to_string(),
+                json!({ "id": id, "anchors": anchors }),
+            ),
             Self::KbRef { spec, anchor } => {
                 let mut m = Map::new();
                 m.insert("spec".to_string(), Value::String(spec.clone()));
@@ -882,6 +895,23 @@ impl SkillOp {
                     .unwrap_or(false),
                 rerank: bool_arg(args, &["rerank"]),
             })),
+            "fc_kb_get" => {
+                let mut ids = str_array_arg(args, &["ids"]);
+                for single in str_array_arg(args, &["id"]) {
+                    if !ids.contains(&single) {
+                        ids.push(single);
+                    }
+                }
+                if ids.is_empty() {
+                    return Err(CliError::Usage("missing entry 'id' or 'ids'".into()));
+                }
+                Ok(Some(Self::KbGet { ids }))
+            }
+            "fc_kb_reanchor" => Ok(Some(Self::KbReanchor {
+                id: str_arg(args, &["id", "entry_id", "entryId"])
+                    .ok_or_else(|| CliError::Usage("missing entry 'id'".into()))?,
+                anchors: str_array_arg(args, &["anchors", "anchor"]),
+            })),
             "fc_kb_ref" => Ok(Some(Self::KbRef {
                 spec: str_arg(args, &["spec", "query", "doc"]).unwrap_or_else(|| "index".into()),
                 anchor: str_arg(args, &["anchor", "section"]),
@@ -1159,6 +1189,8 @@ pub enum SkillOut {
     KbBrief(Value),
     KbCheck(Value),
     KbQuery(Value),
+    KbGet(Value),
+    KbReanchor(Value),
     KbRef(Value),
     KbRecord(Value),
     KbSupersede(Value),
@@ -1194,6 +1226,8 @@ impl SkillOut {
             | Self::KbBrief(v)
             | Self::KbCheck(v)
             | Self::KbQuery(v)
+            | Self::KbGet(v)
+            | Self::KbReanchor(v)
             | Self::KbRef(v)
             | Self::KbRecord(v)
             | Self::KbSupersede(v)
@@ -1229,6 +1263,8 @@ impl SkillOut {
             | Self::KbBrief(v)
             | Self::KbCheck(v)
             | Self::KbQuery(v)
+            | Self::KbGet(v)
+            | Self::KbReanchor(v)
             | Self::KbRef(v)
             | Self::KbRecord(v)
             | Self::KbSupersede(v)
@@ -1264,6 +1300,8 @@ impl SkillOut {
             "fc_kb_brief" => Ok(Self::KbBrief(val)),
             "fc_kb_check" => Ok(Self::KbCheck(val)),
             "fc_kb_query" => Ok(Self::KbQuery(val)),
+            "fc_kb_get" => Ok(Self::KbGet(val)),
+            "fc_kb_reanchor" => Ok(Self::KbReanchor(val)),
             "fc_kb_ref" => Ok(Self::KbRef(val)),
             "fc_kb_record" => Ok(Self::KbRecord(val)),
             "fc_kb_supersede" => Ok(Self::KbSupersede(val)),
@@ -1327,6 +1365,46 @@ impl SkillOut {
                     ));
                 }
                 out
+            }
+            Self::KbGet(val) => {
+                let Some(entries) = val.get("entries").and_then(Value::as_array) else {
+                    return format!("{}\n", pretty_json(val));
+                };
+                let missing: Vec<&str> = val
+                    .get("missing_ids")
+                    .and_then(Value::as_array)
+                    .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+                if entries.is_empty() {
+                    if !missing.is_empty() {
+                        return format!("No entries found (missing: {}).\n", missing.join(", "));
+                    }
+                    return "No entries found.\n".to_string();
+                }
+                let mut out = String::new();
+                for e in entries {
+                    let kind = e["kind"].as_str().unwrap_or("fact");
+                    let id = e["id"].as_str().unwrap_or("");
+                    let auth = e["authority"].as_str().unwrap_or("");
+                    let status = e["status"].as_str().unwrap_or("active");
+                    let title = e["title"].as_str().unwrap_or("");
+                    let body = e["body"].as_str().unwrap_or("");
+                    out.push_str(&format!(
+                        "- [{kind}:{id}] ({auth}, {status}) {title}\n  {body}\n"
+                    ));
+                }
+                if !missing.is_empty() {
+                    out.push_str(&format!("Missing IDs: {}\n", missing.join(", ")));
+                }
+                out
+            }
+            Self::KbReanchor(val) => {
+                let id = val["entry"]["id"].as_str().unwrap_or("");
+                let title = val["entry"]["title"].as_str().unwrap_or("");
+                let count = val["entry"]["anchors"].as_array().map_or(0, Vec::len);
+                append_projection_warning(
+                    format!("Reanchored {id} ({title}) with {count} anchor(s)\n"),
+                    val,
+                )
             }
             Self::KbRef(val) => {
                 if let Some(content) = val.get("content").and_then(Value::as_str) {
@@ -1936,6 +2014,13 @@ mod tests {
                 include_drifted: false,
                 rerank: Some(true),
             },
+            SkillOp::KbGet {
+                ids: vec!["rule-money".into(), "dec-1".into()],
+            },
+            SkillOp::KbReanchor {
+                id: "rule-money".into(),
+                anchors: vec!["file:src/money.ts".into()],
+            },
             SkillOp::KbRef {
                 spec: "empirical-analysis#false-zeros".into(),
                 anchor: None,
@@ -2119,7 +2204,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(samples.len(), 30);
+        assert_eq!(samples.len(), 32);
         for op in samples {
             let (tool_name, args) = op.to_mcp_call();
             let decoded = SkillOp::from_mcp_call(&tool_name, &args).expect("valid parse");

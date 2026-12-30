@@ -445,6 +445,87 @@ fn run_git_rev_parse_path(cwd: &Path, flag: &str) -> Option<PathBuf> {
     parse_single_git_path_output(&output.stdout)
 }
 
+/// Resolves the canonical Git common directory (`<main_repo>/.git` or bare `<repo>.git`) for a
+/// reciprocally verified linked Git worktree rooted at `dir`.
+///
+/// Reads `dir/.git` (which MUST be a regular file — never a symlink — containing `gitdir: <path>`),
+/// verifies that the target directory resolves to `<common>/worktrees/<name>`, and verifies that
+/// `<common>/worktrees/<name>/gitdir` is a regular file resolving reciprocally back to
+/// `<canon_dir>/.git`. Returns `None` for non-worktree directories, main repo checkouts (`.git`
+/// directory), or one-way/spoofed `.git` pointers.
+pub fn resolve_verified_git_worktree_common_dir(dir: &Path) -> Option<PathBuf> {
+    let canon_dir = fs_err::canonicalize(dir).ok()?;
+    let dot_git = canon_dir.join(".git");
+    let dot_git_meta = fs_err::symlink_metadata(&dot_git).ok()?;
+    if !dot_git_meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs_err::read_to_string(&dot_git).ok()?;
+    let gd_raw_str = raw.lines().find_map(|line| {
+        let rest = line.strip_prefix("gitdir:")?;
+        let unpadded = rest.strip_prefix(' ').unwrap_or(rest.trim_start());
+        let no_cr = unpadded.strip_suffix('\r').unwrap_or(unpadded);
+        (!no_cr.is_empty()).then_some(no_cr)
+    })?;
+
+    let resolve_candidate = |base: &Path, raw_s: &str| -> Option<PathBuf> {
+        let p = PathBuf::from(raw_s);
+        let joined = if p.is_absolute() { p } else { base.join(p) };
+        if let Ok(c) = fs_err::canonicalize(&joined) {
+            return Some(c);
+        }
+        let trimmed = raw_s.trim();
+        if trimmed != raw_s && !trimmed.is_empty() {
+            let pt = PathBuf::from(trimmed);
+            let joined_t = if pt.is_absolute() { pt } else { base.join(pt) };
+            return fs_err::canonicalize(&joined_t).ok();
+        }
+        None
+    };
+
+    let gd_canon = resolve_candidate(&canon_dir, gd_raw_str)?;
+    if !gd_canon.is_dir() {
+        return None;
+    }
+    let wt_parent = gd_canon.parent()?;
+    if wt_parent.file_name().is_none_or(|n| n != "worktrees") {
+        return None;
+    }
+    let common_dir = wt_parent.parent()?;
+    let canon_common = fs_err::canonicalize(common_dir).ok()?;
+    if !canon_common.is_dir() {
+        return None;
+    }
+
+    let back_ptr_file = gd_canon.join("gitdir");
+    let back_meta = fs_err::symlink_metadata(&back_ptr_file).ok()?;
+    if !back_meta.file_type().is_file() {
+        return None;
+    }
+    let back_raw = fs_err::read_to_string(&back_ptr_file).ok()?;
+    let back_line = back_raw
+        .lines()
+        .next()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.is_empty())?;
+    let canon_back = resolve_candidate(&gd_canon, back_line)?;
+    if canon_back != dot_git {
+        return None;
+    }
+
+    Some(canon_common)
+}
+
+/// Returns `true` iff `worktree_root` is a reciprocally verified linked Git worktree whose
+/// canonical Git common directory matches `expected_common_dir`.
+pub fn is_verified_linked_worktree_of(worktree_root: &Path, expected_common_dir: &Path) -> bool {
+    let Ok(expected_canon) = fs_err::canonicalize(expected_common_dir) else {
+        return false;
+    };
+    resolve_verified_git_worktree_common_dir(worktree_root)
+        .is_some_and(|common| common == expected_canon)
+}
+
 fn resolve_git_roots(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     let toplevel_raw = run_git_rev_parse_path(cwd, "--show-toplevel")?;
     let common_raw = run_git_rev_parse_path(cwd, "--git-common-dir")?;
@@ -2315,6 +2396,85 @@ inbox_dir = "_agent/inbox"
                 assert!(cfg_weird.workspace.is_git_repo);
                 assert_ne!(cfg_weird.workspace.project_id, cfg_a.workspace.project_id);
             }
+        }
+    }
+
+    #[test]
+    fn verified_linked_worktree_requires_reciprocal_gitdir_and_rejects_spoofs_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_repo = dir.path().join("main-repo");
+        let wt_dir = dir.path().join("wt-valid");
+        let spoof_dir = dir.path().join("wt-spoof");
+        let other_repo = dir.path().join("other-repo");
+        std::fs::create_dir_all(&main_repo).expect("mkdir main");
+        std::fs::create_dir_all(&spoof_dir).expect("mkdir spoof");
+        std::fs::create_dir_all(&other_repo).expect("mkdir other");
+        std::fs::write(main_repo.join("README.md"), "hello\n").expect("write readme");
+
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "tester"][..],
+            &["config", "user.email", "tester@example.test"][..],
+            &["add", "-A"][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&main_repo)
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success()
+            );
+        }
+        assert!(
+            Command::new("git")
+                .current_dir(&other_repo)
+                .args(["init", "-q", "-b", "master"])
+                .status()
+                .expect("git init other")
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(&main_repo)
+                .args(["worktree", "add", "-q", "-b", "feat-valid"])
+                .arg(&wt_dir)
+                .status()
+                .expect("git worktree add")
+                .success()
+        );
+
+        let main_common = fs_err::canonicalize(main_repo.join(".git")).expect("canon main .git");
+        let other_common = fs_err::canonicalize(other_repo.join(".git")).expect("canon other .git");
+
+        // Real linked worktree resolves reciprocally to `main_repo/.git`.
+        assert_eq!(
+            resolve_verified_git_worktree_common_dir(&wt_dir),
+            Some(main_common.clone())
+        );
+        assert!(is_verified_linked_worktree_of(&wt_dir, &main_common));
+        assert!(!is_verified_linked_worktree_of(&wt_dir, &other_common));
+
+        // Main checkout has a `.git` directory (not a linked worktree `.git` file).
+        assert_eq!(resolve_verified_git_worktree_common_dir(&main_repo), None);
+        assert!(!is_verified_linked_worktree_of(&main_repo, &main_common));
+
+        // Spoofed directory copying the valid worktree's `.git` pointer fails reciprocal check.
+        let wt_dot_git_raw = std::fs::read_to_string(wt_dir.join(".git")).expect("read wt .git");
+        std::fs::write(spoof_dir.join(".git"), &wt_dot_git_raw).expect("write spoof .git");
+        assert_eq!(resolve_verified_git_worktree_common_dir(&spoof_dir), None);
+        assert!(!is_verified_linked_worktree_of(&spoof_dir, &main_common));
+
+        // Symlinked `.git` file pointing at a real worktree's `.git` file MUST be rejected!
+        #[cfg(unix)]
+        {
+            let sym_dir = dir.path().join("wt-symlink-spoof");
+            std::fs::create_dir_all(&sym_dir).expect("mkdir sym_dir");
+            std::os::unix::fs::symlink(wt_dir.join(".git"), sym_dir.join(".git"))
+                .expect("symlink .git");
+            assert_eq!(resolve_verified_git_worktree_common_dir(&sym_dir), None);
+            assert!(!is_verified_linked_worktree_of(&sym_dir, &main_common));
         }
     }
 }

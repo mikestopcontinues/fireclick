@@ -291,3 +291,14 @@ echo '{"ok":true}'
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("6. Pi isPureReadOnlySearchCommand rejects sort pipelines (including abbreviated --out) and keeps pure rg search true", async () => {
+  const { isPureReadOnlySearchCommand } = await import("../plugins/pi/index.ts");
+  assert.equal(isPureReadOnlySearchCommand("cat input | sort --out output"), false);
+  assert.equal(isPureReadOnlySearchCommand("cat input | sort -o output"), false);
+  assert.equal(isPureReadOnlySearchCommand("cat input | sort --compress-prog=sh"), false);
+  assert.equal(isPureReadOnlySearchCommand("cat input | sort"), false);
+  assert.equal(isPureReadOnlySearchCommand("file --co magic"), false);
+  assert.equal(isPureReadOnlySearchCommand("rg -l keyrouter ~/Code/repo ~/.pi/agent"), true);
+  assert.equal(isPureReadOnlySearchCommand("rg -l keyrouter ~/Code/repo | head -n 20"), true);
+});

@@ -641,7 +641,7 @@ fn five_harness_hooks_wire_contracts_guardrails_overlap_drift_and_stop() -> Test
                 "hookEventName": "PreInvocation",
                 "conversationId": "agy-conv-1",
                 "workspacePaths": [repo],
-                "invocationNum": 1,
+                "invocationNum": 0,
                 "lastUserInput": "Inspect server"
             })
             .to_string(),
@@ -681,7 +681,7 @@ fn five_harness_hooks_wire_contracts_guardrails_overlap_drift_and_stop() -> Test
     )?;
     assert_eq!(agy_post.stdout.trim(), "{}");
 
-    // Immediately following PreInvocation(invocationNum=2) drains `[fc_anchor_drift]` + file update via injectSteps!
+    // Immediately following PreInvocation(invocationNum=1) drains `[fc_anchor_drift]` + file update via injectSteps!
     let agy_pre2 = run_cli(
         &repo,
         &fc_home,
@@ -692,7 +692,7 @@ fn five_harness_hooks_wire_contracts_guardrails_overlap_drift_and_stop() -> Test
                 "hookEventName": "PreInvocation",
                 "conversationId": "agy-conv-1",
                 "workspacePaths": [repo],
-                "invocationNum": 2,
+                "invocationNum": 1,
                 "lastUserInput": "Inspect server"
             })
             .to_string(),
@@ -925,7 +925,32 @@ fn layer_aware_mcp_server_and_hard_task_gates() -> TestResult {
         framed_in.push_str(&format!("Content-Length: {}\r\n\r\n{s}", s.len()));
     }
 
-    let out_full = run_cli(&repo, &fc_home, &["mcp"], &[], Some(&framed_in))?;
+    // Log an authenticated human prompt in `sess-mcp-fee` so MCP `fc_decide(answer)` verifies
+    // against a live user prompt instead of relying on a 0-prompt fail-open bypass.
+    let fee_prompt = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude-code"],
+        &[],
+        Some(
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-mcp-fee",
+                "cwd": repo,
+                "prompt": "Use half-up rounding."
+            })
+            .to_string(),
+        ),
+    )?;
+    assert_eq!(fee_prompt.code, 0, "stderr: {}", fee_prompt.stderr);
+
+    let out_full = run_cli(
+        &repo,
+        &fc_home,
+        &["mcp"],
+        &[("FIRECLICK_SESSION_ID", "sess-mcp-fee")],
+        Some(&framed_in),
+    )?;
     assert_eq!(out_full.code, 0, "stderr: {}", out_full.stderr);
 
     // Parse Content-Length framed responses.
@@ -2075,6 +2100,7 @@ fn round1_subtractive_and_consensus_mechanisms_end_to_end() -> TestResult {
         &[
             ("FIRECLICK_EXP_SUBTRACTIVE_DIET", "1"),
             ("FIRECLICK_EXP_R1_CONSENSUS", "1"),
+            ("FIRECLICK_SESSION_ID", "sess-r1-1"),
         ],
         Some(&setup_rpc),
     )?;
@@ -5375,7 +5401,7 @@ fn agy_audit_1a_delta_brief_worktree_collapse_plugin_lazy_and_dedupe()
     git_commit_all(&repo, "add readme")?;
     let pre_clean = json!({
         "hookEventName": "PreInvocation",
-        "invocationNum": 1,
+        "invocationNum": 0,
         "conversationId": "agy-1a-conv-1",
         "workspacePaths": [canon_repo, canon_wt_container],
         "prompt": "Next step"
@@ -5511,7 +5537,7 @@ fn agy_audit_1a_delta_brief_worktree_collapse_plugin_lazy_and_dedupe()
     assert_eq!(edit2.code, 0);
     let drain_payload = json!({
         "hookEventName": "PreInvocation",
-        "invocationNum": 2,
+        "invocationNum": 1,
         "conversationId": "agy-1a-conv-1",
         "workspacePaths": [canon_repo],
         "prompt": "Continue"
@@ -5553,7 +5579,7 @@ fn agy_audit_1a_delta_brief_worktree_collapse_plugin_lazy_and_dedupe()
     )?;
     let scratch_pre = json!({
         "hookEventName": "PreInvocation",
-        "invocationNum": 1,
+        "invocationNum": 0,
         "conversationId": "agy-scratch-conv-9",
         "workspacePaths": [canon_scratch],
         "prompt": "Check router decision"
@@ -6976,8 +7002,26 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
         "expected numbered list prefix stripped from auto-captured title, got: {orig_title:?}"
     );
 
-    // 2. Superseding that rule via `fc_batch` with `rule_effect: "block"` and file anchor WITHOUT
-    //    `freeze_paths: true` must coerce to `verify` (preventing self-lockout on compliant edits!).
+    // 2. Superseding that human_stated rule via `fc_batch` with authenticated human authorization
+    //    and `rule_effect: "block"` + file anchor WITHOUT `freeze_paths: true` must coerce to
+    //    `verify` (preventing self-lockout on compliant edits!).
+    let auth_sup_quote = format!("Please supersede {orig_id} to exact BigInt rounding.");
+    let auth_sup_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-r18-sup",
+        "prompt": auth_sup_quote,
+    })
+    .to_string();
+    let auth_sup_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&auth_sup_payload),
+    )?;
+    assert_eq!(auth_sup_out.code, 0, "stderr: {}", auth_sup_out.stderr);
+
     let rpc = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}).to_string(),
         json!({
@@ -6990,6 +7034,7 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
                         "title": "Exact BigInt half-even fee bps rounding",
                         "body": "NEVER use floating-point arithmetic for fee basis points; use BigInt half-even.",
                         "rule_effect": "block",
+                        "source_quote": auth_sup_quote,
                         "anchors": ["file:src/settlement-batch.mjs"]
                     }
                 }
@@ -7003,7 +7048,10 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
         &repo,
         &fc_home,
         &["mcp"],
-        &[("FIRECLICK_LLM_MODE", "off")],
+        &[
+            ("FIRECLICK_LLM_MODE", "off"),
+            ("FIRECLICK_SESSION_ID", "sess-r18-sup"),
+        ],
         Some(&rpc),
     )?;
     assert_eq!(mcp_out.code, 0, "stderr: {}", mcp_out.stderr);
@@ -7032,6 +7080,27 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
         .as_str()
         .expect("superseded entry id")
         .to_string();
+    let auth_freeze_quote = format!("Please supersede {coerced_id} to freeze settlement-batch.");
+    let auth_freeze_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": repo.to_string_lossy(),
+        "session_id": "sess-r18-sup",
+        "prompt": auth_freeze_quote,
+    })
+    .to_string();
+    let auth_freeze_out = run_cli(
+        &repo,
+        &fc_home,
+        &["hook", "claude"],
+        &[("FIRECLICK_LLM_MODE", "off")],
+        Some(&auth_freeze_payload),
+    )?;
+    assert_eq!(
+        auth_freeze_out.code, 0,
+        "stderr: {}",
+        auth_freeze_out.stderr
+    );
+
     let rpc_freeze = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}).to_string(),
         json!({
@@ -7045,6 +7114,7 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
                         "body": "Do not edit src/settlement-batch.mjs.",
                         "rule_effect": "block",
                         "freeze_paths": true,
+                        "source_quote": auth_freeze_quote,
                         "anchors": ["file:src/settlement-batch.mjs"]
                     }
                 }
@@ -7058,7 +7128,10 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
         &repo,
         &fc_home,
         &["mcp"],
-        &[("FIRECLICK_LLM_MODE", "off")],
+        &[
+            ("FIRECLICK_LLM_MODE", "off"),
+            ("FIRECLICK_SESSION_ID", "sess-r18-sup"),
+        ],
         Some(&rpc_freeze),
     )?;
     assert_eq!(freeze_out.code, 0, "stderr: {}", freeze_out.stderr);

@@ -979,6 +979,13 @@ pub fn inspect_host_health(
     }
 }
 
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 fn verify_sha256_hex(
     bytes: &[u8],
     sidecar_text: &str,
@@ -1134,6 +1141,61 @@ fn extract_tar_gz_safe(archive_bytes: &[u8], stage_dir: &Path) -> Result<(), Cli
         )));
     }
     Ok(())
+}
+
+struct BinaryInstallOutcome {
+    binary_updated: bool,
+    binary_changed: bool,
+    action: UpdateActionResult,
+}
+
+fn reconcile_binary_from_staged_file(
+    src_bin: &Path,
+    dest_bin: &Path,
+    prev_bin_sha: Option<&str>,
+    prev_bin_exec: bool,
+    target_version: &str,
+    updated_detail: String,
+) -> Result<BinaryInstallOutcome, CliError> {
+    let new_bin_sha = file_sha256_hex(src_bin);
+    let sha_matches = prev_bin_sha.is_some() && prev_bin_sha == new_bin_sha.as_deref();
+    if sha_matches && prev_bin_exec {
+        return Ok(BinaryInstallOutcome {
+            binary_updated: false,
+            binary_changed: false,
+            action: UpdateActionResult {
+                target: "binary".to_string(),
+                status: "up_to_date".to_string(),
+                detail: format!(
+                    "binary SHA-256 unchanged at v{target_version} (skipping reinstall & MCP recycle)"
+                ),
+            },
+        });
+    }
+    install_binary_atomically(src_bin, dest_bin)?;
+    if sha_matches {
+        Ok(BinaryInstallOutcome {
+            binary_updated: true,
+            binary_changed: false,
+            action: UpdateActionResult {
+                target: "binary".to_string(),
+                status: "updated".to_string(),
+                detail: format!(
+                    "repaired non-executable binary permissions at v{target_version} (SHA-256 unchanged; skipping MCP recycle)"
+                ),
+            },
+        })
+    } else {
+        Ok(BinaryInstallOutcome {
+            binary_updated: true,
+            binary_changed: true,
+            action: UpdateActionResult {
+                target: "binary".to_string(),
+                status: "updated".to_string(),
+                detail: updated_detail,
+            },
+        })
+    }
 }
 
 fn install_binary_atomically(src_bin: &Path, dest_bin: &Path) -> Result<(), CliError> {
@@ -1717,6 +1779,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
 
     let mut actions = Vec::new();
     let mut binary_updated = false;
+    let mut binary_changed = false;
     let mut plugins_updated = false;
 
     let release_base = opts
@@ -1728,8 +1791,12 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
 
     // 1. Update binary.
     if !opts.plugins_only {
+        let dest_bin = paths.installed_binary_path();
+        let prev_bin_sha = file_sha256_hex(&dest_bin);
+        let prev_bin_exec = is_executable_file(&dest_bin);
         let need_bin = opts.force
             || !previous_health.installed_binary_exists
+            || !prev_bin_exec
             || previous_health.installed_binary_version.as_deref() != Some(target_version.as_str());
 
         if !need_bin {
@@ -1745,6 +1812,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                 detail: format!("[dry-run] would install v{target_version}"),
             });
             binary_updated = true;
+            binary_changed = true;
         } else if let Some(ref repo) = opts.from_repo {
             let repo_bin = repo.join("target/release/fireclick");
             if !is_executable_file(&repo_bin) {
@@ -1753,13 +1821,17 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     repo_bin.display()
                 )));
             }
-            install_binary_atomically(&repo_bin, &paths.installed_binary_path())?;
-            binary_updated = true;
-            actions.push(UpdateActionResult {
-                target: "binary".to_string(),
-                status: "updated".to_string(),
-                detail: format!("installed v{target_version} from {}", repo_bin.display()),
-            });
+            let outcome = reconcile_binary_from_staged_file(
+                &repo_bin,
+                &dest_bin,
+                prev_bin_sha.as_deref(),
+                prev_bin_exec,
+                &target_version,
+                format!("installed v{target_version} from {}", repo_bin.display()),
+            )?;
+            binary_updated = outcome.binary_updated;
+            binary_changed = outcome.binary_changed;
+            actions.push(outcome.action);
         } else {
             let asset = platform_binary_asset()?;
             let archive_bytes =
@@ -1779,14 +1851,19 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     "downloaded archive {asset} did not contain top-level `fireclick` binary"
                 )));
             }
-            install_binary_atomically(&extracted_bin, &paths.installed_binary_path())?;
+            let outcome_res = reconcile_binary_from_staged_file(
+                &extracted_bin,
+                &dest_bin,
+                prev_bin_sha.as_deref(),
+                prev_bin_exec,
+                &target_version,
+                format!("downloaded & verified {asset} (v{target_version})"),
+            );
             let _ = fs::remove_dir_all(&stage_dir);
-            binary_updated = true;
-            actions.push(UpdateActionResult {
-                target: "binary".to_string(),
-                status: "updated".to_string(),
-                detail: format!("downloaded & verified {asset} (v{target_version})"),
-            });
+            let outcome = outcome_res?;
+            binary_updated = outcome.binary_updated;
+            binary_changed = outcome.binary_changed;
+            actions.push(outcome.action);
         }
     }
 
@@ -1978,8 +2055,8 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         }
     }
 
-    // 4. Recycle stale local MCP processes when the binary changed (or --force).
-    let mcp_recycled = if !opts.dry_run && (binary_updated || opts.force) {
+    // 4. Gracefully signal stale local MCP processes ONLY when the installed binary actually changed.
+    let mcp_recycled = if !opts.dry_run && !opts.plugins_only && binary_changed {
         recycle_mcp_processes()
     } else {
         0
@@ -2101,8 +2178,18 @@ pub fn render_update_human(report: &UpdateReport) -> String {
     }
     if report.mcp_recycled > 0 {
         out.push_str(&format!(
-            "  - {:<12} {:<10} signaled {} running MCP process(es) to respawn\n",
+            "  - {:<12} {:<10} gracefully signaled {} stale MCP process(es) with SIGTERM to drain & respawn\n",
             "mcp", "recycled", report.mcp_recycled
+        ));
+    } else if !report.dry_run && report.binary_updated {
+        out.push_str(&format!(
+            "  - {:<12} {:<10} 0 running MCP process(es) signaled\n",
+            "mcp", "recycled"
+        ));
+    } else if !report.dry_run {
+        out.push_str(&format!(
+            "  - {:<12} {:<10} skipped recycling (installed binary unchanged)\n",
+            "mcp", "kept"
         ));
     }
     out.push('\n');
@@ -2157,5 +2244,169 @@ mod tests {
         );
         assert_eq!(parse_harness_list(&["all".into()]).ok(), Some(Vec::new()));
         assert!(parse_harness_list(&["unknown-harness".into()]).is_err());
+    }
+
+    #[test]
+    fn update_skips_binary_reinstall_and_mcp_recycle_when_sha256_identical_or_plugins_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        for d in [
+            ".claude-plugin",
+            ".agents/plugins",
+            "plugins/antigravity",
+            "plugins/claude-code/.claude-plugin",
+            "plugins/codex/.codex-plugin",
+            "plugins/grok/.grok-plugin",
+            "plugins/pi",
+            "target/release",
+        ] {
+            fs::create_dir_all(repo.join(d)).expect("mkdir");
+        }
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.8.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(
+            repo.join("plugins/antigravity/plugin.json"),
+            r#"{"name":"fireclick","version":"0.8.0"}"#,
+        )
+        .expect("write agy manifest");
+        fs::write(
+            repo.join("plugins/pi/package.json"),
+            r#"{"name":"fireclick-pi","version":"0.8.0"}"#,
+        )
+        .expect("write pi pkg");
+        fs::write(
+            repo.join("plugins/pi/index.ts"),
+            "export default () => {};\n",
+        )
+        .expect("write pi index");
+
+        let bin_body = "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.8.0\"}'\n";
+        let repo_bin = repo.join("target/release/fireclick");
+        fs::write(&repo_bin, bin_body).expect("write repo bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&repo_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let home = tmp.path().join("home");
+        let fc_home = home.join(".agents/fireclick");
+        fs::create_dir_all(fc_home.join("bin")).expect("mkdir bin");
+        let installed_bin = fc_home.join("bin/fireclick");
+        fs::write(&installed_bin, bin_body).expect("seed identical installed bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let paths = HostPaths {
+            home_dir: home,
+            fireclick_home: fc_home,
+            path_env: "/usr/bin:/bin".to_string(),
+        };
+
+        // 1. `--from-repo --force` with identical binary SHA-256 must NOT mark binary_updated or recycle MCP.
+        let same_sha_rep = run_update(
+            &paths,
+            &UpdateOptions {
+                from_repo: Some(repo.clone()),
+                force: true,
+                harnesses: vec![HarnessKind::Antigravity],
+                ..UpdateOptions::default()
+            },
+        )
+        .expect("same-sha force update");
+        assert!(
+            !same_sha_rep.binary_updated,
+            "identical binary SHA-256 must not mark binary_updated"
+        );
+        assert_eq!(same_sha_rep.mcp_recycled, 0);
+        assert!(render_update_human(&same_sha_rep).contains("skipped recycling"));
+
+        // 2. `--plugins-only --force` must NOT recycle MCP processes.
+        let plugins_only_rep = run_update(
+            &paths,
+            &UpdateOptions {
+                from_repo: Some(repo.clone()),
+                plugins_only: true,
+                force: true,
+                harnesses: vec![HarnessKind::Antigravity],
+                ..UpdateOptions::default()
+            },
+        )
+        .expect("plugins-only force update");
+        assert!(!plugins_only_rep.binary_updated);
+        assert_eq!(plugins_only_rep.mcp_recycled, 0);
+
+        // 3. When the repo binary bytes actually change, `--from-repo --force` installs it and marks binary_updated=true.
+        fs::write(
+            &repo_bin,
+            "#!/bin/sh\n# v2\necho '{\"name\":\"fireclick\",\"version\":\"0.8.0\"}'\n",
+        )
+        .expect("update repo bin bytes");
+        let changed_rep = run_update(
+            &paths,
+            &UpdateOptions {
+                from_repo: Some(repo.clone()),
+                force: true,
+                harnesses: vec![HarnessKind::Antigravity],
+                ..UpdateOptions::default()
+            },
+        )
+        .expect("changed-sha force update");
+        assert!(changed_rep.binary_updated);
+        assert_eq!(file_sha256_hex(&installed_bin), file_sha256_hex(&repo_bin));
+
+        // 4. M6 regression: if installed binary has identical SHA-256 but loses executable bits
+        //    (e.g., 0o644), `run_update` MUST repair executable permissions instead of skipping!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o644))
+                .expect("strip exec bit");
+            assert!(
+                !is_executable_file(&installed_bin),
+                "precondition: installed binary must be non-executable"
+            );
+
+            let repair_rep = run_update(
+                &paths,
+                &UpdateOptions {
+                    from_repo: Some(repo),
+                    force: true,
+                    harnesses: vec![HarnessKind::Antigravity],
+                    ..UpdateOptions::default()
+                },
+            )
+            .expect("permission-repair force update");
+            assert!(
+                repair_rep.binary_updated,
+                "repairing non-executable binary must report binary_updated=true"
+            );
+            assert_eq!(
+                repair_rep.mcp_recycled, 0,
+                "permission-only repair on identical SHA-256 must not recycle MCP processes"
+            );
+            assert!(
+                is_executable_file(&installed_bin),
+                "installed binary must be executable again after repair"
+            );
+            assert!(
+                repair_rep.health.installed_binary_exists,
+                "final host health must report installed binary healthy"
+            );
+            assert!(
+                repair_rep
+                    .actions
+                    .iter()
+                    .any(|a| a.target == "binary" && a.status == "updated"),
+                "expected updated binary action on permission repair, got: {:?}",
+                repair_rep.actions
+            );
+        }
     }
 }

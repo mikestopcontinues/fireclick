@@ -1194,7 +1194,7 @@ function buildToolDefinitions(
   const core4SearchTool = def(
     "fc_search",
     "Search KB, Docs & Sessions",
-    "Read-only search/read across `kb` (project + damped global user memory, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `docs` (indexed workspace Markdown documents), and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`).",
+    "Read-only search/read across `kb` (project + damped global user memory, exact `id`/`ids` lookup, sibling `project` peek, `#anchor` `mode='ref'`, or `mode='brief'`), `docs` (indexed workspace Markdown documents), and `sessions` (redacted L2 `search`/`episodes`/`list`/`read`).",
     {
       type: "object",
       properties: {
@@ -1203,14 +1203,26 @@ function buildToolDefinitions(
           enum: ["kb", "docs", "sessions", "ref", "brief", "session_read"],
         },
         query: { type: "string" },
+        id: {
+          type: "string",
+          description: "Exact L1 entry ID for direct lookup when target='kb'.",
+        },
+        ids: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Exact L1 entry IDs for direct lookup when target='kb' (bypasses fuzzy/FTS search).",
+        },
         mode: {
           type: "string",
-          enum: ["query", "brief", "ref", "search", "episodes", "list", "read"],
+          enum: ["query", "brief", "ref", "check", "search", "episodes", "list", "read"],
         },
         anchor: { type: "string" },
         kind: { type: "string", enum: ["fact", "decision", "rule"] },
         scope: { type: "string" },
         project: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        files: { type: "array", items: { type: "string" } },
         file: { type: "string" },
         path: { type: "string" },
         heading: { type: "string" },
@@ -1219,8 +1231,12 @@ function buildToolDefinitions(
         lens: { type: "string", enum: ["code", "research", "security", "skeptic", "verifier"] },
         task_id: { type: "string" },
         session_id: { type: "string" },
+        harness: { type: "string" },
         episodes_only: { type: "boolean" },
         unresolved_only: { type: "boolean" },
+        include_drifted: { type: "boolean" },
+        rerank: { type: "boolean" },
+        include_memories: { type: "boolean" },
         from_seq: { type: "integer" },
         to_seq: { type: "integer" },
         sort_by: { type: "string", enum: ["relevance", "newest"] },
@@ -1234,10 +1250,40 @@ function buildToolDefinitions(
   const batchProps = isRecord(batchTool.parameters["properties"])
     ? batchTool.parameters["properties"]
     : {};
+  const reanchorSchema = {
+    type: "object",
+    required: ["id", "anchors"],
+    description:
+      "Mechanically update code anchors on an existing L1 entry (allowed on `human_decided`; preserves title, body, authority, and source_quote untouched).",
+    properties: {
+      id: { type: "string" },
+      anchors: { type: "array", items: { type: "string" } },
+    },
+  };
+  const validationSchema = {
+    type: "object",
+    required: ["kind", "verdict"],
+    properties: {
+      task_id: { type: "string" },
+      kind: { type: "string", enum: ["code", "research"] },
+      round: { type: "integer" },
+      verdict: { type: "string", enum: ["pass", "fail"] },
+      critical: { type: "integer" },
+      high: { type: "integer" },
+      medium: { type: "integer" },
+      low: { type: "integer" },
+      diff_sha: { type: "string" },
+      validator_model: { type: "string" },
+      systemic_root_cause: { type: "string" },
+      data_check_evidence: { type: "string" },
+      triaged_medium_low: { type: "array", items: { type: "object" } },
+      findings: { type: "array", items: { type: "object" } },
+    },
+  };
   const core4BatchTool = def(
     "fc_batch",
     "Fireclick Atomic Batch",
-    "Atomic single or batched state mutations: record/supersede/withdraw L1 `entries` (or `entry`/`supersede`), open/preanswer/answer/reject `decisions` (or `decision`), upsert/transition `tasks` (or `task`/`transition`), or answer `secretary_answer`.",
+    "Atomic single or batched state mutations: record/supersede/reanchor/withdraw L1 `entries` (`entry`/`supersede`/`reanchor`/`reanchors`/`withdraw_id`/`withdraw_ids`), open/preanswer/answer/reject `decisions` (`decision`), upsert/transition `tasks` (`task`/`transition`), record `validation`/`validations`, draft `docs_inbox`, or answer `secretary_answer`.",
     {
       type: "object",
       properties: {
@@ -1248,6 +1294,8 @@ function buildToolDefinitions(
         supersede: isRecord(batchProps["supersedes"])
           ? batchProps["supersedes"]["items"]
           : { type: "object" },
+        reanchor: reanchorSchema,
+        reanchors: { type: "array", items: reanchorSchema },
         decision: isRecord(batchProps["decisions"])
           ? batchProps["decisions"]["items"]
           : { type: "object" },
@@ -1255,29 +1303,18 @@ function buildToolDefinitions(
         transition: isRecord(batchProps["transitions"])
           ? batchProps["transitions"]["items"]
           : { type: "object" },
-        validation: {
-          type: "object",
-          required: ["verdict"],
-          properties: {
-            task_id: { type: "string" },
-            kind: { type: "string", enum: ["code", "research"] },
-            round: { type: "integer" },
-            verdict: { type: "string", enum: ["pass", "fail"] },
-            critical: { type: "integer" },
-            high: { type: "integer" },
-            medium: { type: "integer" },
-            low: { type: "integer" },
-            diff_sha: { type: "string" },
-            validator_model: { type: "string" },
-            systemic_root_cause: { type: "string" },
-            data_check_evidence: { type: "string" },
-            triaged_medium_low: { type: "array", items: { type: "object" } },
-            findings: { type: "array", items: { type: "string" } },
-          },
+        validation: validationSchema,
+        validations: { type: "array", items: validationSchema },
+        withdraw_id: {
+          type: "string",
+          description: "Withdraw an obsolete L1 entry by id.",
         },
-        validations: { type: "array", items: { type: "object" } },
-        withdraw_id: { type: "string" },
-        reason: { type: "string" },
+        withdraw_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Withdraw multiple obsolete L1 entries by id.",
+        },
+        owner: { type: "string" },
         secretary_answer: {
           type: "object",
           required: ["project", "decision_id", "answer"],
@@ -1298,7 +1335,7 @@ function buildToolDefinitions(
         },
       },
     },
-    "Atomically record/supersede entries, decide, write docs_inbox, or upsert/transition tasks",
+    "Atomically record/supersede/reanchor/withdraw entries, decide, validate, write docs_inbox, or upsert/transition tasks",
   );
 
   if (arch === "code-hot3" || arch === "hot3-code") {
@@ -1306,6 +1343,388 @@ function buildToolDefinitions(
   }
 
   return [core4StatusTool, core4SearchTool, core4BatchTool, codeTool];
+}
+
+const READ_ONLY_SEARCH_CMDS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "fd",
+  "fdfind",
+  "find",
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "cut",
+  "tr",
+  "pwd",
+  "which",
+  "stat",
+  "file",
+  "basename",
+  "dirname",
+  "realpath",
+  "readlink",
+]);
+
+const PIPE_FILTER_CMDS = new Set(["true"]);
+
+function isReadOnlyGitArgs(args: string[]): boolean {
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i] ?? "";
+    if (arg === "-C" || arg === "--git-dir" || arg === "--work-tree") {
+      if (i + 1 >= args.length) return false;
+      i += 2;
+      continue;
+    }
+    if (
+      arg === "--no-pager" ||
+      arg === "-P" ||
+      arg === "--no-optional-locks" ||
+      arg.startsWith("--git-dir=") ||
+      arg.startsWith("--work-tree=")
+    ) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return false;
+    }
+    break;
+  }
+  const sub = args[i];
+  if (sub === undefined) return false;
+  const subArgs = args.slice(i + 1);
+  if (sub === "status" || sub === "rev-parse") {
+    return true;
+  }
+  if (sub === "diff" || sub === "log" || sub === "show") {
+    for (const arg of subArgs) {
+      if (arg === "--") break;
+      if (arg === "--output" || arg.startsWith("--output=") || arg === "--ext-diff") {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (sub === "branch") {
+    let sawList = false;
+    for (const arg of subArgs) {
+      if (arg === "--") break;
+      if (arg === "--list") {
+        sawList = true;
+        continue;
+      }
+      if (
+        arg === "-d" ||
+        arg === "-D" ||
+        arg === "--delete" ||
+        arg.startsWith("--d") ||
+        arg === "-m" ||
+        arg === "-M" ||
+        arg === "--move" ||
+        arg.startsWith("--mo") ||
+        arg === "-c" ||
+        arg === "-C" ||
+        arg === "--copy" ||
+        arg.startsWith("--cop") ||
+        arg === "-f" ||
+        arg === "--force" ||
+        arg.startsWith("--forc") ||
+        arg === "-u" ||
+        arg === "--set-upstream-to" ||
+        arg.startsWith("--set-upstream-to=") ||
+        arg.startsWith("--se") ||
+        arg === "--unset-upstream" ||
+        arg.startsWith("--u") ||
+        arg === "--edit-description" ||
+        arg.startsWith("--e") ||
+        arg === "--create-reflog" ||
+        arg.startsWith("--cr") ||
+        (/^-[A-Za-z]+$/.test(arg) && /[dDmMcCfu]/.test(arg))
+      ) {
+        return false;
+      }
+    }
+    return sawList;
+  }
+  return false;
+}
+
+const FIND_MUTATING_FLAGS = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-delete",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
+
+function tokenizeShellSegment(seg: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inTok = false;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i] ?? "";
+    if (escaped) {
+      cur += ch;
+      inTok = true;
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < seg.length) {
+        const next = seg[i + 1] ?? "";
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          cur += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') inDouble = false;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      inTok = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      inTok = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inTok) {
+        tokens.push(cur);
+        cur = "";
+        inTok = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inTok = true;
+  }
+  if (inTok) tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * Splits a shell command into segments outside single/double quotes while rejecting any unquoted
+ * redirection (`<`, `>`), single background operator (`&`, `&&&`), or unclosed quote.
+ */
+function splitUnquotedReadOnlySegments(cmd: string): string[] | null {
+  const segments: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i] ?? "";
+    if (escaped) {
+      cur += `\\${ch}`;
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      cur += ch;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        cur += `\\${cmd[i + 1] ?? ""}`;
+        i += 1;
+        continue;
+      }
+      cur += ch;
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      cur += ch;
+      continue;
+    }
+    // Reject any unquoted redirection (`>`, `>>`, `>|`, `&>`, `1>`, `2>`, `<`, `<<`).
+    if (ch === "<" || ch === ">") {
+      return null;
+    }
+    // Reject single `&` (background operator) and `&&&`; split only on paired `&&`.
+    if (ch === "&") {
+      const next = cmd[i + 1];
+      const next2 = cmd[i + 2];
+      if (next === "&" && next2 !== "&") {
+        const seg = cur.trim();
+        if (seg.length > 0) segments.push(seg);
+        cur = "";
+        i += 1;
+        continue;
+      }
+      return null;
+    }
+    if (ch === "|") {
+      const seg = cur.trim();
+      if (seg.length > 0) segments.push(seg);
+      cur = "";
+      if (cmd[i + 1] === "|") i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      const seg = cur.trim();
+      if (seg.length > 0) segments.push(seg);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (inSingle || inDouble || escaped) return null;
+  const tail = cur.trim();
+  if (tail.length > 0) segments.push(tail);
+  return segments;
+}
+
+/**
+ * Strictly conservative classifier returning `true` ONLY when `cmd` is provably a pure read-only
+ * search/inspection command with zero command/process substitution, zero output redirections,
+ * zero background operators, and zero mutating or execution flags.
+ */
+export function isPureReadOnlySearchCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (trimmed.length === 0) return false;
+
+  // Reject command substitution (`$(...)` or backticks) and process substitution (`<(...)` / `>(...)`).
+  if (trimmed.includes("$(") || trimmed.includes("`") || /[<>]\(/.test(trimmed)) {
+    return false;
+  }
+
+  // Strip ONLY exact harmless fd-to-fd duplication (`2>&1`, `1>&2`) and `/dev/null` sinks.
+  const withoutSafeRedir = trimmed.replace(
+    /(?:^|\s)(?:[12]?>&[12]|[12]?>>?\s*\/dev\/null)(?=\s|$)/g,
+    " ",
+  );
+
+  const segments = splitUnquotedReadOnlySegments(withoutSafeRedir);
+  if (segments === null || segments.length === 0) return false;
+
+  let sawReadOnlySearch = false;
+  for (const [idx, seg] of segments.entries()) {
+    const cleaned = seg.replace(/^[(\s]+/, "").replace(/[)\s]+$/, "");
+    if (cleaned.length === 0) return false;
+    const tokens = tokenizeShellSegment(cleaned);
+    let pos = 0;
+    while (pos < tokens.length) {
+      const tok = tokens[pos] ?? "";
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        pos += 1;
+        continue;
+      }
+      if (tok === "env") {
+        // Reject `env -S` or any flags that could inject arbitrary commands.
+        const next = tokens[pos + 1];
+        if (next !== undefined && next.startsWith("-")) return false;
+        pos += 1;
+        continue;
+      }
+      break;
+    }
+    const firstTok = tokens[pos] ?? "";
+    const baseCmd = firstTok.includes("/")
+      ? firstTok.slice(firstTok.lastIndexOf("/") + 1)
+      : firstTok;
+    if (baseCmd.length === 0) return false;
+    const args = tokens.slice(pos + 1);
+
+    if (baseCmd === "git") {
+      if (!isReadOnlyGitArgs(args)) return false;
+      sawReadOnlySearch = true;
+      continue;
+    }
+
+    if (READ_ONLY_SEARCH_CMDS.has(baseCmd)) {
+      if (baseCmd === "find") {
+        for (const arg of args) {
+          if (FIND_MUTATING_FLAGS.has(arg)) return false;
+        }
+      } else if (baseCmd === "fd" || baseCmd === "fdfind") {
+        for (const arg of args) {
+          if (arg === "--") break;
+          if (
+            arg === "-x" ||
+            arg === "-X" ||
+            arg === "--exec" ||
+            arg.startsWith("--exec=") ||
+            arg === "--exec-batch" ||
+            arg.startsWith("--exec-batch=") ||
+            (/^-[^-]/.test(arg) &&
+              !arg.startsWith("-t") &&
+              !arg.startsWith("-e") &&
+              !arg.startsWith("-E") &&
+              !arg.startsWith("-d") &&
+              !arg.startsWith("-c") &&
+              !arg.startsWith("-S") &&
+              /[xX]/.test(arg))
+          ) {
+            return false;
+          }
+        }
+      } else if (baseCmd === "rg") {
+        for (const arg of args) {
+          if (arg === "--") break;
+          if (arg === "--pre" || arg.startsWith("--pre=")) return false;
+        }
+      } else if (baseCmd === "file") {
+        for (const arg of args) {
+          if (arg === "--") break;
+          if (
+            arg === "-C" ||
+            arg === "--compile" ||
+            arg.startsWith("--co") ||
+            (/^-[A-Za-z]+$/.test(arg) && arg.includes("C"))
+          ) {
+            return false;
+          }
+        }
+      }
+      sawReadOnlySearch = true;
+      continue;
+    }
+
+    if (idx > 0 && PIPE_FILTER_CMDS.has(baseCmd)) {
+      continue;
+    }
+    return false;
+  }
+  return sawReadOnlySearch;
 }
 
 export function createFireclickPiExtension(
@@ -1337,6 +1756,20 @@ export function createFireclickPiExtension(
     const uplevelPiContextEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_UPLEVEL_PI_CONTEXT"]);
     const fallbackSessionId = `pi-${String(Date.now())}-${String(process.pid)}`;
     const stagedToolNotices = new Map<string, string>();
+    const MAX_TRACKED_TOOL_CALL_CWDS = 256;
+    const toolCallEffectiveCwds = new Map<string, string>();
+    const rememberToolCallEffectiveCwd = (toolCallId: string, effCwd: string): void => {
+      if (toolCallId.length === 0) return;
+      if (toolCallEffectiveCwds.has(toolCallId)) {
+        toolCallEffectiveCwds.delete(toolCallId);
+      }
+      toolCallEffectiveCwds.set(toolCallId, effCwd);
+      while (toolCallEffectiveCwds.size > MAX_TRACKED_TOOL_CALL_CWDS) {
+        const oldestKey = toolCallEffectiveCwds.keys().next().value;
+        if (oldestKey === undefined) break;
+        toolCallEffectiveCwds.delete(oldestKey);
+      }
+    };
     const seenFullReads = new Map<string, { sha8: string; lines: number; chars: number }>();
     const w11AmbientRouteEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
     let inferredAmbientRepoRoot: string | null = null;
@@ -1359,7 +1792,7 @@ export function createFireclickPiExtension(
         cur = dirname(cur);
       }
       for (let depth = 0; depth < 16; depth += 1) {
-        if (existsSync(join(cur, ".git"))) return cur;
+        if (existsSync(join(cur, ".git"))) return canonicalizePath(cur);
         const parent = dirname(cur);
         if (parent === cur) break;
         cur = parent;
@@ -1381,6 +1814,21 @@ export function createFireclickPiExtension(
         norm.startsWith("/var/folders") ||
         norm.startsWith("/private/var/folders")
       );
+    };
+
+    const extractJsonShellCommand = (text: string): string | null => {
+      const trimmed = text.trim();
+      if (!trimmed.startsWith("{")) return null;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRecord(parsed)) {
+          const cmd = strParam(parsed, "command", "cmd");
+          if (cmd !== undefined) return cmd;
+        }
+      } catch {
+        // Not valid JSON; treat as raw text.
+      }
+      return null;
     };
 
     const inferRepoFromText = (text: string, cwd: string): string | null => {
@@ -1408,7 +1856,6 @@ export function createFireclickPiExtension(
         }
         let repo: string | null = null;
         for (const cand of candidates) {
-          if (!existsSync(cand) && !existsSync(dirname(cand))) continue;
           const found = findGitRoot(cand);
           if (found !== null) {
             repo = found;
@@ -1422,16 +1869,37 @@ export function createFireclickPiExtension(
       return matched;
     };
 
-    const maybeUpdateAmbientRepo = (cwd: string, textOrPaths: string): void => {
+    const clearStaleAmbientRepo = (): void => {
+      if (
+        inferredAmbientRepoRoot !== null &&
+        (!existsSync(inferredAmbientRepoRoot) || !existsSync(join(inferredAmbientRepoRoot, ".git")))
+      ) {
+        inferredAmbientRepoRoot = null;
+      }
+    };
+
+    const maybeUpdateAmbientRepo = (
+      cwd: string,
+      textOrPaths: string,
+      isShellCommand = false,
+    ): void => {
+      clearStaleAmbientRepo();
       if (!w11AmbientRouteEnabled || !isAmbientNonGitDir(cwd)) return;
-      const found = inferRepoFromText(textOrPaths, cwd);
+      const unwrappedCmd = extractJsonShellCommand(textOrPaths);
+      const shellCmd = unwrappedCmd ?? (isShellCommand ? textOrPaths : null);
+      if (shellCmd !== null && isPureReadOnlySearchCommand(shellCmd)) {
+        return;
+      }
+      const found = inferRepoFromText(shellCmd ?? textOrPaths, cwd);
       if (found !== null) inferredAmbientRepoRoot = found;
     };
 
     const resolveEffectiveCwd = (cwd: string, hintText?: string): string => {
+      clearStaleAmbientRepo();
       if (hintText !== undefined && hintText.length > 0) {
         maybeUpdateAmbientRepo(cwd, hintText);
       }
+      clearStaleAmbientRepo();
       if (w11AmbientRouteEnabled && inferredAmbientRepoRoot !== null && isAmbientNonGitDir(cwd)) {
         return inferredAmbientRepoRoot;
       }
@@ -2175,8 +2643,14 @@ export function createFireclickPiExtension(
     });
 
     pi.on("tool_call", (event, ctx) => {
-      const pathHint = strParam(event.input, "path", "file_path", "command", "cmd") ?? "";
-      maybeUpdateAmbientRepo(ctx.cwd, pathHint);
+      const toolLower = event.toolName.toLowerCase();
+      if (toolLower === "bash") {
+        const cmdHint = strParam(event.input, "command", "cmd") ?? "";
+        maybeUpdateAmbientRepo(ctx.cwd, cmdHint, true);
+      } else if (toolLower !== "grep" && toolLower !== "find" && toolLower !== "ls") {
+        const pathHint = strParam(event.input, "path", "file_path", "filePath") ?? "";
+        maybeUpdateAmbientRepo(ctx.cwd, pathHint, false);
+      }
       const effCwd = resolveEffectiveCwd(ctx.cwd);
       if (evalSandboxEnabled && event.toolName.toLowerCase() === "bash") {
         const cmd = strParam(event.input, "command", "cmd") ?? "";
@@ -2212,7 +2686,10 @@ export function createFireclickPiExtension(
         },
         10_000,
       );
-      if (out === null) return undefined;
+      if (out === null) {
+        rememberToolCallEffectiveCwd(event.toolCallId, effCwd);
+        return undefined;
+      }
 
       const specific = isRecord(out["hookSpecificOutput"]) ? out["hookSpecificOutput"] : null;
       const blocked =
@@ -2230,6 +2707,7 @@ export function createFireclickPiExtension(
         return { block: true, reason };
       }
 
+      rememberToolCallEffectiveCwd(event.toolCallId, effCwd);
       const advisory = parseAdditionalContext(out);
       if (advisory !== null) {
         stagedToolNotices.set(event.toolCallId, advisory);
@@ -2242,14 +2720,31 @@ export function createFireclickPiExtension(
       const staged = stagedToolNotices.get(event.toolCallId);
       stagedToolNotices.delete(event.toolCallId);
 
+      const boundEffCwd = toolCallEffectiveCwds.get(event.toolCallId);
+      toolCallEffectiveCwds.delete(event.toolCallId);
+      let effCwd: string;
+      if (boundEffCwd !== undefined) {
+        effCwd = boundEffCwd;
+      } else {
+        const toolLower = event.toolName.toLowerCase();
+        if (toolLower === "bash") {
+          const cmdHint = strParam(event.input, "command", "cmd") ?? "";
+          maybeUpdateAmbientRepo(ctx.cwd, cmdHint, true);
+        } else if (toolLower !== "grep" && toolLower !== "find" && toolLower !== "ls") {
+          const pathHint = strParam(event.input, "path", "file_path", "filePath") ?? "";
+          maybeUpdateAmbientRepo(ctx.cwd, pathHint, false);
+        }
+        effCwd = resolveEffectiveCwd(ctx.cwd);
+      }
+
       const out = runSyncHook(
         launcher,
-        ctx.cwd,
+        effCwd,
         baseEnv,
         {
           hook_event_name: "tool_result",
           hookEventName: "PostToolUse",
-          cwd: ctx.cwd,
+          cwd: effCwd,
           session_id: meta.sessionId,
           ...(meta.model !== undefined ? { model: meta.model } : {}),
           tool_call_id: event.toolCallId,
@@ -2313,9 +2808,11 @@ export function createFireclickPiExtension(
       }
 
       const skipStructuredFcSlice = uplevelPiContextEnabled && event.toolName.startsWith("fc_");
+      const isCodeModeTool =
+        event.toolName === "fc_code" || event.toolName.toLowerCase() === "codemode";
       if (
         compressEnabled &&
-        event.toolName !== "fc_code" &&
+        !isCodeModeTool &&
         !skipStructuredFcSlice &&
         nextContent === undefined
       ) {
@@ -2371,6 +2868,8 @@ export function createFireclickPiExtension(
 
     let agentEndSeq = 0;
     pi.on("agent_end", async (event, ctx) => {
+      toolCallEffectiveCwds.clear();
+      stagedToolNotices.clear();
       lastAgentEndMs = Date.now();
       agentEndSeq += 1;
       const meta = extractSessionMeta(ctx, fallbackSessionId);

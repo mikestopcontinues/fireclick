@@ -1,6 +1,6 @@
 ---
 name: grind
-description: "Execute an ambitious task in a code project to a remarkable standard: settle the destination, parallelize disjoint slices in Mode 2, sustain execution across the task graph, and close every Tier-1 deliverable through a 0-Critical/0-High Validator loop."
+description: "Use when asked to refactor, rewrite, rebuild UI, ship an ambitious feature, or drive a multi-step engineering goal to a remarkable standard: settle the destination, parallelize disjoint slices in Mode 2, sustain execution across the task graph, and close every Tier-1 deliverable through a 0-Critical/0-High Validator loop."
 ---
 
 # Workflow Layer: Sustained Ambitious Execution (`grind`)
@@ -22,5 +22,5 @@ Deliver a remarkable result — cohesive as a product, clean in architecture, an
 ## 3. Push Past the First Passing Check (Validator Loop)
 
 Treat green unit tests as the baseline, not the finish line:
-- **Systemic & Live Data Audit:** Sweep sibling code paths for duplicated bug classes, and verify against real live DB/CLI/HTTP/log data rather than mocks alone (`verify`).
-- **Independent Validator Loop (`<= 2` rounds target):** Dispatch a fast cross-family Band-1 Validator (`review`, `fc_search({ target: "kb", mode: "brief", role: "critic" })`), bounce any `Critical`/`High` defects back to the Executor, triage all `Medium`/`Low` findings explicitly (`fixed`/`declined` with reason), and record the clean `PASS` (`fc_batch({ validation: { ... }, transition: { id, status: "finish", verified_by } })`) before closing.
+- **Systemic & Live-Surface Audit:** Sweep sibling code paths for duplicated bug classes, and verify all matching live-surface gates (running ports, Web UI runtime health, local-vs-CI parity, namespace/host hygiene, sweep coverage) rather than mocks alone (`verify`).
+- **Independent Validator Loop (`<= 2` rounds target):** Dispatch a healthy cross-family Validator (`review`, `fireclick models route --role critic --task code` + `fireclick brief --role critic` for external CLIs), bounce any `Critical`/`High` defects back to the Executor, triage all `Medium`/`Low` findings explicitly (`fixed`/`declined` with reason), and record the clean `PASS` (`fc_batch({ validation: { ... }, transition: { id, status: "finish", verified_by } })`) before closing.

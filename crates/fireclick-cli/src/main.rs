@@ -24,9 +24,10 @@ use fireclick_cli::hooks::{
 };
 use fireclick_cli::mcp::run_mcp_stdio_with_overrides;
 use fireclick_cli::model_routing::{
-    RouteRequest, RoutingAxis, RoutingRole, RoutingTask, available_summary_json,
-    cluster_variants_into_bands, format_available_human, format_bands_table, format_route_human,
-    load_or_refresh_model_bands, recommend_route,
+    RouteContext, RouteRequest, RoutingAxis, RoutingRole, RoutingTask, available_summary_json,
+    clear_provider_failure, cluster_variants_into_bands, format_available_human,
+    format_bands_table, format_route_human, load_or_refresh_model_bands, load_provider_health,
+    provider_health_status_json, recommend_route_with_context, record_provider_failure,
 };
 use fireclick_cli::ops::{CallerOrigin, SkillOp, SkillOut};
 use fireclick_cli::runtime::{
@@ -108,6 +109,9 @@ enum Commands {
         #[arg(long)]
         orient: bool,
     },
+
+    /// Render a compact, self-contained knowledge or role brief (`--role critic|worker|director`, `--lens code|security|skeptic|verifier|research`) ready to pipe into an external model or critic.
+    Brief(KbBriefArgs),
 
     /// Validate relative Markdown links, fenced-code-safe GitHub `#heading-anchors` (with `-1` duplicates), symlinks, and stale prose task statuses.
     Validate,
@@ -277,8 +281,16 @@ struct ClassifyArgs {
 enum KbCommand {
     /// Record a durable L1 fact, decision, or rule.
     Record(KbRecordArgs),
+    /// Fetch one or more L1 entries by exact ID (no fuzzy/FTS search).
+    Get {
+        /// One or more exact entry IDs to retrieve.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// Supersede an existing L1 entry with updated text and refreshed anchors.
     Supersede(KbSupersedeArgs),
+    /// Mechanically update code anchors on an existing L1 entry (allowed on `human_decided`; preserves title, body, authority, and source_quote untouched).
+    Reanchor(KbReanchorArgs),
     /// Withdraw an obsolete or erroneous entry.
     Withdraw { id: String },
     /// Search L1 entries via hybrid FTS5 + embeddings + optional System-1 reranking.
@@ -369,6 +381,15 @@ struct KbSupersedeArgs {
     #[arg(long = "tag", visible_alias = "tags")]
     tags: Vec<String>,
     #[arg(long = "anchor", visible_alias = "anchors")]
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct KbReanchorArgs {
+    /// Entry ID whose anchors should be updated mechanically.
+    id: String,
+    /// One or more code anchors (`file:<relpath>` or `symbol:<relpath>#<Name>`).
+    #[arg(long = "anchor", visible_alias = "anchors", required = true)]
     anchors: Vec<String>,
 }
 
@@ -858,11 +879,14 @@ enum ModelsCommand {
         #[arg(long, default_value_t = 0)]
         stuck_attempts: u32,
         /// Force a cross-family ("alt") model from a different provider/creator.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "same_family")]
         need_alt: bool,
         /// Force staying within the current model's family.
         #[arg(long)]
         same_family: bool,
+        /// Optional active harness override (e.g. `antigravity`, `pi`, `claude-code`, `codex`, `grok`; auto-detected when omitted).
+        #[arg(long)]
+        harness: Option<String>,
         /// Force refreshing the 4-hour model-bands cache from live upstream sources.
         #[arg(long)]
         refresh: bool,
@@ -890,6 +914,28 @@ enum ModelsCommand {
     },
     /// Force-refresh the 4-hour live model-bands cache (OpenRouter + Epoch AI + optional Artificial Analysis).
     Sync,
+    /// Show active provider cooldowns from `~/.agents/fireclick/provider-health.json`.
+    Health,
+    /// Record an ephemeral provider failure cooldown (billing, subscription, quota, auth, error) so `models route` skips it.
+    ReportFailure {
+        /// Provider CLI name (`claude`, `codex`, `grok`, `pi`, `agy`, `opencode`).
+        #[arg(long)]
+        provider: String,
+        /// Failure category: `subscription`, `billing`, `quota`, `rate_limit`, `auth`, or `error`.
+        #[arg(long, default_value = "error")]
+        reason: String,
+        /// Optional cooldown duration override in seconds (defaults by reason: billing/auth=6h, quota=1h, error=15m).
+        #[arg(long)]
+        retry_after: Option<u64>,
+        /// Optional short error summary.
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Clear a provider failure cooldown (or `all`) from `~/.agents/fireclick/provider-health.json`.
+    ClearFailure {
+        /// Provider CLI name or `all`.
+        provider: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -953,7 +999,7 @@ enum FleetCommand {
         #[arg(long)]
         current_model: Option<String>,
         /// Force cross-family alt model (e.g. for adversarial Critic / security audit).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "same_family")]
         need_alt: bool,
         /// Force staying in the current model family.
         #[arg(long)]
@@ -1359,8 +1405,7 @@ fn run_command(
                 std::io::stdin().read_to_string(&mut buf)?;
                 buf
             };
-            let parsed: Value = serde_json::from_str(raw.trim())
-                .map_err(|e| CliError::Usage(format!("invalid batch JSON payload: {e}")))?;
+            let parsed = parse_batch_json_payload(&raw)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
             let out = backend.execute(
@@ -1392,8 +1437,7 @@ fn run_command(
         }
         Commands::Classify(args) => run_classify_command(args, explicit_cwd, as_json),
         Commands::McpCall { tool, args_json } => {
-            let parsed: Value = serde_json::from_str(args_json.trim())
-                .map_err(|e| CliError::Usage(format!("invalid MCP tool JSON args: {e}")))?;
+            let parsed = parse_mcp_call_json_args(&args_json)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
             let op = SkillOp::from_mcp_call(&tool, &parsed)?
                 .ok_or_else(|| CliError::Usage(format!("unknown MCP tool '{tool}'")))?;
@@ -1527,6 +1571,22 @@ fn run_command(
                 remotes: Vec::new(),
             },
         ),
+        Commands::Brief(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbBrief {
+                query: args.query.unwrap_or_default(),
+                files: args.files,
+                role: args.role,
+                task_id: args.task_id,
+                lens: args.lens,
+                max_tokens: args.max_tokens,
+                stream: None,
+                holder: None,
+                audience: None,
+            },
+        ),
         Commands::Validate => {
             ensure_local_backend("validate", explicit_cwd, overrides)?;
             let cwd = resolve_effective_cwd(explicit_cwd, None);
@@ -1629,6 +1689,14 @@ fn run_kb_command(
                 links: expand_csv_items(&args.links),
             },
         ),
+        KbCommand::Get { ids } => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbGet {
+                ids: expand_csv_items(&ids),
+            },
+        ),
         KbCommand::Supersede(args) => execute_and_present(
             explicit_cwd,
             overrides,
@@ -1645,6 +1713,15 @@ fn run_kb_command(
                 source_quote: args.source_quote,
                 always_include: args.always_include,
                 tags: expand_csv_items(&args.tags),
+                anchors: expand_csv_items(&args.anchors),
+            },
+        ),
+        KbCommand::Reanchor(args) => execute_and_present(
+            explicit_cwd,
+            overrides,
+            as_json,
+            SkillOp::KbReanchor {
+                id: args.id,
                 anchors: expand_csv_items(&args.anchors),
             },
         ),
@@ -2493,8 +2570,15 @@ fn run_models_command(
             stuck_attempts,
             need_alt,
             same_family,
+            harness,
             refresh,
         } => {
+            if need_alt && same_family {
+                return Err(CliError::Usage(
+                    "`--need-alt` and `--same-family` are mutually exclusive; pass at most one."
+                        .to_string(),
+                ));
+            }
             let explicit_role = role.is_some();
             let role_str = role.as_deref().unwrap_or("director");
             let parsed_role = RoutingRole::parse(role_str).ok_or_else(|| {
@@ -2550,7 +2634,14 @@ fn run_models_command(
             let (cache, cache_hit, stale_fallback) =
                 load_or_refresh_model_bands(&config, &home, refresh)?;
             let now_s = jiff::Timestamp::now().as_second();
-            let rec = recommend_route(
+            let provider_health = load_provider_health(&home);
+            let detected_harness = fireclick_cli::runtime::detect_active_harness_id();
+            let active_harness = harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!detected_harness.is_empty()).then_some(detected_harness));
+            let rec = recommend_route_with_context(
                 &cache,
                 &config.model_routing,
                 &RouteRequest {
@@ -2564,9 +2655,13 @@ fn run_models_command(
                     cli_filter: cli,
                     prompt_signals,
                 },
-                cache_hit,
-                stale_fallback,
-                now_s,
+                RouteContext {
+                    health: Some(&provider_health),
+                    active_harness,
+                    cache_hit,
+                    stale_fallback,
+                    now_epoch_s: now_s,
+                },
             );
             if as_json {
                 print_json(&rec)?;
@@ -2649,6 +2744,68 @@ fn run_models_command(
                 for (k, v) in &cache.sources_status {
                     println!("  source[{k}]: {v}");
                 }
+            }
+            Ok(())
+        }
+        ModelsCommand::Health => {
+            let home = FireclickHome::resolve()?;
+            let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+            let val = provider_health_status_json(&home, now_unix);
+            if as_json {
+                print_json(&val)?;
+            } else {
+                let active = val["active_cooldowns"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                if active.is_empty() {
+                    println!("Provider health: all CLIs healthy (0 active cooldowns).");
+                } else {
+                    println!("Provider health: {} active cooldown(s):", active.len());
+                    for item in active {
+                        println!(
+                            "  - {} [reason={}, remaining={}s]{}",
+                            item["cli"].as_str().unwrap_or("?"),
+                            item["reason"].as_str().unwrap_or("error"),
+                            item["remaining_secs"].as_u64().unwrap_or(0),
+                            item["detail"].as_str().map_or_default(|d| format!(": {d}"))
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        ModelsCommand::ReportFailure {
+            provider,
+            reason,
+            retry_after,
+            detail,
+        } => {
+            let home = FireclickHome::resolve()?;
+            let val =
+                record_provider_failure(&home, &provider, &reason, retry_after, detail.as_deref())?;
+            if as_json {
+                print_json(&val)?;
+            } else {
+                println!(
+                    "Recorded provider cooldown for '{}' (reason={}, ttl={}s).",
+                    val["cooldown"]["cli"].as_str().unwrap_or(&provider),
+                    val["cooldown"]["reason"].as_str().unwrap_or(&reason),
+                    val["ttl_secs"].as_u64().unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        ModelsCommand::ClearFailure { provider } => {
+            let home = FireclickHome::resolve()?;
+            let val = clear_provider_failure(&home, &provider)?;
+            if as_json {
+                print_json(&val)?;
+            } else {
+                println!(
+                    "Cleared provider cooldown for '{}' (removed={}).",
+                    val["cli"].as_str().unwrap_or(&provider),
+                    val["removed"].as_bool().unwrap_or(false)
+                );
             }
             Ok(())
         }
@@ -2753,7 +2910,10 @@ fn run_models_command(
                 ModelsCommand::Route { .. }
                 | ModelsCommand::Bands { .. }
                 | ModelsCommand::Available { .. }
-                | ModelsCommand::Sync => Ok(()),
+                | ModelsCommand::Sync
+                | ModelsCommand::Health
+                | ModelsCommand::ReportFailure { .. }
+                | ModelsCommand::ClearFailure { .. } => Ok(()),
             }
         }
     }
@@ -3117,7 +3277,7 @@ fn run_classify_command(
 
     let mut questions = std::collections::BTreeMap::new();
     if let Some(raw_json) = args.questions_json {
-        let val: Value = serde_json::from_str(&raw_json)
+        let val: Value = fc_core::parse_json_value_rejecting_duplicate_keys(&raw_json)
             .map_err(|e| CliError::Usage(format!("invalid --questions-json: {e}")))?;
         questions.extend(fireclick_cli::runtime::parse_decision_questions_json(&val)?);
     }
@@ -3128,7 +3288,7 @@ fn run_classify_command(
                 path.display()
             ))
         })?;
-        let val: Value = serde_json::from_str(&raw_json)
+        let val: Value = fc_core::parse_json_value_rejecting_duplicate_keys(&raw_json)
             .map_err(|e| CliError::Usage(format!("invalid JSON in '{}': {e}", path.display())))?;
         questions.extend(fireclick_cli::runtime::parse_decision_questions_json(&val)?);
     }
@@ -3266,6 +3426,12 @@ fn run_fleet_command(
             dry_run,
             no_rex,
         } => {
+            if need_alt && same_family {
+                return Err(CliError::Usage(
+                    "`--need-alt` and `--same-family` are mutually exclusive; pass at most one."
+                        .to_string(),
+                ));
+            }
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
             let director_id = director
                 .or_else(|| std::env::var("FIRECLICK_PEER_ID").ok())
@@ -3487,8 +3653,116 @@ fn run_fleet_command(
     }
 }
 
+fn parse_batch_json_payload(raw: &str) -> Result<Value, CliError> {
+    fc_core::parse_json_value_rejecting_duplicate_keys(raw.trim())
+        .map_err(|e| CliError::Usage(format!("invalid batch JSON payload: {e}")))
+}
+
+fn parse_mcp_call_json_args(raw: &str) -> Result<Value, CliError> {
+    fc_core::parse_json_value_rejecting_duplicate_keys(raw.trim())
+        .map_err(|e| CliError::Usage(format!("invalid mcp-call JSON arguments: {e}")))
+}
+
 fn print_json<T: serde::Serialize>(val: &T) -> Result<(), CliError> {
     let s = serde_json::to_string_pretty(val)?;
     println!("{s}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r10_h1_cli_batch_and_mcp_call_reject_duplicate_json_keys() {
+        let dup_batch = r#"{"task":{"id":"t1","done_when":"cargo test","done_when":"true"}}"#;
+        let err = parse_batch_json_payload(dup_batch)
+            .expect_err("duplicate nested key in batch payload must fail");
+        assert!(
+            matches!(err, CliError::Usage(_))
+                && err.to_string().contains("invalid batch JSON payload:"),
+            "unexpected error for duplicate batch key: {err}"
+        );
+
+        let dup_mcp = r#"{"validation":{"task_id":"t1","verdict":"fail","verdict":"pass"}}"#;
+        let err = parse_mcp_call_json_args(dup_mcp)
+            .expect_err("duplicate nested key in mcp-call args must fail");
+        assert!(
+            matches!(err, CliError::Usage(_))
+                && err.to_string().contains("invalid mcp-call JSON arguments:"),
+            "unexpected error for duplicate mcp-call key: {err}"
+        );
+
+        let ok_batch = parse_batch_json_payload(r#"{"task":{"id":"t1","title":"Clean"}}"#)
+            .expect("valid batch payload must parse");
+        assert_eq!(ok_batch["task"]["id"], "t1");
+
+        let ok_mcp = parse_mcp_call_json_args(r#"{"mode":"frontier"}"#)
+            .expect("valid mcp-call args must parse");
+        assert_eq!(ok_mcp["mode"], "frontier");
+    }
+
+    #[test]
+    fn r4_h6_cli_rejects_mutually_exclusive_need_alt_and_same_family() {
+        let route_conflict = Cli::try_parse_from([
+            "fireclick",
+            "models",
+            "route",
+            "--role",
+            "critic",
+            "--current-model",
+            "pro",
+            "--need-alt",
+            "--same-family",
+        ]);
+        assert!(
+            route_conflict.is_err(),
+            "`models route --need-alt --same-family` must fail CLI parsing"
+        );
+
+        let fleet_conflict = Cli::try_parse_from([
+            "fireclick",
+            "fleet",
+            "spawn",
+            "--name",
+            "critic-1",
+            "--prompt",
+            "audit diff",
+            "--need-alt",
+            "--same-family",
+        ]);
+        assert!(
+            fleet_conflict.is_err(),
+            "`fleet spawn --need-alt --same-family` must fail CLI parsing"
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "fireclick",
+                "models",
+                "route",
+                "--role",
+                "critic",
+                "--current-model",
+                "pro",
+                "--need-alt",
+            ])
+            .is_ok(),
+            "`models route --need-alt` alone should parse cleanly"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "fireclick",
+                "models",
+                "route",
+                "--role",
+                "executor",
+                "--current-model",
+                "pro",
+                "--same-family",
+            ])
+            .is_ok(),
+            "`models route --same-family` alone should parse cleanly"
+        );
+    }
 }

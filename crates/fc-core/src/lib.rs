@@ -27,8 +27,9 @@ pub use config::{
     PortfolioConfig, ProjectionConfig, ProjectionFormat, ResolvedConfig, ResolvedSecret,
     SecretSource, WorkspaceKind, WorkspaceMountConfig, WorkspaceResolution, expand_mount_roots,
     glob_matches_case_insensitive, is_path_owned_by_workspace, is_repo_remote_url_trusted,
-    load_expanded_mount_roots, normalize_remote_base_url, paths_overlap_dir,
-    resolve_physical_workspace_root_fast, resolve_secret, resolve_secret_with_options,
+    is_verified_linked_worktree_of, load_expanded_mount_roots, normalize_remote_base_url,
+    paths_overlap_dir, resolve_physical_workspace_root_fast, resolve_secret,
+    resolve_secret_with_options, resolve_verified_git_worktree_common_dir,
     sanitize_docs_dir_prefix, sanitize_docs_rel_path, sanitize_projection_dir_prefix,
     sanitize_slug, short_sha256_hex, store_file_secret, store_keychain_secret,
     store_secret_with_options,
@@ -71,11 +72,15 @@ pub use sessions::{
 };
 pub use store::{
     ActiveLens, ActivePeerSession, BriefRenderOptions, BriefRequest, DriftedAnchorReport,
-    EmbedModelChangedWarning, HybridQuery, KnowledgeStore, LocalShadowKey, NewEntry,
-    OpenDecisionInput, ScoredEntry, SessionArchiveSummary, SqlCounter, SqlSnapshot, StoreSavepoint,
-    SupersedeEntry, compare_timestamps_rfc3339, estimate_tokens, format_brief_entry,
-    infer_and_apply_lens, is_global_entry_shadowed_by_keys, is_global_entry_shadowed_by_local,
-    merge_scoped_hits, next_timestamp_after, next_timestamp_rfc3339,
+    EmbedModelChangedWarning, GuardrailMutationOp, HybridQuery, KnowledgeStore, LocalShadowKey,
+    NewEntry, OpenDecisionInput, ScoredEntry, SessionArchiveSummary, SqlCounter, SqlSnapshot,
+    StoreSavepoint, SupersedeEntry, ValidationFindingSeverity, ValidationFindingState,
+    classify_validation_finding_status, compare_timestamps_rfc3339, estimate_tokens,
+    format_brief_entry, format_brief_entry_capped, format_brief_inline_title_for_entry,
+    format_brief_provenance_tag, infer_and_apply_lens, is_global_entry_shadowed_by_keys,
+    is_global_entry_shadowed_by_local, merge_scoped_hits, next_timestamp_after,
+    next_timestamp_rfc3339, parse_json_value_rejecting_duplicate_keys, sanitize_brief_inline_field,
+    sanitize_untrusted_brief_field, validate_validation_run_invariants,
 };
 pub use tasks::{
     ClaimConflict, FrontierSummary, LeaseConflict, LeaseFenceToken, NewTask, TransitionOptions,

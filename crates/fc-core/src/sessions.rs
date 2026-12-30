@@ -1797,8 +1797,9 @@ impl SessionArchive {
             let redacted_content = turn.content.clone();
             let redacted_tool = turn.tool_name.clone();
             let redacted_paths = turn.file_paths.clone();
-            if !redacted_paths.is_empty() {
-                recent_paths.clone_from(&redacted_paths);
+            let episode_paths = filter_episode_file_paths(&redacted_paths);
+            if !episode_paths.is_empty() {
+                recent_paths.clone_from(&episode_paths);
             }
             let paths_json = serde_json::to_string(&redacted_paths)?;
             let paths_text = redacted_paths.join(" ");
@@ -1946,10 +1947,10 @@ impl SessionArchive {
                     has_open_failure,
                 )
             {
-                let ep_paths = if redacted_paths.is_empty() {
+                let ep_paths = if episode_paths.is_empty() {
                     serde_json::to_string(&recent_paths)?
                 } else {
-                    paths_json.clone()
+                    serde_json::to_string(&episode_paths)?
                 };
                 if ep_kind == "resolution" {
                     let _ = tx.execute(
@@ -2216,6 +2217,18 @@ impl SessionArchive {
         limit: usize,
         newest_first: bool,
     ) -> CoreResult<Vec<SessionSearchHit>> {
+        self.search_sessions_filtered(ctx, raw_query, limit, newest_first, None, false)
+    }
+
+    fn search_sessions_filtered(
+        &self,
+        ctx: &SessionQueryContext,
+        raw_query: &str,
+        limit: usize,
+        newest_first: bool,
+        exclude_session_id: Option<&str>,
+        dedupe_by_session: bool,
+    ) -> CoreResult<Vec<SessionSearchHit>> {
         let allowed_ids = self.visible_session_ids(ctx)?;
         if allowed_ids.is_empty() {
             return Ok(Vec::new());
@@ -2232,57 +2245,116 @@ impl SessionArchive {
             .join(" OR ");
 
         let cap = if limit == 0 { 20 } else { limit };
-        let sql = if newest_first {
-            "SELECT f.session_id,
-                    CAST(f.turn_index AS INTEGER),
-                    f.role,
-                    snippet(session_turns_fts, 3, '[', ']', ' ... ', 28),
-                    t.tool_name,
-                    t.file_paths_json,
-                    -bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5),
-                    COALESCE(t.created_at, s.started_at)
-             FROM session_turns_fts f
-             JOIN session_turns t
-               ON t.session_id = f.session_id
-              AND t.turn_index = CAST(f.turn_index AS INTEGER)
-             JOIN sessions s
-               ON s.session_id = t.session_id
-             WHERE session_turns_fts MATCH ?1
-               AND s.signal_class = 'work'
-               AND t.signal_class = 'work'
-             ORDER BY COALESCE(t.created_at, s.started_at) DESC,
-                      bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
-                      f.session_id ASC"
-        } else {
-            "SELECT f.session_id,
-                    CAST(f.turn_index AS INTEGER),
-                    f.role,
-                    snippet(session_turns_fts, 3, '[', ']', ' ... ', 28),
-                    t.tool_name,
-                    t.file_paths_json,
-                    -bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5),
-                    COALESCE(t.created_at, s.started_at)
-             FROM session_turns_fts f
-             JOIN session_turns t
-               ON t.session_id = f.session_id
-              AND t.turn_index = CAST(f.turn_index AS INTEGER)
-             JOIN sessions s
-               ON s.session_id = t.session_id
-             WHERE session_turns_fts MATCH ?1
-               AND s.signal_class = 'work'
-               AND t.signal_class = 'work'
-             ORDER BY bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
-                      COALESCE(t.created_at, s.started_at) DESC,
-                      f.session_id ASC,
-                      CAST(f.turn_index AS INTEGER) ASC"
+        let excluded = exclude_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let sql = match (newest_first, excluded.is_some()) {
+            (true, true) => {
+                "SELECT f.session_id,
+                        CAST(f.turn_index AS INTEGER),
+                        f.role,
+                        snippet(session_turns_fts, 3, '[', ']', ' ... ', 28),
+                        t.tool_name,
+                        t.file_paths_json,
+                        -bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5),
+                        COALESCE(t.created_at, s.started_at)
+                 FROM session_turns_fts f
+                 JOIN session_turns t
+                   ON t.session_id = f.session_id
+                  AND t.turn_index = CAST(f.turn_index AS INTEGER)
+                 JOIN sessions s
+                   ON s.session_id = t.session_id
+                 WHERE session_turns_fts MATCH ?1
+                   AND s.signal_class = 'work'
+                   AND t.signal_class = 'work'
+                   AND s.session_id != ?2
+                 ORDER BY COALESCE(t.created_at, s.started_at) DESC,
+                          bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
+                          f.session_id ASC"
+            }
+            (true, false) => {
+                "SELECT f.session_id,
+                        CAST(f.turn_index AS INTEGER),
+                        f.role,
+                        snippet(session_turns_fts, 3, '[', ']', ' ... ', 28),
+                        t.tool_name,
+                        t.file_paths_json,
+                        -bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5),
+                        COALESCE(t.created_at, s.started_at)
+                 FROM session_turns_fts f
+                 JOIN session_turns t
+                   ON t.session_id = f.session_id
+                  AND t.turn_index = CAST(f.turn_index AS INTEGER)
+                 JOIN sessions s
+                   ON s.session_id = t.session_id
+                 WHERE session_turns_fts MATCH ?1
+                   AND s.signal_class = 'work'
+                   AND t.signal_class = 'work'
+                 ORDER BY COALESCE(t.created_at, s.started_at) DESC,
+                          bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
+                          f.session_id ASC"
+            }
+            (false, true) => {
+                "SELECT f.session_id,
+                        CAST(f.turn_index AS INTEGER),
+                        f.role,
+                        snippet(session_turns_fts, 3, '[', ']', ' ... ', 28),
+                        t.tool_name,
+                        t.file_paths_json,
+                        -bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5),
+                        COALESCE(t.created_at, s.started_at)
+                 FROM session_turns_fts f
+                 JOIN session_turns t
+                   ON t.session_id = f.session_id
+                  AND t.turn_index = CAST(f.turn_index AS INTEGER)
+                 JOIN sessions s
+                   ON s.session_id = t.session_id
+                 WHERE session_turns_fts MATCH ?1
+                   AND s.signal_class = 'work'
+                   AND t.signal_class = 'work'
+                   AND s.session_id != ?2
+                 ORDER BY bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
+                          COALESCE(t.created_at, s.started_at) DESC,
+                          f.session_id ASC,
+                          CAST(f.turn_index AS INTEGER) ASC"
+            }
+            (false, false) => {
+                "SELECT f.session_id,
+                        CAST(f.turn_index AS INTEGER),
+                        f.role,
+                        snippet(session_turns_fts, 3, '[', ']', ' ... ', 28),
+                        t.tool_name,
+                        t.file_paths_json,
+                        -bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5),
+                        COALESCE(t.created_at, s.started_at)
+                 FROM session_turns_fts f
+                 JOIN session_turns t
+                   ON t.session_id = f.session_id
+                  AND t.turn_index = CAST(f.turn_index AS INTEGER)
+                 JOIN sessions s
+                   ON s.session_id = t.session_id
+                 WHERE session_turns_fts MATCH ?1
+                   AND s.signal_class = 'work'
+                   AND t.signal_class = 'work'
+                 ORDER BY bm25(session_turns_fts, 0.0, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
+                          COALESCE(t.created_at, s.started_at) DESC,
+                          f.session_id ASC,
+                          CAST(f.turn_index AS INTEGER) ASC"
+            }
         };
         let mut stmt = self.conn.prepare(sql)?;
 
-        let mut rows = stmt.query(params![match_expr])?;
+        let mut rows = if let Some(ex) = excluded {
+            stmt.query(params![match_expr, ex])?
+        } else {
+            stmt.query(params![match_expr])?
+        };
+        let mut seen_sessions: HashSet<String> = HashSet::new();
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
             let sid: String = row.get(0)?;
             if !allowed_ids.contains(&sid) {
+                continue;
+            }
+            if dedupe_by_session && !seen_sessions.insert(sid.clone()) {
                 continue;
             }
             let turn_idx_i64: i64 = row.get(1)?;
@@ -2321,23 +2393,18 @@ impl SessionArchive {
         max_sessions: usize,
     ) -> CoreResult<Vec<SessionEnvelope>> {
         let cap = max_sessions.max(1);
-        let candidate_hits =
-            self.search_sessions_with_order(ctx, raw_query, (cap * 24).max(96), false)?;
-        if candidate_hits.is_empty() {
+        let excluded_sid = if ctx.access_scope == AccessScope::SelfLineage {
+            None
+        } else {
+            ctx.caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let best_by_session =
+            self.search_sessions_filtered(ctx, raw_query, cap, false, excluded_sid, true)?;
+        if best_by_session.is_empty() {
             return Ok(Vec::new());
-        }
-
-        let mut best_by_session: Vec<SessionSearchHit> = Vec::new();
-        for h in candidate_hits {
-            if !best_by_session
-                .iter()
-                .any(|existing| existing.session_id == h.session_id)
-            {
-                best_by_session.push(h);
-                if best_by_session.len() >= cap {
-                    break;
-                }
-            }
         }
 
         let mut envelopes = Vec::with_capacity(best_by_session.len());
@@ -2574,16 +2641,43 @@ impl SessionArchive {
             .map(|k| k.trim().to_ascii_lowercase())
             .filter(|k| !k.is_empty());
 
-        let mut stmt = self.conn.prepare(
+        let excluded_sid = if ctx.access_scope == AccessScope::SelfLineage {
+            None
+        } else {
+            ctx.caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+
+        let sql = if excluded_sid.is_some() {
             "SELECT e.episode_id, e.session_id, e.turn_index, e.kind, e.summary,
                     e.file_paths_json, e.resolved, e.created_at
              FROM session_episodes e
              JOIN sessions s ON s.session_id = e.session_id
              WHERE s.signal_class = 'work'
-             ORDER BY e.episode_id DESC",
-        )?;
+               AND s.session_id != ?1
+               AND (?2 IS NULL OR e.kind = ?2)
+               AND (?3 = 0 OR e.resolved = 0)
+             ORDER BY e.episode_id DESC"
+        } else {
+            "SELECT e.episode_id, e.session_id, e.turn_index, e.kind, e.summary,
+                    e.file_paths_json, e.resolved, e.created_at
+             FROM session_episodes e
+             JOIN sessions s ON s.session_id = e.session_id
+             WHERE s.signal_class = 'work'
+               AND (?1 IS NULL OR e.kind = ?1)
+               AND (?2 = 0 OR e.resolved = 0)
+             ORDER BY e.episode_id DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
 
-        let mut rows = stmt.query([])?;
+        let unresolved_flag = i32::from(unresolved_only);
+        let mut rows = if let Some(ex) = excluded_sid {
+            stmt.query(params![ex, kind_norm.as_deref(), unresolved_flag])?
+        } else {
+            stmt.query(params![kind_norm.as_deref(), unresolved_flag])?
+        };
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let sid: String = row.get(1)?;
@@ -2591,25 +2685,18 @@ impl SessionArchive {
                 continue;
             }
             let kind: String = row.get(3)?;
-            if let Some(ref kf) = kind_norm
-                && &kind != kf
-            {
-                continue;
-            }
             let resolved_int: i32 = row.get(6)?;
             let resolved = resolved_int != 0;
-            if unresolved_only && resolved {
-                continue;
-            }
             let summary_raw: String = row.get(4)?;
             let paths_json: String = row.get(5)?;
             let raw_paths: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
+            let clean_paths = filter_episode_file_paths(&raw_paths);
 
             if !tokens.is_empty() {
                 let hay = format!(
                     "{} {}",
                     summary_raw.to_ascii_lowercase(),
-                    raw_paths.join(" ").to_ascii_lowercase()
+                    clean_paths.join(" ").to_ascii_lowercase()
                 );
                 if !tokens.iter().any(|tok| hay.contains(tok)) {
                     continue;
@@ -2623,7 +2710,10 @@ impl SessionArchive {
                 turn_index: usize::try_from(turn_i64).unwrap_or(0),
                 kind,
                 summary: redact_secrets(&summary_raw),
-                file_paths: raw_paths.into_iter().map(|p| redact_secrets(&p)).collect(),
+                file_paths: clean_paths
+                    .into_iter()
+                    .map(|p| redact_secrets(&p))
+                    .collect(),
                 resolved,
                 created_at: row.get(7)?,
             });
@@ -3346,6 +3436,38 @@ fn extract_paths_from_args(args: &Value, paths: &mut Vec<String>) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+fn is_ephemeral_spill_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower.contains("/as-pi-tool-spill/")
+        || lower.starts_with("as-pi-tool-spill/")
+        || lower.contains("/fc-pi-tool-spill/")
+        || lower.starts_with("fc-pi-tool-spill/")
+    {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    let in_temp_dir = lower.contains("/var/folders/")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/private/tmp/");
+    let is_cas_txt = file_name.starts_with("cas-")
+        && Path::new(file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+    in_temp_dir && (is_cas_txt || lower.contains("tool-spill"))
+}
+
+fn filter_episode_file_paths(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| !is_ephemeral_spill_path(p))
+        .cloned()
+        .collect()
 }
 
 fn push_unique_path(paths: &mut Vec<String>, candidate: &str) {
@@ -4216,6 +4338,165 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn scout_envelopes_and_episodes_exclude_active_caller_session_and_strip_spill_paths()
+    -> CoreResult<()> {
+        let archive = SessionArchive::open_in_memory()?;
+
+        // Active current session (`sess-current`) has matching terms + a failure with spill & real paths.
+        let mut cur_fail = TurnInput::new(
+            "tool",
+            "AssertionError: retry budget exceeded in current run (exited with code 1)",
+        );
+        cur_fail.tool_name = Some("Bash".to_string());
+        cur_fail.file_paths = vec![
+            "/tmp/as-pi-tool-spill/out-99.txt".to_string(),
+            "/var/folders/ab/cd1234/T/cas-deadbeef.txt".to_string(),
+            "src/retry.rs".to_string(),
+        ];
+        archive.ingest_session(
+            NewSession::work("sess-current", "proj-scout", "antigravity"),
+            &[
+                TurnInput::new("user", "Investigate retry budget overflow"),
+                cur_fail,
+            ],
+        )?;
+
+        // Older historical session (`sess-prior`) also matches terms + has a failure with spill & real paths.
+        let mut prior_fail = TurnInput::new(
+            "tool",
+            "AssertionError: retry budget exceeded on stale lease (exited with code 1)",
+        );
+        prior_fail.tool_name = Some("Bash".to_string());
+        prior_fail.file_paths = vec![
+            "/private/var/folders/xy/zz/T/cas-123456.txt".to_string(),
+            "/tmp/example/as-pi-tool-spill/chunk-1.txt".to_string(),
+            "src/lease.rs".to_string(),
+        ];
+        archive.ingest_session(
+            NewSession::work("sess-prior", "proj-scout", "antigravity"),
+            &[
+                TurnInput::new("user", "Debug retry budget in lease renewer"),
+                prior_fail,
+                TurnInput::new("assistant", "Settled: cap retry budget to 3 attempts."),
+            ],
+        )?;
+
+        // SameProject with `caller_session_id = Some("sess-current")` MUST exclude self-echoes!
+        let ctx_active = SessionQueryContext {
+            access_scope: AccessScope::SameProject,
+            caller_session_id: Some("sess-current".to_string()),
+            project_id: "proj-scout".to_string(),
+            org_id: None,
+        };
+        let envs = archive.search_session_envelopes(&ctx_active, "retry budget", 5)?;
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].session_id, "sess-prior");
+
+        let eps = archive.list_episodes(&ctx_active, None, Some("failure"), true, 10)?;
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].session_id, "sess-prior");
+        // Ephemeral spill paths MUST be stripped from episode `file_paths`, leaving only `src/lease.rs`!
+        assert_eq!(eps[0].file_paths, vec!["src/lease.rs".to_string()]);
+
+        // Without `caller_session_id`, both sessions appear, and both have spill paths stripped.
+        let ctx_all = SessionQueryContext::same_project("proj-scout");
+        let all_eps = archive.list_episodes(&ctx_all, None, Some("failure"), true, 10)?;
+        assert_eq!(all_eps.len(), 2);
+        for ep in &all_eps {
+            assert!(
+                ep.file_paths
+                    .iter()
+                    .all(|p| !p.contains("as-pi-tool-spill") && !p.contains("cas-")),
+                "ephemeral spill path leaked into episode file_paths: {:?}",
+                ep.file_paths
+            );
+        }
+
+        // SelfLineage still sees its own session's episodes when explicitly requested.
+        let ctx_self = SessionQueryContext {
+            access_scope: AccessScope::SelfLineage,
+            caller_session_id: Some("sess-current".to_string()),
+            project_id: "proj-scout".to_string(),
+            org_id: None,
+        };
+        let self_eps = archive.list_episodes(&ctx_self, None, Some("failure"), true, 10)?;
+        assert_eq!(self_eps.len(), 1);
+        assert_eq!(self_eps[0].session_id, "sess-current");
+        assert_eq!(self_eps[0].file_paths, vec!["src/retry.rs".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn active_session_high_turn_volume_does_not_starve_historical_envelopes_or_episodes()
+    -> CoreResult<()> {
+        let archive = SessionArchive::open_in_memory()?;
+
+        // Seed 1 historical session with a matching term and 1 unresolved failure episode.
+        let mut hist_fail = TurnInput::new(
+            "tool",
+            "AssertionError: wal_checkpoint lock timeout in historical run (exited with code 1)",
+        );
+        hist_fail.tool_name = Some("Bash".to_string());
+        hist_fail.file_paths = vec!["src/db.rs".to_string()];
+        archive.ingest_session(
+            NewSession::work("sess-historical", "proj-starve", "claude-code"),
+            &[
+                TurnInput::new("user", "Debug wal_checkpoint lock timeout"),
+                hist_fail,
+                TurnInput::new(
+                    "assistant",
+                    "Settled: busy_timeout=5000 fixes wal_checkpoint lock contention.",
+                ),
+            ],
+        )?;
+
+        // Flood the active session with 140 matching turns (> old 96 candidate cap!) AND 25
+        // matching failure episodes so any post-LIMIT filtering would completely starve history.
+        let mut active_turns = Vec::with_capacity(140);
+        for i in 0..140usize {
+            let mut t = TurnInput::new(
+                if i < 25 { "tool" } else { "assistant" },
+                format!(
+                    "AssertionError: wal_checkpoint wal_checkpoint lock timeout repeat #{i} (exited with code 1)"
+                ),
+            );
+            if i < 25 {
+                t.tool_name = Some("Bash".to_string());
+                t.file_paths = vec!["src/db.rs".to_string()];
+            }
+            active_turns.push(t);
+        }
+        archive.ingest_session(
+            NewSession::work("sess-active", "proj-starve", "claude-code"),
+            &active_turns,
+        )?;
+
+        let ctx_active = SessionQueryContext {
+            access_scope: AccessScope::SameProject,
+            caller_session_id: Some("sess-active".to_string()),
+            project_id: "proj-starve".to_string(),
+            org_id: None,
+        };
+
+        let envs = archive.search_session_envelopes(&ctx_active, "wal_checkpoint", 1)?;
+        assert_eq!(
+            envs.len(),
+            1,
+            "active session must not starve historical envelopes"
+        );
+        assert_eq!(envs[0].session_id, "sess-historical");
+
+        let eps = archive.list_episodes(&ctx_active, None, Some("failure"), true, 1)?;
+        assert_eq!(
+            eps.len(),
+            1,
+            "active session must not starve historical episodes"
+        );
+        assert_eq!(eps[0].session_id, "sess-historical");
         Ok(())
     }
 }

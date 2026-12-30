@@ -453,7 +453,7 @@ async fn handle_oauth_register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(payload) = parse_json_bytes_rejecting_duplicate_keys(&body) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
@@ -1208,7 +1208,9 @@ async fn handle_space_op(
     };
 
     let started = std::time::Instant::now();
-    let req: SpaceOpRequest = match serde_json::from_slice(&body) {
+    let req: SpaceOpRequest = match parse_json_bytes_rejecting_duplicate_keys(&body)
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!(
@@ -1293,7 +1295,7 @@ async fn handle_mcp_post(
     }
 
     let started = std::time::Instant::now();
-    let parsed: Value = match serde_json::from_slice(&body) {
+    let parsed: Value = match parse_json_bytes_rejecting_duplicate_keys(&body) {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
@@ -2737,21 +2739,27 @@ fn resolve_secret_from_file_or_env(
     Ok(None)
 }
 
+fn parse_json_bytes_rejecting_duplicate_keys(body: &[u8]) -> Result<Value, String> {
+    let raw = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8 JSON body: {e}"))?;
+    fc_core::parse_json_value_rejecting_duplicate_keys(raw)
+}
+
 fn parse_token_request_params(headers: &HeaderMap, body: &Bytes) -> BTreeMap<String, String> {
     let ctype = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if ctype.contains("application/json")
-        && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body)
-    {
-        let mut out = BTreeMap::new();
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                out.insert(k, s.to_string());
+    if ctype.contains("application/json") {
+        if let Ok(Value::Object(obj)) = parse_json_bytes_rejecting_duplicate_keys(body) {
+            let mut out = BTreeMap::new();
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    out.insert(k, s.to_string());
+                }
             }
+            return out;
         }
-        return out;
+        return BTreeMap::new();
     }
 
     url::form_urlencoded::parse(body)
@@ -3882,6 +3890,128 @@ mod tests {
             ),
             "mcp space offline_access"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r10_h1_http_mcp_and_space_reject_duplicate_json_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home_dir = tmp.path().join("home");
+        let ws_dir = tmp.path().join("ws");
+        fs::create_dir_all(ws_dir.join(".fireclick"))?;
+        fs::write(
+            ws_dir.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\", \"tasks\"]\n[projection]\nformat = \"none\"\n",
+        )?;
+
+        let fc_home = FireclickHome::from_path(&home_dir);
+        let mut cfg = ResolvedConfig::load_for_home(&ws_dir, &fc_home, &|_| None)?;
+        cfg.embeddings.provider = "deterministic".to_string();
+        cfg.layers = vec![fc_core::Layer::Knowledge, fc_core::Layer::Tasks];
+        let store = fc_core::KnowledgeStore::open(&cfg.workspace.store_db_path)?;
+        let sessions = fc_core::SessionArchive::open(&cfg.workspace.sessions_db_path)?;
+        let rt = AppRuntime {
+            home: fc_home,
+            config: cfg,
+            store,
+            sessions,
+            embed_warning: None,
+            defer_projection_sync: false,
+            in_transaction: false,
+            suppress_global_memory: true,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}");
+        let oauth_store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let bearer = "r10-static-admin-bearer-token";
+        let state = ServerState {
+            runtime: Arc::new(Mutex::new(rt)),
+            oauth: Arc::new(Mutex::new(oauth_store)),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            public_base_url: base.clone(),
+            oidc: None,
+            static_bearer_sha256: Some(sha256_hex(bearer.as_bytes())),
+            space_enrollment_sha256: None,
+            allowed_redirect_uris: default_gemini_redirect_uris(),
+            insecure_no_auth: false,
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
+        let auth = format!("Bearer {bearer}");
+
+        // 1. POST /mcp with duplicate nested key MUST fail with HTTP 400 + JSON-RPC -32700.
+        let mcp_dup = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fc_batch","arguments":{"task":{"id":"t1","title":"A","title":"B"}}}}"#)
+            .send()
+            .await?;
+        assert_eq!(mcp_dup.status().as_u16(), 400);
+        let mcp_dup_json: Value = mcp_dup.json().await?;
+        assert_eq!(mcp_dup_json["error"]["code"], json!(-32700));
+
+        // 2. POST /v1/space with duplicate key inside Batch payload MUST fail with HTTP 400.
+        let space_dup = http
+            .post(format!("{base}/v1/space"))
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .body(r#"{"op":{"op":"batch","payload":{"task":{"id":"t1","done_when":"cargo test","done_when":"true"}}}}"#)
+            .send()
+            .await?;
+        assert_eq!(space_dup.status().as_u16(), 400);
+        let space_dup_json: Value = space_dup.json().await?;
+        assert_eq!(space_dup_json["ok"], json!(false));
+        assert!(
+            space_dup_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("duplicate"),
+            "expected duplicate-key parse error from /v1/space, got: {space_dup_json}"
+        );
+
+        // Positive control for /v1/space: identical schema without duplicate keys succeeds.
+        let space_ok = http
+            .post(format!("{base}/v1/space"))
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .body(
+                r#"{"op":{"op":"batch","payload":{"task":{"id":"t-clean","title":"Clean task"}}}}"#,
+            )
+            .send()
+            .await?;
+        assert_eq!(space_ok.status().as_u16(), 200);
+        let space_ok_json: Value = space_ok.json().await?;
+        assert_eq!(space_ok_json["ok"], json!(true));
+
+        // 3. POST /oauth/register with duplicate key MUST fail with HTTP 400.
+        let dcr_dup = http
+            .post(format!("{base}/oauth/register"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"redirect_uris":["https://vertexaisearch.cloud.google.com/oauth-redirect"],"redirect_uris":["https://evil.example/cb"]}"#)
+            .send()
+            .await?;
+        assert_eq!(dcr_dup.status().as_u16(), 400);
+
+        // 4. Positive control: clean POST /mcp ping succeeds with HTTP 200.
+        let mcp_ok = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+            .send()
+            .await?;
+        assert_eq!(mcp_ok.status().as_u16(), 200);
+        let mcp_ok_json: Value = mcp_ok.json().await?;
+        assert_eq!(mcp_ok_json["result"], json!({}));
 
         Ok(())
     }

@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: "Choose Mode 1 vs Mode 2 orchestration, fan out parallel subagents aggressively on disjoint slices or independent research avenues, isolate worktrees safely, and verify returned claims independently."
+description: "Use when asked to parallelize, fan out, orchestrate, split work across subagents/worktrees, or choose Mode 1 vs Mode 2 execution — routes executors and cross-family critics via fireclick models route, isolates worktrees safely, and verifies returned claims independently."
 ---
 
 # Workflow Layer: Mode 1 / Mode 2 Orchestration & Parallel Fan-Out
@@ -13,7 +13,7 @@ Maintain **both** execution modes and switch cleanly based on task shape — nev
 - **Mode 2 — Orchestrator-Arbiter + Parallel Fan-Out:** Use whenever work spans **`>= 3` substantial disjoint implementation subsystems** (large modules/packages where parallel execution beats ~45s subagent spawn overhead), **`>= 2` independent long-running research/audit/eval avenues**, or **multi-step deliverables**:
   1. **Stay clean at the arbiter layer:** Plan invariants, own the task DAG (`fc_batch`), judge quality, and toss flawed work back over the line rather than burying the coordinator in low-level file-editing churn.
   2. **Parallelize aggressively where genuinely disjoint & substantial:** Fan out concurrent subagents (up to `5` concurrent workers) for heavy disjoint subsystems (isolated Git worktree per concurrent writer) AND independent read-only codebase/data/web investigations.
-  3. **Pair Band-1 Executors with Fast Cross-Family Validators:** Route parallel implementation/research slices to fast Pareto Band-1 Executors (`fireclick models route --role executor`), then dispatch a fast cross-family Band-1 Validator (`review`) checking systemic bug-class prevention + live data/system health (`<= 2` rounds target) before accepting.
+  3. **Pair Band-1 Executors with Fast Cross-Family Validators:** Route parallel implementation/research slices to fast Pareto Band-1 Executors (`fireclick models route --role executor`), then dispatch a healthy cross-family Validator (`review`, piping L1 rules via `fireclick brief --role critic` for external CLIs) checking systemic bug-class prevention + live-surface health (`<= 2` rounds target) before accepting.
 
 ## 2. Isolation, Directional Leases & Git Hygiene (Non-Negotiable)
 
@@ -31,6 +31,6 @@ Every worker brief must state: (1) outcome & verbatim `Done when` command, (2) s
 ## 4. Dynamic Model & Reasoning Selection (`fireclick models route`)
 
 Query `fireclick`'s live 4-hour Pareto-band cache instead of guessing static model tiers:
-- **Executors / Scouts:** `fireclick models route --role executor --task <task> --current-model <current>` (or `--role scout`).
-- **Validators / Critics (cross-family):** `fireclick models route --role critic --task <security|research|code> --current-model <current>`.
+- **Executors / Scouts:** `fireclick models route --role executor --task <code|refactor|research> --current-model <current>` (or `--role scout`).
+- **Validators / Critics (cross-family):** `fireclick models route --role critic --task <security|research|code> --current-model <current>` + `fireclick brief --role critic` for external critic CLIs.
 - **Stuck-loop escape (`>= 2` failed attempts):** `fireclick models route --role director --current-model <current> --stuck-attempts 2`.

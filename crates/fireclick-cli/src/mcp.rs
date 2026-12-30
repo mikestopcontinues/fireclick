@@ -1,6 +1,13 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Once;
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fc_core::{BackendMode, Layer};
@@ -30,6 +37,292 @@ pub use crate::registry::{
 const MAX_CACHED_WORKSPACE_BACKENDS: usize = 16;
 const MCP_BACKEND_TIMEOUT: Duration = Duration::from_secs(15);
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+static SHUTDOWN_PIPE_ONCE: Once = Once::new();
+#[cfg(unix)]
+static SHUTDOWN_PIPE_READ_FD: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static SHUTDOWN_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(unix)]
+const SIGTERM_NUM: std::ffi::c_int = 15;
+#[cfg(unix)]
+const F_GETFD: std::ffi::c_int = 1;
+#[cfg(unix)]
+const F_SETFD: std::ffi::c_int = 2;
+#[cfg(unix)]
+const F_GETFL: std::ffi::c_int = 3;
+#[cfg(unix)]
+const F_SETFL: std::ffi::c_int = 4;
+#[cfg(unix)]
+const FD_CLOEXEC: std::ffi::c_int = 1;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: std::ffi::c_int = 0x0004;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NONBLOCK: std::ffi::c_int = 0x0800;
+
+#[cfg(unix)]
+const POLLIN: std::ffi::c_short = 0x0001;
+#[cfg(unix)]
+const POLLERR: std::ffi::c_short = 0x0008;
+#[cfg(unix)]
+const POLLHUP: std::ffi::c_short = 0x0010;
+#[cfg(unix)]
+const POLLNVAL: std::ffi::c_short = 0x0020;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+type PollNfds = std::ffi::c_uint;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+type PollNfds = std::ffi::c_ulong;
+
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: std::ffi::c_int,
+    events: std::ffi::c_short,
+    revents: std::ffi::c_short,
+}
+
+#[cfg(unix)]
+type UnixSigHandler = extern "C" fn(std::ffi::c_int);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(sig: std::ffi::c_int, handler: UnixSigHandler) -> usize;
+    fn siginterrupt(sig: std::ffi::c_int, flag: std::ffi::c_int) -> std::ffi::c_int;
+    fn pipe(fds: *mut std::ffi::c_int) -> std::ffi::c_int;
+    fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    fn poll(fds: *mut PollFd, nfds: PollNfds, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    fn read(fd: std::ffi::c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn write(fd: std::ffi::c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
+    #[cfg(test)]
+    fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(unix)]
+fn configure_nonblocking_cloexec(fd: RawFd) {
+    // SAFETY: `fd` is a valid open pipe file descriptor; `fcntl` is declared variadic to match
+    // POSIX C ABI across both macOS (Apple Silicon stack varargs) and Linux.
+    unsafe {
+        let fd_flags = fcntl(fd, F_GETFD);
+        if fd_flags >= 0 {
+            let _ = fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+        }
+        let fl_flags = fcntl(fd, F_GETFL);
+        if fl_flags >= 0 {
+            let _ = fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_nonblocking_cloexec_pipe() -> Option<(RawFd, RawFd)> {
+    let mut fds = [-1 as std::ffi::c_int; 2];
+    // SAFETY: `fds` points to valid 2-element `c_int` buffer for `pipe(2)`.
+    let rc = unsafe { pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    configure_nonblocking_cloexec(fds[0]);
+    configure_nonblocking_cloexec(fds[1]);
+    Some((fds[0], fds[1]))
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_fd(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is a non-blocking pipe read end; `buf` is valid writable memory.
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_shutdown_pipe() -> Option<RawFd> {
+    SHUTDOWN_PIPE_ONCE.call_once(|| {
+        if let Some((rfd, wfd)) = create_nonblocking_cloexec_pipe() {
+            SHUTDOWN_PIPE_READ_FD.store(rfd, Ordering::Release);
+            SHUTDOWN_PIPE_WRITE_FD.store(wfd, Ordering::Release);
+        }
+    });
+    let rfd = SHUTDOWN_PIPE_READ_FD.load(Ordering::Acquire);
+    (rfd >= 0).then_some(rfd)
+}
+
+#[cfg(unix)]
+extern "C" fn handle_sigterm(_sig: std::ffi::c_int) {
+    // Async-signal-safe: lock-free atomic store + single non-blocking 1-byte `write(2)` to the
+    // self-pipe wakes any concurrent or subsequent `poll(2)` with zero missed-wakeup race while
+    // letting any in-flight JSON-RPC tool response finish and flush cleanly before exiting.
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    let wfd = SHUTDOWN_PIPE_WRITE_FD.load(Ordering::Acquire);
+    if wfd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is POSIX async-signal-safe and `wfd` is `O_NONBLOCK`, so even a
+        // full pipe returns `EAGAIN` immediately without blocking.
+        unsafe {
+            let _ = write(wfd, (&raw const byte).cast(), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_sigterm_handler() -> Option<RawFd> {
+    let rfd = ensure_shutdown_pipe();
+    if let Some(fd) = rfd {
+        drain_nonblocking_fd(fd);
+    }
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_sigterm` performs only async-signal-safe atomic operations and a
+    // non-blocking 1-byte `write(2)` to the self-pipe; `siginterrupt(SIGTERM, 1)` clears
+    // `SA_RESTART` as defense-in-depth.
+    unsafe {
+        let _ = signal(SIGTERM_NUM, handle_sigterm);
+        let _ = siginterrupt(SIGTERM_NUM, 1);
+    }
+    rfd
+}
+
+#[cfg(not(unix))]
+fn install_sigterm_handler() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+struct ShutdownInterruptReader<'a, R: Read> {
+    inner: R,
+    shutdown: &'a AtomicBool,
+    #[cfg(unix)]
+    stdin_fd: Option<RawFd>,
+    #[cfg(unix)]
+    wake_read_fd: Option<RawFd>,
+}
+
+impl<'a, R: Read> ShutdownInterruptReader<'a, R> {
+    #[cfg(any(test, not(unix)))]
+    const fn new(inner: R, shutdown: &'a AtomicBool) -> Self {
+        Self {
+            inner,
+            shutdown,
+            #[cfg(unix)]
+            stdin_fd: None,
+            #[cfg(unix)]
+            wake_read_fd: None,
+        }
+    }
+
+    #[cfg(unix)]
+    const fn with_poll_fds(
+        inner: R,
+        shutdown: &'a AtomicBool,
+        stdin_fd: RawFd,
+        wake_read_fd: Option<RawFd>,
+    ) -> Self {
+        Self {
+            inner,
+            shutdown,
+            stdin_fd: Some(stdin_fd),
+            wake_read_fd,
+        }
+    }
+}
+
+impl<R: Read> Read for ShutdownInterruptReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+
+        #[cfg(unix)]
+        if let (Some(in_fd), Some(wake_fd)) = (self.stdin_fd, self.wake_read_fd) {
+            loop {
+                let mut fds = [
+                    PollFd {
+                        fd: in_fd,
+                        events: POLLIN,
+                        revents: 0,
+                    },
+                    PollFd {
+                        fd: wake_fd,
+                        events: POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: `fds` is a valid 2-element `PollFd` array and `timeout = -1` blocks
+                // until either stdin becomes readable/EOF or the SIGTERM self-pipe wakes.
+                let rc = unsafe { poll(fds.as_mut_ptr(), 2 as PollNfds, -1) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        if self.shutdown.load(Ordering::SeqCst) {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if fds[1].revents != 0 || self.shutdown.load(Ordering::SeqCst) {
+                    return Ok(0);
+                }
+                if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    break;
+                }
+            }
+        }
+
+        match self.inner.read(buf) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    && self.shutdown.load(Ordering::SeqCst) =>
+            {
+                Ok(0)
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcFraming {
     Newline,
@@ -44,11 +337,28 @@ pub fn run_mcp_stdio_with_overrides(
     explicit_cwd: Option<&Path>,
     overrides: &BackendSelectionOverrides,
 ) -> Result<(), CliError> {
+    #[cfg(unix)]
+    let wake_read_fd = install_sigterm_handler();
+    #[cfg(not(unix))]
+    install_sigterm_handler();
     let cwd = resolve_effective_cwd(explicit_cwd, None);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut reader = stdin.lock();
+    #[cfg(unix)]
+    let stdin_fd = stdin.as_raw_fd();
+    #[cfg(unix)]
+    let mut reader = BufReader::new(ShutdownInterruptReader::with_poll_fds(
+        stdin.lock(),
+        &SHUTDOWN_REQUESTED,
+        stdin_fd,
+        wake_read_fd,
+    ));
+    #[cfg(not(unix))]
+    let mut reader = BufReader::new(ShutdownInterruptReader::new(
+        stdin.lock(),
+        &SHUTDOWN_REQUESTED,
+    ));
     let mut writer = stdout.lock();
 
     // Never open or create a SQLite store inside a global plugin install directory
@@ -59,14 +369,25 @@ pub fn run_mcp_stdio_with_overrides(
         && overrides.remote_url.is_none()
         && is_plugin_install_dir_path(&cwd)
     {
-        return serve_mcp_stream_unbound_plugin(&cwd, overrides, &mut reader, &mut writer);
+        return serve_mcp_stream_unbound_plugin_with_shutdown(
+            &cwd,
+            overrides,
+            &mut reader,
+            &mut writer,
+            Some(&SHUTDOWN_REQUESTED),
+        );
     }
 
     let (backend, resolved_cfg) = open_backend_with_config(&cwd, overrides, MCP_BACKEND_TIMEOUT)?;
     let canon_dir = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let mut state =
         McpSessionState::new_backend(backend, canon_dir, &resolved_cfg, overrides.clone());
-    serve_mcp_stream_with_state(&mut state, &mut reader, &mut writer)
+    serve_mcp_stream_with_state_and_shutdown(
+        &mut state,
+        &mut reader,
+        &mut writer,
+        Some(&SHUTDOWN_REQUESTED),
+    )
 }
 
 pub fn serve_mcp_stream<R: BufRead, W: Write>(
@@ -75,18 +396,19 @@ pub fn serve_mcp_stream<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<(), CliError> {
     let mut state = McpSessionState::new_borrowed(runtime);
-    serve_mcp_stream_with_state(&mut state, reader, writer)
+    serve_mcp_stream_with_state_and_shutdown(&mut state, reader, writer, None)
 }
 
-fn serve_mcp_stream_unbound_plugin<R: BufRead, W: Write>(
+fn serve_mcp_stream_unbound_plugin_with_shutdown<R: BufRead, W: Write>(
     plugin_dir: &Path,
     overrides: &BackendSelectionOverrides,
     reader: &mut R,
     writer: &mut W,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<(), CliError> {
     let mut state =
         McpSessionState::new_unbound_plugin(plugin_dir.to_path_buf(), overrides.clone());
-    serve_mcp_stream_with_state(&mut state, reader, writer)
+    serve_mcp_stream_with_state_and_shutdown(&mut state, reader, writer, shutdown)
 }
 
 enum DefaultBackendSlot<'a> {
@@ -799,13 +1121,18 @@ fn attach_local_cwd_property(tools: &mut [Value]) {
     }
 }
 
-fn serve_mcp_stream_with_state<R: BufRead, W: Write>(
+fn serve_mcp_stream_with_state_and_shutdown<R: BufRead, W: Write>(
     state: &mut McpSessionState<'_>,
     reader: &mut R,
     writer: &mut W,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<(), CliError> {
-    while let Some((msg_str, framing)) = read_rpc_message(reader)? {
-        let parsed: Value = match serde_json::from_str(&msg_str) {
+    let is_shutdown = || shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    while !is_shutdown() {
+        let Some((msg_str, framing)) = read_rpc_message(reader, shutdown)? else {
+            break;
+        };
+        let parsed: Value = match fc_core::parse_json_value_rejecting_duplicate_keys(&msg_str) {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = json!({
@@ -1403,16 +1730,29 @@ pub fn invoke_mcp_tool_with_ctx(
     Err(CliError::Usage(format!("unknown MCP tool '{tool_name}'")))
 }
 
-fn read_rpc_message<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFraming)>, CliError> {
+fn read_rpc_message<R: BufRead>(
+    reader: &mut R,
+    shutdown: Option<&AtomicBool>,
+) -> Result<Option<(String, RpcFraming)>, CliError> {
+    let is_shutdown = || shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst));
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             return Ok(None);
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            if !line.ends_with('\n') && is_shutdown() {
+                return Ok(None);
+            }
             continue;
         }
 
@@ -1420,6 +1760,9 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFra
             .strip_prefix("Content-Length:")
             .or_else(|| trimmed.strip_prefix("content-length:"))
         {
+            if !line.ends_with('\n') && is_shutdown() {
+                return Ok(None);
+            }
             let content_len = rest
                 .trim()
                 .parse::<usize>()
@@ -1427,17 +1770,46 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> Result<Option<(String, RpcFra
 
             loop {
                 let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
-                if hn == 0 || hdr.trim().is_empty() {
+                let hn = match reader.read_line(&mut hdr) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if hn == 0 {
+                    if is_shutdown() {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                if hdr.trim().is_empty() {
                     break;
                 }
             }
 
             let mut body = vec![0u8; content_len];
-            reader.read_exact(&mut body)?;
+            match reader.read_exact(&mut body) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::UnexpectedEof
+                    ) && is_shutdown() =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            }
             let text = String::from_utf8(body)
                 .map_err(|e| CliError::Usage(format!("MCP payload was not valid UTF-8: {e}")))?;
             return Ok(Some((text, RpcFraming::ContentLength)));
+        }
+
+        // If SIGTERM interrupted a partial newline-delimited frame before `\n`, exit cleanly
+        // rather than emitting a spurious `-32700 Parse error` during shutdown.
+        if !line.ends_with('\n') && is_shutdown() {
+            return Ok(None);
         }
 
         return Ok(Some((trimmed.to_string(), RpcFraming::Newline)));
@@ -2017,6 +2389,335 @@ mod tests {
         assert!(
             !state_h8.cache_order.contains(&canon_b_tmp),
             "R6-L1: evict_cached_backend must remove path from cache_order too"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn graceful_sigterm_shutdown_drains_inflight_response_and_stops_before_next_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Reader that trips the shutdown flag right after delivering the first RPC message,
+        // simulating SIGTERM arriving while the first request is in flight.
+        struct TriggerAfterFirstMsg<'a> {
+            lines: Vec<&'static str>,
+            idx: usize,
+            shutdown: &'a AtomicBool,
+        }
+        impl Read for TriggerAfterFirstMsg<'_> {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl BufRead for TriggerAfterFirstMsg<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Ok(&[])
+            }
+            fn consume(&mut self, _amt: usize) {}
+            fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+                let Some(line) = self.lines.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.idx += 1;
+                buf.push_str(line);
+                if self.idx == 1 {
+                    self.shutdown.store(true, Ordering::SeqCst);
+                }
+                Ok(line.len())
+            }
+        }
+
+        struct EintrReader;
+        impl Read for EintrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "SIGTERM",
+                ))
+            }
+        }
+
+        let tmp = tempfile::TempDir::new()?;
+        let ws = tmp.path().join("drain-ws");
+        std::fs::create_dir_all(ws.join(".fireclick"))?;
+        std::fs::write(
+            ws.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\"]\n[projection]\nformat = \"none\"\n",
+        )?;
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("fc-home"));
+        let mut rt = AppRuntime::open_for_home(&ws, fc_home)?;
+
+        let shutdown = AtomicBool::new(false);
+        let mut reader = TriggerAfterFirstMsg {
+            lines: vec![
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+            ],
+            idx: 0,
+            shutdown: &shutdown,
+        };
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut state = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(
+            &mut state,
+            &mut reader,
+            &mut out_buf,
+            Some(&shutdown),
+        )?;
+
+        let out_str = String::from_utf8(out_buf)?;
+        let responses: Vec<Value> = out_str
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        assert_eq!(
+            responses.len(),
+            1,
+            "in-flight response #1 must flush completely before draining; #2 must not run: {out_str}"
+        );
+        assert_eq!(responses[0]["id"], json!(1));
+        assert_eq!(responses[0]["result"], json!({}));
+
+        // Also verify ShutdownInterruptReader turns EINTR into clean EOF when shutdown flag is set.
+        let mut int_reader = ShutdownInterruptReader::new(EintrReader, &shutdown);
+        let mut scratch = [0u8; 16];
+        assert_eq!(int_reader.read(&mut scratch)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn m5_sigterm_during_partial_content_length_frame_exits_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct ChunkedInterruptReader<'a> {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+            trigger_shutdown_at: Option<usize>,
+            shutdown: &'a AtomicBool,
+        }
+        impl Read for ChunkedInterruptReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.trigger_shutdown_at == Some(self.idx) {
+                    self.shutdown.store(true, Ordering::SeqCst);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "SIGTERM mid-frame",
+                    ));
+                }
+                let Some(chunk) = self.chunks.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.idx += 1;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new()?;
+        let ws = tmp.path().join("partial-frame-ws");
+        std::fs::create_dir_all(ws.join(".fireclick"))?;
+        std::fs::write(
+            ws.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\"]\n[projection]\nformat = \"none\"\n",
+        )?;
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("fc-home"));
+        let mut rt = AppRuntime::open_for_home(&ws, fc_home)?;
+
+        // Case 1: Complete Content-Length ping #1 followed by partial Content-Length frame #2
+        // interrupted by SIGTERM mid-body -> response #1 flushed cleanly, graceful Ok(()) exit.
+        let shutdown_mid = AtomicBool::new(false);
+        let ping1 = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}";
+        let frame1 = format!("Content-Length: {}\r\n\r\n{ping1}", ping1.len());
+        let raw_mid = ChunkedInterruptReader {
+            chunks: vec![
+                frame1.into_bytes(),
+                b"Content-Length: 45\r\n\r\n{\"jsonrpc\":\"2.0\"".to_vec(),
+            ],
+            idx: 0,
+            trigger_shutdown_at: Some(2),
+            shutdown: &shutdown_mid,
+        };
+        let mut mid_reader = BufReader::new(ShutdownInterruptReader::new(raw_mid, &shutdown_mid));
+        let mut mid_out: Vec<u8> = Vec::new();
+        let mut state_mid = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(
+            &mut state_mid,
+            &mut mid_reader,
+            &mut mid_out,
+            Some(&shutdown_mid),
+        )?;
+        let mid_out_str = String::from_utf8(mid_out)?;
+        assert!(
+            mid_out_str.contains("\"id\":10") && mid_out_str.contains("\"result\":{}"),
+            "expected complete ping #1 response before clean mid-frame shutdown, got: {mid_out_str}"
+        );
+        assert!(
+            !mid_out_str.contains("Parse error"),
+            "must not emit bogus Parse error on interrupted partial frame: {mid_out_str}"
+        );
+
+        // Case 2: SIGTERM arriving right after `Content-Length:` header before blank line.
+        let shutdown_hdr = AtomicBool::new(false);
+        let raw_hdr = ChunkedInterruptReader {
+            chunks: vec![b"Content-Length: 32\r\n".to_vec()],
+            idx: 0,
+            trigger_shutdown_at: Some(1),
+            shutdown: &shutdown_hdr,
+        };
+        let mut hdr_reader = BufReader::new(ShutdownInterruptReader::new(raw_hdr, &shutdown_hdr));
+        let mut hdr_out: Vec<u8> = Vec::new();
+        let mut state_hdr = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(
+            &mut state_hdr,
+            &mut hdr_reader,
+            &mut hdr_out,
+            Some(&shutdown_hdr),
+        )?;
+        assert!(hdr_out.is_empty());
+
+        // Case 3: Genuine truncated Content-Length frame WITHOUT SIGTERM MUST still return Err.
+        let no_shutdown = AtomicBool::new(false);
+        let truncated: &[u8] = b"Content-Length: 50\r\n\r\n{\"jsonrpc\":";
+        let mut trunc_reader = BufReader::new(truncated);
+        let err = read_rpc_message(&mut trunc_reader, Some(&no_shutdown))
+            .expect_err("truncated frame without SIGTERM must still fail");
+        assert!(
+            err.to_string().contains("failed to fill whole buffer")
+                || err.to_string().contains("I/O error"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m4_self_pipe_poll_has_zero_missed_wakeup_race_on_idle_stdin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::FromRawFd;
+
+        let (stdin_r, stdin_w) =
+            create_nonblocking_cloexec_pipe().ok_or("create stdin test pipe")?;
+        let (wake_r, wake_w) = create_nonblocking_cloexec_pipe().ok_or("create wake test pipe")?;
+
+        // Verify `fcntl` variadic flags actually set O_NONBLOCK and FD_CLOEXEC cleanly.
+        // SAFETY: `wake_r` and `wake_w` are valid open fds created above.
+        unsafe {
+            assert_ne!(fcntl(wake_r, F_GETFL) & O_NONBLOCK, 0);
+            assert_ne!(fcntl(wake_r, F_GETFD) & FD_CLOEXEC, 0);
+            assert_ne!(fcntl(wake_w, F_GETFL) & O_NONBLOCK, 0);
+            assert_ne!(fcntl(wake_w, F_GETFD) & FD_CLOEXEC, 0);
+        }
+
+        // Case 1: Normal data arrives on stdin while wake pipe is idle -> reads data cleanly.
+        let payload = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        // SAFETY: `stdin_w` is valid open write end.
+        let written = unsafe { write(stdin_w, payload.as_ptr().cast(), payload.len()) };
+        assert_eq!(written, payload.len().cast_signed());
+
+        // SAFETY: take ownership of `stdin_r` in a `std::fs::File` for `Read`.
+        let stdin_file = unsafe { std::fs::File::from_raw_fd(stdin_r) };
+        let shutdown = AtomicBool::new(false);
+        let mut rdr =
+            ShutdownInterruptReader::with_poll_fds(stdin_file, &shutdown, stdin_r, Some(wake_r));
+        let mut buf = [0u8; 128];
+        let n = rdr.read(&mut buf)?;
+        assert_eq!(&buf[..n], payload);
+
+        // Case 2: Simulate SIGTERM arriving right AFTER the initial atomic check and BEFORE `poll`
+        // enters the kernel: keep `shutdown = false` so the fast-path `if self.shutdown.load()`
+        // does NOT short-circuit, write 1 byte to `wake_w` while `stdin_w` stays open and idle ->
+        // `poll` MUST wake immediately with Ok(0) instead of blocking forever on idle stdin!
+        let byte: u8 = 1;
+        // SAFETY: `wake_w` is valid open write end.
+        assert_eq!(unsafe { write(wake_w, (&raw const byte).cast(), 1) }, 1);
+        let n_race = rdr.read(&mut buf)?;
+        assert_eq!(
+            n_race, 0,
+            "self-pipe byte queued before poll() must wake immediately with EOF (zero race)"
+        );
+
+        // Drain the wake pipe and test Case 3: thread wakes a blocked `poll()` on idle stdin.
+        drain_nonblocking_fd(wake_r);
+        let shutdown_bg = std::sync::Arc::new(AtomicBool::new(false));
+        let shutdown_bg_clone = std::sync::Arc::clone(&shutdown_bg);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            shutdown_bg_clone.store(true, Ordering::SeqCst);
+            let b: u8 = 1;
+            // SAFETY: `wake_w` remains open until thread joins.
+            unsafe {
+                let _ = write(wake_w, (&raw const b).cast(), 1);
+            }
+        });
+        let start = std::time::Instant::now();
+        let mut rdr_bg =
+            ShutdownInterruptReader::with_poll_fds(rdr.inner, &shutdown_bg, stdin_r, Some(wake_r));
+        let n_bg = rdr_bg.read(&mut buf)?;
+        let elapsed = start.elapsed();
+        handle.join().expect("join wake thread");
+        assert_eq!(n_bg, 0, "concurrent self-pipe wakeup must return clean EOF");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "blocked poll() must wake promptly on self-pipe signal, took {elapsed:?}"
+        );
+
+        // SAFETY: close remaining raw fds (`stdin_r` is dropped via `rdr_bg.inner`).
+        unsafe {
+            let _ = close(stdin_w);
+            let _ = close(wake_r);
+            let _ = close(wake_w);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn r10_h1_stdio_mcp_rejects_duplicate_json_keys_with_parse_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let ws = tmp.path().join("dup-key-ws");
+        std::fs::create_dir_all(ws.join(".fireclick"))?;
+        std::fs::write(
+            ws.join(".fireclick/config.toml"),
+            "layers = [\"knowledge\", \"tasks\"]\n[projection]\nformat = \"none\"\n",
+        )?;
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("fc-home"));
+        let mut rt = AppRuntime::open_for_home(&ws, fc_home)?;
+
+        // Frame 1: duplicate nested key in `fc_batch` tool call MUST return -32700 Parse error
+        // and MUST NOT create any task in the store.
+        // Frame 2: duplicate top-level key MUST also return -32700 Parse error.
+        // Frame 3: subsequent valid `ping` request MUST still succeed on the same stream.
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"fc_batch\",\"arguments\":{\"task\":{\"id\":\"task-dup\",\"title\":\"First\",\"title\":\"Second\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n"
+        );
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut state = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(&mut state, &mut reader, &mut out_buf, None)?;
+
+        let out_str = String::from_utf8(out_buf)?;
+        let responses: Vec<Value> = out_str
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        assert_eq!(responses.len(), 3, "expected 3 responses, got: {out_str}");
+        assert_eq!(responses[0]["error"]["code"], json!(-32700));
+        assert!(
+            responses[0]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Parse error:"),
+            "expected Parse error for nested duplicate key, got: {}",
+            responses[0]
+        );
+        assert_eq!(responses[1]["error"]["code"], json!(-32700));
+        assert_eq!(responses[2]["id"], json!(3));
+        assert_eq!(responses[2]["result"], json!({}));
+
+        assert!(
+            rt.store.get_task("task-dup")?.is_none(),
+            "rejected duplicate-key fc_batch call must not mutate the store"
         );
         Ok(())
     }

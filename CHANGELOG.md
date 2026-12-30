@@ -2,6 +2,30 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 14-file lockstep across `Cargo.toml`, `Cargo.lock`, all 6 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.8.0]
+
+### Added
+- **Provider-Health Circuit Breaker & Native Antigravity Model Routing (`model_routing.rs`, `main.rs`, `hooks.rs`):**
+  - Added `~/.agents/fireclick/provider-health.json` TTL-bound provider cooldowns (`fireclick models health`, `report-failure`, `clear-failure`, plus automatic `PostToolUse` detection of subscription/billing/quota failures in external CLI outputs). `fireclick models route` automatically skips unhealthy CLIs, logs skipped providers, and falls back to the next healthy cross-family provider.
+  - Added natural `--task` aliases (`code`, `coding`, `impl`, `implement`, `ui`, `frontend`, `review`, `verify`), replaced deprecated Codex `-c model_reasoning_effort=...` with `--effort`, added verified read-only critic templates (`codex exec ... -s read-only --no-read-memories -o <out.md> -`, `claude -p ... --allowedTools Read,Glob,Grep -- "<task>"`), and added native Antigravity `invoke_subagent` tier recommendations for non-critic roles.
+- **Standalone Critic Briefs & Exact-ID KB / Mechanical Re-anchoring (`ops.rs`, `registry.rs`, `backend.rs`, `code_mode.rs`, `runtime.rs`, `main.rs`):**
+  - Added `fireclick brief --role critic [--lens code|security|skeptic|verifier|research]` outputting compact L1 rules + `git diff --stat` + risk-lens verification checklist ready to pipe into `codex exec` or any external critic.
+  - Added exact-ID KB fetch (`fc_search({ target: "kb", ids: [...] })`, `fc.kb.get(ids)`, `fireclick kb get <id...>`) and mechanical anchor re-binding (`fc_batch({ reanchor / reanchors })`, `fc.kb.reanchor(id, anchors)`, `fireclick kb reanchor <id> --anchor <spec>...`) that updates anchors on `human_decided` entries without mutating `source_quote` or body.
+- **Upgraded Live-Surface Verification & Review Playbooks (`skills/{review,verify,grind,research,delegate}/SKILL.md`, `plugins/*/rules/AGENTS.md`):**
+  - Sharpened `"Use when..."` frontmatter triggers across all 5 workflow skills, added concise Tier-1 validation/routing pointers to Antigravity rules and Compact Cheat L0 (`<= 800 B`), and added 5 real-world verification gates (live preview/prod ports & OS-boundary rebuilds, Web UI runtime diagnostics/DOM-churn/Worker CSP/hover/canvas budget, local-vs-CI hook parity, registry/GitHub/PII/host hygiene, and sweep/exhaustion coverage checks).
+
+### Fixed
+- **Antigravity Hook Plumbing, Compaction Recovery & Signal-to-Noise (`hooks.rs`, `store.rs`, `sessions.rs`, `plugins/antigravity/hooks.json`):**
+  - Added `run_command` and `invoke_subagent` (advisory-only) to Antigravity's `PreToolUse` matcher, added capitalized `"Content"` support to `extract_proposed_edit_content` for `write_file` semantic `Verify` checks, and added O(1) tail-scanned `transcriptPath` `CHECKPOINT` detection + `lastUserInput` parsing so Post-Compaction Hot-Resume Capsules fire reliably on Antigravity compactions.
+  - Aligned Antigravity `PreInvocation` mid-turn fast-exit to 0-indexed `invocationNum > 0`, added entry-level remote mount `# Knowledge Brief Delta` delivery, fixed foreign-path `[fc_anchor_drift]` storms (skipping empty path slices, mapping sibling Git worktrees via `git-common-dir`, deduplicating per session), deduplicated `BriefUpdate` by entry ID with word-boundary body caps, eliminated `BriefDelta` `drifted <-> updated` ping-pong via semantic entry fingerprints, and suppressed passive `Stop` extraction on Antigravity subagent transcripts (`0` `USER_INPUT` lines).
+  - Preserved concise `human_decided` rule bodies in L0 when anchors drift, cleared surviving `[CONTRADICTION]` tags when one side is withdrawn/superseded, excluded active `session_id` from L2 Historical Session Scout (and stripped temp spill paths from episodes), and tightened `rule-user-corr-*` / `dec-auto-*` capture filters.
+- **MCP, `fc_batch`, `fc_code`, Provenance & Graceful Recycle (`backend.rs`, `code_mode.rs`, `mcp.rs`, `runtime.rs`, `store.rs`, `update.rs`):**
+  - Rejected unknown keys (e.g. `ops`) and empty no-op `fc_batch` payloads instead of silently returning `DONE`; threaded `recheck_note` through compound stale-task `done`; allowed `<8`-char exact-line/full-prompt verified replies (`"2 yes"`, `"199/ A"`) in `verify_authenticated_prompt_quote`; relaxed `triaged_medium_low` on `low`-only passes; fixed `[fc_baseline_proof]` substring false positives on passing triage notes; stripped TypeScript constructor/call generics (`new Map<string, any>()`) in `fc_code`; added graceful `SIGTERM` in-flight RPC draining in `mcp.rs` and skipped `recycle_mcp_processes` in `update.rs` when the binary SHA-256 is unchanged.
+- **Pi Plugin (`plugins/pi/index.ts`):**
+  - Routed `tool_result` hooks through `resolveEffectiveCwd`, exempted Pi's native `codemode` from double-compression, cleared stale cached ambient repo paths on directory rename/delete, and stopped purely read-only search commands (`rg`/`grep`/`find`/`ls`) from latching `inferredAmbientRepoRoot`.
+
+---
+
 ## [0.7.1]
 
 ### Fixed

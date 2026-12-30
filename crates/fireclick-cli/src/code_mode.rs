@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
 
 use boa_engine::{
-    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
-    js_string, object::FunctionObjectBuilder, property::Attribute, vm::RuntimeLimits,
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Script,
+    Source, js_string, object::FunctionObjectBuilder, property::Attribute, vm::RuntimeLimits,
 };
 use fc_core::{
     ExternalEffectLedger, ExternalEffectOutcome, KnowledgeStore, Layer, LeaseFenceToken,
@@ -27,7 +27,7 @@ declare const fc: {
   ref(spec: string): { spec: string; doc: string; anchor?: string; content: string };
   help(topic?: "kb" | "tasks" | "decisions" | "sessions" | "leases" | "batch" | "all"): string;
   search(keyword: string): Array<{ method: string; signature: string; summary: string }>;
-  batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; validations?: ValidationRunInput[]; transitions?: TaskTransition[] }): BatchResult;
+  batch(tx: { stream?: string; orient?: boolean; begin_ready?: boolean; begin_all_ready?: boolean; entries?: NewEntry[]; supersedes?: SupersedeEntry[]; reanchors?: Array<{ id: string; anchors: string[] }>; decisions?: DecisionOp[]; tasks?: TaskUpsert[]; validations?: ValidationRunInput[]; transitions?: TaskTransition[] }): BatchResult;
   validations: {
     record(v: { task_id?: string; kind?: "code"|"research"; round?: number; verdict: "pass"|"fail"; critical?: number; high?: number; medium?: number; low?: number; diff_sha?: string; validator_model?: string; systemic_root_cause?: string; data_check_evidence?: string; triaged_medium_low?: Array<{ severity: string; summary: string; disposition: "fixed"|"declined"; reason: string }>; findings?: string[] }): ValidationRun;
     status(taskId?: string): ValidationStatus;
@@ -36,8 +36,10 @@ declare const fc: {
   kb: {
     brief(opts?: string | { query?: string; files?: string[]; role?: "director"|"worker"|"critic"; task_id?: string; lens?: "code"|"research"|"security"|"skeptic"|"verifier"; max_tokens?: number }): { brief: string };
     query(q: string | { query: string; mode?: "query"|"brief"|"check"|"ref"; kind?: "fact"|"decision"|"rule"; scope?: "project"|"user"|"all"; project?: string; files?: string[]; tags?: string[]; limit?: number; rerank?: boolean }): { count: number; entries: Entry[] };
+    get(ids: string | string[]): { mode: "exact_id"; count: number; entries: Entry[]; missing_ids: string[] };
     record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; scope?: "project"|"user"; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"verify"|"block"; freeze_paths?: boolean; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string }): { entry: Entry };
     supersede(upd: { id: string; new_id?: string; title: string; body: string; authority?: string; source_quote?: string; anchors?: string[]; tags?: string[] }): { entry: Entry; superseded_id: string };
+    reanchor(id: string, anchors: string[]): { entry: Entry };
     withdraw(id: string): { entry: Entry };
     check(opts?: { fix?: boolean }): KbCheckReport;
     consolidate(): ConsolidationReport;
@@ -57,7 +59,7 @@ declare const fc: {
     transition(t: { id: string; status: "begin"|"start"|"in_progress"|"block"|"recheck"|"finish"|"done"|"cancel"; owner?: string; stream?: string; orient?: boolean; waiting_on?: string; recheck_note?: string; verified_by?: string; next_id?: string; chain_next_ready?: boolean; claim_paths?: string[]; lease_ttl_secs?: number }): any;
     begin(idOrOpts?: string | { id?: string; owner?: string; stream?: string; orient?: boolean; claim_paths?: string[] }): { task: Task | null; context?: { premises: any[]; files: any[] } };
     start(id: string, opts?: { owner?: string; claim_paths?: string[]; lease_ttl_secs?: number }): { task: Task };
-    finish(id: string, verifiedBy: string, opts?: { next_id?: string; chain_next_ready?: boolean; stream?: string }): { task: Task; next?: any; newly_sourced_ready?: Task[]; frontier: FrontierStatus };
+    finish(id: string, verifiedBy: string, opts?: { next_id?: string; chain_next_ready?: boolean; stream?: string; recheck_note?: string }): { task: Task; next?: any; newly_sourced_ready?: Task[]; frontier: FrontierStatus };
     done(id: string, verifiedBy: string, opts?: { recheck_note?: string }): { task: Task };
     recheck(id: string, recheckNote: string): { task: Task };
     block(id: string, waitingOn: string): { task: Task };
@@ -131,6 +133,18 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
         method: "fc.kb.query",
         signature: "fc.kb.query(queryOrOpts: string | { query, kind?, scope?: 'project'|'user'|'all', project?: string, files?, tags?, limit?, rerank? })",
         summary: "Hybrid FTS5 + embedding + cross-encoder search over active project + global user L1 entries, or read-only cross-project sibling peek via project='<slug>' / scope='all'.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.get",
+        signature: "fc.kb.get(ids: string | string[])",
+        summary: "Fetch one or more L1 entries by exact ID without fuzzy or FTS ranking.",
+    },
+    SdkCatalogItem {
+        namespace: "kb",
+        method: "fc.kb.reanchor",
+        signature: "fc.kb.reanchor(id: string, anchors: string[])",
+        summary: "Mechanically update code anchors on an existing L1 entry (allowed on human_decided; preserves title, body, authority, and source_quote untouched).",
     },
     SdkCatalogItem {
         namespace: "kb",
@@ -484,20 +498,21 @@ pub fn execute_code_mode(runtime: &mut AppRuntime, raw_code: &str) -> Result<Val
     execute_code_mode_with_ctx(runtime, &ExecutionContext::agent(), raw_code)
 }
 
-pub fn execute_code_mode_with_ctx(
-    runtime: &mut AppRuntime,
-    ctx: &ExecutionContext,
-    raw_code: &str,
-) -> Result<Value, CliError> {
-    let prepared = prepare_user_script(raw_code);
-    if prepared.trim().is_empty() {
-        return Err(CliError::Usage("`code` cannot be empty".to_string()));
-    }
+struct CodeModeRunOk {
+    result_json: Value,
+    logs: Vec<String>,
+    proj_warn: Option<String>,
+}
 
+fn run_prepared_code_in_savepoint(
+    runtime: &mut AppRuntime,
+    ctx: ExecutionContext,
+    prepared: &str,
+) -> Result<CodeModeRunOk, CliError> {
     let savepoint = runtime.store.begin_named_savepoint()?;
 
     let exec_outcome: Result<(Value, Vec<String>, bool), String> = (|| {
-        let guard = RuntimeLeaseGuard::enter(runtime, *ctx).map_err(|e| e.to_string())?;
+        let guard = RuntimeLeaseGuard::enter(runtime, ctx).map_err(|e| e.to_string())?;
 
         let mut context = Context::default();
         let mut limits = RuntimeLimits::default();
@@ -508,7 +523,7 @@ pub fn execute_code_mode_with_ctx(
 
         install_capability_globals(&mut context).map_err(|e| format_js_error(&e, &mut context))?;
 
-        let wrapped = wrap_async_harness(&prepared);
+        let wrapped = wrap_async_harness(prepared);
         context
             .eval(Source::from_bytes(wrapped.as_bytes()))
             .map_err(|e| format_js_error(&e, &mut context))?;
@@ -548,29 +563,18 @@ pub fn execute_code_mode_with_ctx(
     })();
 
     match exec_outcome {
-        Ok((result_json, mut logs, mutated)) => {
+        Ok((result_json, logs, mutated)) => {
             runtime.store.release_named_savepoint(&savepoint)?;
             let proj_warn = if mutated {
                 runtime.sync_projection_committed_warning()
             } else {
                 None
             };
-            if let Some(ref w) = proj_warn {
-                logs.push(w.clone());
-            }
-            let mut out = json!({
-                "ok": true,
-                "result": result_json,
-            });
-            if let Some(obj) = out.as_object_mut() {
-                if !logs.is_empty() {
-                    obj.insert("logs".to_string(), json!(logs));
-                }
-                if let Some(w) = proj_warn {
-                    obj.insert("projection_warning".to_string(), Value::String(w));
-                }
-            }
-            Ok(out)
+            Ok(CodeModeRunOk {
+                result_json,
+                logs,
+                proj_warn,
+            })
         }
         Err(err_msg) => {
             let _ = runtime.store.rollback_named_savepoint(&savepoint);
@@ -579,6 +583,40 @@ pub fn execute_code_mode_with_ctx(
             )))
         }
     }
+}
+
+pub fn execute_code_mode_with_ctx(
+    runtime: &mut AppRuntime,
+    ctx: &ExecutionContext,
+    raw_code: &str,
+) -> Result<Value, CliError> {
+    let prepared = prepare_user_script(raw_code);
+    if prepared.trim().is_empty() {
+        return Err(CliError::Usage("`code` cannot be empty".to_string()));
+    }
+
+    let CodeModeRunOk {
+        result_json,
+        mut logs,
+        proj_warn,
+    } = run_prepared_code_in_savepoint(runtime, *ctx, &prepared)?;
+
+    if let Some(ref w) = proj_warn {
+        logs.push(w.clone());
+    }
+    let mut out = json!({
+        "ok": true,
+        "result": result_json,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if !logs.is_empty() {
+            obj.insert("logs".to_string(), json!(logs));
+        }
+        if let Some(w) = proj_warn {
+            obj.insert("projection_warning".to_string(), Value::String(w));
+        }
+    }
+    Ok(out)
 }
 
 fn format_js_error(err: &JsError, context: &mut Context) -> String {
@@ -684,8 +722,10 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     let kb_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&kb_obj, "brief", host_kb_brief, context)?;
     bind_fn(&kb_obj, "query", host_kb_query, context)?;
+    bind_fn(&kb_obj, "get", host_kb_get, context)?;
     bind_fn(&kb_obj, "record", host_kb_record, context)?;
     bind_fn(&kb_obj, "supersede", host_kb_supersede, context)?;
+    bind_fn(&kb_obj, "reanchor", host_kb_reanchor, context)?;
     bind_fn(&kb_obj, "withdraw", host_kb_withdraw, context)?;
     bind_fn(&kb_obj, "check", host_kb_check, context)?;
     bind_fn(&kb_obj, "consolidate", host_kb_consolidate, context)?;
@@ -911,6 +951,40 @@ fn host_kb_query(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     };
     with_runtime_call(false, context, |rt| {
         invoke_mcp_tool(rt, "fc_kb_query", &payload)
+    })
+}
+
+fn host_kb_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let payload = match first {
+        Value::String(id) => json!({ "ids": [id] }),
+        Value::Array(arr) => json!({ "ids": arr }),
+        Value::Object(_) => first,
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            return Err(js_err(
+                "fc.kb.get(ids) requires an entry ID string or array of ID strings",
+            ));
+        }
+    };
+    with_runtime_call(false, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_get", &payload)
+    })
+}
+
+fn host_kb_reanchor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let first = arg_to_json(args, 0, context)?;
+    let second = arg_to_json(args, 1, context)?;
+    let payload = match first {
+        Value::String(id) => json!({ "id": id, "anchors": second }),
+        Value::Object(_) => first,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+            return Err(js_err(
+                "fc.kb.reanchor(id, anchors) requires an entry `id` string and `anchors` array",
+            ));
+        }
+    };
+    with_runtime_call(true, context, |rt| {
+        invoke_mcp_tool(rt, "fc_kb_reanchor", &payload)
     })
 }
 
@@ -2557,7 +2631,23 @@ pub fn prepare_user_script(raw: &str) -> String {
     strip_lightweight_ts(&text)
 }
 
+fn can_parse_as_valid_js(script: &str) -> bool {
+    let wrapped = wrap_async_harness(script);
+    let mut parse_ctx = Context::default();
+    Script::parse(Source::from_bytes(wrapped.as_bytes()), None, &mut parse_ctx).is_ok()
+}
+
 fn strip_lightweight_ts(src: &str) -> String {
+    // Parse-first static resolution: scripts that already parse cleanly as valid JavaScript under
+    // `boa_engine::Script::parse` preserve arbitrary call `<...>` expressions verbatim (so valid
+    // JS like `[x<y,a>(b)]`, `x<number>(z)`, `f<string>(0)`, and `/a<b>(c)/` execute identically
+    // to Node with ZERO runtime retry). Only narrowly-scoped `new <Builtin><UnboundTsKeyword>(`
+    // constructor generics (e.g. `new Set<string>(["a"])` when `string` is unbound) are stripped
+    // statically before execution.
+    if can_parse_as_valid_js(src) {
+        return strip_unbound_builtin_new_generics(src);
+    }
+
     let mut lines_out = Vec::new();
     let mut skip_interface_depth: usize = 0;
 
@@ -2593,7 +2683,11 @@ fn strip_lightweight_ts(src: &str) -> String {
 
     let after_vars = lines_out.join("\n");
     let after_arrows = strip_arrow_param_types_outside_strings(&after_vars);
-    strip_ts_as_casts_outside_strings(&after_arrows)
+    let after_casts = strip_ts_as_casts_outside_strings(&after_arrows);
+    if can_parse_as_valid_js(&after_casts) {
+        return strip_unbound_builtin_new_generics(&after_casts);
+    }
+    strip_ts_call_generics_outside_strings(&after_casts)
 }
 
 fn strip_var_decl_type_annotation(line: &str) -> String {
@@ -2716,6 +2810,41 @@ fn step_lex_stack(
         Some(TsLexState::Code {
             template_expr_braces,
         }) => {
+            if ch == '/' {
+                // Single-line comment `//...`
+                if chars.get(*i + 1) == Some(&'/') {
+                    while *i < chars.len() && chars[*i] != '\n' {
+                        out.push(chars[*i]);
+                        *i += 1;
+                    }
+                    return true;
+                }
+                // Block comment `/*...*/`
+                if chars.get(*i + 1) == Some(&'*') {
+                    out.push('/');
+                    out.push('*');
+                    *i += 2;
+                    while *i < chars.len() {
+                        if chars[*i] == '*' && chars.get(*i + 1) == Some(&'/') {
+                            out.push('*');
+                            out.push('/');
+                            *i += 2;
+                            break;
+                        }
+                        out.push(chars[*i]);
+                        *i += 1;
+                    }
+                    return true;
+                }
+                // JavaScript regex literal `/pattern/flags`
+                if let Some(regex_end) = try_consume_js_regex_literal(chars, *i) {
+                    for &rc in &chars[*i..regex_end] {
+                        out.push(rc);
+                    }
+                    *i = regex_end;
+                    return true;
+                }
+            }
             if matches!(ch, '"' | '\'') {
                 out.push(ch);
                 stack.push(TsLexState::Quote(ch));
@@ -2749,6 +2878,144 @@ fn step_lex_stack(
         }
         None => false,
     }
+}
+
+/// Returns true when a `/` at `slash_idx` can begin a JavaScript RegExp literal rather than a
+/// binary division operator (preceded by start-of-input, expression-starting punctuation/operator,
+/// or a keyword such as `return`, `throw`, `case`, `in`, `of`, `typeof`, `void`, `delete`,
+/// `await`, `yield`, `new`, `instanceof`, `do`, `else`).
+fn can_start_js_regex_literal(chars: &[char], slash_idx: usize) -> bool {
+    let mut k = slash_idx;
+    loop {
+        while k > 0 && chars[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        // Skip immediately preceding block comments `/* ... */`.
+        if k >= 2 && chars[k - 1] == '/' && chars[k - 2] == '*' {
+            let mut m = k - 2;
+            let mut found = false;
+            while m >= 2 {
+                if chars[m - 2] == '/' && chars[m - 1] == '*' {
+                    k = m - 2;
+                    found = true;
+                    break;
+                }
+                m -= 1;
+            }
+            if found {
+                continue;
+            }
+        }
+        break;
+    }
+    if k == 0 {
+        return true;
+    }
+    let prev = chars[k - 1];
+    // Postfix `x++ / 2` and `x-- / 2` are division, not regex start.
+    if (prev == '+' && k >= 2 && chars[k - 2] == '+')
+        || (prev == '-' && k >= 2 && chars[k - 2] == '-')
+    {
+        return false;
+    }
+    if matches!(
+        prev,
+        '(' | '['
+            | '{'
+            | ','
+            | ';'
+            | ':'
+            | '='
+            | '!'
+            | '&'
+            | '|'
+            | '?'
+            | '+'
+            | '-'
+            | '*'
+            | '%'
+            | '^'
+            | '~'
+            | '<'
+            | '>'
+            | '/'
+    ) {
+        return true;
+    }
+    if prev.is_ascii_alphanumeric() || prev == '_' || prev == '$' {
+        let mut start = k - 1;
+        while start > 0
+            && (chars[start - 1].is_ascii_alphanumeric()
+                || chars[start - 1] == '_'
+                || chars[start - 1] == '$')
+        {
+            start -= 1;
+        }
+        // Property access like `obj.return / 2` is NOT a keyword expression prefix.
+        let mut before = start;
+        while before > 0 && chars[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > 0 && chars[before - 1] == '.' {
+            return false;
+        }
+        let ident: String = chars[start..k].iter().collect();
+        return matches!(
+            ident.as_str(),
+            "return"
+                | "throw"
+                | "case"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "await"
+                | "yield"
+                | "new"
+                | "do"
+                | "else"
+        );
+    }
+    false
+}
+
+/// Scans a JavaScript RegExp literal `/pattern/flags` starting at `slash_idx`, honoring `\` escapes
+/// and `[...]` character classes, and returns the index immediately after its flags.
+fn try_consume_js_regex_literal(chars: &[char], slash_idx: usize) -> Option<usize> {
+    if !can_start_js_regex_literal(chars, slash_idx) {
+        return None;
+    }
+    let mut j = slash_idx + 1;
+    if j >= chars.len() || matches!(chars[j], '/' | '*') {
+        return None;
+    }
+    let mut in_char_class = false;
+    while j < chars.len() {
+        match chars[j] {
+            '\n' | '\r' => return None,
+            '\\' => {
+                if j + 1 >= chars.len() || matches!(chars[j + 1], '\n' | '\r') {
+                    return None;
+                }
+                j += 2;
+                continue;
+            }
+            '[' if !in_char_class => in_char_class = true,
+            ']' if in_char_class => in_char_class = false,
+            '/' if !in_char_class => {
+                j += 1;
+                while j < chars.len() && chars[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                return Some(j);
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 fn strip_arrow_param_types_outside_strings(src: &str) -> String {
@@ -3024,6 +3291,963 @@ fn src_slice_starts_with(chars: &[char], offset: usize, needle: &str) -> bool {
         }
     }
     true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsScanTokenKind {
+    Ident(String),
+    Arrow,
+    Assign,
+    OtherOp,
+    Literal,
+    Punct(char),
+}
+
+#[derive(Debug, Clone)]
+struct JsScanToken {
+    kind: JsScanTokenKind,
+    newline_before: bool,
+}
+
+fn tokenize_js_code_mode(src: &str) -> Vec<JsScanToken> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut tokens = Vec::new();
+    let mut discard = String::new();
+    let mut i = 0usize;
+    let mut stack = vec![TsLexState::Code {
+        template_expr_braces: 0,
+    }];
+    let mut pending_newline = false;
+
+    while i < chars.len() {
+        let was_code = is_in_code_mode(&stack);
+        let ch = chars[i];
+        let before_discard_len = discard.len();
+        if step_lex_stack(&chars, &mut i, &mut discard, &mut stack) {
+            if discard[before_discard_len..].contains('\n') {
+                pending_newline = true;
+            }
+            if was_code && matches!(ch, '{' | '}') {
+                tokens.push(JsScanToken {
+                    kind: JsScanTokenKind::Punct(ch),
+                    newline_before: pending_newline,
+                });
+                pending_newline = false;
+            } else if was_code && matches!(ch, '"' | '\'' | '`') {
+                tokens.push(JsScanToken {
+                    kind: JsScanTokenKind::Literal,
+                    newline_before: pending_newline,
+                });
+                pending_newline = false;
+            }
+            continue;
+        }
+        if !is_in_code_mode(&stack) {
+            if ch == '\n' {
+                pending_newline = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            if ch == '\n' || ch == '\r' {
+                pending_newline = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            tokens.push(JsScanToken {
+                kind: JsScanTokenKind::Ident(ident),
+                newline_before: pending_newline,
+            });
+            pending_newline = false;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '.' | '_'))
+            {
+                i += 1;
+            }
+            tokens.push(JsScanToken {
+                kind: JsScanTokenKind::Literal,
+                newline_before: pending_newline,
+            });
+            pending_newline = false;
+            continue;
+        }
+        if ch == '=' {
+            if chars.get(i + 1) == Some(&'>') {
+                tokens.push(JsScanToken {
+                    kind: JsScanTokenKind::Arrow,
+                    newline_before: pending_newline,
+                });
+                i += 2;
+            } else if chars.get(i + 1) == Some(&'=') {
+                i += if chars.get(i + 2) == Some(&'=') { 3 } else { 2 };
+                tokens.push(JsScanToken {
+                    kind: JsScanTokenKind::OtherOp,
+                    newline_before: pending_newline,
+                });
+            } else {
+                tokens.push(JsScanToken {
+                    kind: JsScanTokenKind::Assign,
+                    newline_before: pending_newline,
+                });
+                i += 1;
+            }
+            pending_newline = false;
+            continue;
+        }
+        if matches!(
+            ch,
+            '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+        ) && chars.get(i + 1) == Some(&'=')
+        {
+            i += if chars.get(i + 2) == Some(&'=') { 3 } else { 2 };
+            tokens.push(JsScanToken {
+                kind: JsScanTokenKind::OtherOp,
+                newline_before: pending_newline,
+            });
+            pending_newline = false;
+            continue;
+        }
+        tokens.push(JsScanToken {
+            kind: JsScanTokenKind::Punct(ch),
+            newline_before: pending_newline,
+        });
+        pending_newline = false;
+        i += 1;
+    }
+    tokens
+}
+
+fn find_matching_delim(
+    tokens: &[JsScanToken],
+    open_idx: usize,
+    open_ch: char,
+    close_ch: char,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.kind == JsScanTokenKind::Punct(open_ch) {
+            depth += 1;
+        } else if tok.kind == JsScanTokenKind::Punct(close_ch) {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn skip_js_pattern_default_expr(tokens: &[JsScanToken], mut p: usize, end: usize) -> usize {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while p < end {
+        match tokens[p].kind {
+            JsScanTokenKind::Punct('(') => paren += 1,
+            JsScanTokenKind::Punct(')') => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            JsScanTokenKind::Punct('[') => bracket += 1,
+            JsScanTokenKind::Punct(']') => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            JsScanTokenKind::Punct('{') => brace += 1,
+            JsScanTokenKind::Punct('}') => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            JsScanTokenKind::Punct(',' | ';') if paren == 0 && bracket == 0 && brace == 0 => {
+                break;
+            }
+            JsScanTokenKind::Ident(_)
+            | JsScanTokenKind::Arrow
+            | JsScanTokenKind::Assign
+            | JsScanTokenKind::OtherOp
+            | JsScanTokenKind::Literal
+            | JsScanTokenKind::Punct(_) => {}
+        }
+        p += 1;
+    }
+    p
+}
+
+fn collect_binding_pattern_idents(
+    tokens: &[JsScanToken],
+    mut p: usize,
+    end: usize,
+    bound: &mut std::collections::BTreeSet<String>,
+) -> usize {
+    // Skip optional rest `...`
+    while p < end && tokens[p].kind == JsScanTokenKind::Punct('.') {
+        p += 1;
+    }
+    if p >= end {
+        return p;
+    }
+    match &tokens[p].kind {
+        JsScanTokenKind::Ident(name) => {
+            bound.insert(name.clone());
+            p + 1
+        }
+        JsScanTokenKind::Punct('[') => {
+            let Some(close) = find_matching_delim(tokens, p, '[', ']') else {
+                return end;
+            };
+            let close = close.min(end);
+            let mut cur = p + 1;
+            while cur < close {
+                if tokens[cur].kind == JsScanTokenKind::Punct(',') {
+                    cur += 1;
+                    continue;
+                }
+                cur = collect_binding_pattern_idents(tokens, cur, close, bound);
+                if cur < close && tokens[cur].kind == JsScanTokenKind::Assign {
+                    cur = skip_js_pattern_default_expr(tokens, cur + 1, close);
+                }
+                if cur < close && tokens[cur].kind == JsScanTokenKind::Punct(',') {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            }
+            (close + 1).min(end)
+        }
+        JsScanTokenKind::Punct('{') => {
+            let Some(close) = find_matching_delim(tokens, p, '{', '}') else {
+                return end;
+            };
+            let close = close.min(end);
+            let mut cur = p + 1;
+            while cur < close {
+                if tokens[cur].kind == JsScanTokenKind::Punct(',') {
+                    cur += 1;
+                    continue;
+                }
+                // Rest property `{ ...rest }`
+                if tokens[cur].kind == JsScanTokenKind::Punct('.') {
+                    cur = collect_binding_pattern_idents(tokens, cur, close, bound);
+                } else if tokens[cur].kind == JsScanTokenKind::Punct('[') {
+                    // Computed property key `{ [expr]: binding }`
+                    if let Some(key_close) = find_matching_delim(tokens, cur, '[', ']') {
+                        cur = (key_close + 1).min(close);
+                    } else {
+                        break;
+                    }
+                    if cur < close && tokens[cur].kind == JsScanTokenKind::Punct(':') {
+                        cur = collect_binding_pattern_idents(tokens, cur + 1, close, bound);
+                    }
+                } else if let JsScanTokenKind::Ident(name) = &tokens[cur].kind {
+                    if cur + 1 < close && tokens[cur + 1].kind == JsScanTokenKind::Punct(':') {
+                        // Renamed destructuring `{ key: binding }` — `key` is NOT bound.
+                        cur = collect_binding_pattern_idents(tokens, cur + 2, close, bound);
+                    } else {
+                        // Shorthand `{ binding }` or `{ binding = default }`
+                        bound.insert(name.clone());
+                        cur += 1;
+                    }
+                } else if cur + 1 < close && tokens[cur + 1].kind == JsScanTokenKind::Punct(':') {
+                    // Literal property key `{ "k": binding }`
+                    cur = collect_binding_pattern_idents(tokens, cur + 2, close, bound);
+                } else {
+                    cur += 1;
+                }
+                if cur < close && tokens[cur].kind == JsScanTokenKind::Assign {
+                    cur = skip_js_pattern_default_expr(tokens, cur + 1, close);
+                }
+                if cur < close && tokens[cur].kind == JsScanTokenKind::Punct(',') {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            }
+            (close + 1).min(end)
+        }
+        JsScanTokenKind::Arrow
+        | JsScanTokenKind::Assign
+        | JsScanTokenKind::OtherOp
+        | JsScanTokenKind::Literal
+        | JsScanTokenKind::Punct(_) => p + 1,
+    }
+}
+
+fn collect_param_list_idents(
+    tokens: &[JsScanToken],
+    open_paren: usize,
+    close_paren: usize,
+    bound: &mut std::collections::BTreeSet<String>,
+) {
+    let mut cur = open_paren + 1;
+    while cur < close_paren {
+        if tokens[cur].kind == JsScanTokenKind::Punct(',') {
+            cur += 1;
+            continue;
+        }
+        cur = collect_binding_pattern_idents(tokens, cur, close_paren, bound);
+        if cur < close_paren && tokens[cur].kind == JsScanTokenKind::Assign {
+            cur = skip_js_pattern_default_expr(tokens, cur + 1, close_paren);
+        }
+        if cur < close_paren && tokens[cur].kind == JsScanTokenKind::Punct(',') {
+            cur += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn collect_var_decl_bindings(
+    tokens: &[JsScanToken],
+    mut p: usize,
+    bound: &mut std::collections::BTreeSet<String>,
+) {
+    let len = tokens.len();
+    while p < len {
+        p = collect_binding_pattern_idents(tokens, p, len, bound);
+        if p >= len {
+            break;
+        }
+        if tokens[p].kind == JsScanTokenKind::Assign {
+            p += 1;
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            while p < len {
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    if matches!(tokens[p].kind, JsScanTokenKind::Punct(',' | ';')) {
+                        break;
+                    }
+                    if tokens[p].newline_before
+                        && let JsScanTokenKind::Ident(ref kw) = tokens[p].kind
+                        && matches!(
+                            kw.as_str(),
+                            "const"
+                                | "let"
+                                | "var"
+                                | "function"
+                                | "class"
+                                | "return"
+                                | "if"
+                                | "for"
+                                | "while"
+                                | "do"
+                                | "switch"
+                                | "try"
+                                | "throw"
+                        )
+                    {
+                        break;
+                    }
+                }
+                match tokens[p].kind {
+                    JsScanTokenKind::Punct('(') => paren += 1,
+                    JsScanTokenKind::Punct(')') => {
+                        if paren == 0 {
+                            break;
+                        }
+                        paren -= 1;
+                    }
+                    JsScanTokenKind::Punct('[') => bracket += 1,
+                    JsScanTokenKind::Punct(']') => {
+                        if bracket == 0 {
+                            break;
+                        }
+                        bracket -= 1;
+                    }
+                    JsScanTokenKind::Punct('{') => brace += 1,
+                    JsScanTokenKind::Punct('}') => {
+                        if brace == 0 {
+                            break;
+                        }
+                        brace -= 1;
+                    }
+                    JsScanTokenKind::Ident(_)
+                    | JsScanTokenKind::Arrow
+                    | JsScanTokenKind::Assign
+                    | JsScanTokenKind::OtherOp
+                    | JsScanTokenKind::Literal
+                    | JsScanTokenKind::Punct(_) => {}
+                }
+                p += 1;
+            }
+        }
+        if p < len && tokens[p].kind == JsScanTokenKind::Punct(',') {
+            p += 1;
+            continue;
+        }
+        break;
+    }
+}
+
+/// Statically collects every identifier locally declared, parameterized, or globally assigned in
+/// `src`. Returns `None` on dynamic-scope constructs (`with`, `eval`, or `globalThis[...]` /
+/// `Object.defineProperty(globalThis, ...)`) so the caller conservatively skips generic stripping.
+fn collect_js_bound_identifiers(src: &str) -> Option<std::collections::BTreeSet<String>> {
+    let tokens = tokenize_js_code_mode(src);
+    let mut bound = std::collections::BTreeSet::new();
+    let len = tokens.len();
+
+    for idx in 0..len {
+        let prev_is_dot = idx > 0 && tokens[idx - 1].kind == JsScanTokenKind::Punct('.');
+        match &tokens[idx].kind {
+            JsScanTokenKind::Ident(ident) => {
+                if !prev_is_dot && matches!(ident.as_str(), "with" | "eval") {
+                    return None;
+                }
+                if !prev_is_dot
+                    && ident == "globalThis"
+                    && matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(JsScanTokenKind::Punct('[' | ','))
+                    )
+                {
+                    return None;
+                }
+                if !prev_is_dot && matches!(ident.as_str(), "const" | "let" | "var") {
+                    collect_var_decl_bindings(&tokens, idx + 1, &mut bound);
+                } else if !prev_is_dot && matches!(ident.as_str(), "function" | "class") {
+                    let mut name_idx = idx + 1;
+                    if name_idx < len && tokens[name_idx].kind == JsScanTokenKind::Punct('*') {
+                        name_idx += 1;
+                    }
+                    if let Some(JsScanTokenKind::Ident(name)) =
+                        tokens.get(name_idx).map(|t| &t.kind)
+                    {
+                        bound.insert(name.clone());
+                    }
+                }
+                // Single-parameter arrow function: `string => ...`
+                if !prev_is_dot
+                    && matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(JsScanTokenKind::Arrow)
+                    )
+                {
+                    bound.insert(ident.clone());
+                }
+                // Direct assignment (`string = ...`) or global object assignment
+                // (`globalThis.string = ...` / `this.string = ...` / `self.string = ...` / `window.string = ...`).
+                if matches!(
+                    tokens.get(idx + 1).map(|t| &t.kind),
+                    Some(JsScanTokenKind::Assign)
+                ) {
+                    if !prev_is_dot {
+                        bound.insert(ident.clone());
+                    } else if idx >= 2
+                        && let JsScanTokenKind::Ident(recv) = &tokens[idx - 2].kind
+                        && matches!(recv.as_str(), "globalThis" | "this" | "self" | "window")
+                    {
+                        bound.insert(ident.clone());
+                    }
+                }
+            }
+            JsScanTokenKind::Punct('(') => {
+                if let Some(close) = find_matching_delim(&tokens, idx, '(', ')') {
+                    let next_kind = tokens.get(close + 1).map(|t| &t.kind);
+                    let is_arrow_params = matches!(next_kind, Some(JsScanTokenKind::Arrow));
+                    let is_block_params = matches!(next_kind, Some(JsScanTokenKind::Punct('{')))
+                        && !matches!(
+                            idx.checked_sub(1).and_then(|pi| tokens.get(pi)).map(|t| &t.kind),
+                            Some(JsScanTokenKind::Ident(kw))
+                                if matches!(kw.as_str(), "if" | "for" | "while" | "switch" | "with")
+                        );
+                    if is_arrow_params || is_block_params {
+                        collect_param_list_idents(&tokens, idx, close, &mut bound);
+                    }
+                }
+            }
+            JsScanTokenKind::Punct('[') => {
+                // Sloppy-mode array destructuring assignment `[string] = ...`
+                if let Some(close) = find_matching_delim(&tokens, idx, '[', ']')
+                    && matches!(
+                        tokens.get(close + 1).map(|t| &t.kind),
+                        Some(JsScanTokenKind::Assign)
+                    )
+                {
+                    let _ = collect_binding_pattern_idents(&tokens, idx, close + 1, &mut bound);
+                }
+            }
+            JsScanTokenKind::Punct('{') => {
+                // Sloppy-mode object destructuring assignment `({ string } = ...)`
+                if let Some(close) = find_matching_delim(&tokens, idx, '{', '}')
+                    && matches!(
+                        tokens.get(close + 1).map(|t| &t.kind),
+                        Some(JsScanTokenKind::Assign)
+                    )
+                {
+                    let _ = collect_binding_pattern_idents(&tokens, idx, close + 1, &mut bound);
+                }
+            }
+            JsScanTokenKind::Arrow
+            | JsScanTokenKind::Assign
+            | JsScanTokenKind::OtherOp
+            | JsScanTokenKind::Literal
+            | JsScanTokenKind::Punct(_) => {}
+        }
+    }
+    Some(bound)
+}
+
+/// Returns true when `ident_start` is directly preceded by the `new` keyword (with whitespace and
+/// NOT a property chain like `new obj.Set` or `obj.new Set`).
+fn is_directly_preceded_by_new_keyword(chars: &[char], ident_start: usize) -> bool {
+    let mut p = ident_start;
+    while p > 0 && chars[p - 1].is_ascii_whitespace() {
+        p -= 1;
+    }
+    if p == ident_start || p < 3 {
+        return false;
+    }
+    if chars[p - 3..p] != ['n', 'e', 'w'] {
+        return false;
+    }
+    let kw_start = p - 3;
+    if kw_start > 0 {
+        let before = chars[kw_start - 1];
+        if before.is_ascii_alphanumeric() || before == '_' || before == '$' {
+            return false;
+        }
+        let mut b = kw_start;
+        while b > 0 && chars[b - 1].is_ascii_whitespace() {
+            b -= 1;
+        }
+        if b > 0 && chars[b - 1] == '.' {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_single_builtin_ts_type_arg(chars: &[char], lt_idx: usize) -> Option<(String, usize)> {
+    let mut j = lt_idx + 1;
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let kw_start = j;
+    while j < chars.len()
+        && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '$')
+    {
+        j += 1;
+    }
+    if j == kw_start {
+        return None;
+    }
+    let type_kw: String = chars[kw_start..j].iter().collect();
+    if !matches!(
+        type_kw.as_str(),
+        "string"
+            | "number"
+            | "boolean"
+            | "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "object"
+            | "bigint"
+            | "symbol"
+    ) {
+        return None;
+    }
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'>') {
+        return None;
+    }
+    let after_gt = j + 1;
+    let mut paren_idx = after_gt;
+    while paren_idx < chars.len() && matches!(chars[paren_idx], ' ' | '\t') {
+        paren_idx += 1;
+    }
+    if chars.get(paren_idx) != Some(&'(') {
+        return None;
+    }
+    Some((type_kw, after_gt))
+}
+
+/// Statically strips `<KnownTsTypeKeyword>` ONLY on `new <BuiltinConstructor><KnownTsTypeKeyword>(...)`
+/// where `<BuiltinConstructor>` is strictly `Set | Map | WeakSet | WeakMap | Promise | Array`,
+/// `<KnownTsTypeKeyword>` is a single built-in TS type keyword, and neither the constructor nor
+/// the type keyword is bound anywhere in `src`. Leaves all arbitrary function calls (`f<string>(0)`),
+/// shadowed bindings (`const string = 1; new Set<string>(["a"])`), comparisons, and regex literals
+/// 100% untouched.
+fn strip_unbound_builtin_new_generics(src: &str) -> String {
+    if !src.contains('<') || !src.contains("new") {
+        return src.to_string();
+    }
+    let Some(bound_idents) = collect_js_bound_identifiers(src) else {
+        return src.to_string();
+    };
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut stack = vec![TsLexState::Code {
+        template_expr_braces: 0,
+    }];
+
+    while i < chars.len() {
+        if step_lex_stack(&chars, &mut i, &mut out, &mut stack) {
+            continue;
+        }
+        if is_in_code_mode(&stack)
+            && chars[i] == '<'
+            && let Some(ident_start) = callable_identifier_start(&chars, i)
+            && is_directly_preceded_by_new_keyword(&chars, ident_start)
+        {
+            let ctor: String = chars[ident_start..i].iter().collect();
+            if matches!(
+                ctor.as_str(),
+                "Set" | "Map" | "WeakSet" | "WeakMap" | "Promise" | "Array"
+            ) && !bound_idents.contains(ctor.as_str())
+                && let Some((type_kw, after_gt)) = match_single_builtin_ts_type_arg(&chars, i)
+                && !bound_idents.contains(type_kw.as_str())
+            {
+                i = after_gt;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Strips unambiguous TypeScript generic type arguments on constructor and call expressions such as
+/// `new Map<string, any>()`, `new Set<string>(["x"])`, `new Map<string, Record<string, unknown>>()`,
+/// and `Array<string>()` outside strings, template literals, comments, and JS regex literals,
+/// without corrupting valid JavaScript comparisons (`x<y>(z)`, `a < b && c > d`, `1 << 2`, `8 >> 1`)
+/// or regex literals (`/a<b>(c)/`).
+fn strip_ts_call_generics_outside_strings(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut stack = vec![TsLexState::Code {
+        template_expr_braces: 0,
+    }];
+
+    while i < chars.len() {
+        if step_lex_stack(&chars, &mut i, &mut out, &mut stack) {
+            continue;
+        }
+        if is_in_code_mode(&stack)
+            && chars[i] == '<'
+            && let Some(ident_start) = callable_identifier_start(&chars, i)
+        {
+            let is_new_ctor = is_preceded_by_new_keyword(&chars, ident_start);
+            if let Some(after_close_gt) = match_ts_call_generic_args(&chars, i, is_new_ctor) {
+                i = after_close_gt;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn callable_identifier_start(chars: &[char], lt_idx: usize) -> Option<usize> {
+    if lt_idx == 0 {
+        return None;
+    }
+    let prev = chars[lt_idx - 1];
+    if !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '$') {
+        return None;
+    }
+    let mut start = lt_idx - 1;
+    while start > 0
+        && (chars[start - 1].is_ascii_alphanumeric()
+            || chars[start - 1] == '_'
+            || chars[start - 1] == '$')
+    {
+        start -= 1;
+    }
+    let first = chars[start];
+    // Reject numeric literals (e.g. `1<2`).
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return None;
+    }
+    let ident: String = chars[start..lt_idx].iter().collect();
+    if matches!(
+        ident.as_str(),
+        "return"
+            | "case"
+            | "throw"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "in"
+            | "of"
+            | "instanceof"
+            | "new"
+            | "await"
+            | "yield"
+            | "else"
+            | "do"
+    ) {
+        return None;
+    }
+    Some(start)
+}
+
+/// Returns true when the callable identifier chain ending at `ident_start` (e.g. `Map` or
+/// `globalThis.Map`) is directly preceded by the `new` keyword.
+fn is_preceded_by_new_keyword(chars: &[char], mut cursor: usize) -> bool {
+    // Walk backwards across dotted property chains such as `new globalThis.Map<string, any>()`.
+    loop {
+        let mut p = cursor;
+        while p > 0 && chars[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p > 0 && chars[p - 1] == '.' {
+            p -= 1;
+            while p > 0 && chars[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            if p == 0
+                || !(chars[p - 1].is_ascii_alphanumeric()
+                    || chars[p - 1] == '_'
+                    || chars[p - 1] == '$')
+            {
+                return false;
+            }
+            while p > 0
+                && (chars[p - 1].is_ascii_alphanumeric()
+                    || chars[p - 1] == '_'
+                    || chars[p - 1] == '$')
+            {
+                p -= 1;
+            }
+            cursor = p;
+            continue;
+        }
+        cursor = p;
+        break;
+    }
+    if cursor < 3 {
+        return false;
+    }
+    if chars[cursor - 3..cursor] != ['n', 'e', 'w'] {
+        return false;
+    }
+    let kw_start = cursor - 3;
+    if kw_start > 0 {
+        let before = chars[kw_start - 1];
+        if before.is_ascii_alphanumeric() || before == '_' || before == '$' {
+            return false;
+        }
+        // Reject `obj.new Foo<T>()`
+        let mut b = kw_start;
+        while b > 0 && chars[b - 1].is_ascii_whitespace() {
+            b -= 1;
+        }
+        if b > 0 && chars[b - 1] == '.' {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_ts_call_generic_args(
+    chars: &[char],
+    lt_idx: usize,
+    is_new_constructor: bool,
+) -> Option<usize> {
+    let mut j = lt_idx + 1;
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let first = *chars.get(j)?;
+    // Type argument lists begin with a type identifier, grouping/tuple/object/literal token.
+    if !(first.is_ascii_alphabetic()
+        || matches!(first, '_' | '$' | '(' | '{' | '[' | '\'' | '"' | '`'))
+    {
+        return None;
+    }
+
+    let mut angle: usize = 1;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut brace: usize = 0;
+    let mut in_quote: Option<char> = None;
+
+    while j < chars.len() {
+        let ch = chars[j];
+        if let Some(q) = in_quote {
+            if ch == '\\' && j + 1 < chars.len() {
+                j += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            j += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => in_quote = Some(ch),
+            '<' => {
+                if chars.get(j + 1) == Some(&'=') {
+                    return None;
+                }
+                angle += 1;
+            }
+            '>' => {
+                if j > lt_idx + 1 && chars[j - 1] == '=' {
+                    // `=>` inside function type argument such as `(x: number) => boolean`
+                } else {
+                    if chars.get(j + 1) == Some(&'=') {
+                        return None;
+                    }
+                    angle -= 1;
+                    if angle == 0 {
+                        if paren != 0 || bracket != 0 || brace != 0 {
+                            return None;
+                        }
+                        let mut after = j + 1;
+                        while after < chars.len() && matches!(chars[after], ' ' | '\t') {
+                            after += 1;
+                        }
+                        if chars.get(after) == Some(&'(')
+                            && (is_new_constructor
+                                || is_unambiguous_ts_type_arg_list(&chars[lt_idx + 1..j]))
+                        {
+                            return Some(j + 1);
+                        }
+                        return None;
+                    }
+                }
+            }
+            '(' => paren += 1,
+            ')' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            '[' => bracket += 1,
+            ']' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            '{' => brace += 1,
+            '}' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            '&' if chars.get(j + 1) == Some(&'&') => return None,
+            '|' if chars.get(j + 1) == Some(&'|') => return None,
+            '=' => {
+                if chars.get(j + 1) != Some(&'>') {
+                    return None;
+                }
+            }
+            ';' if brace == 0 => return None,
+            '+' | '*' | '/' | '%' | '~' | '^' | '!' => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Returns true ONLY when the slice inside `<...>` contains unambiguous TypeScript type syntax
+/// (top-level `,`, `[]`, `{...}`, `|`, `&`, `=>`, `:`, nested `<...>`, or a built-in TS type
+/// keyword) so valid JS relational expressions like `x<y>(z)` are NEVER stripped.
+fn is_unambiguous_ts_type_arg_list(inner: &[char]) -> bool {
+    let mut k = 0;
+    let mut angle: usize = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut brace: usize = 0;
+    let mut in_quote: Option<char> = None;
+
+    while k < inner.len() {
+        let ch = inner[k];
+        if let Some(q) = in_quote {
+            if ch == '\\' && k + 1 < inner.len() {
+                k += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            k += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => in_quote = Some(ch),
+            ',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => return true,
+            '[' if inner.get(k + 1) == Some(&']') => return true,
+            '{' | '|' | '&' | ':' | '<' => return true,
+            '=' if inner.get(k + 1) == Some(&'>') => return true,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '}' => brace = brace.saturating_sub(1),
+            c if c.is_ascii_alphabetic() || c == '_' || c == '$' => {
+                let start = k;
+                while k < inner.len()
+                    && (inner[k].is_ascii_alphanumeric() || inner[k] == '_' || inner[k] == '$')
+                {
+                    k += 1;
+                }
+                let ident: String = inner[start..k].iter().collect();
+                if matches!(
+                    ident.as_str(),
+                    "string"
+                        | "number"
+                        | "boolean"
+                        | "any"
+                        | "unknown"
+                        | "void"
+                        | "never"
+                        | "object"
+                        | "bigint"
+                        | "symbol"
+                        | "Record"
+                        | "Partial"
+                        | "Readonly"
+                        | "Pick"
+                        | "Omit"
+                        | "Map"
+                        | "Set"
+                        | "Array"
+                        | "Promise"
+                ) {
+                    return true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    false
 }
 
 fn wrap_async_harness(script: &str) -> String {
@@ -3841,6 +5065,349 @@ rl.on("line", (line) => {
         assert!(
             peek_hits.contains(&"fc.kb.query") && peek_hits.contains(&"fc.projects.list"),
             "expected fc.kb.query and fc.projects.list in peek catalog hits, got {peek_hits:?}"
+        );
+    }
+
+    #[test]
+    fn strips_ts_call_and_constructor_generics_without_corrupting_comparisons() {
+        let (_tmp, mut rt) = temp_runtime();
+
+        let map_out = execute_code_mode(
+            &mut rt,
+            r#"const m = new Map<string, any>(); m.set("a", 1); return m.get("a");"#,
+        )
+        .expect("Map<string, any>() must execute cleanly");
+        assert_eq!(map_out["result"], json!(1));
+
+        let set_cmp_out = execute_code_mode(
+            &mut rt,
+            r#"const s = new Set<string>(["x"]); return s.has("x") && 1 < 2 && 3 > 2;"#,
+        )
+        .expect("Set<string>() + comparisons must execute cleanly");
+        assert_eq!(set_cmp_out["result"], json!(true));
+
+        let nested_out = execute_code_mode(
+            &mut rt,
+            r#"
+            const nested = new Map<string, Record<string, unknown>>();
+            nested.set("k", { ok: true });
+            const arr = Array<string>("a", "b");
+            const fnMap = new Map<string, (n: number) => boolean>();
+            fnMap.set("pos", (n: number): boolean => n > 0);
+            const a = 1, b = 2, c = 4, d = 3;
+            const cmp = a < b && c > d;
+            const cmpTight = (a<b && c>(d));
+            const literalStr = "new Map<string, any>()";
+            return {
+                nested: nested.get("k"),
+                arrLen: arr.length,
+                fnOk: fnMap.get("pos")(5),
+                cmp,
+                cmpTight,
+                literalStr,
+            };
+            "#,
+        )
+        .expect(
+            "nested generics, function types, Array<T>(), and comparisons must execute cleanly",
+        );
+        assert_eq!(nested_out["result"]["nested"], json!({ "ok": true }));
+        assert_eq!(nested_out["result"]["arrLen"], json!(2));
+        assert_eq!(nested_out["result"]["fnOk"], json!(true));
+        assert_eq!(nested_out["result"]["cmp"], json!(true));
+        assert_eq!(nested_out["result"]["cmpTight"], json!(true));
+        assert_eq!(
+            nested_out["result"]["literalStr"],
+            json!("new Map<string, any>()")
+        );
+
+        // H9 regressions: regex literals, valid JS relational `x<y>(z)`, constructor & nested
+        // generics, bitwise shifts, template expressions, and chained division must all preserve
+        // exact JavaScript/Node semantics!
+        let regex_and_js_out = execute_code_mode(
+            &mut rt,
+            r#"
+            const regexAc = /a<b>(c)/.test("ac");
+            const regexAbc = /a<b>(c)/.test("a<b>c");
+            const regexEscaped = /a\/b[\/<>]<b>(c)/i.test("a/b/<b>c");
+            const regexAfterReturn = (() => { return /a<b>(c)/.test("a<b>c"); })();
+            let x = 1, y = 2, z = 0;
+            const relCmp = x<y>(z);
+            const m = new Map<string, any>();
+            m.set("k", 42);
+            const s = new Set<string>(["a"]);
+            const nested2 = new Map<string, Record<string, unknown>>();
+            nested2.set("n", { v: 7 });
+            const shl = 1 << 2;
+            const shr = 8 >> 1;
+            const tpl = `${x < y}:${x<y>(z)}`;
+            const divChain = 20 / 5 / 2;
+            return {
+                regexAc,
+                regexAbc,
+                regexEscaped,
+                regexAfterReturn,
+                relCmp,
+                mapVal: m.get("k"),
+                setHas: s.has("a"),
+                nestedVal: nested2.get("n"),
+                shl,
+                shr,
+                tpl,
+                divChain,
+            };
+            "#,
+        )
+        .expect("regex literals, JS relational x<y>(z), generics, shifts, and templates must execute cleanly");
+        assert_eq!(regex_and_js_out["result"]["regexAc"], json!(false));
+        assert_eq!(regex_and_js_out["result"]["regexAbc"], json!(true));
+        assert_eq!(regex_and_js_out["result"]["regexEscaped"], json!(true));
+        assert_eq!(regex_and_js_out["result"]["regexAfterReturn"], json!(true));
+        assert_eq!(regex_and_js_out["result"]["relCmp"], json!(true));
+        assert_eq!(regex_and_js_out["result"]["mapVal"], json!(42));
+        assert_eq!(regex_and_js_out["result"]["setHas"], json!(true));
+        assert_eq!(regex_and_js_out["result"]["nestedVal"], json!({ "v": 7 }));
+        assert_eq!(regex_and_js_out["result"]["shl"], json!(4));
+        assert_eq!(regex_and_js_out["result"]["shr"], json!(4));
+        assert_eq!(regex_and_js_out["result"]["tpl"], json!("true:true"));
+        assert_eq!(regex_and_js_out["result"]["divChain"], json!(2));
+    }
+
+    #[test]
+    fn code_mode_kb_get_and_reanchor_work_end_to_end() {
+        let (_tmp, mut rt) = temp_runtime();
+        std::fs::write(
+            rt.config.workspace.workspace_root.join("src_other.ts"),
+            "export const x = 2;\n",
+        )
+        .expect("write src_other.ts");
+
+        let out = execute_code_mode(
+            &mut rt,
+            r#"
+            fc.kb.record({
+                id: "fact-code-get",
+                kind: "fact",
+                title: "Exact lookup target",
+                body: "Stored in src_auth.ts",
+                anchors: ["file:src_auth.ts"]
+            });
+            const re = fc.kb.reanchor("fact-code-get", ["file:src_other.ts"]);
+            const single = fc.kb.get("fact-code-get");
+            const multi = fc.kb.get(["fact-code-get", "missing-entry-id"]);
+            return {
+                reanchoredPath: re.entry.anchors[0].path,
+                singleCount: single.count,
+                singleId: single.entries[0].id,
+                multiCount: multi.count,
+                missing: multi.missing_ids
+            };
+            "#,
+        )
+        .expect("fc.kb.get and fc.kb.reanchor must succeed");
+        assert_eq!(out["result"]["reanchoredPath"], json!("src_other.ts"));
+        assert_eq!(out["result"]["singleCount"], json!(1));
+        assert_eq!(out["result"]["singleId"], json!("fact-code-get"));
+        assert_eq!(out["result"]["multiCount"], json!(1));
+        assert_eq!(out["result"]["missing"], json!(["missing-entry-id"]));
+    }
+
+    #[test]
+    fn h10_parse_first_preserves_valid_js_semantics_identically_to_node_while_supporting_ts_generics()
+     {
+        let (_tmp, mut rt) = temp_runtime();
+
+        // Differential JS cases that MUST NOT have `<...>` stripped:
+        let arr_cmp = execute_code_mode(
+            &mut rt,
+            "const x=()=>false,y=2,a=4,b=3; return [x<y,a>(b)];",
+        )
+        .expect("[x<y,a>(b)] must execute identically to Node");
+        assert_eq!(arr_cmp["result"], json!([false, true]));
+
+        let num_cmp = execute_code_mode(
+            &mut rt,
+            "const x=()=>true,number=2,z=0; return x<number>(z);",
+        )
+        .expect("x<number>(z) must execute identically to Node");
+        assert_eq!(num_cmp["result"], json!(false));
+
+        let regex_lit = execute_code_mode(&mut rt, r#"return /a<b>(c)/.test("ac");"#)
+            .expect("/a<b>(c)/.test must execute identically to Node");
+        assert_eq!(regex_lit["result"], json!(false));
+
+        // Verify `prepare_user_script` itself preserves valid JS verbatim (zero `<...>` stripping).
+        let raw_arr_cmp = "const x=()=>false,y=2,a=4,b=3; return [x<y,a>(b)];";
+        assert_eq!(prepare_user_script(raw_arr_cmp), raw_arr_cmp);
+        let raw_num_cmp = "const x=()=>true,number=2,z=0; return x<number>(z);";
+        assert_eq!(prepare_user_script(raw_num_cmp), raw_num_cmp);
+
+        // TypeScript generic constructors MUST continue working seamlessly:
+        let ts_map = execute_code_mode(
+            &mut rt,
+            r#"const m = new Map<string, any>(); m.set("k", 42); return m.get("k");"#,
+        )
+        .expect("new Map<string, any>() must execute cleanly");
+        assert_eq!(ts_map["result"], json!(42));
+
+        let ts_set = execute_code_mode(
+            &mut rt,
+            r#"const s = new Set<string>(["a"]); return s.has("a");"#,
+        )
+        .expect("new Set<string>() must execute cleanly");
+        assert_eq!(ts_set["result"], json!(true));
+
+        let ts_nested_map = execute_code_mode(
+            &mut rt,
+            "const m2 = new Map<string, Record<string, unknown>>(); return m2.size;",
+        )
+        .expect("new Map<string, Record<string, unknown>>() must execute cleanly");
+        assert_eq!(ts_nested_map["result"], json!(0));
+
+        // Savepoint atomicity: if a script writes to SQLite BEFORE hitting `new Set<string>()`,
+        // rolling back attempt 1 before retrying stripped attempt 2 must leave exactly 1 entry!
+        let ts_set_after_write = execute_code_mode(
+            &mut rt,
+            r#"
+            fc.kb.record({ kind: "fact", title: "Savepoint retry atomicity", body: "Must not duplicate on TS generic retry." });
+            const s = new Set<string>(["ok"]);
+            return s.has("ok");
+            "#,
+        )
+        .expect("TS generic retry after SQLite write must stay atomic");
+        assert_eq!(ts_set_after_write["result"], json!(true));
+        let active = rt.store.list_active_entries().expect("list active");
+        assert_eq!(
+            active
+                .iter()
+                .filter(|e| e.title == "Savepoint retry atomicity")
+                .count(),
+            1,
+            "savepoint retry must not duplicate pre-error SQLite writes"
+        );
+    }
+
+    #[test]
+    fn r4_h12_static_js_vs_ts_resolution_never_retries_runtime_errors_and_matches_node() {
+        let (_tmp, mut rt) = temp_runtime();
+
+        // Round 4 repro 1: valid JS `f<string>(0)` evaluates to `false`, so `x.toFixed(2)` MUST
+        // throw `TypeError` (NEVER retried as `f(0)` -> `"123.00"`!) and roll back prior writes.
+        let type_err_repro1 = execute_code_mode(
+            &mut rt,
+            r#"
+            fc.kb.record({ kind: "fact", title: "Should roll back on TypeError", body: "Must not persist." });
+            const f = () => 123, string = 1;
+            const x = f<string>(0);
+            return x.toFixed(2);
+            "#,
+        )
+        .expect_err("f<string>(0) with bound string must throw TypeError identically to Node");
+        assert!(
+            type_err_repro1
+                .to_string()
+                .contains("rolled back SAVEPOINT"),
+            "expected SAVEPOINT rollback error, got: {type_err_repro1}"
+        );
+        let active_after_err = rt.store.list_active_entries().expect("list active");
+        assert!(
+            !active_after_err
+                .iter()
+                .any(|e| e.title == "Should roll back on TypeError"),
+            "SAVEPOINT must roll back SQLite write when JS throws TypeError"
+        );
+
+        // Round 4 repro 2: explicit `TypeError("bool")` MUST be surfaced directly without retry!
+        let type_err_repro2 = execute_code_mode(
+            &mut rt,
+            r#"const f=()=>123, string=1; const x=f<string>(0); if (typeof x === "boolean") throw new TypeError("bool"); return x;"#,
+        )
+        .expect_err("explicit TypeError('bool') must throw without retrying stripped generics");
+        assert!(
+            type_err_repro2.to_string().contains("bool"),
+            "expected explicit TypeError('bool'), got: {type_err_repro2}"
+        );
+
+        // Unbound `string` in arbitrary call `f<string>(0)` MUST throw ReferenceError (NOT retried!).
+        let ref_err =
+            execute_code_mode(&mut rt, "const f=()=>123; const x=f<string>(0); return x;")
+                .expect_err("arbitrary f<string>(0) with unbound string must throw ReferenceError");
+        assert!(
+            ref_err.to_string().contains("string"),
+            "expected ReferenceError mentioning string, got: {ref_err}"
+        );
+
+        // Bound `string` with `new Set<string>(["a"])` MUST NOT be stripped — executes once as JS!
+        let bound_const_set = execute_code_mode(
+            &mut rt,
+            r#"const string = 1; return new Set<string>(["a"]);"#,
+        )
+        .expect("const string = 1; new Set<string>(['a']) must execute as JS");
+        assert_eq!(bound_const_set["result"], json!(false));
+
+        // Destructured and arrow-parameter bindings of `string` MUST ALSO suppress stripping!
+        let bound_destructured = execute_code_mode(
+            &mut rt,
+            r#"const { a: string } = { a: 1 }; return new Set<string>(["a"]);"#,
+        )
+        .expect("destructured string binding must preserve JS semantics");
+        assert_eq!(bound_destructured["result"], json!(false));
+
+        let bound_arrow_param = execute_code_mode(
+            &mut rt,
+            r#"const fn = (string) => new Set<string>(["a"]); return fn(1);"#,
+        )
+        .expect("arrow-param string binding inside initializer must preserve JS semantics");
+        assert_eq!(bound_arrow_param["result"], json!(false));
+
+        // Unbound `new Set<string>(["a"])` + `new Map<string, any>()` + mixed TS annotations
+        // MUST all resolve statically before execution and succeed cleanly!
+        let ts_set_static = execute_code_mode(
+            &mut rt,
+            r#"const s = new Set<string>(["a"]); return s.has("a");"#,
+        )
+        .expect("unbound new Set<string> must strip statically");
+        assert_eq!(ts_set_static["result"], json!(true));
+
+        let ts_mixed = execute_code_mode(
+            &mut rt,
+            r#"const n: number = 1; const s = new Set<string>(["a"]); return n + (s.has("a") ? 1 : 0);"#,
+        )
+        .expect("TS var annotation + unbound new Set<string> must strip statically");
+        assert_eq!(ts_mixed["result"], json!(2));
+
+        let ts_map = execute_code_mode(&mut rt, "const m = new Map<string, any>(); return m.size;")
+            .expect("new Map<string, any>() must strip statically");
+        assert_eq!(ts_map["result"], json!(0));
+
+        // Property key/access named `string` is NOT a local binding -> `new Set<string>` still works!
+        let prop_not_binding = execute_code_mode(
+            &mut rt,
+            r#"const obj = { string: "ok" }; const s = new Set<string>([obj.string]); return s.has("ok");"#,
+        )
+        .expect("object property named string must not block static new Set<string> stripping");
+        assert_eq!(prop_not_binding["result"], json!(true));
+
+        // Differential JS cases remain identical to Node:
+        assert_eq!(
+            execute_code_mode(
+                &mut rt,
+                "const x=()=>false,y=2,a=4,b=3; return [x<y,a>(b)];"
+            )
+            .expect("array cmp")["result"],
+            json!([false, true])
+        );
+        assert_eq!(
+            execute_code_mode(
+                &mut rt,
+                "const x=()=>true,number=2,z=0; return x<number>(z);"
+            )
+            .expect("number cmp")["result"],
+            json!(false)
+        );
+        assert_eq!(
+            execute_code_mode(&mut rt, r#"return /a<b>(c)/.test("ac");"#).expect("regex")["result"],
+            json!(false)
         );
     }
 }

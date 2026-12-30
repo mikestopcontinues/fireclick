@@ -85,6 +85,20 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         requires_docs: false,
     },
     ToolSpec {
+        name: "fc_kb_get",
+        safety: ToolSafety::ReadOnly,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
+    },
+    ToolSpec {
+        name: "fc_kb_reanchor",
+        safety: ToolSafety::Mutating,
+        idempotent: true,
+        layer: Some(Layer::Knowledge),
+        requires_docs: false,
+    },
+    ToolSpec {
         name: "fc_kb_record",
         safety: ToolSafety::Mutating,
         idempotent: false,
@@ -359,6 +373,8 @@ fn authorize_space_adapter_rpc_op(op: &SkillOp) -> Result<(), CliError> {
         | SkillOp::Sync { .. }
         | SkillOp::KbBrief { .. }
         | SkillOp::KbCheck { .. }
+        | SkillOp::KbGet { .. }
+        | SkillOp::KbReanchor { .. }
         | SkillOp::KbRef { .. }
         | SkillOp::KbSupersede { .. }
         | SkillOp::KbWithdraw { .. }
@@ -412,6 +428,12 @@ const CONSUMER_FORBIDDEN_BATCH_KEYS: &[&str] = &[
     "secretary_answer",
     "withdraw_id",
     "withdrawId",
+    "withdraw_ids",
+    "withdrawIds",
+    "reanchor",
+    "reanchors",
+    "finish_id",
+    "finishId",
     "validation",
     "validations",
     "begin_ready",
@@ -648,6 +670,8 @@ fn authorize_consumer_personal_op(
         | SkillOp::KbBrief { .. }
         | SkillOp::KbCheck { .. }
         | SkillOp::KbQuery { .. }
+        | SkillOp::KbGet { .. }
+        | SkillOp::KbReanchor { .. }
         | SkillOp::KbRef { .. }
         | SkillOp::KbRecord { .. }
         | SkillOp::KbSupersede { .. }
@@ -866,6 +890,8 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                 }
             },
             "query": { "type": "string", "description": "Natural-language, keyword, or '<doc>#<anchor>' query." },
+            "id": { "type": "string", "description": "Exact L1 entry ID for direct lookup when target='kb'." },
+            "ids": { "type": "array", "items": { "type": "string" }, "description": "Exact L1 entry IDs for direct lookup when target='kb' (bypasses fuzzy/FTS search)." },
             "mode": {
                 "type": "string",
                 "enum": ["search", "query", "brief", "ref", "check", "list", "read", "episodes"],
@@ -961,6 +987,15 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                     "anchors": { "type": "array", "items": { "type": "string" } }
                 }
             });
+            let reanchor_schema = json!({
+                "type": "object",
+                "required": ["id", "anchors"],
+                "description": "Mechanically update code anchors on an existing L1 entry (allowed on `human_decided`; preserves title, body, authority, and source_quote untouched).",
+                "properties": {
+                    "id": { "type": "string" },
+                    "anchors": { "type": "array", "items": { "type": "string" } }
+                }
+            });
             let decision_schema = json!({
                 "type": "object",
                 "required": ["action"],
@@ -996,6 +1031,11 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                 "supersedes".to_string(),
                 json!({ "type": "array", "items": supersede_schema }),
             );
+            batch_props.insert("reanchor".to_string(), reanchor_schema.clone());
+            batch_props.insert(
+                "reanchors".to_string(),
+                json!({ "type": "array", "items": reanchor_schema }),
+            );
             batch_props.insert("decision".to_string(), decision_schema.clone());
             batch_props.insert(
                 "decisions".to_string(),
@@ -1004,6 +1044,10 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
             batch_props.insert(
                 "withdraw_id".to_string(),
                 json!({ "type": "string", "description": "Withdraw an obsolete L1 entry by id." }),
+            );
+            batch_props.insert(
+                "withdraw_ids".to_string(),
+                json!({ "type": "array", "items": { "type": "string" }, "description": "Withdraw multiple obsolete L1 entries by id." }),
             );
             batch_props.insert(
                 "secretary_answer".to_string(),
@@ -1118,7 +1162,7 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
         }
         tools.push(build_tool_schema_entry(
             "fc_batch",
-            "Transactionally apply single or batched SQLite mutations (entries, supersedes, decisions, tasks, transitions, validations, withdraw_id, secretary_answer) inside one atomic SQLite savepoint, or run a standalone `docs_inbox` Markdown note draft (cannot be combined with SQLite mutations in the same call).",
+            "Transactionally apply single or batched SQLite mutations (entries, supersedes, reanchors, decisions, tasks, transitions, validations, withdraw_id/withdraw_ids, secretary_answer) inside one atomic SQLite savepoint, or run a standalone `docs_inbox` Markdown note draft (cannot be combined with SQLite mutations in the same call).",
             &[],
             batch_props,
         ));
@@ -1164,6 +1208,8 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Va
                 }
             },
             "query": { "type": "string", "description": "Natural-language or keyword search query." },
+            "id": { "type": "string", "description": "Exact memory entry ID for direct lookup when target is 'kb'." },
+            "ids": { "type": "array", "items": { "type": "string" }, "description": "Exact memory entry IDs for direct lookup when target is 'kb'." },
             "mode": {
                 "type": "string",
                 "enum": ["search", "query", "brief", "list", "read"],
@@ -1483,6 +1529,52 @@ mod tests {
                 true
             )
             .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::Batch {
+                    payload: json!({ "reanchor": { "id": "rule-1", "anchors": ["file:src/lib.rs"] } }),
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::ConsumerPersonal,
+                &SkillOp::KbReanchor {
+                    id: "rule-1".into(),
+                    anchors: vec!["file:src/lib.rs".into()],
+                },
+                &kb_tasks,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::SpaceAdapterRpc,
+                &SkillOp::KbReanchor {
+                    id: "rule-1".into(),
+                    anchors: vec!["file:src/lib.rs".into()],
+                },
+                &kb_tasks,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_op(
+                AccessProfile::SpaceAdapterRpc,
+                &SkillOp::KbGet {
+                    ids: vec!["rule-1".into()],
+                },
+                &kb_tasks,
+                true
+            )
+            .is_ok()
         );
         assert!(
             authorize_op(

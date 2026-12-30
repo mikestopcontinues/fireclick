@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fc_ai::DecisionEngine;
@@ -119,11 +120,12 @@ impl RoutingTask {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "lookup" | "triage" | "status" => Some(Self::Lookup),
-            "bugfix" | "fix" | "feature" => Some(Self::Bugfix),
+            "bugfix" | "fix" | "feature" | "code" | "coding" | "impl" | "implement" | "ui"
+            | "frontend" => Some(Self::Bugfix),
             "refactor" | "migration" => Some(Self::Refactor),
             "architecture" | "design" | "rfc" => Some(Self::Architecture),
             "concurrency" | "proof" | "debugging" | "hard-bug" => Some(Self::Concurrency),
-            "security" | "audit" | "auth" | "crypto" => Some(Self::Security),
+            "security" | "audit" | "auth" | "crypto" | "review" | "verify" => Some(Self::Security),
             "research" | "synthesis" => Some(Self::Research),
             "writing" | "docs" | "prose" => Some(Self::Writing),
             "overnight" | "long-horizon" | "goal" => Some(Self::Overnight),
@@ -333,6 +335,60 @@ pub struct RouteRequest {
     pub prompt_signals: Option<PromptRoutingSignals>,
 }
 
+pub const PROVIDER_HEALTH_SCHEMA_VERSION: u32 = 1;
+
+fn default_provider_health_version() -> u32 {
+    PROVIDER_HEALTH_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderCooldown {
+    pub cli: String,
+    pub reason: String,
+    pub recorded_at_unix: u64,
+    pub expires_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderHealthState {
+    #[serde(default = "default_provider_health_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub cooldowns: BTreeMap<String, ProviderCooldown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_warning: Option<String>,
+}
+
+impl Default for ProviderHealthState {
+    fn default() -> Self {
+        Self {
+            version: PROVIDER_HEALTH_SCHEMA_VERSION,
+            cooldowns: BTreeMap::new(),
+            health_warning: None,
+        }
+    }
+}
+
+impl ProviderHealthState {
+    pub fn active_cooldown(&self, cli: &str, now_unix: u64) -> Option<&ProviderCooldown> {
+        let key = normalize_provider_cli(cli);
+        self.cooldowns
+            .get(&key)
+            .filter(|cd| cd.expires_at_unix > now_unix)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RouteContext<'a> {
+    pub health: Option<&'a ProviderHealthState>,
+    pub active_harness: Option<&'a str>,
+    pub cache_hit: bool,
+    pub stale_fallback: bool,
+    pub now_epoch_s: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteRecommendation {
     pub role: RoutingRole,
@@ -341,18 +397,28 @@ pub struct RouteRecommendation {
     pub axis: RoutingAxis,
     pub target_band: ModelBand,
     pub family_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_cross_family: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended: Option<BandedCandidate>,
     #[serde(default)]
     pub alternatives: Vec<BandedCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_signals: Option<PromptRoutingSignals>,
     #[serde(default)]
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_unhealthy: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_harness: Option<String>,
     pub cache_advice: String,
     pub cache_hit: bool,
     pub stale_fallback: bool,
@@ -362,6 +428,1044 @@ pub struct RouteRecommendation {
 
 pub fn model_bands_cache_path(home: &FireclickHome) -> PathBuf {
     home.cache_dir().join("model-bands.json")
+}
+
+pub fn provider_health_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("provider-health.json")
+}
+
+pub fn normalize_provider_cli(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claudecode" | "anthropic" => "claude".to_string(),
+        "codex" | "openai" => "codex".to_string(),
+        "grok" | "xai" | "x-ai" => "grok".to_string(),
+        "pi" => "pi".to_string(),
+        "opencode" => "opencode".to_string(),
+        "agy" | "antigravity" => "agy".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn normalize_active_harness(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => Some("antigravity".to_string()),
+        "claude" | "claude-code" | "claudecode" => Some("claude-code".to_string()),
+        "codex" => Some("codex".to_string()),
+        "grok" => Some("grok".to_string()),
+        "pi" => Some("pi".to_string()),
+        "generic" => None,
+        other => Some(other.to_string()),
+    }
+}
+
+pub fn default_cooldown_ttl_secs(reason: &str) -> u64 {
+    match reason.trim().to_ascii_lowercase().as_str() {
+        "billing" | "subscription" | "auth" | "payment" | "plan_ended" | "unauthorized" => 21_600,
+        "quota" | "rate_limit" | "ratelimit" | "usage_limit" | "429" | "402" => 3_600,
+        _ => 900,
+    }
+}
+
+static PROVIDER_HEALTH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn provider_health_lock_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("provider-health.lock")
+}
+
+fn with_provider_health_lock<T>(
+    home: &FireclickHome,
+    f: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let lock_path = provider_health_lock_path(home);
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    let result = f();
+    let _ = lock_file.unlock();
+    result
+}
+
+fn corrupt_provider_health_warning(err: &str) -> String {
+    format!(
+        "provider-health.json is corrupt or unreadable ({err}); cooldown state cannot be assumed healthy until repaired or cleared."
+    )
+}
+
+fn preserve_corrupt_provider_health_file(
+    home: &FireclickHome,
+) -> Result<Option<PathBuf>, CliError> {
+    let path = provider_health_path(home);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let ts = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+    let mut backup_path = path.with_extension(format!("json.corrupt.{ts}"));
+    if backup_path.exists() {
+        let seq = PROVIDER_HEALTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        backup_path = path.with_extension(format!("json.corrupt.{ts}.{seq}"));
+    }
+    fs::copy(&path, &backup_path)?;
+    Ok(Some(backup_path))
+}
+
+pub fn load_provider_health_checked(home: &FireclickHome) -> (ProviderHealthState, Option<String>) {
+    let path = provider_health_path(home);
+    let raw = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (ProviderHealthState::default(), None);
+        }
+        Err(err) => {
+            let msg = format!("failed to read {}: {err}", path.display());
+            return (
+                ProviderHealthState {
+                    health_warning: Some(corrupt_provider_health_warning(&msg)),
+                    ..ProviderHealthState::default()
+                },
+                Some(msg),
+            );
+        }
+    };
+    if raw.trim().is_empty() {
+        let msg = format!("{} is empty", path.display());
+        return (
+            ProviderHealthState {
+                health_warning: Some(corrupt_provider_health_warning(&msg)),
+                ..ProviderHealthState::default()
+            },
+            Some(msg),
+        );
+    }
+    match serde_json::from_str::<ProviderHealthState>(&raw) {
+        Ok(mut state) => {
+            state.health_warning = None;
+            (state, None)
+        }
+        Err(err) => {
+            let msg = format!("failed to parse {}: {err}", path.display());
+            (
+                ProviderHealthState {
+                    health_warning: Some(corrupt_provider_health_warning(&msg)),
+                    ..ProviderHealthState::default()
+                },
+                Some(msg),
+            )
+        }
+    }
+}
+
+pub fn load_provider_health(home: &FireclickHome) -> ProviderHealthState {
+    load_provider_health_checked(home).0
+}
+
+fn write_provider_health_atomic(
+    home: &FireclickHome,
+    state: &ProviderHealthState,
+) -> Result<PathBuf, CliError> {
+    let path = provider_health_path(home);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = PROVIDER_HEALTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp.{}.{nanos}.{seq}", std::process::id()));
+    let mut clean_state = state.clone();
+    clean_state.health_warning = None;
+    let serialized = serde_json::to_string_pretty(&clean_state)?;
+    fs::write(&tmp_path, serialized)?;
+    fs::rename(&tmp_path, &path)?;
+    Ok(path)
+}
+
+pub fn record_provider_failure(
+    home: &FireclickHome,
+    cli: &str,
+    reason: &str,
+    retry_after_secs: Option<u64>,
+    detail: Option<&str>,
+) -> Result<Value, CliError> {
+    let norm_cli = normalize_provider_cli(cli);
+    if norm_cli.is_empty() {
+        return Err(CliError::Usage(
+            "provider CLI name must not be empty".to_string(),
+        ));
+    }
+    let norm_reason = {
+        let r = reason.trim().to_ascii_lowercase();
+        if r.is_empty() { "error".to_string() } else { r }
+    };
+    let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+    let ttl_secs = retry_after_secs
+        .filter(|s| *s > 0)
+        .unwrap_or_else(|| default_cooldown_ttl_secs(&norm_reason));
+    let expires_at_unix = now_unix.saturating_add(ttl_secs);
+
+    with_provider_health_lock(home, || {
+        let (mut state, previous_parse_error) = load_provider_health_checked(home);
+        let corrupt_backup_path = if previous_parse_error.is_some() {
+            preserve_corrupt_provider_health_file(home)?
+        } else {
+            None
+        };
+        state.version = PROVIDER_HEALTH_SCHEMA_VERSION;
+        state.health_warning = None;
+        state
+            .cooldowns
+            .retain(|_, cd| cd.expires_at_unix > now_unix);
+        let cooldown = ProviderCooldown {
+            cli: norm_cli.clone(),
+            reason: norm_reason,
+            recorded_at_unix: now_unix,
+            expires_at_unix,
+            detail: detail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        };
+        state.cooldowns.insert(norm_cli, cooldown.clone());
+        let path = write_provider_health_atomic(home, &state)?;
+        Ok(json!({
+            "ok": true,
+            "action": "recorded",
+            "path": path.display().to_string(),
+            "ttl_secs": ttl_secs,
+            "cooldown": cooldown,
+            "previous_parse_error": previous_parse_error,
+            "corrupt_backup_path": corrupt_backup_path.as_ref().map(|p| p.display().to_string()),
+        }))
+    })
+}
+
+pub fn clear_provider_failure(home: &FireclickHome, cli: &str) -> Result<Value, CliError> {
+    let raw_trimmed = cli.trim().to_ascii_lowercase();
+    if raw_trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "provider CLI name must not be empty".to_string(),
+        ));
+    }
+    with_provider_health_lock(home, || {
+        let (mut state, previous_parse_error) = load_provider_health_checked(home);
+        let corrupt_backup_path = if previous_parse_error.is_some() {
+            preserve_corrupt_provider_health_file(home)?
+        } else {
+            None
+        };
+        state.health_warning = None;
+        let removed = if raw_trimmed == "all" {
+            let count = state.cooldowns.len();
+            state.cooldowns.clear();
+            count > 0
+        } else {
+            let norm_cli = normalize_provider_cli(&raw_trimmed);
+            state.cooldowns.remove(&norm_cli).is_some()
+        };
+        let path = write_provider_health_atomic(home, &state)?;
+        Ok(json!({
+            "ok": true,
+            "action": "cleared",
+            "cli": if raw_trimmed == "all" { "all".to_string() } else { normalize_provider_cli(&raw_trimmed) },
+            "removed": removed,
+            "path": path.display().to_string(),
+            "previous_parse_error": previous_parse_error,
+            "corrupt_backup_path": corrupt_backup_path.as_ref().map(|p| p.display().to_string()),
+        }))
+    })
+}
+
+pub fn provider_health_status_json(home: &FireclickHome, now_unix: u64) -> Value {
+    let (state, parse_error) = load_provider_health_checked(home);
+    let mut active = Vec::new();
+    let mut expired = Vec::new();
+    for cd in state.cooldowns.values() {
+        if cd.expires_at_unix > now_unix {
+            active.push(json!({
+                "cli": cd.cli,
+                "reason": cd.reason,
+                "recorded_at_unix": cd.recorded_at_unix,
+                "expires_at_unix": cd.expires_at_unix,
+                "remaining_secs": cd.expires_at_unix.saturating_sub(now_unix),
+                "detail": cd.detail,
+            }));
+        } else {
+            expired.push(json!({
+                "cli": cd.cli,
+                "reason": cd.reason,
+                "recorded_at_unix": cd.recorded_at_unix,
+                "expires_at_unix": cd.expires_at_unix,
+                "detail": cd.detail,
+            }));
+        }
+    }
+    let corrupt = parse_error.is_some();
+    let warning = state
+        .health_warning
+        .clone()
+        .or_else(|| parse_error.as_deref().map(corrupt_provider_health_warning));
+    json!({
+        "version": state.version,
+        "path": provider_health_path(home).display().to_string(),
+        "now_unix": now_unix,
+        "healthy": active.is_empty() && !corrupt,
+        "corrupt": corrupt,
+        "parse_error": parse_error,
+        "warning": warning,
+        "active_cooldowns": active,
+        "expired_cooldowns": expired,
+    })
+}
+
+fn is_shell_env_assignment(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = lhs.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_leading_shell_redirection(tok: &str) -> Option<bool> {
+    // Returns Some(needs_separate_target_token) when `tok` is a leading shell redirection like
+    // `<file`, `<`, `2>/dev/null`, `2>`, `&>file`, `2>&1`.
+    let rest = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.starts_with('&') && rest.len() >= 2 && rest.as_bytes()[1] == b'>' {
+        let after = rest[2..].trim_start_matches('>');
+        return Some(after.is_empty());
+    }
+    if rest.starts_with('<') || rest.starts_with('>') {
+        let after = rest
+            .trim_start_matches(['<', '>'])
+            .trim_start_matches(['&', '|', '-']);
+        return Some(after.is_empty());
+    }
+    None
+}
+
+struct ShellToken {
+    text: String,
+    quoted: bool,
+}
+
+fn next_char_skipping_line_continuations(chars: &[char], mut idx: usize) -> Option<char> {
+    while idx + 1 < chars.len() && chars[idx] == '\\' && chars[idx + 1] == '\n' {
+        idx += 2;
+    }
+    chars.get(idx).copied()
+}
+
+fn line_has_unescaped_command_substitution(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '$' | '`' | '\\' | '\n') {
+                i += 2;
+                continue;
+            }
+        }
+        if ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'(')) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_heredoc_delimiter(tokens: &[ShellToken]) -> Option<(String, bool, bool)> {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Some(after_ll) = tok.text.strip_prefix("<<") else {
+            continue;
+        };
+        if after_ll.starts_with('<') {
+            // Here-string `<<<`, not a multi-line heredoc.
+            continue;
+        }
+        let (strip_tabs, rest) = match after_ll.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, after_ll),
+        };
+        let (raw_delim, is_quoted) = if rest.is_empty() {
+            tokens
+                .get(idx + 1)
+                .map_or(("", false), |t| (t.text.as_str(), t.quoted))
+        } else {
+            (rest, tok.quoted)
+        };
+        let delim = raw_delim.trim_matches(['\'', '"', '\\']);
+        if !delim.is_empty() {
+            return Some((delim.to_string(), strip_tabs, is_quoted));
+        }
+    }
+    None
+}
+
+/// Parses a shell command line into top-level command segments while tracking unquoted control
+/// operators and respecting single/double quotes, backslash escapes, `#` comments, and heredocs.
+/// Returns `None` if any unquoted pipeline (`|`, `|&`), process substitution (`<(...)`, `>(...)`,
+/// `=(...)`), unescaped command/arithmetic substitution (`$(...)`, `$((...))`, `` `...` `` outside
+/// single quotes or inside an unquoted heredoc), compound/background operator (`;`, `&&`, `||`,
+/// single `&`, `&&&`), or unclosed quote is present so pipelines, subshells, and compound shell
+/// lines can never misattribute an unrelated failure to a provider CLI.
+fn parse_shell_command_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut cur_seg: Vec<ShellToken> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_tok = false;
+    let mut cur_tok_quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut pending_heredoc: Option<(String, bool, bool)> = None;
+    let mut skipping_heredoc: Option<(String, bool, bool)> = None;
+    let mut heredoc_line = String::new();
+
+    let flush_tok = |cur_seg: &mut Vec<ShellToken>,
+                     cur_tok: &mut String,
+                     in_tok: &mut bool,
+                     cur_tok_quoted: &mut bool| {
+        if *in_tok {
+            cur_seg.push(ShellToken {
+                text: std::mem::take(cur_tok),
+                quoted: *cur_tok_quoted,
+            });
+            *in_tok = false;
+            *cur_tok_quoted = false;
+        }
+    };
+    let flush_seg = |segments: &mut Vec<Vec<String>>, cur_seg: &mut Vec<ShellToken>| {
+        if !cur_seg.is_empty() {
+            segments.push(
+                std::mem::take(cur_seg)
+                    .into_iter()
+                    .map(|t| t.text)
+                    .collect(),
+            );
+        }
+    };
+
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some((ref delim, strip_tabs, is_quoted)) = skipping_heredoc {
+            if ch == '\n' {
+                let candidate = if strip_tabs {
+                    heredoc_line.trim_start_matches('\t')
+                } else {
+                    heredoc_line.as_str()
+                };
+                if candidate.trim_end_matches('\r') == delim {
+                    skipping_heredoc = None;
+                } else if !is_quoted && line_has_unescaped_command_substitution(&heredoc_line) {
+                    return None;
+                }
+                heredoc_line.clear();
+            } else {
+                heredoc_line.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+
+        if escaped {
+            cur_tok.push(ch);
+            in_tok = true;
+            cur_tok_quoted = true;
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur_tok.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() {
+                let next = chars[i + 1];
+                if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    if next != '\n' {
+                        cur_tok.push(next);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            if ch == '`'
+                || (ch == '$' && next_char_skipping_line_continuations(&chars, i + 1) == Some('('))
+            {
+                // Reject unescaped command/arithmetic substitution (`$(...)`, `$((...))`, `` `...` ``)
+                // inside double quotes because bash/zsh execute the subshell before invoking the
+                // outer CLI and its stderr/stdout can poison provider cooldown attribution.
+                return None;
+            }
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur_tok.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                if chars.get(i + 1) == Some(&'\n') {
+                    // Unquoted backslash-newline is a shell line continuation, not a separator.
+                    i += 2;
+                } else {
+                    escaped = true;
+                    i += 1;
+                }
+            }
+            '\'' => {
+                in_single = true;
+                in_tok = true;
+                cur_tok_quoted = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                in_tok = true;
+                cur_tok_quoted = true;
+                i += 1;
+            }
+            '`' | ';' => {
+                // Reject unescaped backtick command substitution and any unquoted semicolon
+                // (compound multi-command line).
+                return None;
+            }
+            '$' if next_char_skipping_line_continuations(&chars, i + 1) == Some('(') => {
+                // Reject unescaped POSIX command substitution `$(...)` and arithmetic `$((...))`.
+                return None;
+            }
+            '#' if !in_tok => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '\n' => {
+                flush_tok(&mut cur_seg, &mut cur_tok, &mut in_tok, &mut cur_tok_quoted);
+                if pending_heredoc.is_none() {
+                    pending_heredoc = extract_heredoc_delimiter(&cur_seg);
+                }
+                flush_seg(&mut segments, &mut cur_seg);
+                if let Some(hd) = pending_heredoc.take() {
+                    skipping_heredoc = Some(hd);
+                    heredoc_line.clear();
+                }
+                i += 1;
+            }
+            '|' => {
+                if cur_tok.ends_with('>') && !cur_tok.ends_with(">>") {
+                    // POSIX clobber redirection (`>|`), not a pipeline.
+                    cur_tok.push(ch);
+                    in_tok = true;
+                    i += 1;
+                } else {
+                    // Reject ALL pipelines (`|`, `|&`) and logical OR (`||`) chains so upstream
+                    // or downstream pipeline stage failures can never poison a provider cooldown.
+                    return None;
+                }
+            }
+            '&' => {
+                let is_redir_rhs = cur_tok.ends_with('>') || cur_tok.ends_with('<');
+                let is_redir_lhs = !in_tok && chars.get(i + 1) == Some(&'>');
+                if is_redir_rhs || is_redir_lhs {
+                    cur_tok.push(ch);
+                    in_tok = true;
+                    i += 1;
+                } else {
+                    // Reject `&&` compound chains, single `&` background operators, and malformed `&&&`.
+                    return None;
+                }
+            }
+            '(' if cur_tok.ends_with('<') || cur_tok.ends_with('>') || cur_tok == "=" => {
+                // Reject process substitution (`<(...)` / `>(...)` / zsh `=(...)`), which executes
+                // another command concurrently like a pipeline.
+                return None;
+            }
+            ' ' | '\t' | '\r' => {
+                flush_tok(&mut cur_seg, &mut cur_tok, &mut in_tok, &mut cur_tok_quoted);
+                i += 1;
+            }
+            '(' | '{' if !in_tok && cur_seg.is_empty() => {
+                i += 1;
+            }
+            ')' | '}' if !in_tok => {
+                flush_tok(&mut cur_seg, &mut cur_tok, &mut in_tok, &mut cur_tok_quoted);
+                i += 1;
+            }
+            _ => {
+                cur_tok.push(ch);
+                in_tok = true;
+                i += 1;
+            }
+        }
+    }
+    if let Some((ref delim, strip_tabs, is_quoted)) = skipping_heredoc {
+        let candidate = if strip_tabs {
+            heredoc_line.trim_start_matches('\t')
+        } else {
+            heredoc_line.as_str()
+        };
+        if candidate.trim_end_matches('\r') != delim
+            && !is_quoted
+            && line_has_unescaped_command_substitution(&heredoc_line)
+        {
+            return None;
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    flush_tok(&mut cur_seg, &mut cur_tok, &mut in_tok, &mut cur_tok_quoted);
+    flush_seg(&mut segments, &mut cur_seg);
+    Some(segments)
+}
+
+fn is_provider_probe_args(args: &[String]) -> bool {
+    let mut non_redir_args: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if tok == "--" {
+            break;
+        }
+        if let Some(needs_target) = is_leading_shell_redirection(tok) {
+            idx += if needs_target { 2 } else { 1 };
+            continue;
+        }
+        non_redir_args.push(tok);
+        idx += 1;
+    }
+    if non_redir_args.is_empty() {
+        return false;
+    }
+    if non_redir_args
+        .iter()
+        .any(|&a| matches!(a, "--version" | "-V" | "--help" | "-h"))
+    {
+        return true;
+    }
+    if non_redir_args.len() == 1 && non_redir_args[0] == "-v" {
+        return true;
+    }
+    matches!(non_redir_args[0], "help" | "version")
+}
+
+fn provider_cli_from_single_segment(seg: &[String]) -> Option<String> {
+    let mut idx = 0usize;
+    while idx < seg.len() {
+        let tok = seg[idx].trim_start_matches('(').trim_end_matches(')');
+        if tok.is_empty() || tok == "!" || is_shell_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        if let Some(needs_target) = is_leading_shell_redirection(tok) {
+            idx += if needs_target { 2 } else { 1 };
+            continue;
+        }
+        let lower_tok = tok.to_ascii_lowercase();
+        let raw_base = lower_tok.rsplit('/').next().unwrap_or(&lower_tok);
+        let base = raw_base.strip_suffix(".exe").unwrap_or(raw_base);
+
+        if base == "env" {
+            idx += 1;
+            while idx < seg.len() {
+                let arg = seg[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(arg, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                    idx += 2;
+                    continue;
+                }
+                if arg.starts_with('-') || is_shell_env_assignment(arg) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if base == "timeout" {
+            idx += 1;
+            while idx < seg.len() {
+                let arg = seg[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(arg, "-k" | "-s" | "--kill-after" | "--signal") {
+                    idx += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                // Consume the positional duration argument (e.g., `60`, `120s`, `5m`).
+                idx += 1;
+                break;
+            }
+            continue;
+        }
+        if matches!(base, "nohup" | "exec" | "command" | "time") {
+            idx += 1;
+            if matches!(base, "command" | "time")
+                && seg.get(idx).is_some_and(|a| a.starts_with('-'))
+            {
+                idx += 1;
+            }
+            continue;
+        }
+
+        let cli = match base {
+            "claude" | "claude-code" => "claude",
+            "codex" => "codex",
+            "grok" => "grok",
+            "pi" => "pi",
+            "opencode" => "opencode",
+            "agy" | "antigravity" => "agy",
+            _ => return None,
+        };
+        if is_provider_probe_args(&seg[idx + 1..]) {
+            return None;
+        }
+        return Some(cli.to_string());
+    }
+    None
+}
+
+fn infer_provider_cli_and_segment(cmd: &str) -> Option<(String, Vec<String>)> {
+    let mut segments = parse_shell_command_segments(cmd)?;
+    // Require a single direct command segment (no pipelines, no compound chains, no multi-line
+    // command scripts) so exit codes and stderr/stdout are unambiguously attributable to the
+    // invoked provider CLI itself.
+    if segments.len() != 1 {
+        return None;
+    }
+    let seg = segments.pop()?;
+    let cli = provider_cli_from_single_segment(&seg)?;
+    Some((cli, seg))
+}
+
+fn extract_retry_after_secs(lower: &str) -> Option<u64> {
+    // Pattern 1: `retry-after: 120` or `retry after 120s` / `retry after 120 seconds`
+    for marker in ["retry-after:", "retry-after ", "retry after "] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = lower[idx + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(val) = digits.parse::<u64>()
+                && val > 0
+            {
+                let unit_rest = rest[digits.len()..].trim_start();
+                let mult = if unit_rest.starts_with('h') {
+                    3_600
+                } else if unit_rest.starts_with("min") || unit_rest.starts_with('m') {
+                    60
+                } else {
+                    1
+                };
+                return Some(val.saturating_mul(mult).min(604_800));
+            }
+        }
+    }
+    // Pattern 2: `try again in 45 minutes` / `try again in 2 hours` / `resets in 30m`
+    for marker in ["try again in ", "retry in ", "resets in ", "reset in "] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = lower[idx + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(val) = digits.parse::<u64>()
+                && val > 0
+            {
+                let unit_rest = rest[digits.len()..].trim_start();
+                let mult = if unit_rest.starts_with("hour") || unit_rest.starts_with('h') {
+                    3_600
+                } else if unit_rest.starts_with("min") || unit_rest.starts_with('m') {
+                    60
+                } else if unit_rest.starts_with("sec") || unit_rest.starts_with('s') {
+                    1
+                } else {
+                    continue;
+                };
+                return Some(val.saturating_mul(mult).min(604_800));
+            }
+        }
+    }
+    None
+}
+
+fn has_shell_launcher_prefix(line_lower: &str) -> bool {
+    let trimmed = line_lower.trim_start();
+    let Some((prefix, _rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let prefix = prefix.trim();
+    if prefix.is_empty() || prefix.contains(char::is_whitespace) {
+        return false;
+    }
+    let base = prefix
+        .rsplit('/')
+        .next()
+        .unwrap_or(prefix)
+        .trim_start_matches('-');
+    matches!(
+        base,
+        "cd" | "sh" | "zsh" | "bash" | "dash" | "fish" | "ksh" | "ash" | "env" | "timeout" | "exec"
+    )
+}
+
+fn is_shell_launcher_error_line(line_lower: &str) -> bool {
+    has_shell_launcher_prefix(line_lower)
+        && (line_lower.contains("no such file or directory")
+            || line_lower.contains("not a directory")
+            || line_lower.contains("command not found")
+            || line_lower.contains(": not found")
+            || line_lower.contains("permission denied")
+            || line_lower.contains("can't cd to")
+            || line_lower.contains("cannot cd to")
+            || line_lower.contains("cannot change directory")
+            || line_lower.contains("is a directory")
+            || line_lower.contains("exec format error"))
+}
+
+fn is_cli_usage_error_line(line_lower: &str) -> bool {
+    let trimmed = line_lower.trim_start();
+    if trimmed.starts_with("usage:") {
+        return true;
+    }
+    [
+        "unknown flag",
+        "unknown option",
+        "unknown argument",
+        "unrecognized option",
+        "unrecognized flag",
+        "unrecognized argument",
+        "unrecognized subcommand",
+        "invalid option",
+        "invalid flag",
+        "unexpected argument",
+        "unknown command",
+        "unknown subcommand",
+        "for more information, try '--help'",
+        "for more information try --help",
+        "usage: codex",
+        "usage: claude",
+        "usage: grok",
+        "usage: pi",
+        "usage: opencode",
+        "usage: agy",
+    ]
+    .iter()
+    .any(|marker| line_lower.contains(marker))
+}
+
+fn collapse_ascii_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+struct CommandEchoGuard {
+    cmd_lower: String,
+    cmd_collapsed: String,
+    parsed_cmd_lower: String,
+    parsed_cmd_collapsed: String,
+}
+
+impl CommandEchoGuard {
+    fn new(cmd: &str, segment: &[String]) -> Self {
+        let cmd_lower = cmd.to_ascii_lowercase();
+        let cmd_collapsed = collapse_ascii_whitespace(&cmd_lower);
+        let parsed_cmd_lower = segment.join(" ").to_ascii_lowercase();
+        let parsed_cmd_collapsed = collapse_ascii_whitespace(&parsed_cmd_lower);
+        Self {
+            cmd_lower,
+            cmd_collapsed,
+            parsed_cmd_lower,
+            parsed_cmd_collapsed,
+        }
+    }
+
+    fn contains_phrase(&self, phrase: &str) -> bool {
+        self.cmd_lower.contains(phrase)
+            || self.cmd_collapsed.contains(phrase)
+            || self.parsed_cmd_lower.contains(phrase)
+            || self.parsed_cmd_collapsed.contains(phrase)
+    }
+}
+
+fn match_unescaped_provider_phrase(
+    filtered_output: &str,
+    echo_guard: &CommandEchoGuard,
+    phrases: &[&str],
+) -> bool {
+    phrases
+        .iter()
+        .any(|&phrase| filtered_output.contains(phrase) && !echo_guard.contains_phrase(phrase))
+}
+
+/// Detects provider subscription, billing, auth, quota, or rate-limit failures from CLI output.
+/// Only triggers when `cmd` itself actually invokes a known provider CLI executable so ordinary
+/// commands (`cat`, `git diff`, `rg`, `echo`) printing error text can never trip a cooldown.
+/// Returns `Some((cli, reason, optional_retry_after_secs))` when a provider cooldown should trigger.
+pub fn detect_provider_failure_from_output(
+    cmd: &str,
+    output: &str,
+) -> Option<(String, String, Option<u64>)> {
+    if output.trim().is_empty() {
+        return None;
+    }
+    let (cli, segment) = infer_provider_cli_and_segment(cmd)?;
+    // Defense-in-depth: ignore pure shell launcher path/exec diagnostic lines and CLI usage/flag
+    // parse errors so unrelated diagnostics or echoed CLI arguments mentioning a failure keyword
+    // cannot trip a provider cooldown.
+    let lower: String = output
+        .lines()
+        .map(str::to_ascii_lowercase)
+        .filter(|line| !is_shell_launcher_error_line(line) && !is_cli_usage_error_line(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lower.trim().is_empty() {
+        return None;
+    }
+    let echo_guard = CommandEchoGuard::new(cmd, &segment);
+    let retry_after = extract_retry_after_secs(&lower);
+
+    let is_subscription =
+        match_unescaped_provider_phrase(
+            &lower,
+            &echo_guard,
+            &[
+                "can't use your claude subscription",
+                "cannot use your claude subscription",
+                "plan has ended",
+                "subscription has ended",
+                "subscription expired",
+            ],
+        ) || (match_unescaped_provider_phrase(&lower, &echo_guard, &["claude subscription"])
+            && (lower.contains("ended")
+                || lower.contains("expired")
+                || lower.contains("inactive")
+                || lower.contains("unable")));
+    if is_subscription {
+        return Some((cli, "subscription".to_string(), retry_after));
+    }
+
+    let is_billing = match_unescaped_provider_phrase(
+        &lower,
+        &echo_guard,
+        &[
+            "payment is past due",
+            "billing issue",
+            "insufficient credits",
+            "credit balance is too low",
+            "payment required",
+            "http 402",
+            "status 402",
+            "status code 402",
+            "error 402",
+            "402 payment",
+        ],
+    );
+    if is_billing {
+        return Some((cli, "billing".to_string(), retry_after));
+    }
+
+    let is_auth = match_unescaped_provider_phrase(
+        &lower,
+        &echo_guard,
+        &[
+            "invalid api key",
+            "invalid_api_key",
+            "authentication_error",
+            "not logged in",
+            "please run /login",
+            "re-authenticate",
+        ],
+    );
+    if is_auth {
+        return Some((cli, "auth".to_string(), retry_after));
+    }
+
+    let is_quota = match_unescaped_provider_phrase(
+        &lower,
+        &echo_guard,
+        &[
+            "hit your usage limit",
+            "usage limit reached",
+            "quota exceeded",
+            "insufficient_quota",
+            "out of extra usage",
+            "you've reached your",
+        ],
+    ) || (match_unescaped_provider_phrase(&lower, &echo_guard, &["try again at"])
+        && (cli == "codex"
+            || lower.contains("limit")
+            || lower.contains("usage")
+            || lower.contains("quota")
+            || lower.contains("reset")));
+    if is_quota {
+        return Some((cli, "quota".to_string(), retry_after));
+    }
+
+    let is_rate_limit = match_unescaped_provider_phrase(
+        &lower,
+        &echo_guard,
+        &[
+            "rate_limit_error",
+            "rate limit exceeded",
+            "too many requests",
+            "http 429",
+            "status 429",
+            "status code 429",
+            "error 429",
+            "429 too many",
+        ],
+    );
+    if is_rate_limit {
+        return Some((cli, "rate_limit".to_string(), retry_after));
+    }
+
+    None
 }
 
 /// Canonicalizes vendor/harness/leaderboard model identifiers into `(canonical_key, extracted_effort)`.
@@ -430,9 +1534,79 @@ pub fn normalize_model_key(raw: &str) -> String {
     normalize_model_key_and_effort(raw).0
 }
 
+fn infer_non_google_vendor_from_key(key: &str) -> Option<&'static str> {
+    if key.starts_with("claude") {
+        Some("anthropic")
+    } else if key.starts_with("gpt-")
+        || key.starts_with("o1")
+        || key.starts_with("o3")
+        || key.starts_with("o4")
+        || key.starts_with("codex")
+    {
+        Some("openai")
+    } else if key.starts_with("grok") {
+        Some("xai")
+    } else if key.starts_with("deepseek") {
+        Some("deepseek")
+    } else if key.starts_with("qwen") {
+        Some("qwen")
+    } else if key.starts_with("kimi") {
+        Some("moonshot")
+    } else if key.starts_with("mistral") || key.starts_with("codestral") {
+        Some("mistral")
+    } else if key.starts_with("llama") || key.starts_with("muse") {
+        Some("meta")
+    } else if key.starts_with("glm") {
+        Some("zhipu")
+    } else {
+        None
+    }
+}
+
+fn infer_non_google_vendor_in_key(key: &str) -> Option<&'static str> {
+    if let Some(vendor) = infer_non_google_vendor_from_key(key) {
+        return Some(vendor);
+    }
+    for seg in key.split('-') {
+        match seg {
+            "claude" | "anthropic" => return Some("anthropic"),
+            "gpt" | "codex" | "openai" | "o1" | "o3" | "o4" => return Some("openai"),
+            "grok" | "xai" => return Some("xai"),
+            "deepseek" => return Some("deepseek"),
+            "qwen" => return Some("qwen"),
+            "kimi" | "moonshot" => return Some("moonshot"),
+            "mistral" | "codestral" => return Some("mistral"),
+            "llama" | "muse" => return Some("meta"),
+            "glm" | "zhipu" => return Some("zhipu"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn starts_with_alias_token(key: &str, prefix: &str) -> bool {
+    match key.strip_prefix(prefix) {
+        Some("") => true,
+        Some(rest) => {
+            rest.starts_with('-') || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        }
+        None => false,
+    }
+}
+
+fn is_established_antigravity_google_alias(key: &str) -> bool {
+    matches!(key, "pro" | "flash" | "flash-lite" | "flashlite")
+        || starts_with_alias_token(key, "gemini")
+        || starts_with_alias_token(key, "neon")
+        || starts_with_alias_token(key, "carbon")
+        || starts_with_alias_token(key, "helium")
+        || starts_with_alias_token(key, "hydrogen")
+        || starts_with_alias_token(key, "orchestrator")
+}
+
 pub fn infer_model_family(raw_or_canonical: &str) -> String {
     let lower = raw_or_canonical.trim().to_ascii_lowercase();
-    if let Some((prov, _)) = lower.split_once('/') {
+    if let Some((prov, tail)) = lower.split_once('/') {
         let p = prov.trim_start_matches('~');
         match p {
             "anthropic" => return "anthropic".to_string(),
@@ -445,35 +1619,37 @@ pub fn infer_model_family(raw_or_canonical: &str) -> String {
             "meta-llama" | "meta" => return "meta".to_string(),
             "moonshotai" | "moonshot" => return "moonshot".to_string(),
             "z-ai" | "zhipu" => return "zhipu".to_string(),
+            "agy" | "antigravity" => {
+                let tail_key = normalize_model_key(tail);
+                if let Some(vendor) = infer_non_google_vendor_in_key(&tail_key) {
+                    return vendor.to_string();
+                }
+                if is_established_antigravity_google_alias(&tail_key) {
+                    return "google".to_string();
+                }
+                return "other".to_string();
+            }
             _ => {}
         }
     }
     let key = normalize_model_key(&lower);
-    if key.starts_with("claude") {
-        "anthropic".to_string()
-    } else if key.starts_with("gemini") {
-        "google".to_string()
-    } else if key.starts_with("gpt-")
-        || key.starts_with("o1")
-        || key.starts_with("o3")
-        || key.starts_with("o4")
-        || key.starts_with("codex")
+    if let Some(vendor) = infer_non_google_vendor_from_key(&key) {
+        return vendor.to_string();
+    }
+    if let Some(rest) = key
+        .strip_prefix("antigravity-")
+        .or_else(|| key.strip_prefix("agy-"))
     {
-        "openai".to_string()
-    } else if key.starts_with("grok") {
-        "xai".to_string()
-    } else if key.starts_with("deepseek") {
-        "deepseek".to_string()
-    } else if key.starts_with("qwen") {
-        "qwen".to_string()
-    } else if key.starts_with("kimi") {
-        "moonshot".to_string()
-    } else if key.starts_with("mistral") || key.starts_with("codestral") {
-        "mistral".to_string()
-    } else if key.starts_with("llama") || key.starts_with("muse") {
-        "meta".to_string()
-    } else if key.starts_with("glm") {
-        "zhipu".to_string()
+        if let Some(vendor) = infer_non_google_vendor_in_key(rest) {
+            return vendor.to_string();
+        }
+        if is_established_antigravity_google_alias(rest) {
+            return "google".to_string();
+        }
+        return "other".to_string();
+    }
+    if is_established_antigravity_google_alias(&key) {
+        "google".to_string()
     } else {
         "other".to_string()
     }
@@ -1724,7 +2900,7 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
     match cli {
         "claude" => format!("claude -p --model {model_arg} --effort {effort} \"<task>\""),
         "codex" => {
-            format!("codex exec -m {model_arg} -c model_reasoning_effort={effort} \"<task>\"")
+            format!("codex exec -m {model_arg} --effort {effort} \"<task>\"")
         }
         "grok" => format!("grok -m {model_arg} --effort {effort} \"<task>\""),
         "pi" => {
@@ -1738,6 +2914,82 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
         ),
         _ => format!("{cli} --model {model_arg}"),
     }
+}
+
+pub fn build_critic_cli_command_for_harness(
+    cli: &str,
+    model_arg: &str,
+    effort: &str,
+    active_harness: Option<&str>,
+) -> String {
+    match cli {
+        "codex" => format!(
+            "codex exec -m {model_arg} --effort {effort} -s read-only --no-read-memories -o <out.md> -"
+        ),
+        "claude" => format!(
+            "claude -p --model {model_arg} --effort {effort} --tools Read,Glob,Grep --allowedTools Read,Glob,Grep -- \"<task>\""
+        ),
+        "grok" => format!("grok -m {model_arg} --effort {effort} \"<task>\""),
+        "pi" => {
+            let pi_eff = normalize_pi_thinking_level(effort);
+            format!("pi -p --model {model_arg} --thinking {pi_eff} \"<task>\"")
+        }
+        "agy" => {
+            if active_harness == Some("antigravity") {
+                let agy_model = if matches!(effort, "low" | "minimal" | "none") {
+                    "flash"
+                } else {
+                    "pro"
+                };
+                format!(
+                    "invoke_subagent(TypeName=\"research\", Role=\"Fresh-Context Validator\", Model=\"{agy_model}\", Prompt=\"<critic brief>\")"
+                )
+            } else {
+                format!(
+                    "Antigravity (`agy`) has no headless non-interactive CLI exec outside the Antigravity harness (model: {model_arg}, effort: {effort}; omit --cli agy or use codex/claude/pi/grok)."
+                )
+            }
+        }
+        _ => build_cli_command(cli, model_arg, effort),
+    }
+}
+
+pub fn build_critic_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
+    build_critic_cli_command_for_harness(cli, model_arg, effort, None)
+}
+
+fn cfg_allows_antigravity_native_model(
+    cfg: &ModelRoutingConfig,
+    agy_model: &str,
+    canonical_key: Option<&str>,
+) -> bool {
+    if !cfg.allows_cli("agy") || !cfg.allows_family("google") {
+        return false;
+    }
+    if let Some(key) = canonical_key
+        && !cfg.allows_model(key)
+    {
+        return false;
+    }
+    let native_key = format!("antigravity-{agy_model}");
+    let agy_prefixed = format!("agy/{agy_model}");
+    let native_candidates = [native_key.as_str(), agy_prefixed.as_str(), agy_model];
+    if native_candidates.iter().any(|cand| {
+        let norm = cand.trim().to_ascii_lowercase();
+        let short = norm.rsplit('/').next().unwrap_or(&norm);
+        cfg.denied_models.iter().any(|p| {
+            fc_core::config::glob_matches_case_insensitive(p, &norm)
+                || fc_core::config::glob_matches_case_insensitive(p, short)
+        })
+    }) {
+        return false;
+    }
+    if !cfg.allowed_models.is_empty()
+        && !native_candidates.iter().any(|cand| cfg.allows_model(cand))
+    {
+        return false;
+    }
+    true
 }
 
 fn cli_priority_for_family(cli: &str, family: &str) -> u8 {
@@ -1768,7 +3020,7 @@ pub fn cluster_variants_into_bands(
     // Index CLI launch options by canonical model key.
     let mut launch_map: BTreeMap<String, Vec<&CliModelAccess>> = BTreeMap::new();
     for cli in detected_clis {
-        if !cli.allowed {
+        if !cli.allowed || !cfg.allows_cli(&cli.name) {
             continue;
         }
         for m in &cli.models {
@@ -2250,14 +3502,47 @@ pub fn derive_route_from_signals(
     (axis, target_band, effective_role, signal_alt)
 }
 
-/// Pure-core recommendation engine applying the 4 routing laws over live clustered candidates.
-pub fn recommend_route(
+fn antigravity_subagent_spec(
+    role: RoutingRole,
+    band: ModelBand,
+    require_explicit_google_model: bool,
+) -> (&'static str, &'static str, &'static str) {
+    let agy_model = match band {
+        ModelBand::Band2Scout | ModelBand::Band3Micro => "flash",
+        ModelBand::Band0Apex => "pro",
+        ModelBand::Band1Workhorse | ModelBand::BelowFloor | ModelBand::UnscoredNew => {
+            if matches!(role, RoutingRole::Scout) {
+                "flash"
+            } else if require_explicit_google_model {
+                // Never emit `"inherit"` when cross-family independence was requested (e.g.
+                // running Claude inside Antigravity and routing to Google as a cross-family alt).
+                "pro"
+            } else {
+                "inherit"
+            }
+        }
+    };
+    let (type_name, role_label) = match role {
+        RoutingRole::Scout => ("research", "Codebase Scout"),
+        RoutingRole::Researcher => ("research", "Primary-Source Researcher"),
+        RoutingRole::Critic => ("research", "Fresh-Context Validator"),
+        RoutingRole::Executor => ("self", "Implementation Worker"),
+        RoutingRole::Verifier => ("self", "Live Surface Verifier"),
+        RoutingRole::Architect => ("self", "Architecture Designer"),
+        RoutingRole::Writer => ("self", "Technical Writer"),
+        RoutingRole::Director => ("self", "Task Coordinator"),
+        RoutingRole::Autonomous => ("self", "Autonomous Worker"),
+    };
+    (type_name, role_label, agy_model)
+}
+
+/// Pure-core recommendation engine applying the 4 routing laws over live clustered candidates,
+/// filtering out unhealthy providers in active cooldown and adapting commands to the active harness.
+pub fn recommend_route_with_context(
     cache: &ModelBandsCache,
     cfg: &ModelRoutingConfig,
     req: &RouteRequest,
-    cache_hit: bool,
-    stale_fallback: bool,
-    now_epoch_s: i64,
+    ctx: RouteContext<'_>,
 ) -> RouteRecommendation {
     let (axis, target_band, effective_role, signal_alt) = if let Some(sig) = &req.prompt_signals {
         derive_route_from_signals(sig, req)
@@ -2265,6 +3550,71 @@ pub fn recommend_route(
         let (ax, band, _) = axis_and_band_for_request(req);
         (ax, band, req.role, false)
     };
+    let active_harness = ctx.active_harness.and_then(normalize_active_harness);
+    if req.need_alt && req.same_family {
+        let current_family = req
+            .current_model
+            .as_deref()
+            .map(infer_model_family)
+            .filter(|f| f != "other")
+            .or_else(|| {
+                cfg.preferred_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("other"))
+                    .map(str::to_string)
+            });
+        let health_warning = ctx.health.and_then(|h| h.health_warning.clone());
+        let mut reasons = Vec::new();
+        if let Some(ref warn) = health_warning {
+            reasons.push(format!("WARNING: {warn}"));
+        }
+        reasons.push(
+            "Conflicting routing constraints: --need-alt and --same-family are mutually exclusive."
+                .to_string(),
+        );
+        return RouteRecommendation {
+            role: effective_role,
+            task: req.task,
+            axis,
+            target_band,
+            family_mode: "invalid-constraints".to_string(),
+            achieved_cross_family: Some(false),
+            current_family,
+            recommended: None,
+            alternatives: Vec::new(),
+            cli: Some("unavailable".to_string()),
+            cli_command: None,
+            prompt_signals: req.prompt_signals.clone(),
+            reasons,
+            skipped_unhealthy: Vec::new(),
+            health_warning,
+            active_harness,
+            cache_advice: "Pass at most one of `--need-alt` or `--same-family`.".to_string(),
+            cache_hit: ctx.cache_hit,
+            stale_fallback: ctx.stale_fallback,
+            cache_age_secs: (ctx.now_epoch_s - cache.fetched_at_epoch_s).max(0),
+            sources_status: cache.sources_status.clone(),
+        };
+    }
+    let is_antigravity = active_harness.as_deref() == Some("antigravity");
+    let now_unix = u64::try_from(ctx.now_epoch_s.max(0)).unwrap_or(0);
+
+    let agy_allowed = cfg.allows_cli("agy") && cfg.allows_family("google");
+    let agy_cooldown = ctx.health.and_then(|h| h.active_cooldown("agy", now_unix));
+    let agy_can_run =
+        is_antigravity && req.cli_filter.is_none() && agy_allowed && agy_cooldown.is_none();
+
+    let mut denied_clis: BTreeSet<String> = cache
+        .detected_clis
+        .iter()
+        .filter(|cli| !cli.allowed || !cfg.allows_cli(&cli.name))
+        .map(|cli| cli.name.clone())
+        .collect();
+    if is_antigravity && req.cli_filter.is_none() && !agy_allowed {
+        denied_clis.insert("agy".to_string());
+    }
+
     let mut candidates =
         cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true);
     if let Some(ref cli_name) = req.cli_filter {
@@ -2285,12 +3635,107 @@ pub fn recommend_route(
         }
     }
 
+    let mut reasons = Vec::new();
+    let health_warning = ctx.health.and_then(|h| h.health_warning.clone());
+    if let Some(ref warn) = health_warning {
+        reasons.push(format!("WARNING: {warn}"));
+    }
+    let mut skipped_unhealthy: Vec<String> = Vec::new();
+    if let Some(health) = ctx.health {
+        let mut pruned_clis: BTreeMap<String, &ProviderCooldown> = BTreeMap::new();
+        for c in &mut candidates {
+            c.available_via.retain(|opt| {
+                if let Some(cd) = health.active_cooldown(&opt.cli, now_unix) {
+                    pruned_clis.insert(cd.cli.clone(), cd);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        candidates.retain(|c| !c.available_via.is_empty());
+        if is_antigravity
+            && req.cli_filter.is_none()
+            && agy_allowed
+            && let Some(cd) = agy_cooldown
+        {
+            pruned_clis.entry(cd.cli.clone()).or_insert(cd);
+        }
+        for (cli, cd) in pruned_clis {
+            let rem = cd.expires_at_unix.saturating_sub(now_unix);
+            let note = format!("{cli} ({}, {rem}s remaining)", cd.reason);
+            skipped_unhealthy.push(note);
+        }
+        if !skipped_unhealthy.is_empty() {
+            reasons.push(format!(
+                "Skipped unhealthy providers in cooldown: {}.",
+                skipped_unhealthy.join(", ")
+            ));
+        }
+    }
+
     let current_family = req
         .current_model
         .as_deref()
         .map(infer_model_family)
         .filter(|f| f != "other")
-        .or_else(|| cfg.preferred_family.clone());
+        .or_else(|| {
+            cfg.preferred_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("other"))
+                .map(str::to_string)
+        });
+    let current_is_google = current_family
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("google"));
+
+    // Non-Antigravity harnesses (`codex`, `claude-code`, `pi`, `grok`) cannot launch `agy`
+    // headlessly; unless `--cli agy` was explicitly requested, exclude `agy` so real headless CLIs
+    // win instead of emitting a non-executable hint.
+    if !is_antigravity && active_harness.is_some() && req.cli_filter.is_none() {
+        for c in &mut candidates {
+            c.available_via
+                .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
+        }
+        candidates.retain(|c| !c.available_via.is_empty());
+    }
+
+    // For external cross-family Critic routing inside Antigravity when current model is Google
+    // (or unknown), exclude `agy` during primary external CLI selection so true cross-family CLIs
+    // (`codex`, `claude`, `grok`, `pi`) win first.
+    if is_antigravity
+        && matches!(effective_role, RoutingRole::Critic)
+        && req.cli_filter.is_none()
+        && (current_is_google || current_family.is_none())
+    {
+        for c in &mut candidates {
+            c.available_via
+                .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
+        }
+        candidates.retain(|c| !c.available_via.is_empty());
+    }
+
+    // Inside Antigravity, any remaining `agy` critic launch option (e.g. via `--cli agy`) will
+    // map onto a native `pro`/`flash` subagent; validate that native tier against `cfg` now so
+    // native rewrites can never bypass `[model_routing]` model allow/deny rules.
+    if is_antigravity && matches!(effective_role, RoutingRole::Critic) {
+        for c in &mut candidates {
+            let key = c.canonical_key.clone();
+            c.available_via.retain(|opt| {
+                if !opt.cli.eq_ignore_ascii_case("agy") {
+                    return true;
+                }
+                let agy_model = if matches!(opt.effort.as_str(), "low" | "minimal" | "none") {
+                    "flash"
+                } else {
+                    "pro"
+                };
+                cfg_allows_antigravity_native_model(cfg, agy_model, Some(&key))
+            });
+        }
+        candidates.retain(|c| !c.available_via.is_empty());
+    }
 
     let trigger_alt = !req.same_family
         && (req.need_alt
@@ -2299,7 +3744,13 @@ pub fn recommend_route(
             || matches!(req.task, Some(RoutingTask::Security))
             || req.stuck_attempts >= 2);
 
-    let mut reasons = Vec::new();
+    if matches!(effective_role, RoutingRole::Verifier) && target_band == ModelBand::Band1Workhorse {
+        reasons.push(
+            "Verifier role targets Band-1 Workhorse in-family for fast deterministic test/surface checks (use --role critic for Band-0 Apex cross-family review)."
+                .to_string(),
+        );
+    }
+
     if let Some(ref sig) = req.prompt_signals {
         reasons.push(format!(
             "Prompt classified by {} ({}ms): axis={}, complexity={}/3 ({:.2}), oracle={}, blast_radius={}/2, independence={:.2}, pure_classification={:.2}.",
@@ -2314,10 +3765,10 @@ pub fn recommend_route(
             sig.classification_prob
         ));
     }
-    let family_mode = if trigger_alt {
+    if trigger_alt {
         if req.stuck_attempts >= 2 {
             reasons.push(format!(
-                "Stuck-loop escape triggered ({} failed attempts): switching to a cross-family alt model in a fresh context breaks correlated priors.",
+                "Stuck-loop escape triggered ({} failed attempts): requesting a cross-family alt model in a fresh context to break correlated priors.",
                 req.stuck_attempts
             ));
         } else if matches!(effective_role, RoutingRole::Critic)
@@ -2325,26 +3776,34 @@ pub fn recommend_route(
             || signal_alt
         {
             reasons.push(
-                "Cross-family alt model selected for adversarial review/audit to eliminate self-preference bias and correlated blind spots."
+                "Cross-family alt model requested for adversarial review/audit to eliminate self-preference bias and correlated blind spots."
                     .to_string(),
             );
         } else {
             reasons.push("Cross-family alt model explicitly requested (`--need-alt`).".to_string());
         }
-        "cross-family-alt".to_string()
     } else {
         reasons.push(
             "Staying in-family (or highest Pareto workhorse) for trajectory coherence, dialect consistency, and fast plan->edit execution."
                 .to_string(),
         );
-        "in-family".to_string()
-    };
+    }
 
+    let hard_need_alt = req.need_alt && !req.same_family;
     let matches_family = |c: &BandedCandidate| -> bool {
-        match (&current_family, trigger_alt) {
-            (Some(cf), true) => !c.family.eq_ignore_ascii_case(cf),
-            (Some(cf), false) => c.family.eq_ignore_ascii_case(cf),
-            (None, _) => true,
+        if hard_need_alt {
+            match current_family.as_deref() {
+                Some(cf) => {
+                    !c.family.eq_ignore_ascii_case("other") && !c.family.eq_ignore_ascii_case(cf)
+                }
+                None => false, // Fail CLOSED: cannot prove cross-family without a known current family!
+            }
+        } else {
+            match (&current_family, trigger_alt) {
+                (Some(cf), true) => !c.family.eq_ignore_ascii_case(cf),
+                (Some(cf), false) => c.family.eq_ignore_ascii_case(cf),
+                (None, _) => true,
+            }
         }
     };
 
@@ -2420,25 +3879,256 @@ pub fn recommend_route(
         .cloned()
         .collect();
     let ranked = if filtered.is_empty() {
-        if trigger_alt {
-            reasons.push(
-                "No allowed cross-family model available on installed CLIs; falling back to best available allowed model."
-                    .to_string(),
-            );
+        if hard_need_alt {
+            if let Some(cf) = current_family.as_deref() {
+                if candidates.is_empty() {
+                    reasons.push(format!(
+                        "Hard --need-alt constraint: no eligible cross-family model outside `{cf}` is available on healthy installed CLIs."
+                    ));
+                } else {
+                    reasons.push(format!(
+                        "Hard --need-alt constraint: refusing same-family `{cf}` fallback because no cross-family model outside `{cf}` is eligible under current --cli/allowlist/health constraints."
+                    ));
+                }
+            } else {
+                reasons.push(
+                    "Hard --need-alt constraint: current model family could not be positively resolved; refusing fail-open selection. Pass a canonical --current-model or configure preferred_family."
+                        .to_string(),
+                );
+            }
+            Vec::new()
+        } else {
+            if trigger_alt && !candidates.is_empty() {
+                reasons.push(
+                    "No allowed cross-family model available on healthy installed CLIs; falling back to best available allowed model."
+                        .to_string(),
+                );
+            }
+            rank_pool(candidates)
         }
-        rank_pool(candidates)
     } else {
         rank_pool(filtered)
     };
 
-    let recommended = ranked.first().cloned();
-    let alternatives: Vec<BandedCandidate> = ranked.into_iter().skip(1).take(3).collect();
-    let cli_command = recommended
+    let mut recommended = ranked.first().cloned();
+    let mut alternatives: Vec<BandedCandidate> = ranked.into_iter().skip(1).take(3).collect();
+
+    if matches!(effective_role, RoutingRole::Critic) {
+        if let Some(ref mut rec) = recommended {
+            for opt in &mut rec.available_via {
+                opt.command_hint = build_critic_cli_command_for_harness(
+                    &opt.cli,
+                    &opt.model_arg,
+                    &opt.effort,
+                    active_harness.as_deref(),
+                );
+            }
+        }
+        for alt in &mut alternatives {
+            for opt in &mut alt.available_via {
+                opt.command_hint = build_critic_cli_command_for_harness(
+                    &opt.cli,
+                    &opt.model_arg,
+                    &opt.effort,
+                    active_harness.as_deref(),
+                );
+            }
+        }
+    }
+
+    let is_sys1_rec = recommended
+        .as_ref()
+        .is_some_and(|r| r.sources.iter().any(|s| s == "system1-decisions"));
+
+    let mut cli_command = recommended
         .as_ref()
         .and_then(|r| r.available_via.first())
         .map(|opt| opt.command_hint.clone());
 
-    if let Some(ref rec) = recommended {
+    if !is_antigravity
+        && recommended
+            .as_ref()
+            .and_then(|r| r.available_via.first())
+            .is_some_and(|opt| opt.cli.eq_ignore_ascii_case("agy"))
+    {
+        reasons.push(
+            "Active harness is not Antigravity: `agy` has no headless non-interactive CLI exec and cannot launch `invoke_subagent`; omit `--cli agy` or select a headless CLI (`codex`, `claude`, `pi`, `grok`)."
+                .to_string(),
+        );
+    }
+
+    let native_google_satisfies_alt = !trigger_alt || !current_is_google;
+    if agy_can_run && !is_sys1_rec {
+        if let Some(ref mut rec) = recommended {
+            // Only rewrite to native Antigravity `invoke_subagent` when the winning candidate is
+            // actually Google/Antigravity family, satisfies cross-family independence if requested,
+            // AND passes `cfg` allow/deny validation for both canonical model and substituted tier.
+            if rec.family.eq_ignore_ascii_case("google") && native_google_satisfies_alt {
+                let (type_name, role_label, agy_model) =
+                    antigravity_subagent_spec(effective_role, target_band, trigger_alt);
+                if cfg_allows_antigravity_native_model(cfg, agy_model, Some(&rec.canonical_key)) {
+                    let agy_effort = if agy_model == "flash" {
+                        "low".to_string()
+                    } else {
+                        "high".to_string()
+                    };
+                    let agy_cmd = if matches!(effective_role, RoutingRole::Critic) {
+                        build_critic_cli_command_for_harness(
+                            "agy",
+                            agy_model,
+                            &agy_effort,
+                            active_harness.as_deref(),
+                        )
+                    } else {
+                        format!(
+                            "invoke_subagent(TypeName=\"{type_name}\", Role=\"{role_label}\", Model=\"{agy_model}\", Prompt=\"<task>\")"
+                        )
+                    };
+                    let agy_opt = CliLaunchOption {
+                        cli: "agy".to_string(),
+                        model_arg: agy_model.to_string(),
+                        effort: agy_effort,
+                        command_hint: agy_cmd.clone(),
+                    };
+                    rec.available_via
+                        .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
+                    rec.available_via.insert(0, agy_opt);
+                    cli_command = Some(agy_cmd);
+                    reasons.push(format!(
+                        "Active harness is Antigravity: preferring native invoke_subagent (TypeName=\"{type_name}\", Model=\"{agy_model}\") over external CLI subprocesses for Google-family delegation."
+                    ));
+                } else {
+                    reasons.push(format!(
+                        "Skipped native Antigravity invoke_subagent (Model=\"{agy_model}\") for {}: disallowed by `[model_routing]` model allow/deny rules.",
+                        rec.canonical_key
+                    ));
+                }
+            }
+        } else if matches!(effective_role, RoutingRole::Critic)
+            && (!hard_need_alt || (current_family.is_some() && !current_is_google))
+            && cfg_allows_antigravity_native_model(cfg, "pro", None)
+        {
+            // All external cross-family CLIs are unavailable/cooling while native `agy` IS
+            // allowed and healthy and either `--need-alt` was not strictly demanded or Google
+            // itself is cross-family relative to `current_model`.
+            let agy_critic_cmd = build_critic_cli_command_for_harness(
+                "agy",
+                "pro",
+                "high",
+                active_harness.as_deref(),
+            );
+            let agy_opt = CliLaunchOption {
+                cli: "agy".to_string(),
+                model_arg: "pro".to_string(),
+                effort: "high".to_string(),
+                command_hint: agy_critic_cmd.clone(),
+            };
+            recommended = Some(BandedCandidate {
+                canonical_key: "antigravity-pro".to_string(),
+                display_name: "Antigravity Fresh-Context Validator (pro)".to_string(),
+                family: "google".to_string(),
+                effort: "high".to_string(),
+                axis,
+                score: None,
+                effective_cost_per_1m: None,
+                speed_tok_s: None,
+                band: target_band,
+                pareto_optimal: true,
+                dominated_by: None,
+                allowed: true,
+                available_via: vec![agy_opt],
+                created_epoch_s: None,
+                sources: vec!["antigravity-native".to_string()],
+            });
+            cli_command = Some(agy_critic_cmd);
+            reasons.push(
+                "All external cross-family CLIs are unavailable or in cooldown; falling back to a fresh-context Antigravity subagent (invoke_subagent Model=\"pro\")."
+                    .to_string(),
+            );
+        } else if !matches!(effective_role, RoutingRole::Critic)
+            && native_google_satisfies_alt
+            && (!hard_need_alt || current_family.is_some())
+        {
+            let (type_name, role_label, agy_model) =
+                antigravity_subagent_spec(effective_role, target_band, trigger_alt);
+            if cfg_allows_antigravity_native_model(cfg, agy_model, None) {
+                let agy_cmd = format!(
+                    "invoke_subagent(TypeName=\"{type_name}\", Role=\"{role_label}\", Model=\"{agy_model}\", Prompt=\"<task>\")"
+                );
+                let agy_opt = CliLaunchOption {
+                    cli: "agy".to_string(),
+                    model_arg: agy_model.to_string(),
+                    effort: if agy_model == "flash" {
+                        "low".to_string()
+                    } else {
+                        "high".to_string()
+                    },
+                    command_hint: agy_cmd.clone(),
+                };
+                recommended = Some(BandedCandidate {
+                    canonical_key: format!("antigravity-{agy_model}"),
+                    display_name: format!("Antigravity Native Subagent ({agy_model})"),
+                    family: "google".to_string(),
+                    effort: agy_opt.effort.clone(),
+                    axis,
+                    score: None,
+                    effective_cost_per_1m: None,
+                    speed_tok_s: None,
+                    band: target_band,
+                    pareto_optimal: true,
+                    dominated_by: None,
+                    allowed: true,
+                    available_via: vec![agy_opt],
+                    created_epoch_s: None,
+                    sources: vec!["antigravity-native".to_string()],
+                });
+                cli_command = Some(agy_cmd);
+                reasons.push(format!(
+                    "Active harness is Antigravity and `agy` is allowed and healthy: using native invoke_subagent (TypeName=\"{type_name}\", Model=\"{agy_model}\")."
+                ));
+            }
+        }
+    } else if is_antigravity && req.cli_filter.is_none() && !is_sys1_rec {
+        if !agy_allowed {
+            reasons.push(
+                "Native Antigravity (`agy` / Google family) subagent is disallowed by `[model_routing]` config; keeping eligible external CLI or returning unavailable."
+                    .to_string(),
+            );
+        } else if agy_cooldown.is_some() {
+            reasons.push(
+                "Native Antigravity (`agy`) is in active provider cooldown; skipping native invoke_subagent."
+                    .to_string(),
+            );
+        }
+    }
+
+    let (family_mode, achieved_cross_family) = if trigger_alt {
+        match (&current_family, &recommended) {
+            (Some(cf), Some(rec)) => {
+                if rec.family.eq_ignore_ascii_case(cf) {
+                    reasons.push(format!(
+                        "WARNING: cross-family independence was NOT achieved — selected {} ({}) is in the same family as current_model ({}); remove restrictive --cli/allowlist filters or wait for unhealthy cross-family providers to recover.",
+                        rec.display_name, rec.family, cf
+                    ));
+                    ("same-family-fallback".to_string(), Some(false))
+                } else {
+                    ("cross-family-alt".to_string(), Some(true))
+                }
+            }
+            (_, None) => ("cross-family-unavailable".to_string(), Some(false)),
+            (None, Some(_)) => {
+                reasons.push(
+                    "No --current-model was supplied; pass --current-model to verify cross-family independence."
+                        .to_string(),
+                );
+                ("cross-family-alt".to_string(), None)
+            }
+        }
+    } else {
+        ("in-family".to_string(), None)
+    };
+
+    let cli = if let Some(ref rec) = recommended {
         let score_txt = rec.score.map_or_else(
             || "unscored (new release)".to_string(),
             |s| format!("{s:.1}"),
@@ -2457,12 +4147,36 @@ pub fn recommend_route(
             cost_txt,
             rec.pareto_optimal
         ));
+        rec.available_via.first().map(|opt| opt.cli.clone())
     } else {
-        reasons.push(
-            "No allowed models matched installed CLIs; inspect `fireclick models available` and `[model_routing]` in ~/.agents/fireclick/config.toml."
-                .to_string(),
-        );
-    }
+        cli_command = None;
+        let mut details = Vec::new();
+        if !skipped_unhealthy.is_empty() {
+            details.push(format!("cooling: {}", skipped_unhealthy.join(", ")));
+        }
+        if !denied_clis.is_empty() {
+            let denied_list: Vec<&str> = denied_clis.iter().map(String::as_str).collect();
+            details.push(format!("denied by config: {}", denied_list.join(", ")));
+        }
+        if let Some(ref cli_name) = req.cli_filter {
+            details.push(format!("--cli filter: {cli_name}"));
+        }
+        if req.need_alt && current_is_google && is_antigravity {
+            details.push(
+                "native Antigravity (`google`) cannot satisfy --need-alt while current_model is Google"
+                    .to_string(),
+            );
+        }
+        let detail_suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", details.join("; "))
+        };
+        reasons.push(format!(
+            "Unavailable: no eligible allowed models on healthy installed CLIs{detail_suffix}; inspect `fireclick models health`, `fireclick models available`, and `[model_routing]` in ~/.agents/fireclick/config.toml."
+        ));
+        Some("unavailable".to_string())
+    };
 
     let cache_advice = if trigger_alt
         || matches!(
@@ -2485,18 +4199,69 @@ pub fn recommend_route(
         axis,
         target_band,
         family_mode,
+        achieved_cross_family,
         current_family,
         recommended,
         alternatives,
+        cli,
         cli_command,
         prompt_signals: req.prompt_signals.clone(),
         reasons,
+        skipped_unhealthy,
+        health_warning,
+        active_harness,
         cache_advice,
-        cache_hit,
-        stale_fallback,
-        cache_age_secs: (now_epoch_s - cache.fetched_at_epoch_s).max(0),
+        cache_hit: ctx.cache_hit,
+        stale_fallback: ctx.stale_fallback,
+        cache_age_secs: (ctx.now_epoch_s - cache.fetched_at_epoch_s).max(0),
         sources_status: cache.sources_status.clone(),
     }
+}
+
+/// Convenience wrapper applying provider-health cooldowns and active-harness awareness.
+pub fn recommend_route_with_health(
+    cache: &ModelBandsCache,
+    cfg: &ModelRoutingConfig,
+    req: &RouteRequest,
+    health: Option<&ProviderHealthState>,
+    active_harness: Option<&str>,
+    now_unix: u64,
+) -> RouteRecommendation {
+    recommend_route_with_context(
+        cache,
+        cfg,
+        req,
+        RouteContext {
+            health,
+            active_harness,
+            cache_hit: true,
+            stale_fallback: false,
+            now_epoch_s: i64::try_from(now_unix).unwrap_or(i64::MAX),
+        },
+    )
+}
+
+/// Pure-core recommendation engine applying the 4 routing laws over live clustered candidates.
+pub fn recommend_route(
+    cache: &ModelBandsCache,
+    cfg: &ModelRoutingConfig,
+    req: &RouteRequest,
+    cache_hit: bool,
+    stale_fallback: bool,
+    now_epoch_s: i64,
+) -> RouteRecommendation {
+    recommend_route_with_context(
+        cache,
+        cfg,
+        req,
+        RouteContext {
+            health: None,
+            active_harness: None,
+            cache_hit,
+            stale_fallback,
+            now_epoch_s,
+        },
+    )
 }
 
 pub fn is_cache_fresh(
@@ -2911,13 +4676,31 @@ pub fn format_bands_table(
 
 pub fn format_route_human(rec: &RouteRecommendation) -> String {
     let mut out = String::new();
+    let harness_suffix = rec
+        .active_harness
+        .as_deref()
+        .map_or_else(String::new, |h| format!(" harness={h}"));
+    let cross_family_suffix = match rec.achieved_cross_family {
+        Some(true) => " cross_family=true",
+        Some(false) => " cross_family=false",
+        None => "",
+    };
     out.push_str(&format!(
-        "Model Route: role={} axis={} target_band={} mode={}\n",
+        "Model Route: role={} axis={} target_band={} mode={}{cross_family_suffix}{harness_suffix}\n",
         rec.role.as_str(),
         rec.axis.as_str(),
         rec.target_band.as_str(),
         rec.family_mode
     ));
+    if let Some(ref warn) = rec.health_warning {
+        out.push_str(&format!("WARNING (provider health): {warn}\n"));
+    }
+    if !rec.skipped_unhealthy.is_empty() {
+        out.push_str(&format!(
+            "Skipped unhealthy providers: {}\n",
+            rec.skipped_unhealthy.join(", ")
+        ));
+    }
     if let Some(ref m) = rec.recommended {
         let sc = m
             .score
@@ -2939,7 +4722,10 @@ pub fn format_route_human(rec: &RouteRecommendation) -> String {
             spd
         ));
     } else {
-        out.push_str("Recommended: none (no allowed models available)\n");
+        out.push_str(&format!(
+            "Recommended: unavailable (cli={}, no eligible healthy allowed models)\n",
+            rec.cli.as_deref().unwrap_or("unavailable")
+        ));
     }
     if let Some(ref cmd) = rec.cli_command {
         out.push_str(&format!("Command: {cmd}\n"));
@@ -3925,5 +5711,2156 @@ mod tests {
                 .map(|o| o.cli.as_str()),
             Some("pi")
         );
+    }
+
+    #[test]
+    fn routing_task_aliases_and_verified_cli_flags() {
+        for raw in [
+            "code",
+            "coding",
+            "impl",
+            "implement",
+            "ui",
+            "frontend",
+            "bugfix",
+            "fix",
+            "feature",
+        ] {
+            assert_eq!(
+                RoutingTask::parse(raw),
+                Some(RoutingTask::Bugfix),
+                "expected {raw} to parse as RoutingTask::Bugfix"
+            );
+        }
+        for raw in ["security", "audit", "auth", "crypto", "review", "verify"] {
+            assert_eq!(
+                RoutingTask::parse(raw),
+                Some(RoutingTask::Security),
+                "expected {raw} to parse as RoutingTask::Security"
+            );
+        }
+
+        let codex_cmd = build_cli_command("codex", "gpt-6.3-astra", "high");
+        assert!(codex_cmd.contains("--effort high"));
+        assert!(!codex_cmd.contains("model_reasoning_effort"));
+
+        let codex_critic = build_critic_cli_command("codex", "gpt-6.3-astra", "high");
+        assert_eq!(
+            codex_critic,
+            "codex exec -m gpt-6.3-astra --effort high -s read-only --no-read-memories -o <out.md> -"
+        );
+
+        let claude_critic = build_critic_cli_command("claude", "claude-opus-5-5", "high");
+        assert_eq!(
+            claude_critic,
+            "claude -p --model claude-opus-5-5 --effort high --tools Read,Glob,Grep --allowedTools Read,Glob,Grep -- \"<task>\""
+        );
+
+        let grok_critic = build_critic_cli_command("grok", "grok-4", "high");
+        assert_eq!(grok_critic, "grok -m grok-4 --effort high \"<task>\"");
+
+        let pi_critic = build_critic_cli_command("pi", "google/gemini-helium", "xhigh");
+        assert_eq!(
+            pi_critic,
+            "pi -p --model google/gemini-helium --thinking xhigh \"<task>\""
+        );
+    }
+
+    #[test]
+    fn detect_provider_failure_from_output_identifies_subscription_quota_billing_and_retry() {
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "claude -p --model claude-opus-5-5 \"audit\"",
+                "Error: You can't use your Claude subscription on this endpoint."
+            ),
+            Some(("claude".to_string(), "subscription".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "claude -p \"review\"",
+                "Your plan has ended. Please renew."
+            ),
+            Some(("claude".to_string(), "subscription".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "claude -p \"review\"",
+                "Payment is past due (HTTP 402 Payment Required)."
+            ),
+            Some(("claude".to_string(), "billing".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -C /repo -",
+                "You've hit your usage limit. Try again in 45 minutes."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), Some(2_700)))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -",
+                "Limit reached. Please try again at 4:00 PM."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "grok -m grok-4 \"check\"",
+                "HTTP 429 Too Many Requests. Retry-After: 120"
+            ),
+            Some(("grok".to_string(), "rate_limit".to_string(), Some(120)))
+        );
+        // Normal non-provider commands or clean output must not trip circuit breaker.
+        assert_eq!(
+            detect_provider_failure_from_output("cargo test", "test status_402 ... ok"),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -",
+                "All checks passed."
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_health_record_status_clear_and_cooldown_skip_expiry() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fireclick-provider-health-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).ok();
+        let home = FireclickHome::from_path(&tmp);
+
+        let rec_sub = record_provider_failure(
+            &home,
+            "claude",
+            "subscription",
+            None,
+            Some("plan has ended"),
+        );
+        assert!(rec_sub.is_ok());
+        if let Ok(v) = rec_sub {
+            assert_eq!(v["ttl_secs"], 21_600);
+        }
+
+        let rec_quota = record_provider_failure(&home, "codex", "quota", Some(120), None);
+        assert!(rec_quota.is_ok());
+        if let Ok(v) = rec_quota {
+            assert_eq!(v["ttl_secs"], 120);
+        }
+
+        let loaded = load_provider_health(&home);
+        assert!(loaded.cooldowns.contains_key("claude"));
+        assert!(loaded.cooldowns.contains_key("codex"));
+
+        let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+        let status = provider_health_status_json(&home, now_unix);
+        assert_eq!(status["healthy"], false);
+        assert_eq!(status["active_cooldowns"].as_array().map(Vec::len), Some(2));
+
+        // After 121s, codex cooldown expires while claude (6h) remains active.
+        let status_later = provider_health_status_json(&home, now_unix.saturating_add(121));
+        assert_eq!(
+            status_later["active_cooldowns"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            status_later["expired_cooldowns"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let cleared = clear_provider_failure(&home, "claude");
+        assert!(cleared.is_ok());
+        if let Ok(v) = cleared {
+            assert_eq!(v["removed"], true);
+        }
+        let reloaded = load_provider_health(&home);
+        assert!(!reloaded.cooldowns.contains_key("claude"));
+        assert!(reloaded.cooldowns.contains_key("codex"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn provider_health_cooldown_skips_unhealthy_critic_and_recovers_after_expiry() {
+        let mut cache = sample_cache();
+        // Add healthy Claude Band-0 model alongside Codex so critic fails over cleanly.
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "claude-opus-5-5".to_string(),
+            display_name: "Claude Opus 5.5".to_string(),
+            family: "anthropic".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(66.5),
+                general: Some(74.0),
+                autonomy: Some(79.0),
+                writing: Some(85.0),
+            },
+            speed_tok_s: Some(80.0),
+            input_per_1m: Some(5.0),
+            output_per_1m: Some(25.0),
+            cache_read_per_1m: Some(0.5),
+            effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
+                Some(5.0),
+                Some(25.0),
+                Some(0.5),
+                "high",
+            ),
+            context_length: Some(200_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["medium".into(), "high".into()],
+            sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+        });
+        cache.detected_clis.push(DetectedCli {
+            name: "claude".to_string(),
+            binary_path: "/usr/local/bin/claude".to_string(),
+            binary_mtime_secs: 100,
+            allowed: true,
+            discovery_source: "test".to_string(),
+            models: vec![CliModelAccess {
+                cli: "claude".to_string(),
+                cli_model_id: "claude-opus-5-5".to_string(),
+                canonical_key: "claude-opus-5-5".to_string(),
+                supported_efforts: vec!["medium".into(), "high".into()],
+                provider_prefix: Some("anthropic".into()),
+            }],
+        });
+
+        let cfg = ModelRoutingConfig::default();
+        let req = RouteRequest {
+            role: RoutingRole::Critic,
+            explicit_role: true,
+            task: Some(RoutingTask::Security),
+            current_model: Some("google/gemini-4-neon".to_string()),
+            stuck_attempts: 0,
+            need_alt: false,
+            same_family: false,
+            cli_filter: None,
+            prompt_signals: None,
+        };
+
+        // Put codex in active cooldown until t=2000; route at t=1500 should skip codex and pick claude.
+        let mut health = ProviderHealthState::default();
+        health.cooldowns.insert(
+            "codex".to_string(),
+            ProviderCooldown {
+                cli: "codex".to_string(),
+                reason: "quota".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 2_000,
+                detail: Some("hit usage limit".to_string()),
+            },
+        );
+
+        let rec_during = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &req,
+            Some(&health),
+            Some("antigravity"),
+            1_500,
+        );
+        assert_eq!(
+            rec_during.recommended.as_ref().map(|r| r.family.as_str()),
+            Some("anthropic")
+        );
+        assert!(
+            rec_during
+                .cli_command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--tools Read,Glob,Grep --allowedTools Read,Glob,Grep --")
+        );
+        assert_eq!(rec_during.achieved_cross_family, Some(true));
+        assert!(
+            rec_during
+                .skipped_unhealthy
+                .iter()
+                .any(|s| s.contains("codex"))
+        );
+        let human = format_route_human(&rec_during);
+        assert!(human.contains("Skipped unhealthy providers:"));
+        assert!(human.contains("harness=antigravity"));
+
+        // After expiry at t=2500, codex recovers and is selected with verified read-only flags.
+        let rec_after = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &req,
+            Some(&health),
+            Some("antigravity"),
+            2_500,
+        );
+        assert_eq!(
+            rec_after.recommended.as_ref().map(|r| r.family.as_str()),
+            Some("openai")
+        );
+        assert!(rec_after.skipped_unhealthy.is_empty());
+        assert_eq!(
+            rec_after.cli_command.as_deref(),
+            Some(
+                "codex exec -m gpt-6.3-astra --effort max -s read-only --no-read-memories -o <out.md> -"
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_harness_uses_native_subagents_for_workers_and_external_clis_for_critics() {
+        let cache = sample_cache();
+        let cfg = ModelRoutingConfig::default();
+
+        // 1. Scout on Antigravity -> native invoke_subagent Model="flash" (NOT pi -p).
+        let scout = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                task: Some(RoutingTask::Lookup),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_100,
+        );
+        assert_eq!(scout.active_harness.as_deref(), Some("antigravity"));
+        let scout_cmd = scout.cli_command.as_deref().unwrap_or("");
+        assert!(scout_cmd.contains("invoke_subagent"), "got: {scout_cmd}");
+        assert!(scout_cmd.contains("Model=\"flash\""), "got: {scout_cmd}");
+        assert!(
+            !scout_cmd.contains("pi -p"),
+            "must not emit pi -p: {scout_cmd}"
+        );
+
+        // 2. Executor on Antigravity -> native invoke_subagent Model="inherit" (Band-1).
+        let exec = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_100,
+        );
+        let exec_cmd = exec.cli_command.as_deref().unwrap_or("");
+        assert!(exec_cmd.contains("invoke_subagent"), "got: {exec_cmd}");
+        assert!(exec_cmd.contains("Model=\"inherit\""), "got: {exec_cmd}");
+        assert!(
+            !exec_cmd.contains("pi -p"),
+            "must not emit pi -p: {exec_cmd}"
+        );
+
+        // 3. Critic on Antigravity -> prefers healthy external cross-family CLI (`codex exec`).
+        let critic = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_100,
+        );
+        assert_eq!(
+            critic.cli_command.as_deref(),
+            Some(
+                "codex exec -m gpt-6.3-astra --effort max -s read-only --no-read-memories -o <out.md> -"
+            )
+        );
+
+        // 4. Critic on Antigravity when ALL external CLIs are in cooldown -> fresh-context AGY subagent fallback.
+        let mut all_down = ProviderHealthState::default();
+        for cli in ["codex", "pi", "claude", "grok"] {
+            all_down.cooldowns.insert(
+                cli.to_string(),
+                ProviderCooldown {
+                    cli: cli.to_string(),
+                    reason: "quota".to_string(),
+                    recorded_at_unix: 1_000,
+                    expires_at_unix: 5_000,
+                    detail: None,
+                },
+            );
+        }
+        let fallback_critic = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&all_down),
+            Some("antigravity"),
+            1_500,
+        );
+        let fb_cmd = fallback_critic.cli_command.as_deref().unwrap_or("");
+        assert!(fb_cmd.contains("invoke_subagent"), "got: {fb_cmd}");
+        assert!(fb_cmd.contains("Model=\"pro\""), "got: {fb_cmd}");
+        assert_eq!(fallback_critic.achieved_cross_family, Some(false));
+        assert_eq!(fallback_critic.family_mode, "same-family-fallback");
+        assert!(
+            fallback_critic
+                .skipped_unhealthy
+                .iter()
+                .any(|s| s.contains("codex"))
+        );
+    }
+
+    #[test]
+    fn h5_provider_failure_detection_requires_attributable_provider_executable() {
+        // Non-provider commands printing provider quota/billing/subscription text MUST return None!
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cat error.log",
+                "OpenAI quota exceeded. You've hit your usage limit."
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "git diff",
+                "+Error: You can't use your Claude subscription on this endpoint."
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "rg \"claude -p\" src/",
+                "HTTP 429 Too Many Requests from Anthropic API"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "echo \"OpenAI quota exceeded\"",
+                "OpenAI quota exceeded"
+            ),
+            None
+        );
+        // Quoted strings containing shell separators + provider CLI names MUST NOT trigger!
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "echo \"foo; codex exec\"",
+                "You've hit your usage limit."
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "rg \"a|claude -p\" src/",
+                "Payment is past due (HTTP 402)."
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "echo 'x && grok -m grok-4'",
+                "HTTP 429 Too Many Requests"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cat <<'EOF'\nclaude -p \"audit\"\nEOF",
+                "Your plan has ended."
+            ),
+            None
+        );
+        // Actual provider invocations (including via env/timeout wrappers and agy) DO trigger.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "FOO=\"a;b\" env -u BAR timeout -k 5s 60s /usr/local/bin/codex exec -m gpt-6.3-astra -",
+                "You've hit your usage limit. Try again in 30m."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), Some(1_800)))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "agy run \"audit\"",
+                "HTTP 429 Too Many Requests. Retry-After: 90"
+            ),
+            Some(("agy".to_string(), "rate_limit".to_string(), Some(90)))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "opencode run -m foo \"check\"",
+                "invalid_api_key: authentication_error"
+            ),
+            Some(("opencode".to_string(), "auth".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn h6_antigravity_native_routing_obeys_allowlist_cooldown_need_alt_and_unavailable_fallback() {
+        let mut cache = sample_cache();
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "claude-opus-5-5".to_string(),
+            display_name: "Claude Opus 5.5".to_string(),
+            family: "anthropic".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(66.5),
+                general: Some(74.0),
+                autonomy: Some(79.0),
+                writing: Some(85.0),
+            },
+            speed_tok_s: Some(80.0),
+            input_per_1m: Some(5.0),
+            output_per_1m: Some(25.0),
+            cache_read_per_1m: Some(0.5),
+            effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
+                Some(5.0),
+                Some(25.0),
+                Some(0.5),
+                "high",
+            ),
+            context_length: Some(200_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["medium".into(), "high".into()],
+            sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+        });
+        cache.detected_clis.push(DetectedCli {
+            name: "claude".to_string(),
+            binary_path: "/usr/local/bin/claude".to_string(),
+            binary_mtime_secs: 100,
+            allowed: true,
+            discovery_source: "test".to_string(),
+            models: vec![CliModelAccess {
+                cli: "claude".to_string(),
+                cli_model_id: "claude-opus-5-5".to_string(),
+                canonical_key: "claude-opus-5-5".to_string(),
+                supported_efforts: vec!["medium".into(), "high".into()],
+                provider_prefix: Some("anthropic".into()),
+            }],
+        });
+
+        let cfg = ModelRoutingConfig::default();
+
+        // 1. Antigravity running Gemini with `--role executor --current-model gemini-4-neon --need-alt`
+        // MUST keep the cross-family CLI command (NEVER rewrite to `invoke_subagent(Model="inherit")`).
+        let alt_exec = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_100,
+        );
+        assert_eq!(alt_exec.achieved_cross_family, Some(true));
+        assert_eq!(alt_exec.family_mode, "cross-family-alt");
+        let alt_cmd = alt_exec.cli_command.as_deref().unwrap_or("");
+        assert!(
+            !alt_cmd.contains("invoke_subagent"),
+            "cross-family --need-alt on Gemini must NOT rewrite to invoke_subagent: {alt_cmd}"
+        );
+        assert_ne!(
+            alt_exec.recommended.as_ref().map(|r| r.family.as_str()),
+            Some("google")
+        );
+
+        // 2. Antigravity running Claude with `--need-alt` CAN use native Google invoke_subagent
+        // when Google wins, and MUST use Model="pro"/"flash" (NEVER Model="inherit"!).
+        let mut only_google_for_alt = ProviderHealthState::default();
+        only_google_for_alt.cooldowns.insert(
+            "codex".to_string(),
+            ProviderCooldown {
+                cli: "codex".to_string(),
+                reason: "quota".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 5_000,
+                detail: None,
+            },
+        );
+        let alt_from_claude = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("anthropic/claude-opus-5-5".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&only_google_for_alt),
+            Some("antigravity"),
+            1_500,
+        );
+        assert_eq!(alt_from_claude.achieved_cross_family, Some(true));
+        assert_eq!(
+            alt_from_claude
+                .recommended
+                .as_ref()
+                .map(|r| r.family.as_str()),
+            Some("google")
+        );
+        let alt_claude_cmd = alt_from_claude.cli_command.as_deref().unwrap_or("");
+        assert!(
+            alt_claude_cmd.contains("invoke_subagent"),
+            "expected native Google cross-family invoke_subagent: {alt_claude_cmd}"
+        );
+        assert!(
+            alt_claude_cmd.contains("Model=\"pro\""),
+            "cross-family Google subagent must use explicit Model=\"pro\", never inherit: {alt_claude_cmd}"
+        );
+
+        // 3. Denied `agy` CLI MUST NOT emit invoke_subagent (and if all CLIs denied -> unavailable).
+        let mut deny_agy = ModelRoutingConfig::default();
+        deny_agy.denied_clis.push("agy".to_string());
+        let exec_no_agy = recommend_route_with_health(
+            &cache,
+            &deny_agy,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_100,
+        );
+        assert!(
+            !exec_no_agy
+                .cli_command
+                .as_deref()
+                .unwrap_or("")
+                .contains("invoke_subagent"),
+            "denied agy must not emit invoke_subagent"
+        );
+        assert_eq!(exec_no_agy.cli.as_deref(), Some("pi"));
+
+        // 4. Cooling `agy` + all external CLIs cooling -> MUST return explicit `cli: "unavailable"`!
+        let mut all_including_agy_down = ProviderHealthState::default();
+        for cli in ["codex", "pi", "claude", "grok", "agy"] {
+            all_including_agy_down.cooldowns.insert(
+                cli.to_string(),
+                ProviderCooldown {
+                    cli: cli.to_string(),
+                    reason: "quota".to_string(),
+                    recorded_at_unix: 1_000,
+                    expires_at_unix: 5_000,
+                    detail: None,
+                },
+            );
+        }
+        let unavail_critic = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&all_including_agy_down),
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(unavail_critic.recommended.is_none());
+        assert_eq!(unavail_critic.cli.as_deref(), Some("unavailable"));
+        assert!(unavail_critic.cli_command.is_none());
+        assert_eq!(unavail_critic.achieved_cross_family, Some(false));
+        assert!(
+            unavail_critic
+                .skipped_unhealthy
+                .iter()
+                .any(|s| s.contains("agy"))
+        );
+        assert!(
+            unavail_critic
+                .reasons
+                .iter()
+                .any(|r| r.contains("Unavailable") && r.contains("codex"))
+        );
+
+        // 5. Denied `agy` + all external CLIs cooling -> MUST NOT reconstruct denied `agy`!
+        let mut ext_down = ProviderHealthState::default();
+        for cli in ["codex", "pi", "claude", "grok"] {
+            ext_down.cooldowns.insert(
+                cli.to_string(),
+                ProviderCooldown {
+                    cli: cli.to_string(),
+                    reason: "billing".to_string(),
+                    recorded_at_unix: 1_000,
+                    expires_at_unix: 5_000,
+                    detail: None,
+                },
+            );
+        }
+        let unavail_denied_agy = recommend_route_with_health(
+            &cache,
+            &deny_agy,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&ext_down),
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(unavail_denied_agy.recommended.is_none());
+        assert_eq!(unavail_denied_agy.cli.as_deref(), Some("unavailable"));
+        assert!(unavail_denied_agy.cli_command.is_none());
+        assert!(
+            unavail_denied_agy
+                .reasons
+                .iter()
+                .any(|r| r.contains("denied by config") && r.contains("agy"))
+        );
+
+        // 6. `--need-alt` on Google when all external CLIs are down MUST NOT substitute native Google!
+        let unavail_need_alt = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&ext_down),
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(unavail_need_alt.recommended.is_none());
+        assert_eq!(unavail_need_alt.cli.as_deref(), Some("unavailable"));
+        assert!(unavail_need_alt.cli_command.is_none());
+        assert_eq!(unavail_need_alt.achieved_cross_family, Some(false));
+    }
+
+    #[test]
+    fn m4_provider_health_lock_preserves_concurrent_writes_and_surfaces_corrupt_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fireclick-provider-health-m4-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).ok();
+        let home = FireclickHome::from_path(&tmp);
+
+        // 1. Corrupt provider-health.json must be surfaced (never silently reported healthy).
+        let health_path = provider_health_path(&home);
+        fs::write(&health_path, "{ this is malformed json").ok();
+        let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+        let corrupt_status = provider_health_status_json(&home, now_unix);
+        assert_eq!(corrupt_status["healthy"], false);
+        assert_eq!(corrupt_status["corrupt"], true);
+        assert!(corrupt_status["parse_error"].is_string());
+        assert!(corrupt_status["warning"].is_string());
+
+        // Clearing recovers cleanly back to valid JSON.
+        let cleared = clear_provider_failure(&home, "all");
+        assert!(cleared.is_ok());
+        let ok_status = provider_health_status_json(&home, now_unix);
+        assert_eq!(ok_status["healthy"], true);
+        assert_eq!(ok_status["corrupt"], false);
+        assert!(ok_status["parse_error"].is_null());
+
+        // 2. Concurrent record_provider_failure calls across 12 threads lose zero updates.
+        let mut handles = Vec::new();
+        for idx in 0..12usize {
+            let tmp_clone = tmp.clone();
+            handles.push(std::thread::spawn(move || {
+                let h = FireclickHome::from_path(&tmp_clone);
+                let provider = format!("provider-{idx}");
+                record_provider_failure(&h, &provider, "quota", Some(600), Some("concurrent"))
+            }));
+        }
+        for handle in handles {
+            let joined = handle.join();
+            assert!(joined.is_ok());
+            if let Ok(res) = joined {
+                assert!(res.is_ok(), "concurrent write failed: {res:?}");
+            }
+        }
+        let loaded = load_provider_health(&home);
+        assert_eq!(
+            loaded.cooldowns.len(),
+            12,
+            "expected all 12 concurrent cooldowns to survive without lost updates, got: {:?}",
+            loaded.cooldowns.keys().collect::<Vec<_>>()
+        );
+        for idx in 0..12usize {
+            assert!(loaded.cooldowns.contains_key(&format!("provider-{idx}")));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m10_honest_achieved_cross_family_and_band1_verifier_clarity() {
+        let cache = sample_cache();
+        let cfg = ModelRoutingConfig::default();
+
+        // 1. Constraining Critic to `--cli codex` when current_model is OpenAI forces same-family
+        // fallback: must report `achieved_cross_family = Some(false)` and NOT `"cross-family-alt"`.
+        let forced_same = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("gpt-6.3-astra".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: Some("codex".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            None,
+            1_100,
+        );
+        assert_eq!(forced_same.achieved_cross_family, Some(false));
+        assert_eq!(forced_same.family_mode, "same-family-fallback");
+        assert!(
+            forced_same
+                .reasons
+                .iter()
+                .any(|r| r.contains("WARNING: cross-family independence was NOT achieved"))
+        );
+        assert!(format_route_human(&forced_same).contains("cross_family=false"));
+
+        // 2. Unconstrained Critic on Google selects OpenAI -> `achieved_cross_family = Some(true)`.
+        let true_cross = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            None,
+            1_100,
+        );
+        assert_eq!(true_cross.achieved_cross_family, Some(true));
+        assert_eq!(true_cross.family_mode, "cross-family-alt");
+
+        // 3. Verifier role clearly targets Band-1 Workhorse in-family.
+        let verifier = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Verifier,
+                explicit_role: true,
+                task: None,
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            None,
+            1_100,
+        );
+        assert_eq!(verifier.target_band, ModelBand::Band1Workhorse);
+        assert_eq!(verifier.family_mode, "in-family");
+        assert_eq!(verifier.achieved_cross_family, None);
+        assert!(
+            verifier
+                .reasons
+                .iter()
+                .any(|r| r.contains("Verifier role targets Band-1 Workhorse"))
+        );
+    }
+
+    #[test]
+    fn r2_h6_compound_shell_commands_and_version_probes_do_not_misattribute_provider_failure() {
+        let quota_err = "OpenAI quota exceeded. You've hit your usage limit.";
+        let sub_err = "Error: You can't use your Claude subscription on this endpoint.";
+
+        // Exact Round 2 repros MUST return None.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "printf \"OpenAI quota exceeded\"; false && codex --version",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("false && claude -p \"hi\"", sub_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex --version", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("claude --help", sub_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec --help", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex -V", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("claude -v", sub_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "printf \"OpenAI quota exceeded\"\ncodex exec -m gpt-6.3-astra -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - || echo fallback",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec -m gpt-6.3-astra - &", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cd /repo && false && codex exec -m gpt-6.3-astra -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - && echo done",
+                quota_err
+            ),
+            None
+        );
+
+        // Round 3 Finding 3 repros: leading `cd &&` and upstream-command pipelines MUST return None
+        // because the provider CLI is not guaranteed to have executed or caused the error.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cd /nonexistent/\"OpenAI quota exceeded\" && codex exec -m gpt-6.3-astra -",
+                "cd: no such file or directory: /nonexistent/OpenAI quota exceeded"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cd /nonexistent/\"OpenAI quota exceeded\" && codex exec -m gpt-6.3-astra -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cd /repo && codex exec -m gpt-6.3-astra -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "printf \"OpenAI quota exceeded\" | codex exec -m gpt-6.3-astra -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cat badfile | codex exec -m gpt-6.3-astra -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "fireclick brief --role critic | codex exec -m gpt-6.3-astra -s read-only -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "cd /repo && fireclick brief --role critic | codex exec -m gpt-6.3-astra -s read-only -",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - | claude -p \"review\"",
+                quota_err
+            ),
+            None
+        );
+
+        // Round 4 R4-H5 repros: ALL pipelines (including provider-first pipelines and process
+        // substitution) MUST return None so downstream stage failures (e.g. `cat` exiting 1 while
+        // `codex` exited 0) can never poison provider cooldown state.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex features list | cat - \"/nonexistent/OpenAI quota exceeded\" >/dev/null",
+                "cat: /nonexistent/OpenAI quota exceeded: No such file or directory"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex features list | cat - \"/nonexistent/OpenAI quota exceeded\" >/dev/null",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - | tee out.log",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - |& tee out.log",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - > >(tee out.log)",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -s read-only - | tee critic.log",
+                "You've hit your usage limit. Try again in 45 minutes."
+            ),
+            None
+        );
+
+        // Defense-in-depth: pure shell launcher path/exec errors MUST return None even if the
+        // command line itself begins with a provider CLI or wrapper.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -",
+                "zsh:1: no such file or directory: /nonexistent/OpenAI quota exceeded"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "env -C /nonexistent/\"OpenAI quota exceeded\" codex exec -m gpt-6.3-astra -",
+                "env: cannot change directory to '/nonexistent/OpenAI quota exceeded': No such file or directory"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "claude -p \"audit\"",
+                "/bin/sh: 1: claude: command not found (subscription expired)"
+            ),
+            None
+        );
+
+        // Positive controls: direct invocations, env/timeout wrappers, redirections, and heredocs
+        // MUST continue to match cleanly.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -C /repo -",
+                quota_err
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "env FOO=1 claude -p --model claude-opus-5-6 \"audit\"",
+                sub_err
+            ),
+            Some(("claude".to_string(), "subscription".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra - >| out.log",
+                quota_err
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec - <<'EOF'\nreview this diff\nEOF\n",
+                quota_err
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec \\\n  -m gpt-6.3-astra -", quota_err),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec -m gpt-6.3-astra -",
+                "/bin/zsh: warning: profile missing: no such file or directory\nError: OpenAI quota exceeded."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn r5_6_command_substitutions_cli_usage_errors_and_echoed_args_do_not_poison_cooldown() {
+        let quota_err = "OpenAI quota exceeded. You've hit your usage limit.";
+
+        // Round 5 exact repros MUST ALL return None.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "$(cat /nonexistent/quota exceeded)""#,
+                "cat: /nonexistent/quota exceeded: No such file or directory"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "$(cat /nonexistent/quota exceeded)""#,
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "$(echo quota exceeded)""#,
+                "quota exceeded"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "$(echo quota exceeded)""#,
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "`cat /nonexistent/x`" >/dev/null"#,
+                "cat: /nonexistent/x: No such file or directory"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "`cat /nonexistent/x`" >/dev/null"#,
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix OpenAI quota exceeded bug""#,
+                "error: unknown flag or prompt: fix OpenAI quota exceeded bug"
+            ),
+            None
+        );
+
+        // Additional Layer 1 command/arithmetic substitution & unquoted heredoc variants.
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec $(cat /nonexistent/x)", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec `cat /nonexistent/x`", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(r#"codex exec "$((1 + 1))""#, quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec $((1 + 1))", quota_err),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix \\$(echo quota exceeded)""#,
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix \\`cat /nonexistent/x`""#,
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec - <<EOF\n$(cat /nonexistent/quota exceeded)\nEOF\n",
+                quota_err
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output("codex exec =(cat /nonexistent/x)", quota_err),
+            None
+        );
+
+        // Additional Layer 2 echoed-argument (even WITHOUT CLI usage-error wording) & CLI usage
+        // error filters across categories.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix OpenAI quota exceeded bug""#,
+                "fatal: fix OpenAI quota exceeded bug"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix quota exceeded bug""#,
+                "error: unknown argument: fix quota exceeded bug"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r"codex exec fix\ quota\ exceeded\ bug",
+                "fatal: fix quota exceeded bug"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix quota"" exceeded bug""#,
+                "fatal: fix quota exceeded bug"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix   quota   exceeded bug""#,
+                "fatal: fix quota exceeded bug"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"claude -p "fix claude subscription bug""#,
+                "fatal: unable to handle prompt: fix claude subscription bug"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"claude -p "fix subscription expired handling""#,
+                "fatal: fix subscription expired handling"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"grok -m grok-4 "test HTTP 429 Too Many Requests""#,
+                "fatal: test HTTP 429 Too Many Requests"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"opencode run "handle invalid_api_key""#,
+                "fatal: handle invalid_api_key"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"claude -p "fix HTTP 402 Payment Required""#,
+                "fatal: fix HTTP 402 Payment Required"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "try again at 5pm""#,
+                "fatal: try again at 5pm"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec --bogus",
+                "error: unexpected argument '--bogus' found\nUsage: codex exec [OPTIONS] (quota exceeded exits 1)\nFor more information, try '--help'."
+            ),
+            None
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "claude -p --bad-opt",
+                "error: unknown option '--bad-opt' (HTTP 429 Too Many Requests)"
+            ),
+            None
+        );
+
+        // Positive controls:
+        // 1. Prompt mentions "quota exceeded", but Codex fails with a DIFFERENT genuine quota phrase.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix OpenAI quota exceeded bug""#,
+                "ERROR: You've hit your usage limit. Try again at 4:40 PM"
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        // 2. Prompt mentions "quota exceeded", output echoes it on line 1 AND hits a genuine
+        //    provider usage limit with retry-after on line 2.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix OpenAI quota exceeded bug""#,
+                "fatal: fix OpenAI quota exceeded bug\nERROR: You've hit your usage limit. Try again in 30 minutes."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), Some(1_800)))
+        );
+        // 3. Literal `$(...)` and backticks inside single quotes do NOT execute a subshell.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec 'fix $(foo) and `bar` bug'",
+                "You've hit your usage limit. Try again in 45 minutes."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), Some(2_700)))
+        );
+        // 4. Escaped `\$` and `` \` `` inside double quotes do NOT execute a subshell.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r#"codex exec "fix \$(foo) and \`bar\` bug""#,
+                "You've hit your usage limit. Try again in 15 minutes."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), Some(900)))
+        );
+        // 5. Escaped `\$` and `` \` `` unquoted do NOT execute a subshell.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                r"codex exec \$(foo) \`bar\`",
+                "You've hit your usage limit."
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+        // 6. Single-quoted heredoc `<<'EOF'` does NOT execute `$(...)` or backticks in its body.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "codex exec - <<'EOF'\nreview `foo` and $(bar)\nEOF\n",
+                quota_err
+            ),
+            Some(("codex".to_string(), "quota".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn r3_f4_hard_need_alt_fails_closed_and_normalizes_antigravity_aliases() {
+        for google_alias in [
+            "pro",
+            "flash",
+            "flash_lite",
+            "flashlite",
+            "agy/pro",
+            "agy/flash",
+            "agy/flash_lite",
+            "antigravity/pro",
+            "antigravity-pro",
+            "agy-pro",
+            "Gemini Neon (High)",
+            "Orchestrator (Neon)",
+            "Neon (High)",
+            "Carbon (Medium)",
+            "Helium (XHigh)",
+            "Hydrogen (Low)",
+        ] {
+            assert_eq!(
+                infer_model_family(google_alias),
+                "google",
+                "expected `{google_alias}` to normalize to google family"
+            );
+        }
+        assert_eq!(infer_model_family("agy/claude-opus-4-6"), "anthropic");
+        assert_eq!(infer_model_family("antigravity/gpt-5"), "openai");
+        assert_eq!(infer_model_family("antigravity-grok-4"), "xai");
+        assert_eq!(infer_model_family("neon-high"), "google");
+        assert_eq!(infer_model_family("neon1"), "google");
+        assert_eq!(infer_model_family("gemini-neon-high"), "google");
+        assert_eq!(infer_model_family("orchestrator-neon"), "google");
+        for non_google_or_unknown in [
+            "inherit",
+            "unknown",
+            "mystery-model-x",
+            "agy",
+            "antigravity",
+            "agy/inherit",
+            "agy/unknown",
+            "agy/foo",
+            "antigravity/unknown",
+            "antigravity/inherit",
+            "antigravity-unknown",
+            "antigravity-inherit",
+            "agy-unknown",
+            "agy-inherit",
+            "neonatal",
+        ] {
+            assert_eq!(
+                infer_model_family(non_google_or_unknown),
+                "other",
+                "expected `{non_google_or_unknown}` to normalize to other family"
+            );
+        }
+
+        let mut cache = sample_cache();
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "gemini-3-pro".to_string(),
+            display_name: "Gemini 3 Pro".to_string(),
+            family: "google".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(64.5),
+                general: Some(71.0),
+                autonomy: Some(73.0),
+                writing: Some(80.0),
+            },
+            speed_tok_s: Some(110.0),
+            input_per_1m: Some(2.5),
+            output_per_1m: Some(12.0),
+            cache_read_per_1m: Some(0.15),
+            effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
+                Some(2.5),
+                Some(12.0),
+                Some(0.15),
+                "high",
+            ),
+            context_length: Some(1_048_576),
+            created_epoch_s: None,
+            supported_efforts: vec!["medium".into(), "high".into()],
+            sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+        });
+        cache.detected_clis.push(DetectedCli {
+            name: "agy".to_string(),
+            binary_path: "antigravity-builtin".to_string(),
+            binary_mtime_secs: 0,
+            allowed: true,
+            discovery_source: "catalog-family:google".to_string(),
+            models: vec![CliModelAccess {
+                cli: "agy".to_string(),
+                cli_model_id: "google/gemini-3-pro".to_string(),
+                canonical_key: "gemini-3-pro".to_string(),
+                supported_efforts: vec!["medium".into(), "high".into()],
+                provider_prefix: Some("google".into()),
+            }],
+        });
+
+        let cfg = ModelRoutingConfig::default();
+
+        // Every Google alias AND every unknown/absent current_model MUST fail closed (`unavailable`)
+        // under `--role critic --harness antigravity --need-alt --cli agy`, NEVER emitting `invoke_subagent`.
+        for current_model in [
+            Some("pro"),
+            Some("flash"),
+            Some("agy/pro"),
+            Some("antigravity-pro"),
+            Some("inherit"),
+            Some("mystery-model-x"),
+            None,
+        ] {
+            let rec = recommend_route_with_health(
+                &cache,
+                &cfg,
+                &RouteRequest {
+                    role: RoutingRole::Critic,
+                    explicit_role: true,
+                    task: Some(RoutingTask::Security),
+                    current_model: current_model.map(str::to_string),
+                    stuck_attempts: 0,
+                    need_alt: true,
+                    same_family: false,
+                    cli_filter: Some("agy".to_string()),
+                    prompt_signals: None,
+                },
+                None,
+                Some("antigravity"),
+                1_500,
+            );
+            assert!(
+                rec.recommended.is_none(),
+                "expected unavailable for current_model={current_model:?}, got {:?}",
+                rec.recommended
+            );
+            assert_eq!(rec.cli.as_deref(), Some("unavailable"));
+            assert!(rec.cli_command.is_none());
+            assert_eq!(rec.achieved_cross_family, Some(false));
+            assert_eq!(rec.family_mode, "cross-family-unavailable");
+        }
+
+        // Unknown/absent current_model MUST ALSO fail closed under `--need-alt` even without `--cli agy`.
+        for unknown_current in [Some("inherit"), Some("mystery-model-x"), None] {
+            let rec = recommend_route_with_health(
+                &cache,
+                &cfg,
+                &RouteRequest {
+                    role: RoutingRole::Critic,
+                    explicit_role: true,
+                    task: Some(RoutingTask::Security),
+                    current_model: unknown_current.map(str::to_string),
+                    stuck_attempts: 0,
+                    need_alt: true,
+                    same_family: false,
+                    cli_filter: None,
+                    prompt_signals: None,
+                },
+                None,
+                Some("antigravity"),
+                1_500,
+            );
+            assert!(
+                rec.recommended.is_none(),
+                "expected fail-closed unavailable for unknown current_model={unknown_current:?}"
+            );
+            assert_eq!(rec.cli.as_deref(), Some("unavailable"));
+            assert!(
+                rec.reasons
+                    .iter()
+                    .any(|r| r.contains("could not be positively resolved"))
+            );
+        }
+
+        // Positive control: Anthropic current_model + `--harness antigravity --need-alt --cli agy`
+        // succeeds because Google != Anthropic.
+        let control = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("claude-opus-4-6".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: Some("agy".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(control.recommended.is_some());
+        assert_eq!(control.cli.as_deref(), Some("agy"));
+        assert_eq!(control.achieved_cross_family, Some(true));
+        assert_eq!(control.family_mode, "cross-family-alt");
+        assert!(
+            control
+                .cli_command
+                .as_deref()
+                .is_some_and(|c| c.contains("invoke_subagent")),
+            "expected invoke_subagent for cross-family Google critic from Claude: {:?}",
+            control.cli_command
+        );
+
+        // Round 4 R4-H6 repro 1: unknown/inherit `agy/*` and `antigravity-*` aliases MUST fail
+        // closed under `--need-alt --cli codex` instead of being misclassified as Google and
+        // reporting `achieved_cross_family=Some(true)`.
+        for unknown_agy_current in [
+            "agy/inherit",
+            "agy/unknown",
+            "antigravity-unknown",
+            "antigravity-inherit",
+            "agy-unknown",
+            "agy",
+            "antigravity",
+        ] {
+            let rec = recommend_route_with_health(
+                &cache,
+                &cfg,
+                &RouteRequest {
+                    role: RoutingRole::Critic,
+                    explicit_role: true,
+                    task: Some(RoutingTask::Security),
+                    current_model: Some(unknown_agy_current.to_string()),
+                    stuck_attempts: 0,
+                    need_alt: true,
+                    same_family: false,
+                    cli_filter: Some("codex".to_string()),
+                    prompt_signals: None,
+                },
+                None,
+                Some("antigravity"),
+                1_500,
+            );
+            assert!(
+                rec.recommended.is_none(),
+                "expected fail-closed unavailable for --need-alt --cli codex with current_model={unknown_agy_current}, got {:?}",
+                rec.recommended
+            );
+            assert!(rec.alternatives.is_empty());
+            assert_eq!(rec.cli.as_deref(), Some("unavailable"));
+            assert!(rec.cli_command.is_none());
+            assert_eq!(rec.achieved_cross_family, Some(false));
+            assert_eq!(rec.family_mode, "cross-family-unavailable");
+        }
+
+        // Round 4 R4-H6 repro 2: combining `need_alt: true` and `same_family: true` MUST fail
+        // closed with an explicit conflict reason instead of letting `same_family` win and
+        // selecting native Google `pro`.
+        for harness in [Some("antigravity"), None] {
+            let conflict = recommend_route_with_health(
+                &cache,
+                &cfg,
+                &RouteRequest {
+                    role: RoutingRole::Critic,
+                    explicit_role: true,
+                    task: Some(RoutingTask::Security),
+                    current_model: Some("pro".to_string()),
+                    stuck_attempts: 0,
+                    need_alt: true,
+                    same_family: true,
+                    cli_filter: None,
+                    prompt_signals: None,
+                },
+                None,
+                harness,
+                1_500,
+            );
+            assert!(
+                conflict.recommended.is_none(),
+                "conflicting need_alt + same_family must never return a recommendation (harness={harness:?})"
+            );
+            assert!(conflict.alternatives.is_empty());
+            assert_eq!(conflict.cli.as_deref(), Some("unavailable"));
+            assert!(conflict.cli_command.is_none());
+            assert_eq!(conflict.achieved_cross_family, Some(false));
+            assert_eq!(conflict.family_mode, "invalid-constraints");
+            assert!(conflict.reasons.iter().any(|r| r.contains(
+                "Conflicting routing constraints: --need-alt and --same-family are mutually exclusive."
+            )));
+        }
+    }
+
+    #[test]
+    fn r2_h7_hard_need_alt_fails_to_unavailable_and_native_agy_obeys_cfg_allows_model() {
+        let mut cache = sample_cache();
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "gemini-3-pro".to_string(),
+            display_name: "Gemini 3 Pro".to_string(),
+            family: "google".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(64.5),
+                general: Some(71.0),
+                autonomy: Some(73.0),
+                writing: Some(80.0),
+            },
+            speed_tok_s: Some(110.0),
+            input_per_1m: Some(2.5),
+            output_per_1m: Some(12.0),
+            cache_read_per_1m: Some(0.15),
+            effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
+                Some(2.5),
+                Some(12.0),
+                Some(0.15),
+                "high",
+            ),
+            context_length: Some(1_048_576),
+            created_epoch_s: None,
+            supported_efforts: vec!["medium".into(), "high".into()],
+            sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+        });
+        cache.detected_clis.push(DetectedCli {
+            name: "agy".to_string(),
+            binary_path: "antigravity-builtin".to_string(),
+            binary_mtime_secs: 0,
+            allowed: true,
+            discovery_source: "catalog-family:google".to_string(),
+            models: vec![
+                CliModelAccess {
+                    cli: "agy".to_string(),
+                    cli_model_id: "google/gemini-3-pro".to_string(),
+                    canonical_key: "gemini-3-pro".to_string(),
+                    supported_efforts: vec!["medium".into(), "high".into()],
+                    provider_prefix: Some("google".into()),
+                },
+                CliModelAccess {
+                    cli: "agy".to_string(),
+                    cli_model_id: "google/gemini-4-neon".to_string(),
+                    canonical_key: "gemini-4-neon".to_string(),
+                    supported_efforts: vec!["medium".into(), "high".into()],
+                    provider_prefix: Some("google".into()),
+                },
+            ],
+        });
+
+        let cfg = ModelRoutingConfig::default();
+
+        // 1. `--role critic --harness antigravity --current-model gemini-3-pro --need-alt --cli agy`
+        // MUST hard-fail to unavailable (never same-family Google invoke_subagent).
+        let critic_need_alt_agy = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("gemini-3-pro".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: Some("agy".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(critic_need_alt_agy.recommended.is_none());
+        assert_eq!(critic_need_alt_agy.cli.as_deref(), Some("unavailable"));
+        assert!(critic_need_alt_agy.cli_command.is_none());
+        assert_eq!(critic_need_alt_agy.achieved_cross_family, Some(false));
+        assert_eq!(critic_need_alt_agy.family_mode, "cross-family-unavailable");
+        assert!(
+            critic_need_alt_agy
+                .reasons
+                .iter()
+                .any(|r| r.contains("--need-alt"))
+        );
+
+        // 2. `--role executor --harness antigravity --current-model gemini-3-pro --need-alt --cli agy`
+        // MUST ALSO hard-fail to unavailable (never same-family Google invoke_subagent).
+        let exec_need_alt_agy = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("gemini-3-pro".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: Some("agy".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(exec_need_alt_agy.recommended.is_none());
+        assert_eq!(exec_need_alt_agy.cli.as_deref(), Some("unavailable"));
+        assert!(exec_need_alt_agy.cli_command.is_none());
+        assert_eq!(exec_need_alt_agy.achieved_cross_family, Some(false));
+        assert_eq!(exec_need_alt_agy.family_mode, "cross-family-unavailable");
+
+        // 3. `--role executor --harness antigravity --current-model gemini-3-pro --need-alt` with
+        // all non-Google external CLIs cooling while `pi` still serves Google models MUST still
+        // hard-fail to unavailable (never fall back to same-family Google via pi or agy).
+        let mut non_google_down = ProviderHealthState::default();
+        non_google_down.cooldowns.insert(
+            "codex".to_string(),
+            ProviderCooldown {
+                cli: "codex".to_string(),
+                reason: "quota".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 5_000,
+                detail: None,
+            },
+        );
+        // Restrict `pi` to Google-only by denying anthropic/openai models on pi via family/cli or
+        // cooling codex while denying haiku.
+        let mut deny_haiku = ModelRoutingConfig::default();
+        deny_haiku.denied_models.push("*haiku*".to_string());
+        let exec_need_alt_no_cross = recommend_route_with_health(
+            &cache,
+            &deny_haiku,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("gemini-3-pro".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&non_google_down),
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(exec_need_alt_no_cross.recommended.is_none());
+        assert_eq!(exec_need_alt_no_cross.cli.as_deref(), Some("unavailable"));
+        assert!(exec_need_alt_no_cross.cli_command.is_none());
+        assert_eq!(exec_need_alt_no_cross.achieved_cross_family, Some(false));
+        assert_eq!(
+            exec_need_alt_no_cross.family_mode,
+            "cross-family-unavailable"
+        );
+
+        // 4. Denying `*flash*` (or `antigravity-flash`) MUST prevent native Antigravity Scout
+        // rewrite to `invoke_subagent(..., Model="flash")`!
+        let mut deny_flash = ModelRoutingConfig::default();
+        deny_flash.denied_models.push("*flash*".to_string());
+        let scout_no_flash = recommend_route_with_health(
+            &cache,
+            &deny_flash,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                task: Some(RoutingTask::Lookup),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        let scout_cmd = scout_no_flash.cli_command.as_deref().unwrap_or("");
+        assert!(
+            !scout_cmd.contains("invoke_subagent"),
+            "denied *flash* must prevent native invoke_subagent(Model=\"flash\") substitution: {scout_cmd}"
+        );
+        assert!(
+            scout_no_flash
+                .reasons
+                .iter()
+                .any(|r| r.contains("Skipped native Antigravity invoke_subagent"))
+        );
+
+        // 5. Denying `antigravity-pro` MUST prevent `--cli agy` critic on Antigravity from
+        // emitting `invoke_subagent(..., Model="pro")`.
+        let mut deny_agy_pro = ModelRoutingConfig::default();
+        deny_agy_pro
+            .denied_models
+            .push("antigravity-pro".to_string());
+        let critic_deny_pro = recommend_route_with_health(
+            &cache,
+            &deny_agy_pro,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("claude-opus-5-5".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: Some("agy".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(critic_deny_pro.recommended.is_none());
+        assert_eq!(critic_deny_pro.cli.as_deref(), Some("unavailable"));
+        assert!(critic_deny_pro.cli_command.is_none());
+
+        // 6. Explicit `allowed_models = ["gemini-4-neon"]` (without `antigravity-*` / `inherit`)
+        // MUST NOT silently rewrite to generic `invoke_subagent(Model="inherit")`.
+        let mut allow_only_neon = ModelRoutingConfig::default();
+        allow_only_neon
+            .allowed_models
+            .push("gemini-4-neon".to_string());
+        let exec_allow_neon = recommend_route_with_health(
+            &cache,
+            &allow_only_neon,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        let neon_cmd = exec_allow_neon.cli_command.as_deref().unwrap_or("");
+        assert!(
+            !neon_cmd.contains("invoke_subagent"),
+            "explicit allowed_models=[\"gemini-4-neon\"] must not rewrite to unallowlisted native alias: {neon_cmd}"
+        );
+    }
+
+    #[test]
+    fn r2_m3_corrupt_provider_health_preserves_backup_and_warns_in_routing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fireclick-provider-health-r2-m3-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).ok();
+        let home = FireclickHome::from_path(&tmp);
+        let health_path = provider_health_path(&home);
+
+        // 1. Corrupt file propagates `health_warning` through `load_provider_health` ->
+        // `recommend_route_with_health` -> `format_route_human`.
+        let corrupt_payload_1 = "{ truncated corrupt provider-health json";
+        assert!(fs::write(&health_path, corrupt_payload_1).is_ok());
+
+        let loaded = load_provider_health(&home);
+        assert!(
+            loaded
+                .health_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("corrupt or unreadable"))
+        );
+
+        let cache = sample_cache();
+        let cfg = ModelRoutingConfig::default();
+        let rec = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            Some(&loaded),
+            Some("antigravity"),
+            1_500,
+        );
+        assert!(rec.health_warning.is_some());
+        assert!(
+            rec.reasons
+                .iter()
+                .any(|r| r.contains("WARNING:") && r.contains("provider-health.json"))
+        );
+        let human = format_route_human(&rec);
+        assert!(
+            human.contains("WARNING (provider health):"),
+            "human route output must surface corrupt health warning: {human}"
+        );
+
+        // 2. `record_provider_failure` preserves damaged file as `provider-health.json.corrupt.<ts>`
+        // before writing repaired JSON.
+        let recorded = record_provider_failure(&home, "codex", "quota", Some(600), Some("limit"));
+        assert!(recorded.is_ok());
+        if let Ok(val) = recorded {
+            let backup_str = val["corrupt_backup_path"].as_str().unwrap_or("");
+            assert!(
+                backup_str.contains("provider-health.json.corrupt."),
+                "expected corrupt backup path, got: {backup_str}"
+            );
+            let backup_contents = fs::read_to_string(backup_str).unwrap_or_default();
+            assert_eq!(backup_contents, corrupt_payload_1);
+        }
+        let repaired = load_provider_health(&home);
+        assert!(repaired.health_warning.is_none());
+        assert!(repaired.cooldowns.contains_key("codex"));
+
+        // 3. `clear_provider_failure` also preserves damaged file before overwriting.
+        let corrupt_payload_2 = "not valid json for clear";
+        assert!(fs::write(&health_path, corrupt_payload_2).is_ok());
+        let cleared = clear_provider_failure(&home, "all");
+        assert!(cleared.is_ok());
+        if let Ok(val) = cleared {
+            let backup_str = val["corrupt_backup_path"].as_str().unwrap_or("");
+            assert!(
+                backup_str.contains("provider-health.json.corrupt."),
+                "expected corrupt backup path on clear, got: {backup_str}"
+            );
+            let backup_contents = fs::read_to_string(backup_str).unwrap_or_default();
+            assert_eq!(backup_contents, corrupt_payload_2);
+        }
+        let clean_after_clear = load_provider_health(&home);
+        assert!(clean_after_clear.health_warning.is_none());
+        assert!(clean_after_clear.cooldowns.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r2_m6_claude_critic_uses_strict_tools_and_non_antigravity_never_emits_invoke_subagent() {
+        // 1. Claude critic command uses `--tools Read,Glob,Grep` alongside `--allowedTools`.
+        let claude_cmd = build_critic_cli_command("claude", "claude-opus-5-6", "high");
+        assert_eq!(
+            claude_cmd,
+            "claude -p --model claude-opus-5-6 --effort high --tools Read,Glob,Grep --allowedTools Read,Glob,Grep -- \"<task>\""
+        );
+        assert!(!claude_cmd.contains("--disallowedTools"));
+
+        // 2. `build_critic_cli_command_for_harness("agy", ...)` only emits `invoke_subagent` for
+        // `Some("antigravity")`, NEVER for `None`, `Some("codex")`, `Some("claude-code")`, etc.
+        let agy_native =
+            build_critic_cli_command_for_harness("agy", "pro", "high", Some("antigravity"));
+        assert!(agy_native.contains("invoke_subagent"));
+        for non_agy in [
+            None,
+            Some("codex"),
+            Some("claude-code"),
+            Some("pi"),
+            Some("grok"),
+        ] {
+            let cmd = build_critic_cli_command_for_harness("agy", "gemini-4-neon", "high", non_agy);
+            assert!(
+                !cmd.contains("invoke_subagent"),
+                "non-antigravity harness {non_agy:?} must never emit invoke_subagent: {cmd}"
+            );
+            assert!(cmd.contains("no headless non-interactive CLI exec"));
+        }
+
+        // 3. Codex harness passing `--cli agy` with `agy` in detected_clis MUST NOT emit
+        // `invoke_subagent(...)`.
+        let mut cache = sample_cache();
+        cache.detected_clis.push(DetectedCli {
+            name: "agy".to_string(),
+            binary_path: "antigravity-builtin".to_string(),
+            binary_mtime_secs: 0,
+            allowed: true,
+            discovery_source: "catalog-family:google".to_string(),
+            models: vec![CliModelAccess {
+                cli: "agy".to_string(),
+                cli_model_id: "google/gemini-4-neon".to_string(),
+                canonical_key: "gemini-4-neon".to_string(),
+                supported_efforts: vec!["medium".into(), "high".into()],
+                provider_prefix: Some("google".into()),
+            }],
+        });
+        let cfg = ModelRoutingConfig::default();
+
+        let codex_with_cli_agy = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("gpt-6.3-astra".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: Some("agy".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            Some("codex"),
+            1_500,
+        );
+        let cmd_str = codex_with_cli_agy.cli_command.as_deref().unwrap_or("");
+        assert!(
+            !cmd_str.contains("invoke_subagent"),
+            "codex harness + --cli agy must NOT emit invoke_subagent: {cmd_str}"
+        );
+        assert!(cmd_str.contains("no headless non-interactive CLI exec"));
+        assert!(
+            codex_with_cli_agy
+                .reasons
+                .iter()
+                .any(|r| r.contains("Active harness is not Antigravity"))
+        );
+
+        // 4. Codex harness WITHOUT `--cli agy` excludes non-headless `agy` and picks real headless
+        // `pi` for a Google cross-family critic instead of non-executable `agy`.
+        let codex_unfiltered = recommend_route_with_health(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("gpt-6.3-astra".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            None,
+            Some("codex"),
+            1_500,
+        );
+        assert_eq!(codex_unfiltered.cli.as_deref(), Some("pi"));
+        let unfiltered_cmd = codex_unfiltered.cli_command.as_deref().unwrap_or("");
+        assert!(unfiltered_cmd.starts_with("pi -p "));
+        assert!(!unfiltered_cmd.contains("invoke_subagent"));
     }
 }
