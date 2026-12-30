@@ -856,13 +856,16 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     );
     insertEmptyContinuationPage = false;
     assert.equal(dispatched.length, 3);
+    assert.equal(dispatched[0]?.["generation_id"], "gen-250");
     assert.equal(dispatched[0]?.["event_id"], "pi-roam-run-end-gen-250");
     assert.equal(dispatched[0]?.["archive_only"], true);
     assert.equal(dispatched[0]?.["require_archive_ack"], true);
     assert.equal(dispatched[0]?.["last_assistant_message"], "");
+    assert.equal(dispatched[1]?.["generation_id"], "gen-250");
     assert.equal(dispatched[1]?.["event_id"], "pi-roam-run-end-gen-250-p1");
     assert.equal(dispatched[1]?.["archive_only"], true);
     assert.equal(dispatched[1]?.["last_assistant_message"], "");
+    assert.equal(dispatched[2]?.["generation_id"], "gen-250");
     assert.equal(dispatched[2]?.["event_id"], "pi-roam-run-end-gen-250-p2");
     assert.equal(dispatched[2]?.["archive_only"], undefined);
     assert.equal(dispatched[2]?.["last_assistant_message"], "answer-250");
@@ -1643,9 +1646,38 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         `replaying older Gen A Stop must preserve Gen B's open decision: ${openDecSearch.stdout}`,
       );
 
-      // 8. R5-H4 live control: fresh session (no cached prompt) with a thinking-only / image-only
-      //    page 1 followed by real pages 2 & 3 -> page 1 spawns 0 subprocesses, pages 2 & 3 commit
-      //    in strict order with no fabricated fallback turn, and final Needs you is captured once!
+      // 8. R6-H3 live control (both fresh AND cached-prompt sessions!):
+      //    - Leading-whitespace + boundary emoji (`" ".repeat(16_383) + "🚀"`) stays preserved as `"🚀"`
+      //      rather than clipping into whitespace-only empty text;
+      //    - Thinking-only assistant, image-only user, and whitespace-only toolResult (no toolName)
+      //      on Page 1 spawn 0 subprocesses (never producing noop or fabricated cached-prompt turns!).
+      const whitespaceEmojiSanitized = sanitizeMessagesForStopHook([
+        {
+          id: "ws-1",
+          kind: "pi.assistant",
+          model: [
+            {
+              role: "assistant",
+              content: [{ type: "text", text: `${" ".repeat(16_383)}🚀` }],
+              timestamp: 6999,
+            },
+          ],
+        },
+        {
+          id: "ws-2",
+          kind: "pi.tool-result",
+          model: [
+            {
+              role: "toolResult",
+              content: [{ type: "text", text: "   \n\t  " }],
+              timestamp: 6999,
+            },
+          ],
+        },
+      ]);
+      assert.equal(whitespaceEmojiSanitized.messages.length, 1);
+      assert.equal(whitespaceEmojiSanitized.lastAssistantMessage, "🚀");
+
       const thinkingPages: RoamEntryRecord[][] = [
         [
           {
@@ -1670,13 +1702,28 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
               },
             ],
           },
+          {
+            id: "th-ws-tr",
+            kind: "pi.tool-result",
+            model: [
+              {
+                role: "toolResult",
+                content: [{ type: "text", text: "   \n   " }],
+                timestamp: 7001,
+              },
+            ],
+          },
         ],
         [
           {
             id: "th-2",
             kind: "pi.user",
             model: [
-              { role: "user", content: "Real user turn after thinking page", timestamp: 7002 },
+              {
+                role: "user",
+                content: `${" ".repeat(16_383)}🚀 Real user turn after empty page`,
+                timestamp: 7002,
+              },
             ],
           },
         ],
@@ -1699,44 +1746,53 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           },
         ],
       ];
-      const thinkingApi: RoamRunEndApiLike<undefined> = {
-        conversationId: "conv-thinking-fresh",
-        entries: async (_query, _limit, cursor) => {
-          const idx = cursor !== undefined ? Number(cursor) : 0;
-          return {
-            items: thinkingPages[idx] ?? [],
-            nextCursor: idx + 1 < thinkingPages.length ? String(idx + 1) : undefined,
-          };
-        },
-      };
-      const runsBeforeThinking = observedLiveRuns.length;
-      await bridge.onRunEnd(
-        { kind: "answered", taskId: "gen-thinking", first: "th-1", last: "th-3" },
-        thinkingApi,
+      // Prime a cached-prompt session via `beforeRequest` first to prove no synthetic fallback turn is fabricated!
+      const cachedThinkingApi = createMockHookApi("gen-thinking-pre", "conv-thinking-cached");
+      await bridge.beforeRequest(
+        { messages: [{ role: "user", content: "Cached prompt sentinel", timestamp: 6900 }] },
+        cachedThinkingApi,
         undefined,
       );
-      const thinkingRuns = observedLiveRuns.slice(runsBeforeThinking);
-      assert.equal(
-        thinkingRuns.length,
-        2,
-        `thinking-only page 1 must be skipped before batching (expected 2 subprocesses, got ${String(thinkingRuns.length)})`,
-      );
-      assert.deepEqual(JSON.parse(thinkingRuns[0]?.stdout ?? "{}"), {
-        fireclick_archive_ack: "committed",
-      });
-      assert.deepEqual(JSON.parse(thinkingRuns[1]?.stdout ?? "{}"), {
-        fireclick_archive_ack: "committed",
-      });
-      const thinkingSid = formatRoamSessionId("roam-live-1", "conv-thinking-fresh");
-      const thinkingTurns = readTurns(thinkingSid);
-      assert.deepEqual(
-        thinkingTurns.map((t) => t.content),
-        [
-          "Real user turn after thinking page",
-          "### Needs you\n1. **Approve thinking-page rollout?**\n   - A. Ship.",
-        ],
-        "thinking-only/image-only page must not block subsequent pages or fabricate fallback turns",
-      );
+      for (const convId of ["conv-thinking-fresh", "conv-thinking-cached"]) {
+        const thinkingApi: RoamRunEndApiLike<undefined> = {
+          conversationId: convId,
+          entries: async (_query, _limit, cursor) => {
+            const idx = cursor !== undefined ? Number(cursor) : 0;
+            return {
+              items: thinkingPages[idx] ?? [],
+              nextCursor: idx + 1 < thinkingPages.length ? String(idx + 1) : undefined,
+            };
+          },
+        };
+        const runsBeforeThinking = observedLiveRuns.length;
+        await bridge.onRunEnd(
+          { kind: "answered", taskId: `gen-thinking-${convId}`, first: "th-1", last: "th-3" },
+          thinkingApi,
+          undefined,
+        );
+        const thinkingRuns = observedLiveRuns.slice(runsBeforeThinking);
+        assert.equal(
+          thinkingRuns.length,
+          2,
+          `empty page 1 (${convId}) must be skipped before batching (expected 2 subprocesses, got ${String(thinkingRuns.length)})`,
+        );
+        assert.deepEqual(JSON.parse(thinkingRuns[0]?.stdout ?? "{}"), {
+          fireclick_archive_ack: "committed",
+        });
+        assert.deepEqual(JSON.parse(thinkingRuns[1]?.stdout ?? "{}"), {
+          fireclick_archive_ack: "committed",
+        });
+        const thinkingSid = formatRoamSessionId("roam-live-1", convId);
+        const thinkingTurns = readTurns(thinkingSid);
+        assert.deepEqual(
+          thinkingTurns.map((t) => t.content),
+          [
+            "🚀 Real user turn after empty page",
+            "### Needs you\n1. **Approve thinking-page rollout?**\n   - A. Ship.",
+          ],
+          `empty page (${convId}) must not block subsequent pages or fabricate fallback turns`,
+        );
+      }
       const thinkingDecSearch = spawnSync(
         fcBin,
         ["--cwd", repo, "--json", "kb", "query", "Approve thinking-page rollout"],
@@ -1754,7 +1810,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
             e.open_decision === true,
         ).length,
         1,
-        `expected final Needs you decision captured exactly once: ${thinkingDecSearch.stdout}`,
+        `expected final Needs you decision captured cleanly without duplicates: ${thinkingDecSearch.stdout}`,
       );
     } finally {
       rmSync(tmp, { recursive: true, force: true });

@@ -1403,30 +1403,35 @@ impl SessionArchive {
         Ok(inserted > 0)
     }
 
-    /// Returns `true` when `event_id` was archived earlier (recorded under `evt:<event_id>`) and
-    /// a *different* generation has already been finalized later (`fin:*` with a higher monotonic
-    /// SQLite `rowid`). Prevents delayed out-of-order finalization of an older archived generation
-    /// from retiring newer unanswered decisions while still allowing normal `archive_only -> final`
-    /// promotion when no newer finalization intervened.
-    pub fn is_stop_event_superseded_by_newer_finalization(
+    /// Returns `true` when `generation_id` (registered once at original generation arrival under
+    /// `gen:<generation_id>`) has been superseded by a *strictly newer* finalized generation `H`
+    /// (`gen:<H>.rowid > gen:<generation_id>.rowid` AND `fin:<H>` exists). Comparing original
+    /// generation `gen:*` rowids (never finalization insertion order or per-batch `evt:*` IDs)
+    /// handles both multi-page delayed final batches (`A_p0 -> B -> fin B -> A_p1`) and inverse
+    /// interleavings (`A -> B -> fin A -> fin B`, where newer `B` still finalizes cleanly).
+    pub fn is_generation_superseded_by_newer_finalization(
         &self,
         session_id: &str,
-        event_id: &str,
+        generation_id: &str,
     ) -> CoreResult<bool> {
-        let evt_key = format!("evt:{event_id}");
-        let fin_key = format!("fin:{event_id}");
+        let gen_key = format!("gen:{generation_id}");
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM inline_stop_events AS a
-                 JOIN inline_stop_events AS f
-                   ON f.session_id = a.session_id
-                  AND f.event_key LIKE 'fin:%'
-                  AND f.event_key != ?3
-                  AND f.rowid > a.rowid
-                 WHERE a.session_id = ?1 AND a.event_key = ?2
+                "SELECT 1
+                 FROM inline_stop_events AS g_self
+                 JOIN inline_stop_events AS g_other
+                   ON g_other.session_id = g_self.session_id
+                  AND g_other.event_key LIKE 'gen:%'
+                  AND g_other.event_key != ?2
+                  AND g_other.rowid > g_self.rowid
+                 JOIN inline_stop_events AS f_other
+                   ON f_other.session_id = g_other.session_id
+                  AND f_other.event_key = ('fin:' || substr(g_other.event_key, 5))
+                 WHERE g_self.session_id = ?1
+                   AND g_self.event_key = ?2
                  LIMIT 1",
-                params![session_id, evt_key, fin_key],
+                params![session_id, gen_key],
                 |r| r.get(0),
             )
             .optional()?;

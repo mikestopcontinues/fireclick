@@ -10863,6 +10863,18 @@ fn handle_stop_inner(
     }
 
     let archive_outcome = archive_outcome.unwrap_or(ArchiveAckOutcome::NoopEmpty);
+    let stop_generation_id = extract_inline_stop_generation_id(payload);
+
+    // Record original generation arrival order (`gen:<generation_id>`) once on the first
+    // non-failed batch (including `archive_only: true` pages) so multi-page delayed batches
+    // retain their true original generation position relative to newer generations.
+    if archive_outcome != ArchiveAckOutcome::Failed
+        && let Some(ref gen_id) = stop_generation_id
+    {
+        let _ = runtime
+            .sessions
+            .record_inline_stop_event(session_id, &format!("gen:{gen_id}"));
+    }
 
     // Honor any computed Stop policy block orthogonally BEFORE returning on archival failure so
     // an archive error never erases a validation or drain block whose nudge counter already fired.
@@ -10881,7 +10893,53 @@ fn handle_stop_inner(
         );
     }
 
+    let is_agy_subagent = target == HookTarget::Antigravity
+        && transcript_path.is_some_and(is_antigravity_subagent_transcript);
+
     if archive_outcome == ArchiveAckOutcome::Failed {
+        // R6-M1: If a transcript committed a valid prefix before hitting an incomplete trailing
+        // write on a non-archive_only Stop, still trigger detached passive L1 extraction for the
+        // already-committed prefix turns while returning `Failed` ack for the incomplete tail.
+        if !archive_only && let Some((from_turn, to_turn, new_turns)) = ingested_delta {
+            let suppress_ambient_extract = (!runtime.config.workspace.is_git_repo
+                && is_non_project_ambient_dir(&runtime.config.workspace.workspace_root))
+                || is_ephemeral_subagent_stop(payload)
+                || is_agy_subagent;
+            if !skip_l1_extract
+                && !suppress_ambient_extract
+                && remote_push_url.is_none()
+                && runtime.config.llm.mode != LlmMode::Off
+            {
+                let redacted_turns = fc_core::redact_turns(&new_turns);
+                let excerpt = fc_core::redact_secrets(&format_turns_excerpt(
+                    &redacted_turns,
+                    STOP_EXCERPT_MAX_CHARS,
+                ));
+                let redacted_title = sess_title.as_deref().map(fc_core::redact_secrets);
+                if !excerpt.trim().is_empty() {
+                    let job = StopWorkerJob {
+                        cwd: runtime.config.workspace.workspace_root.clone(),
+                        session_id: session_id.to_string(),
+                        from_turn,
+                        to_turn,
+                        transcript_excerpt: excerpt,
+                        harness: Some(target.harness_id().to_string()),
+                        title: redacted_title,
+                        remote_turns: Vec::new(),
+                        destination_url: None,
+                        delivery_id: None,
+                        seq: 0,
+                    };
+                    if runtime.config.llm.mode == LlmMode::Sync
+                        || env_flag_truthy("FIRECLICK_SYNC_STOP")
+                    {
+                        let _ = execute_stop_job(runtime, &job);
+                    } else {
+                        spawn_detached_stop_worker(&runtime.config.workspace.store_dir, &job);
+                    }
+                }
+            }
+        }
         return stop_output_with_ack(target, require_archive_ack, ArchiveAckOutcome::Failed, None);
     }
 
@@ -10897,9 +10955,6 @@ fn handle_stop_inner(
         &runtime.config.workspace.workspace_root,
         session_id,
     );
-
-    let is_agy_subagent = target == HookTarget::Antigravity
-        && transcript_path.is_some_and(is_antigravity_subagent_transcript);
 
     if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
         let _ = runtime.store.remove_active_session(session_id);
@@ -10977,17 +11032,17 @@ fn handle_stop_inner(
         }
     }
 
-    // Durable, generation-ordered SQLite finalization ledger (`fin:<event_id>` in `sessions.db`,
-    // separate from archival `evt:<event_id>`):
-    // 1. Already-finalized `fin:<eid>` is skipped (even after >64 events or hook-state pruning).
-    // 2. Delayed first finalization of an older archived generation (`evt:<eid>` rowid earlier
-    //    than a newer `fin:*` rowid) is superseded and MUST NOT retire newer unanswered decisions.
-    // 3. Normal `archive_only -> final` promotion with no newer intervening finalization runs once,
-    //    and records `fin:<eid>` only after finalization executes.
-    let stop_event_id = extract_inline_stop_event_id(payload);
-    let should_finalize = match stop_event_id.as_deref() {
-        Some(eid) => {
-            let fin_key = format!("fin:{eid}");
+    // Durable, generation-ordered SQLite finalization ledger (`gen:<generation_id>` +
+    // `fin:<generation_id>` in `sessions.db`, strictly separate from per-batch `evt:<event_id>`):
+    // 1. Already-finalized `fin:<gen_id>` is skipped (even after >64 events or hook-state pruning).
+    // 2. Delayed final pages of an older multi-page generation (`A_p0 -> B -> fin B -> A_p1`)
+    //    compare original `gen:*` rowids and are superseded by newer finalized `B` (never retiring
+    //    B's unanswered decisions).
+    // 3. Inverse interleavings (`A -> B -> fin A -> fin B`) compare original `gen:*` rowids
+    //    (`gen_A < gen_B`) so newer `B` still finalizes cleanly after older `A` finalizes!
+    let should_finalize = match stop_generation_id.as_deref() {
+        Some(gen_id) => {
+            let fin_key = format!("fin:{gen_id}");
             let already_done = runtime
                 .sessions
                 .has_inline_stop_event(session_id, &fin_key)
@@ -10997,7 +11052,7 @@ fn handle_stop_inner(
             } else {
                 runtime
                     .sessions
-                    .is_stop_event_superseded_by_newer_finalization(session_id, eid)
+                    .is_generation_superseded_by_newer_finalization(session_id, gen_id)
                     .unwrap_or(true)
             };
             !already_done && !superseded
@@ -11036,10 +11091,10 @@ fn handle_stop_inner(
             }
         }
 
-        if let Some(eid) = stop_event_id.as_deref() {
+        if let Some(gen_id) = stop_generation_id.as_deref() {
             let _ = runtime
                 .sessions
-                .record_inline_stop_event(session_id, &format!("fin:{eid}"));
+                .record_inline_stop_event(session_id, &format!("fin:{gen_id}"));
         }
     }
 
@@ -12893,18 +12948,26 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
         {
             continue;
         }
-        let is_explicit_correction = low.starts_with("no,")
-            || is_imperative_stop_directive(&low)
-            || low.starts_with("never ")
-            || low.starts_with("always ")
-            || low.contains("forget that")
-            || low.contains("must never ")
-            || low.contains("never shrink")
-            || (low.contains("cap ")
-                && (low.contains(" at ") || low.contains("per hour") || low.contains("per day")))
-            || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
-            || (low.contains("never use ") && low.len() >= 24)
-            || (low.contains("do not touch ") && low.len() >= 24);
+        // Exclusive authority branch for lines beginning with `Stop `: a negative classification
+        // from `is_imperative_stop_directive` MUST NOT be overridden by generic substring
+        // heuristics (`cap ... at ...`, `floor <N>`, etc.).
+        let is_explicit_correction = if low.starts_with("stop ") {
+            is_imperative_stop_directive(&low)
+        } else {
+            low.starts_with("no,")
+                || low.starts_with("never ")
+                || low.starts_with("always ")
+                || low.contains("forget that")
+                || low.contains("must never ")
+                || low.contains("never shrink")
+                || (low.contains("cap ")
+                    && (low.contains(" at ")
+                        || low.contains("per hour")
+                        || low.contains("per day")))
+                || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
+                || (low.contains("never use ") && low.len() >= 24)
+                || (low.contains("do not touch ") && low.len() >= 24)
+        };
         if !is_explicit_correction {
             continue;
         }
@@ -16184,6 +16247,23 @@ enum InlineStopTurns {
     Incremental(Vec<TurnInput>),
 }
 
+fn extract_inline_stop_generation_id(payload: &Value) -> Option<String> {
+    for key in ["generation_id", "generationId"] {
+        if let Some(v) = payload.get(key) {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(format!("{key}:{s}"));
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(format!("{key}:{n}"));
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(format!("{key}:{n}"));
+            }
+        }
+    }
+    extract_inline_stop_event_id(payload)
+}
+
 fn extract_inline_stop_event_id(payload: &Value) -> Option<String> {
     // R6-M8: Only accept genuine stable event/turn/message/request/response/step IDs as
     // idempotency keys — NEVER volatile delivery timestamps (`timestamp`/`created_at`) that
@@ -16273,6 +16353,13 @@ fn collect_inline_stop_turns(payload: &Value, fallback_prompt: Option<&str>) -> 
                 return InlineStopTurns::Cumulative(parsed);
             }
             return InlineStopTurns::MessagesAuto(parsed);
+        }
+        if payload
+            .get("archive_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return InlineStopTurns::Empty;
         }
     }
 
@@ -18618,7 +18705,9 @@ Unindented continuation detail that must not be dropped.
             "Stop archiving improves recovery reliability.",
             "Stop batching now preserves chronological order.",
             "Stop polling runs every 30 seconds.",
+            "Stop polling runs at a cap of 30 per hour.",
             "Stop shrinking is disabled in this build.",
+            "Stop shrinking is disabled below the 8000-token floor.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -18893,8 +18982,9 @@ Unindented continuation detail that must not be dropped.
             "event previously ingested only with archive_only:true must still finalize once"
         );
 
-        // 5. R5-H2: Out-of-order delayed FIRST finalization (`archive_only` D1 -> final D2 with
-        //    unanswered decision -> delayed final D1) MUST NOT retire D2's newer unanswered decision!
+        // 5. R6-H1 Interleaving 1 (multi-page distinct batch IDs):
+        //    archive A_p0 (gen=A) -> archive+finalize B (gen=B, open decision) -> delayed final
+        //    A_p1 (gen=A, DIFFERENT event_id!) MUST be superseded by B and preserve B's open decision!
         let sid_ooo = "sess-stop-ooo-finalize";
         let _ = handle_hook_with_runtime(
             &mut rt,
@@ -18902,21 +18992,23 @@ Unindented continuation detail that must not be dropped.
             &json!({
                 "hook_event_name": "agent_end",
                 "session_id": sid_ooo,
+                "generation_id": "gen-D1",
                 "event_id": "pi-roam-run-end-D1",
                 "archive_only": true,
                 "messages_mode": "incremental",
                 "require_archive_ack": true,
-                "messages": [{ "role": "user", "content": "Archive D1" }],
+                "messages": [{ "role": "user", "content": "Archive D1 page 0" }],
                 "last_assistant_message": ""
             }),
         )
-        .expect("D1 archive_only");
+        .expect("D1 page 0 archive_only");
         let _ = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "agent_end",
                 "session_id": sid_ooo,
+                "generation_id": "gen-D2",
                 "event_id": "pi-roam-run-end-D2",
                 "messages_mode": "incremental",
                 "require_archive_ack": true,
@@ -18928,21 +19020,22 @@ Unindented continuation detail that must not be dropped.
             }),
         )
         .expect("D2 final");
-        // Now delayed FIRST final Stop of older D1 arrives with a non-empty reply and NO decision.
+        // Delayed SECOND AND FINAL page of older generation D1 (different event_id `-p1`, same generation_id!).
         let _ = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
             &json!({
                 "hook_event_name": "agent_end",
                 "session_id": sid_ooo,
-                "event_id": "pi-roam-run-end-D1",
+                "generation_id": "gen-D1",
+                "event_id": "pi-roam-run-end-D1-p1",
                 "messages_mode": "incremental",
                 "require_archive_ack": true,
-                "messages": [{ "role": "user", "content": "Archive D1" }],
-                "last_assistant_message": "D1 finished earlier with no questions."
+                "messages": [{ "role": "assistant", "content": "D1 page 1 finished earlier with no questions." }],
+                "last_assistant_message": "D1 page 1 finished earlier with no questions."
             }),
         )
-        .expect("delayed D1 final");
+        .expect("delayed D1 page 1 final");
         let open_d2_after_delayed_d1: Vec<_> = rt
             .store
             .list_active_entries()
@@ -18957,7 +19050,90 @@ Unindented continuation detail that must not be dropped.
         assert_eq!(
             open_d2_after_delayed_d1.len(),
             1,
-            "delayed first finalization of older archived generation D1 must NOT retire newer unanswered decision D2"
+            "delayed final page of older multi-page generation D1 must NOT retire newer unanswered decision D2"
+        );
+
+        // 6. R6-H1 Interleaving 2 (inverse ordering):
+        //    archive E1 -> archive E2 -> finalize E1 -> finalize E2 (newer E2 MUST still finalize
+        //    and open its decision despite older E1 finalizing in between!).
+        let sid_inv = "sess-stop-inverse-finalize";
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_inv,
+                "generation_id": "gen-E1",
+                "event_id": "pi-roam-run-end-E1",
+                "archive_only": true,
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Archive E1" }],
+                "last_assistant_message": ""
+            }),
+        )
+        .expect("E1 archive");
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_inv,
+                "generation_id": "gen-E2",
+                "event_id": "pi-roam-run-end-E2",
+                "archive_only": true,
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "user", "content": "Archive E2" }],
+                "last_assistant_message": ""
+            }),
+        )
+        .expect("E2 archive");
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_inv,
+                "generation_id": "gen-E1",
+                "event_id": "pi-roam-run-end-E1-p1",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "assistant", "content": "E1 complete." }],
+                "last_assistant_message": "E1 complete."
+            }),
+        )
+        .expect("E1 final");
+        let _ = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Pi,
+            &json!({
+                "hook_event_name": "agent_end",
+                "session_id": sid_inv,
+                "generation_id": "gen-E2",
+                "event_id": "pi-roam-run-end-E2-p1",
+                "messages_mode": "incremental",
+                "require_archive_ack": true,
+                "messages": [{ "role": "assistant", "content": "### Needs you\n1. **Approve newer inverse E2 rollout?**\n   - A. Ship." }],
+                "last_assistant_message": "### Needs you\n1. **Approve newer inverse E2 rollout?**\n   - A. Ship."
+            }),
+        )
+        .expect("E2 final");
+        let open_e2: Vec<_> = rt
+            .store
+            .list_active_entries()
+            .expect("list active after inverse E2 final")
+            .into_iter()
+            .filter(|e| {
+                e.kind == EntryKind::Decision
+                    && e.open_decision
+                    && e.title.contains("Approve newer inverse E2 rollout")
+            })
+            .collect();
+        assert_eq!(
+            open_e2.len(),
+            1,
+            "older E1 finalizing after E2 archived must NOT block newer generation E2 from finalizing"
         );
 
         // R3-H1: Real SQLite write failure (dropping required table / read-only DB) MUST return

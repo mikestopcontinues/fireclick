@@ -569,22 +569,22 @@ export function summarizeToolOutputForHook(
   for (const block of output) {
     if (remaining <= 0) break;
     if (block.type === "text" && typeof block["text"] === "string") {
-      const text = block["text"];
+      const text = replaceLoneSurrogates(block["text"]).trim();
+      if (text.length === 0) continue;
       if (text.length > remaining) {
         const prefixBudget = Math.max(0, remaining - TRUNCATION_SUFFIX.length);
-        const prefix = truncateUnicodeSafe(text, prefixBudget);
+        const prefix = truncateUnicodeSafe(text, prefixBudget).trimEnd();
         const clipped =
           prefix.length > 0
             ? `${prefix}${TRUNCATION_SUFFIX}`
             : truncateUnicodeSafe("...[truncated]", remaining);
-        if (clipped.length > 0) {
+        if (clipped.trim().length > 0) {
           out.push({ type: "text", text: clipped });
         }
         remaining = 0;
       } else {
-        const safe = replaceLoneSurrogates(text);
-        out.push({ type: "text", text: safe });
-        remaining -= safe.length;
+        out.push({ type: "text", text });
+        remaining -= text.length;
       }
     } else if (block.type === "image") {
       const imgTag = "[image omitted]";
@@ -619,17 +619,20 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
     if (entry.model === undefined) continue;
     for (const msg of entry.model) {
       if (msg.role === "user") {
-        const text = extractUserMessageText(msg as RoamUserMessage);
-        if (text.trim().length > 0) {
+        const clean = replaceLoneSurrogates(extractUserMessageText(msg as RoamUserMessage)).trim();
+        if (clean.length > 0) {
           const userPrefixBudget = MAX_TRANSCRIPT_TEXT_CHARS - TRUNCATION_SUFFIX.length;
-          messages.push({
-            role: "user",
-            content:
-              text.length > MAX_TRANSCRIPT_TEXT_CHARS
-                ? `${truncateUnicodeSafe(text, userPrefixBudget)}${TRUNCATION_SUFFIX}`
-                : replaceLoneSurrogates(text),
-            timestamp: msg.timestamp,
-          });
+          const finalContent =
+            clean.length > MAX_TRANSCRIPT_TEXT_CHARS
+              ? `${truncateUnicodeSafe(clean, userPrefixBudget).trimEnd()}${TRUNCATION_SUFFIX}`
+              : clean;
+          if (finalContent.trim().length > 0) {
+            messages.push({
+              role: "user",
+              content: finalContent,
+              timestamp: msg.timestamp,
+            });
+          }
         }
       } else if (msg.role === "assistant") {
         const blocks: RoamContentBlock[] = [];
@@ -638,36 +641,39 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         let remaining = MAX_TRANSCRIPT_TEXT_CHARS;
         for (const blk of rawBlocks) {
           if (blk.type === "text" && typeof blk["text"] === "string") {
-            const rawText = blk["text"];
-            if (rawText.trim().length > 0) {
-              rawAssistantTexts.push(rawText);
-            }
-            if (remaining > 0 && rawText.trim().length > 0) {
-              const clipped =
-                rawText.length > remaining
-                  ? truncateUnicodeSafe(rawText, remaining)
-                  : replaceLoneSurrogates(rawText);
+            const cleanText = replaceLoneSurrogates(blk["text"]).trim();
+            if (cleanText.length === 0) continue;
+            rawAssistantTexts.push(cleanText);
+            if (remaining > 0) {
+              const clipped = (
+                cleanText.length > remaining
+                  ? truncateUnicodeSafe(cleanText, remaining)
+                  : cleanText
+              ).trim();
               if (clipped.length > 0) {
                 blocks.push({ type: "text", text: clipped });
                 remaining = Math.max(0, remaining - clipped.length);
-              } else if (rawText.length > remaining) {
+              } else if (cleanText.length > remaining) {
                 remaining = 0;
               }
             }
           } else if (blk.type === "toolCall" && typeof blk["name"] === "string") {
-            blocks.push({
-              type: "toolCall",
-              id: typeof blk["id"] === "string" ? blk["id"] : undefined,
-              name: blk["name"],
-              arguments: isRecord(blk["arguments"]) ? blk["arguments"] : {},
-            });
+            const toolName = replaceLoneSurrogates(blk["name"]).trim();
+            if (toolName.length > 0) {
+              blocks.push({
+                type: "toolCall",
+                id: typeof blk["id"] === "string" ? blk["id"] : undefined,
+                name: toolName,
+                arguments: isRecord(blk["arguments"]) ? blk["arguments"] : {},
+              });
+            }
           }
         }
         if (rawAssistantTexts.length > 0) {
           lastAssistantMessage = clipLastAssistantPreservingTail(rawAssistantTexts.join("\n"));
         }
-        // Skip semantically empty assistant turns (e.g. thinking-only entries) so intermediate
-        // pages without archivable content never produce empty/noop Stop batches.
+        // Evaluate semantic eligibility strictly on the final clipped/sanitized representation so
+        // thinking-only or post-truncation-empty assistant turns never produce noop Stop batches.
         if (blocks.length > 0) {
           messages.push({
             role: "assistant",
@@ -678,7 +684,10 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
       } else if (msg.role === "toolResult") {
         const tr = msg as RoamToolResultMessage;
         const summarized = summarizeToolOutputForHook(tr.content);
-        if (summarized.length > 0) {
+        const hasSemanticText = summarized.some(
+          (b) => b.type === "text" && typeof b["text"] === "string" && b["text"].trim().length > 0,
+        );
+        if (hasSemanticText) {
           messages.push({
             role: "toolResult",
             content: summarized,
@@ -1394,6 +1403,7 @@ export class FireclickRoamBridge<TContext = unknown> {
         {
           hook_event_name: "agent_end",
           hookEventName: "Stop",
+          generation_id: end.taskId,
           event_id: eventId,
           messages_mode: "incremental",
           require_archive_ack: true,
