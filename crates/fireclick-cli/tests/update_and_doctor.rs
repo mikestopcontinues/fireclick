@@ -1022,8 +1022,11 @@ fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
         "{\"packages\":[]}\n"
     );
 
-    // 3. STAGE-06 CLI regression: if `--from-repo` has a stale binary whose `--version-json`
-    //    does not match Cargo.toml, `--stage-only` reports `health.all_ok == false` and exits 1.
+    // 3. STAGE-07 CLI regression: if `--from-repo` has a stale binary whose `--version-json`
+    //    does not match Cargo.toml, Phase 1 validation rejects it BEFORE touching disk (exit 2,
+    //    JSON error, and previously installed v0.9.2 binary SHA-256 preserved untouched).
+    let orig_installed_sha =
+        sha256_hex(&fs::read(fc_home.join("bin/fireclick")).expect("read installed bin"));
     write_executable_script(
         &repo.join("target/release/fireclick"),
         "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.1\"}'\n",
@@ -1043,13 +1046,18 @@ fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
         .expect("run stale bin cli");
     assert_eq!(
         stale_bin_run.status.code(),
-        Some(1),
-        "unmet stage-only postcondition must exit 1, stdout: {}",
-        String::from_utf8_lossy(&stale_bin_run.stdout)
+        Some(2),
+        "mismatched repo binary must fail Phase 1 validation with exit 2, stderr: {}",
+        String::from_utf8_lossy(&stale_bin_run.stderr)
     );
-    let stale_parsed: Value =
-        serde_json::from_slice(&stale_bin_run.stdout).expect("parse stale json report");
-    assert_eq!(stale_parsed["health"]["all_ok"], json!(false));
+    let stale_err: Value =
+        serde_json::from_slice(&stale_bin_run.stderr).expect("parse stale binary json error");
+    assert_eq!(stale_err["isError"], json!(true));
+    assert_eq!(
+        sha256_hex(&fs::read(fc_home.join("bin/fireclick")).expect("read preserved bin")),
+        orig_installed_sha,
+        "working installed v0.9.2 binary must remain untouched when repo binary version mismatches"
+    );
 }
 
 #[cfg(unix)]
@@ -1141,7 +1149,17 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
             .spawn()
             .expect("spawn target bare mcp"),
     );
-    // 3. Same binary `bin_a` running non-MCP subcommand (`ui --filter mcp`) -> MUST NOT be recycled.
+    // 3. Matching `bin_a --cwd "/tmp/project dir" mcp` (whitespace inside --cwd) -> MUST be recycled.
+    let mut proc_a_cwd_space_mcp = ChildGuard(
+        Command::new(&bin_a)
+            .args(["--cwd", "/tmp/project dir", "mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn target cwd-with-space mcp"),
+    );
+    // 4. Same binary `bin_a` running non-MCP subcommand (`ui --filter mcp`) -> MUST NOT be recycled.
     let mut proc_a_ui = ChildGuard(
         Command::new(&bin_a)
             .args(["ui", "--filter", "mcp"])
@@ -1151,7 +1169,18 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
             .spawn()
             .expect("spawn decoy ui --filter mcp"),
     );
-    // 4. Different installation `bin_b mcp` -> MUST NOT be recycled.
+    // 5. Same binary `bin_a` with whitespace-containing --cwd ending in `mcp` before `ui`
+    //    (`--cwd "/tmp/project mcp" ui`) -> MUST NOT be recycled (proves native argv boundaries!).
+    let mut proc_a_cwd_space_ui = ChildGuard(
+        Command::new(&bin_a)
+            .args(["--cwd", "/tmp/project mcp", "ui"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn decoy cwd-ending-in-mcp ui"),
+    );
+    // 6. Different installation `bin_b mcp` -> MUST NOT be recycled.
     let mut proc_b_mcp = ChildGuard(
         Command::new(&bin_b)
             .arg("mcp")
@@ -1164,7 +1193,9 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
 
     let pid_a_abs = proc_a_abs.0.id();
     let pid_a_bare = proc_a_bare.0.id();
+    let pid_a_cwd_space_mcp = proc_a_cwd_space_mcp.0.id();
     let pid_a_ui = proc_a_ui.0.id();
+    let pid_a_cwd_space_ui = proc_a_cwd_space_ui.0.id();
     let pid_b_mcp = proc_b_mcp.0.id();
 
     // Wait briefly until kernel inspection sees the exact matching MCP PIDs for each installation.
@@ -1174,21 +1205,26 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
         let seen_b = inspect_mcp_processes_for_host(&paths_b);
         if seen_a.iter().any(|p| p.pid == pid_a_abs)
             && seen_a.iter().any(|p| p.pid == pid_a_bare)
+            && seen_a.iter().any(|p| p.pid == pid_a_cwd_space_mcp)
             && seen_b.iter().any(|p| p.pid == pid_b_mcp)
         {
             assert!(
                 !seen_a.iter().any(|p| p.pid == pid_a_ui),
-                "non-MCP subcommand `ui --filter mcp` must never match MCP inspection"
+                "non-MCP subcommand `ui --filter mcp` should be excluded from MCP inspection"
+            );
+            assert!(
+                !seen_a.iter().any(|p| p.pid == pid_a_cwd_space_ui),
+                "non-MCP `--cwd '/tmp/project mcp' ui` should be excluded from MCP inspection"
             );
             assert!(
                 !seen_a.iter().any(|p| p.pid == pid_b_mcp),
-                "installation A must never inspect installation B's MCP process"
+                "installation A should exclude installation B's MCP process"
             );
             assert!(
-                !seen_b
-                    .iter()
-                    .any(|p| p.pid == pid_a_abs || p.pid == pid_a_bare),
-                "installation B must never inspect installation A's MCP processes"
+                !seen_b.iter().any(|p| p.pid == pid_a_abs
+                    || p.pid == pid_a_bare
+                    || p.pid == pid_a_cwd_space_mcp),
+                "installation B should exclude installation A's MCP processes"
             );
             break;
         }
@@ -1199,8 +1235,7 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
         thread::sleep(Duration::from_millis(50));
     }
 
-    // Build a `--from-repo` update targeting v9.9.9 with a DIFFERENT binary and an intentionally
-    // broken plugin bundle (missing pi manifest) to verify STAGE-07 two-phase atomicity.
+    // Build a `--from-repo` update targeting v9.9.9.
     let repo = tmp.path().join("repo-v999");
     seed_plugin_tree(&repo, "9.9.9");
     fs::write(
@@ -1208,16 +1243,54 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
         "[workspace.package]\nversion = \"9.9.9\"\n",
     )
     .expect("write Cargo.toml");
+
+    let orig_bin_a_sha = sha256_hex(&fs::read(&bin_a).expect("read orig bin_a"));
+
+    // 1. STAGE-07 negative control (stale binary version): repo binary reporting v0.9.1 for
+    //    target v9.9.9 MUST fail Phase 1 validation BEFORE replacing `bin_a`, staging plugins,
+    //    or recycling any live MCP process!
+    write_executable_script(
+        &repo.join("target/release/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.1\"}'\n",
+    );
+    let bad_bin_res = run_update(
+        &paths_a,
+        &UpdateOptions {
+            from_repo: Some(repo.clone()),
+            stage_only: true,
+            ..UpdateOptions::default()
+        },
+    );
+    assert!(
+        bad_bin_res.is_err(),
+        "mismatched binary version should abort before committing binary or plugins"
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&bin_a).expect("read bin_a after stale binary failure")),
+        orig_bin_a_sha,
+        "binary should remain untouched when candidate binary fails version validation"
+    );
+    assert!(
+        !fc_a.join("plugins").exists(),
+        "plugins should not be staged when candidate binary fails validation"
+    );
+    assert!(proc_a_abs.0.try_wait().expect("try_wait a_abs").is_none());
+    assert!(proc_a_bare.0.try_wait().expect("try_wait a_bare").is_none());
+    assert!(
+        proc_a_cwd_space_mcp
+            .0
+            .try_wait()
+            .expect("try_wait a_cwd_space_mcp")
+            .is_none()
+    );
+
+    // 2. STAGE-07 negative control (broken plugin bundle): valid v9.9.9 binary paired with a
+    //    missing pi manifest MUST abort BEFORE replacing `bin_a` or signaling any process.
     write_executable_script(
         &repo.join("target/release/fireclick"),
         "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"9.9.9\"}'\n",
     );
     fs::remove_file(repo.join("plugins/pi/package.json")).expect("break pi manifest");
-
-    let orig_bin_a_sha = sha256_hex(&fs::read(&bin_a).expect("read orig bin_a"));
-
-    // 1. STAGE-07 negative control: broken plugin bundle MUST abort BEFORE replacing `bin_a`,
-    //    leaving `bin_a` untouched and all 4 processes running.
     let bad_res = run_update(
         &paths_a,
         &UpdateOptions {
@@ -1228,20 +1301,35 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
     );
     assert!(
         bad_res.is_err(),
-        "incomplete plugin bundle must fail before committing binary"
+        "incomplete plugin bundle should fail before committing binary"
     );
     assert_eq!(
         sha256_hex(&fs::read(&bin_a).expect("read bin_a after failed update")),
         orig_bin_a_sha,
-        "binary must remain untouched when plugin bundle validation fails"
+        "binary should remain untouched when plugin bundle validation fails"
     );
     assert!(proc_a_abs.0.try_wait().expect("try_wait a_abs").is_none());
     assert!(proc_a_bare.0.try_wait().expect("try_wait a_bare").is_none());
+    assert!(
+        proc_a_cwd_space_mcp
+            .0
+            .try_wait()
+            .expect("try_wait a_cwd_space_mcp")
+            .is_none()
+    );
     assert!(proc_a_ui.0.try_wait().expect("try_wait a_ui").is_none());
+    assert!(
+        proc_a_cwd_space_ui
+            .0
+            .try_wait()
+            .expect("try_wait a_cwd_space_ui")
+            .is_none()
+    );
     assert!(proc_b_mcp.0.try_wait().expect("try_wait b_mcp").is_none());
 
-    // 2. Repair the plugin bundle and retry: binary commits, ONLY `proc_a_abs` and `proc_a_bare`
-    //    are recycled (2 total), while `proc_a_ui` and `proc_b_mcp` stay alive!
+    // 3. Repair the plugin bundle and retry: binary commits, ONLY the 3 matching MCP processes
+    //    (`proc_a_abs`, `proc_a_bare`, `proc_a_cwd_space_mcp`) are recycled, while `proc_a_ui`,
+    //    `proc_a_cwd_space_ui`, and `proc_b_mcp` stay alive!
     fs::write(
         repo.join("plugins/pi/package.json"),
         json!({"name": "fireclick-pi", "version": "9.9.9"}).to_string(),
@@ -1261,29 +1349,42 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
     assert!(rep.plugins_updated);
     assert!(rep.health.all_ok);
     assert_eq!(
-        rep.mcp_recycled, 2,
-        "retry must recycle exactly the 2 matching MCP processes (abs + bare) for installation A"
+        rep.mcp_recycled, 3,
+        "retry should recycle the 3 matching MCP processes (abs + bare + cwd-with-space) for installation A"
     );
 
     let exit_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if proc_a_abs.0.try_wait().expect("try_wait a_abs").is_some()
             && proc_a_bare.0.try_wait().expect("try_wait a_bare").is_some()
+            && proc_a_cwd_space_mcp
+                .0
+                .try_wait()
+                .expect("try_wait a_cwd_space_mcp")
+                .is_some()
         {
             break;
         }
         assert!(
             Instant::now() < exit_deadline,
-            "expected matching MCP processes ({pid_a_abs}, {pid_a_bare}) to exit after SIGTERM"
+            "expected matching MCP processes ({pid_a_abs}, {pid_a_bare}, {pid_a_cwd_space_mcp}) to exit after SIGTERM"
         );
         thread::sleep(Duration::from_millis(50));
     }
     assert!(
         proc_a_ui.0.try_wait().expect("try_wait a_ui").is_none(),
-        "same-binary non-MCP process `ui --filter mcp` pid={pid_a_ui} must remain running"
+        "same-binary non-MCP process `ui --filter mcp` pid={pid_a_ui} should remain running"
+    );
+    assert!(
+        proc_a_cwd_space_ui
+            .0
+            .try_wait()
+            .expect("try_wait a_cwd_space_ui")
+            .is_none(),
+        "same-binary non-MCP `--cwd '/tmp/project mcp' ui` pid={pid_a_cwd_space_ui} should remain running"
     );
     assert!(
         proc_b_mcp.0.try_wait().expect("try_wait b_mcp").is_none(),
-        "unrelated installation B MCP process pid={pid_b_mcp} must remain running"
+        "unrelated installation B MCP process pid={pid_b_mcp} should remain running"
     );
 }

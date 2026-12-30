@@ -379,6 +379,31 @@ fn validate_staged_plugin_bundle(
     Ok(())
 }
 
+fn validate_staged_binary(
+    bin_path: &Path,
+    expected_version: &str,
+    source_desc: &str,
+) -> Result<(), CliError> {
+    if !is_executable_file(bin_path) {
+        return Err(CliError::Usage(format!(
+            "{source_desc} is not an executable file at '{}'",
+            bin_path.display()
+        )));
+    }
+    let Some(actual) = probe_binary_version(bin_path) else {
+        return Err(CliError::Usage(format!(
+            "{source_desc} failed `--version-json` validation at '{}'",
+            bin_path.display()
+        )));
+    };
+    if actual != expected_version {
+        return Err(CliError::Usage(format!(
+            "{source_desc} reports version v{actual} but expected v{expected_version}"
+        )));
+    }
+    Ok(())
+}
+
 fn stage_only_artifacts_ok(
     health: &HostInstallHealth,
     target_version: &str,
@@ -902,19 +927,6 @@ fn canonicalize_binary_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn command_strip_path_prefix<'a>(cmd: &'a str, prefix: &Path) -> Option<&'a str> {
-    let prefix_str = prefix.to_string_lossy();
-    if prefix_str.is_empty() {
-        return None;
-    }
-    let rest = cmd.strip_prefix(prefix_str.as_ref())?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
 fn is_mcp_subcommand_tokens<'a>(mut tokens: impl Iterator<Item = &'a str>) -> bool {
     while let Some(tok) = tokens.next() {
         match tok {
@@ -977,56 +989,154 @@ fn verified_process_exe(_pid: u32) -> Option<PathBuf> {
     None
 }
 
-fn mcp_process_matches_host_with_exe(
-    cmd: &str,
+#[cfg(target_os = "macos")]
+fn verified_process_argv(pid: u32) -> Option<Vec<String>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const CTL_KERN: i32 = 1;
+    const KERN_PROCARGS2: i32 = 49;
+    unsafe extern "C" {
+        fn sysctl(
+            name: *const i32,
+            namelen: u32,
+            oldp: *mut u8,
+            oldlenp: *mut usize,
+            newp: *const u8,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let mib = [CTL_KERN, KERN_PROCARGS2, pid_i32];
+    let mut size: usize = 0;
+    // SAFETY: Standard Darwin `KERN_PROCARGS2` size probe with null `oldp`.
+    let rc = unsafe {
+        sysctl(
+            mib.as_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &raw mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 || size < 4 {
+        return None;
+    }
+    let mut buf = vec![0_u8; size];
+    // SAFETY: `buf` has capacity `size` matching `&raw mut size`.
+    let rc = unsafe {
+        sysctl(
+            mib.as_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr(),
+            &raw mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 || size < 4 || size > buf.len() {
+        return None;
+    }
+    buf.truncate(size);
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 || argc > 10_000 {
+        return None;
+    }
+    let argc_usize = usize::try_from(argc).ok()?;
+    let mut idx = 4;
+    // Skip `exec_path` and its trailing NUL alignment padding to reach `argv[0]`.
+    while idx < buf.len() && buf[idx] != 0 {
+        idx += 1;
+    }
+    while idx < buf.len() && buf[idx] == 0 {
+        idx += 1;
+    }
+    let mut argv = Vec::with_capacity(argc_usize.min(64));
+    for _ in 0..argc_usize {
+        if idx >= buf.len() {
+            return None;
+        }
+        let start = idx;
+        while idx < buf.len() && buf[idx] != 0 {
+            idx += 1;
+        }
+        if idx >= buf.len() {
+            return None;
+        }
+        argv.push(
+            OsString::from_vec(buf[start..idx].to_vec())
+                .to_string_lossy()
+                .into_owned(),
+        );
+        idx += 1;
+    }
+    Some(argv)
+}
+
+#[cfg(target_os = "linux")]
+fn verified_process_argv(pid: u32) -> Option<Vec<String>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let slice = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+    let argv: Vec<String> = slice
+        .split(|&b| b == 0)
+        .map(|part| {
+            OsString::from_vec(part.to_vec())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    if argv.is_empty() { None } else { Some(argv) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn verified_process_argv(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+fn mcp_process_matches_host_verified(
+    argv: &[&str],
     verified_exe: Option<&Path>,
     paths: &HostPaths,
 ) -> bool {
-    let installed_bin = paths.installed_binary_path();
-    let target_bin = canonicalize_binary_path(&installed_bin);
+    let Some((&argv0, rest)) = argv.split_first() else {
+        return false;
+    };
+    let target_bin = canonicalize_binary_path(&paths.installed_binary_path());
 
-    // 1. Verify executable identity strictly; fail closed whenever ambiguous.
-    let rest_after_prefix = if let Some(exe) = verified_exe {
+    // 1. Verify executable identity strictly; fail closed whenever ambiguous (reject relative
+    //    `argv0` unconditionally when kernel exe identity is unavailable, even if FIRECLICK_HOME is relative).
+    if let Some(exe) = verified_exe {
         if !exe.is_absolute() || canonicalize_binary_path(exe) != target_bin {
             return false;
         }
-        command_strip_path_prefix(cmd, &installed_bin)
-            .or_else(|| command_strip_path_prefix(cmd, &target_bin))
-            .or_else(|| command_strip_path_prefix(cmd, exe))
-    } else if let Some(rest) = command_strip_path_prefix(cmd, &installed_bin)
-        .or_else(|| command_strip_path_prefix(cmd, &target_bin))
-    {
-        if !installed_bin.is_absolute() && !target_bin.is_absolute() {
-            return false;
-        }
-        Some(rest)
     } else {
-        let Some(argv0) = cmd.split_whitespace().next() else {
-            return false;
-        };
         let argv0_path = Path::new(argv0);
         if !argv0_path.is_absolute() || canonicalize_binary_path(argv0_path) != target_bin {
             return false;
         }
-        None
-    };
-
-    // 2. Verify actual `mcp` subcommand position (rejects e.g. `fireclick ui --filter mcp`).
-    if let Some(rest) = rest_after_prefix {
-        is_mcp_subcommand_tokens(rest.split_whitespace())
-    } else {
-        is_mcp_subcommand_tokens(cmd.split_whitespace().skip(1))
     }
+
+    // 2. Verify actual `mcp` subcommand position from exact NUL-delimited argv boundaries.
+    is_mcp_subcommand_tokens(rest.iter().copied())
 }
 
-fn mcp_process_matches_host(pid: u32, cmd: &str, paths: &HostPaths) -> bool {
-    let exe = verified_process_exe(pid);
-    mcp_process_matches_host_with_exe(cmd, exe.as_deref(), paths)
+#[derive(Debug, Clone)]
+struct CapturedMcpProcess {
+    pid: u32,
+    argv: Vec<String>,
 }
 
-pub fn inspect_mcp_processes_for_host(paths: &HostPaths) -> Vec<McpProcessStatus> {
+fn inspect_mcp_processes_for_host_captured(paths: &HostPaths) -> Vec<CapturedMcpProcess> {
     let my_pid = std::process::id();
-    let Ok(output) = Command::new("ps").args(["-eo", "pid=,args="]).output() else {
+    let Ok(output) = Command::new("ps").args(["-eo", "pid="]).output() else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -1035,28 +1145,35 @@ pub fn inspect_mcp_processes_for_host(paths: &HostPaths) -> Vec<McpProcessStatus
     let text = String::from_utf8_lossy(&output.stdout);
     let mut out = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((pid_str, args_str)) = trimmed.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+        let Ok(pid) = line.trim().parse::<u32>() else {
             continue;
         };
         if pid == my_pid {
             continue;
         }
-        let cmd = args_str.trim();
-        if mcp_process_matches_host(pid, cmd, paths) {
-            out.push(McpProcessStatus {
-                pid,
-                command: cmd.to_string(),
-            });
+        // Fail closed unless both kernel executable path and exact native argv are available.
+        let Some(exe) = verified_process_exe(pid) else {
+            continue;
+        };
+        let Some(argv) = verified_process_argv(pid) else {
+            continue;
+        };
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if mcp_process_matches_host_verified(&argv_refs, Some(&exe), paths) {
+            out.push(CapturedMcpProcess { pid, argv });
         }
     }
     out
+}
+
+pub fn inspect_mcp_processes_for_host(paths: &HostPaths) -> Vec<McpProcessStatus> {
+    inspect_mcp_processes_for_host_captured(paths)
+        .into_iter()
+        .map(|p| McpProcessStatus {
+            pid: p.pid,
+            command: p.argv.join(" "),
+        })
+        .collect()
 }
 
 fn is_fireclick_mcp_command(cmd: &str) -> bool {
@@ -1940,24 +2057,12 @@ enum PreparedPlugins {
     },
 }
 
-fn process_command_matches(pid: u32, expected_cmd: &str) -> bool {
-    let Ok(output) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "args="])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&output.stdout).trim() == expected_cmd
-}
-
-fn recycle_captured_mcp_processes(procs: &[McpProcessStatus]) -> usize {
+fn recycle_captured_mcp_processes(procs: &[CapturedMcpProcess]) -> usize {
     let mut signaled = 0usize;
     for proc_info in procs {
-        // Guard against PID reuse between pre-replacement capture and SIGTERM delivery.
-        if !process_command_matches(proc_info.pid, &proc_info.command) {
+        // Guard against PID reuse between pre-replacement capture and SIGTERM delivery using
+        // exact native NUL-delimited argv comparison (never flattened ps display text).
+        if verified_process_argv(proc_info.pid).as_deref() != Some(proc_info.argv.as_slice()) {
             continue;
         }
         let status = Command::new("kill")
@@ -2107,6 +2212,11 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     repo_bin.display()
                 )));
             }
+            validate_staged_binary(
+                &repo_bin,
+                &target_version,
+                &format!("repo binary '{}'", repo_bin.display()),
+            )?;
             let detail = format!("installed v{target_version} from {}", repo_bin.display());
             PreparedBinary::Ready {
                 src_path: repo_bin,
@@ -2131,6 +2241,16 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     "downloaded archive {asset} did not contain top-level `fireclick` binary"
                 )));
             }
+            #[cfg(unix)]
+            if !is_executable_file(&extracted_bin) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755));
+            }
+            validate_staged_binary(
+                &extracted_bin,
+                &target_version,
+                &format!("downloaded archive {asset}"),
+            )?;
             PreparedBinary::Ready {
                 src_path: extracted_bin,
                 cleanup: Some(stage_cleanup),
@@ -2264,8 +2384,9 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
             cleanup,
             detail,
         } => {
-            // Capture verified MCP PIDs while the prior binary's executable vnode is still intact.
-            let pre_replace_mcp_procs = inspect_mcp_processes_for_host(paths);
+            // Capture verified MCP PIDs (with exact native argv) while the prior binary's
+            // executable vnode is still intact.
+            let pre_replace_mcp_procs = inspect_mcp_processes_for_host_captured(paths);
             let outcome = reconcile_binary_from_staged_file(
                 &src_path,
                 &dest_bin,
@@ -2836,63 +2957,93 @@ mod tests {
             path_env: "/usr/bin:/bin".to_string(),
         };
 
-        let cmd_a = format!("{} --cwd /tmp/repo mcp", bin_a.display());
-        let cmd_b = format!("{} mcp", bin_b.display());
-        let cmd_ui_filter_mcp = format!("{} ui --filter mcp", bin_a.display());
-        let cmd_cwd_mcp_doctor = format!("{} --cwd mcp doctor", bin_a.display());
+        let bin_a_str = bin_a.to_string_lossy().into_owned();
+        let bin_b_str = bin_b.to_string_lossy().into_owned();
 
-        // Absolute path match (including paths with spaces) without kernel exe still requires mcp subcommand position.
-        assert!(mcp_process_matches_host_with_exe(&cmd_a, None, &paths_a));
-        assert!(!mcp_process_matches_host_with_exe(&cmd_b, None, &paths_a));
-        assert!(!mcp_process_matches_host_with_exe(&cmd_a, None, &paths_b));
-        assert!(!mcp_process_matches_host_with_exe(
-            &cmd_ui_filter_mcp,
+        // Exact NUL-delimited argv matching handles spaces inside --cwd without false positives.
+        assert!(mcp_process_matches_host_verified(
+            &[&bin_a_str, "--cwd", "/tmp/project dir", "mcp"],
             None,
             &paths_a
         ));
-        assert!(!mcp_process_matches_host_with_exe(
-            &cmd_cwd_mcp_doctor,
+        assert!(!mcp_process_matches_host_verified(
+            &[&bin_a_str, "--cwd", "/tmp/project mcp", "ui"],
+            None,
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_verified(
+            &[&bin_b_str, "mcp"],
+            None,
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_verified(
+            &[&bin_a_str, "--cwd", "/tmp/repo", "mcp"],
+            None,
+            &paths_b
+        ));
+        assert!(!mcp_process_matches_host_verified(
+            &[&bin_a_str, "ui", "--filter", "mcp"],
+            None,
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_verified(
+            &[&bin_a_str, "--cwd", "mcp", "doctor"],
             None,
             &paths_a
         ));
 
-        // Fail closed when executable identity is relative or bare without kernel-verified exe
-        // (never guess against updater cwd or updater PATH).
-        assert!(!mcp_process_matches_host_with_exe(
-            "./fireclick mcp",
+        // Fail closed when executable identity is relative or bare without kernel-verified exe,
+        // even when FIRECLICK_HOME itself is relative.
+        assert!(!mcp_process_matches_host_verified(
+            &["./fireclick", "mcp"],
             None,
             &paths_a
         ));
-        assert!(!mcp_process_matches_host_with_exe(
-            "fireclick mcp",
+        assert!(!mcp_process_matches_host_verified(
+            &["fireclick", "mcp"],
             None,
             &paths_a
+        ));
+        let rel_paths = HostPaths {
+            home_dir: PathBuf::from("."),
+            fireclick_home: PathBuf::from(".fc"),
+            path_env: "/usr/bin:/bin".to_string(),
+        };
+        assert!(!mcp_process_matches_host_verified(
+            &[".fc/bin/fireclick", "mcp"],
+            None,
+            &rel_paths
         ));
 
-        // Kernel-verified executable identity accepts bare/relative argv0 ONLY when exe matches target_bin,
-        // and overrides spoofed argv0 when exe belongs to another installation.
-        assert!(mcp_process_matches_host_with_exe(
-            "fireclick mcp",
+        // Kernel-verified executable identity accepts bare/relative argv0 ONLY when exe matches
+        // target_bin, and overrides spoofed argv0 when exe belongs to another installation.
+        assert!(mcp_process_matches_host_verified(
+            &["fireclick", "mcp"],
             Some(&bin_a),
             &paths_a
         ));
-        assert!(mcp_process_matches_host_with_exe(
-            "./fireclick --json mcp",
+        assert!(mcp_process_matches_host_verified(
+            &["./fireclick", "--cwd", "/tmp/project dir", "mcp"],
             Some(&bin_a),
             &paths_a
         ));
-        assert!(!mcp_process_matches_host_with_exe(
-            "fireclick ui --filter mcp",
+        assert!(!mcp_process_matches_host_verified(
+            &["fireclick", "--cwd", "/tmp/project mcp", "ui"],
             Some(&bin_a),
             &paths_a
         ));
-        assert!(!mcp_process_matches_host_with_exe(
-            "fireclick mcp",
+        assert!(!mcp_process_matches_host_verified(
+            &["fireclick", "ui", "--filter", "mcp"],
+            Some(&bin_a),
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_verified(
+            &["fireclick", "mcp"],
             Some(&bin_b),
             &paths_a
         ));
-        assert!(!mcp_process_matches_host_with_exe(
-            &cmd_a,
+        assert!(!mcp_process_matches_host_verified(
+            &[&bin_a_str, "mcp"],
             Some(&bin_b),
             &paths_a
         ));
