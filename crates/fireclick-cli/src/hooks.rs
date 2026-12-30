@@ -12756,121 +12756,553 @@ fn normalize_directive_text_lower(line: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Fail-closed authority extractor for lines beginning with `Stop ` or `Please stop ` (R12-H1):
+/// Returns `true` if `s` contains any ASCII or Unicode quotation mark used to mention/cite text
+/// rather than assert it. Intra-word apostrophes (`don't`, `user's`, `I'm`, `can’t`) where `'` or
+/// `’` is strictly flanked by alphabetic characters on both sides are permitted.
+fn contains_quotation_mark(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    for (idx, &c) in chars.iter().enumerate() {
+        if matches!(
+            c,
+            '"' | '\u{201C}' // “
+                | '\u{201D}' // ”
+                | '\u{201E}' // „
+                | '\u{201F}' // ‟
+                | '\u{FF02}' // ＂
+                | '\u{00AB}' // «
+                | '\u{00BB}' // »
+                | '\u{2039}' // ‹
+                | '\u{203A}' // ›
+                | '\u{2018}' // ‘
+                | '\u{201A}' // ‚
+                | '\u{201B}' // ‛
+                | '\u{FF07}' // ＇
+                | '\u{300C}' // 「
+                | '\u{300D}' // 」
+                | '\u{300E}' // 『
+                | '\u{300F}' // 』
+        ) {
+            return true;
+        }
+        if matches!(c, '\'' | '\u{2019}') {
+            let prev_alpha = idx > 0 && chars[idx - 1].is_alphabetic();
+            let next_alpha = idx + 1 < chars.len() && chars[idx + 1].is_alphabetic();
+            if !(prev_alpha && next_alpha) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unicode_sentence_or_clause_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '!' | '?'
+            | ';'
+            | '\u{3002}' // 。 CJK ideographic full stop
+            | '\u{FF01}' // ！ fullwidth exclamation
+            | '\u{FF1F}' // ？ fullwidth question
+            | '\u{FF1B}' // ； fullwidth semicolon
+            | '\u{FF0E}' // ． fullwidth full stop
+            | '\u{2024}' // ․ one dot leader
+            | '\u{2025}' // ‥ two dot leader
+            | '\u{2026}' // … horizontal ellipsis
+            | '\u{061F}' // ؟ Arabic question mark
+            | '\u{06D4}' // ۔ Arabic full stop
+            | '\u{0964}' // । Devanagari danda
+            | '\u{0965}' // ॥ Devanagari double danda
+            | '\u{0589}' // ։ Armenian full stop
+            | '\u{FE52}' // ﹒ small full stop
+            | '\u{FE54}' // ﹔ small semicolon
+            | '\u{FE56}' // ﹖ small question
+            | '\u{FE57}' // ﹗ small exclamation
+    )
+}
+
+fn is_terminal_sentence_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '!'
+            | '\u{3002}'
+            | '\u{FF01}'
+            | '\u{FF0E}'
+            | '\u{06D4}'
+            | '\u{0964}'
+            | '\u{0965}'
+            | '\u{0589}'
+            | '\u{FE52}'
+            | '\u{FE57}'
+    )
+}
+
+/// Finds the first internal ASCII or Unicode sentence/clause boundary outside inline backtick
+/// spans, returning `(boundary_char, boundary_start_byte, rest_start_byte)` within `s.trim()`.
+fn find_first_internal_sentence_boundary(s: &str) -> Option<(char, usize, usize)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip at most ONE trailing terminal sentence terminator (so `foo..` or `foo。。` still flags).
+    let body = match trimmed.chars().next_back() {
+        Some(last) if is_terminal_sentence_punct(last) => {
+            &trimmed[..trimmed.len() - last.len_utf8()]
+        }
+        _ => trimmed,
+    };
+    let mut in_backticks = false;
+    let mut iter = body.char_indices().peekable();
+    while let Some((idx, c)) = iter.next() {
+        if c == '`' {
+            in_backticks = !in_backticks;
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
+        if is_unicode_sentence_or_clause_terminator(c) {
+            return Some((c, idx, idx + c.len_utf8()));
+        }
+        if c == '.' {
+            let is_boundary = match iter.peek().copied() {
+                None => true,
+                Some((_, next)) => {
+                    !(next.is_ascii_lowercase()
+                        || next.is_ascii_digit()
+                        || matches!(next, '/' | '_' | '-' | '*' | '.'))
+                }
+            };
+            if is_boundary {
+                return Some((c, idx, idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn has_internal_sentence_boundary(s: &str) -> bool {
+    find_first_internal_sentence_boundary(s).is_some()
+}
+
+fn strip_inline_backticks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_code = false;
+    for c in s.chars() {
+        if c == '`' {
+            in_code = !in_code;
+            out.push(' ');
+        } else if !in_code {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strip_leading_discourse_marker(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let low = trimmed.to_ascii_lowercase();
+    for marker in [
+        "also,",
+        "also",
+        "and,",
+        "and",
+        "actually,",
+        "additionally,",
+        "finally,",
+    ] {
+        if let Some(rest_low) = low.strip_prefix(marker)
+            && rest_low.chars().next().is_some_and(char::is_whitespace)
+        {
+            return trimmed[marker.len()..].trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Evaluates retraction, revocation, disavowal, and non-endorsed reporting frames against the
+/// COMPLETE original line (whitespace-normalized lowercase) before any branch extracts text.
+fn contains_retraction_or_disavowal(low: &str) -> bool {
+    const DISAVOWAL_PHRASES: &[&str] = &[
+        "not a rule",
+        "not our rule",
+        "not my rule",
+        "not a policy",
+        "not a binding",
+        "not an instruction",
+        "not a requirement",
+        "no longer a rule",
+        "no longer applies",
+        "no longer apply",
+        "no longer valid",
+        "no longer true",
+        "no longer enforce",
+        "no longer active",
+        "no longer needed",
+        "obsolete rule",
+        "obsolete policy",
+        "obsolete instruction",
+        "obsolete constraint",
+        "deprecated rule",
+        "deprecated policy",
+        "invalid rule",
+        "wrong rule",
+        "false rule",
+        "false claim",
+        "old rule",
+        "previous rule",
+        "is false",
+        "is wrong",
+        "is incorrect",
+        "is invalid",
+        "is obsolete",
+        "is deprecated",
+        "is retracted",
+        "is revoked",
+        "is rescinded",
+        "is mistaken",
+        "is not true",
+        "is no longer",
+        "was false",
+        "was wrong",
+        "was incorrect",
+        "was invalid",
+        "was obsolete",
+        "was deprecated",
+        "was retracted",
+        "was revoked",
+        "was rescinded",
+        "was mistaken",
+        "was deleted",
+        "was removed",
+        "was dropped",
+        "does not apply",
+        "do not apply",
+        "doesn't apply",
+        "doesn\u{2019}t apply",
+        "don't apply",
+        "don\u{2019}t apply",
+        "never mind",
+        "scratch that",
+        "cancel that",
+        "strike that",
+        "take that back",
+        "ignore that",
+        "ignore this rule",
+        "ignore this instruction",
+        "drop that rule",
+        "drop this rule",
+        "drop that instruction",
+        "revoke that",
+        "revoke this",
+        "withdraw that",
+        "withdraw this rule",
+        "withdraw this instruction",
+        "undo that",
+        "i revoke",
+        "we revoke",
+        "i withdraw",
+        "we withdraw",
+        "i disagree",
+        "we disagree",
+        "actually keep",
+        "actually allow",
+        "actually do ",
+        "changed my mind",
+        "change my mind",
+    ];
+    const NON_ENDORSED_PREFIXES: &[&str] = &[
+        "the claim ",
+        "that claim ",
+        "this claim ",
+        "a claim ",
+        "nobody ",
+        "no one ",
+        "no-one ",
+        "if ",
+        "whether ",
+        "suppose ",
+        "imagine ",
+        "assuming ",
+        "someone said ",
+        "someone claimed ",
+        "they said ",
+        "they claimed ",
+        "docs say ",
+        "docs claim ",
+        "docs deny ",
+        "tests do not say ",
+        "do not enforce ",
+        "don't enforce ",
+        "don\u{2019}t enforce ",
+        "stop enforcing ",
+        "do not follow ",
+        "don't follow ",
+        "don\u{2019}t follow ",
+        "do not apply ",
+        "don't apply ",
+        "don\u{2019}t apply ",
+        "we used to ",
+        "people mistakenly ",
+    ];
+
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|&w| {
+        matches!(
+            w,
+            "retract"
+                | "retracted"
+                | "retracting"
+                | "retracts"
+                | "retraction"
+                | "rescind"
+                | "rescinded"
+                | "rescinding"
+                | "rescinds"
+                | "disavow"
+                | "disavowed"
+                | "disavowing"
+                | "disavows"
+                | "disregard"
+                | "disregarded"
+                | "disregarding"
+                | "repeal"
+                | "repealed"
+                | "repealing"
+                | "nevermind"
+                | "kidding"
+                | "joking"
+                | "sarcasm"
+                | "sarcastic"
+                | "falsehood"
+                | "myth"
+                | "rumor"
+                | "rumour"
+                | "untrue"
+                | "bogus"
+                | "misconception"
+        )
+    }) {
+        return true;
+    }
+
+    if DISAVOWAL_PHRASES.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+
+    NON_ENDORSED_PREFIXES.iter().any(|p| low.starts_with(p))
+}
+
+fn is_finite_aux_or_adverb_token(w: &str) -> bool {
+    w.contains(['\'', '\u{2019}'])
+        || matches!(
+            w,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "has"
+                | "have"
+                | "had"
+                | "can"
+                | "could"
+                | "will"
+                | "would"
+                | "shall"
+                | "should"
+                | "may"
+                | "might"
+                | "must"
+                | "does"
+                | "did"
+                | "never"
+                | "always"
+                | "now"
+                | "still"
+                | "only"
+                | "already"
+                | "currently"
+                | "automatically"
+                | "usually"
+                | "often"
+                | "rarely"
+                | "sometimes"
+                | "seldom"
+                | "not"
+        )
+}
+
+/// Maps concrete action gerunds permitted in bare `Stop <gerund> ...: <subject> must never <verb>`
+/// governing clauses to their exact base verb stem. Excludes all meta-speech/enforcement verbs
+/// (`enforcing`, `following`, `applying`, `repeating`, `citing`, `quoting`, `claiming`, etc.) so
+/// polarity-mirror verification prevents discarding a disavowing governing clause (R13-H1).
+fn bare_stop_action_gerund_base_stem(gerund: &str) -> Option<&'static str> {
+    match gerund {
+        "shrinking" => Some("shrink"),
+        "running" => Some("run"),
+        "using" => Some("use"),
+        "adding" => Some("add"),
+        "creating" => Some("create"),
+        "editing" => Some("edit"),
+        "modifying" => Some("modify"),
+        "changing" => Some("change"),
+        "touching" => Some("touch"),
+        "deleting" => Some("delete"),
+        "removing" => Some("remove"),
+        "overwriting" => Some("overwrite"),
+        "rewriting" => Some("rewrite"),
+        "reformatting" => Some("reformat"),
+        "fabricating" => Some("fabricate"),
+        "inventing" => Some("invent"),
+        "guessing" => Some("guess"),
+        "swallowing" => Some("swallow"),
+        "auto-capturing" => Some("auto-capture"),
+        "truncating" => Some("truncate"),
+        "dropping" => Some("drop"),
+        "skipping" => Some("skip"),
+        "printing" => Some("print"),
+        "logging" => Some("log"),
+        "writing" => Some("write"),
+        "mutating" => Some("mutate"),
+        "calling" => Some("call"),
+        "sending" => Some("send"),
+        "pushing" => Some("push"),
+        "deploying" => Some("deploy"),
+        "exposing" => Some("expose"),
+        "leaking" => Some("leak"),
+        "caching" => Some("cache"),
+        "retiring" => Some("retire"),
+        "splitting" => Some("split"),
+        "polling" => Some("poll"),
+        "lagging" => Some("lag"),
+        "blocking" => Some("block"),
+        "failing" => Some("fail"),
+        "throwing" => Some("throw"),
+        "breaking" => Some("break"),
+        "merging" => Some("merge"),
+        "committing" => Some("commit"),
+        "formatting" => Some("format"),
+        "retrying" => Some("retry"),
+        "spawning" => Some("spawn"),
+        "killing" => Some("kill"),
+        "closing" => Some("close"),
+        "opening" => Some("open"),
+        "reading" => Some("read"),
+        "parsing" => Some("parse"),
+        "injecting" => Some("inject"),
+        "emitting" => Some("emit"),
+        _ => None,
+    }
+}
+
+fn is_meta_authority_or_disavowal_noun(w: &str) -> bool {
+    matches!(
+        w,
+        "rule"
+            | "rules"
+            | "policy"
+            | "policies"
+            | "claim"
+            | "claims"
+            | "guideline"
+            | "guidelines"
+            | "instruction"
+            | "instructions"
+            | "directive"
+            | "directives"
+            | "ban"
+            | "bans"
+            | "prohibition"
+            | "prohibitions"
+            | "requirement"
+            | "requirements"
+            | "check"
+            | "checks"
+            | "guardrail"
+            | "guardrails"
+            | "assertion"
+            | "assertions"
+            | "statement"
+            | "statements"
+            | "standard"
+            | "standards"
+            | "constraint"
+            | "constraints"
+            | "convention"
+            | "conventions"
+            | "quote"
+            | "quotes"
+            | "warning"
+            | "warnings"
+            | "advice"
+            | "obsolete"
+            | "false"
+            | "wrong"
+            | "invalid"
+            | "deprecated"
+            | "old"
+            | "previous"
+            | "former"
+            | "legacy"
+            | "fake"
+            | "bogus"
+            | "erroneous"
+            | "mistaken"
+            | "incorrect"
+            | "broken"
+    )
+}
+
+/// Fail-closed authority extractor for lines beginning with `Stop ` or `Please stop ` (after the
+/// shared quotation, retraction, Unicode-char-length, and question pre-admission gates):
 ///
 /// - **Explicit `"please stop <agent_gerund> ..."`**: `"please"` is an unambiguous grammatical
-///   imperative marker in English. Rejects quotation marks (`"`, `“`, `”`) and finite
-///   auxiliaries/copulas/contractions/adverbs in the pre-subordinator main clause WITHOUT using an
-///   irregular-verb denylist, so ordinary noun objects (`output`, `tabs`, `files`, `secrets`) are
-///   never falsely suppressed. Returns the verbatim line.
-/// - **Bare `"stop ..."`**: NEVER promotes the ambiguous `Stop ...` prefix itself to
-///   `Authority::HumanStated` (eliminating the open-ended finite-predicate classification problem
-///   entirely). Only if the raw text after the first `:` or `;` is a standalone, unquoted,
-///   single-sentence affirmative deontic prohibition (`[noun | closed_det + non_pronoun_noun]`
-///   followed by `must never`/`must not`/`shall never`/`shall not` and a clean auxiliary-free
-///   predicate, `>= 16` chars) does it return **only that standalone trailing clause verbatim**.
+///   imperative marker in English. Requires a single clean sentence (no internal ASCII/Unicode
+///   sentence boundary and no `:`, `;`, `：`, `；`, `—`, `–`, or ` -- ` clause breaks) and no
+///   finite auxiliaries/copulas/contractions/adverbs in the pre-subordinator main clause, WITHOUT
+///   an irregular-verb denylist so ordinary noun objects (`output`, `tabs`, `files`, `secrets`)
+///   are never suppressed. Returns the verbatim line.
+/// - **Bare `"stop <action_gerund> ...: <trailing>"`**: NEVER promotes the ambiguous `Stop ...`
+///   prefix itself. Requires the genuinely earliest delimiter (`:` / `;` / `：` / `；`) to be a
+///   colon (`:` / `：`), validates that the governing clause is a concrete non-meta `Stop <action>`
+///   imperative (no finite aux/adverb, no meta-authority nouns), and requires the standalone
+///   single-sentence trailing deontic prohibition (`>= 16` Unicode chars) to **mirror the exact
+///   governing action verb stem** (`pred_words[0] == expected_base_verb`), making intent reversal
+///   when discarding the governing clause structurally impossible (R13-H1).
 fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> {
-    let contains_double_quote = |s: &str| s.contains(['"', '\u{201C}', '\u{201D}']);
-    let is_finite_aux_or_adverb = |w: &str| -> bool {
-        w.contains('\'')
-            || matches!(
-                w,
-                "is" | "are"
-                    | "was"
-                    | "were"
-                    | "be"
-                    | "has"
-                    | "have"
-                    | "had"
-                    | "can"
-                    | "could"
-                    | "will"
-                    | "would"
-                    | "shall"
-                    | "should"
-                    | "may"
-                    | "might"
-                    | "must"
-                    | "does"
-                    | "did"
-                    | "never"
-                    | "always"
-                    | "now"
-                    | "still"
-                    | "only"
-                    | "already"
-                    | "currently"
-                    | "automatically"
-                    | "usually"
-                    | "often"
-                    | "rarely"
-                    | "sometimes"
-                    | "seldom"
-                    | "not"
-            )
-    };
-
     if let Some(rest) = low.strip_prefix("please stop ") {
-        if contains_double_quote(line) || line.contains('?') {
+        if has_internal_sentence_boundary(line)
+            || line.contains([':', ';', '\u{FF1A}', '\u{FF1B}', '\u{2014}', '\u{2013}'])
+            || low.contains(" -- ")
+            || rest.starts_with('`')
+        {
             return None;
         }
-        let (main_clause, trailing_clause) = rest
-            .split_once(':')
-            .or_else(|| rest.split_once(';'))
-            .or_else(|| rest.split_once('—'))
-            .or_else(|| rest.split_once(" -- "))
-            .map_or((rest, None), |(m, t)| (m, Some(t)));
-        if trailing_clause.is_some_and(|t| {
-            t.contains("is not a rule")
-                || t.contains("not a rule")
-                || t.contains("never mind")
-                || t.contains("ignore that")
-        }) {
-            return None;
-        }
-        let words: Vec<&str> = main_clause
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+        let main_no_code = strip_inline_backticks(rest);
+        let words: Vec<&str> = main_no_code
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}')
             .filter(|w| !w.is_empty())
             .collect();
         let &first = words.first()?;
-        let is_allowed_agent_gerund = matches!(
-            first,
-            "asking"
-                | "suggesting"
-                | "proposing"
-                | "recommending"
-                | "prompting"
-                | "nagging"
-                | "mentioning"
-                | "trying"
-                | "doing"
-                | "using"
-                | "adding"
-                | "creating"
-                | "editing"
-                | "modifying"
-                | "changing"
-                | "touching"
-                | "deleting"
-                | "removing"
-                | "overwriting"
-                | "rewriting"
-                | "reformatting"
-                | "fabricating"
-                | "inventing"
-                | "guessing"
-                | "ignoring"
-                | "swallowing"
-                | "repeating"
-                | "re-asking"
-                | "auto-capturing"
-                | "shrinking"
-                | "truncating"
-                | "dropping"
-                | "skipping"
-                | "printing"
-        );
-        if !is_allowed_agent_gerund || words.len() < 2 {
+        let is_allowed_please_gerund = bare_stop_action_gerund_base_stem(first).is_some()
+            || matches!(
+                first,
+                "asking"
+                    | "suggesting"
+                    | "proposing"
+                    | "recommending"
+                    | "prompting"
+                    | "nagging"
+                    | "mentioning"
+                    | "trying"
+                    | "doing"
+                    | "ignoring"
+                    | "repeating"
+                    | "re-asking"
+            );
+        if !is_allowed_please_gerund || words.len() < 2 {
             return None;
         }
         let mut saw_any = false;
@@ -12890,7 +13322,7 @@ fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> 
             ) {
                 break;
             }
-            if is_finite_aux_or_adverb(w) {
+            if is_finite_aux_or_adverb_token(w) {
                 return None;
             }
             saw_any = true;
@@ -12902,24 +13334,57 @@ fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> 
         return None;
     }
 
-    // Bare `Stop ...`: NEVER promote the ambiguous leading `Stop ...` prefix itself.
-    // Only extract a self-contained, unquoted, single-sentence affirmative deontic prohibition
-    // following the first `:` or `;` (e.g. `cards must never shrink below 12px.`).
-    let (_, raw_trailing) = line.split_once(':').or_else(|| line.split_once(';'))?;
-    let trailing = raw_trailing.trim();
-    if trailing.len() < 16
-        || contains_double_quote(trailing)
-        || trailing.contains(['`', '?', '\u{2018}', '\u{2019}'])
+    // Bare `Stop ...`: locate the genuinely EARLIEST delimiter among `:`, `;`, `：`, `；` and
+    // require it to be `:` or `：` (rejecting semicolon-first mixed delimiters like
+    // `Stop enforcing this rule; it is false: ...`).
+    let delim_pos = line.find([':', ';', '\u{FF1A}', '\u{FF1B}'])?;
+    let delim_char = line[delim_pos..].chars().next()?;
+    if !matches!(delim_char, ':' | '\u{FF1A}') {
+        return None;
+    }
+    let raw_gov = line[..delim_pos].trim();
+    let raw_trailing = line[delim_pos + delim_char.len_utf8()..].trim();
+
+    // Validate the governing clause BEFORE trusting the trailing clause's polarity (R13-H1).
+    if has_internal_sentence_boundary(raw_gov) || raw_gov.contains(['\u{2014}', '\u{2013}']) {
+        return None;
+    }
+    let gov_no_code = strip_inline_backticks(raw_gov);
+    let gov_low = normalize_directive_text_lower(&gov_no_code);
+    if gov_low.contains(" -- ") {
+        return None;
+    }
+    let gov_rest = gov_low.strip_prefix("stop ")?;
+    let gov_words: Vec<&str> = gov_rest
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if gov_words.len() < 2 {
+        return None;
+    }
+    let expected_base_verb = bare_stop_action_gerund_base_stem(gov_words[0])?;
+    if gov_words[1..]
+        .iter()
+        .any(|&w| is_finite_aux_or_adverb_token(w) || is_meta_authority_or_disavowal_noun(w))
     {
         return None;
     }
-    // Require a single standalone sentence (no secondary sentence boundary inside the trailing clause).
-    let body_no_terminal = trailing.trim_end_matches(['.', '!']);
-    if body_no_terminal.contains(['.', '!', '?', ';']) {
+
+    // Validate the standalone trailing prohibition using Unicode character counts (R13-M1)
+    // and shared Unicode single-sentence boundary enforcement (R13-H2).
+    if raw_trailing.chars().count() < 16
+        || raw_trailing.contains([
+            '`', ':', ';', '\u{FF1A}', '\u{FF1B}', '\u{2014}', '\u{2013}',
+        ])
+        || has_internal_sentence_boundary(raw_trailing)
+    {
         return None;
     }
 
-    let t_low = normalize_directive_text_lower(trailing);
+    let t_low = normalize_directive_text_lower(raw_trailing);
+    if t_low.contains(" -- ") {
+        return None;
+    }
     let is_affirmative_closed_determiner = |w: &str| -> bool {
         matches!(
             w,
@@ -12960,7 +13425,8 @@ fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> 
         )
     };
     let is_non_affirmative_or_clause_word = |w: &str| -> bool {
-        is_finite_aux_or_adverb(w)
+        is_finite_aux_or_adverb_token(w)
+            || is_meta_authority_or_disavowal_noun(w)
             || matches!(
                 w,
                 "nobody"
@@ -12988,7 +13454,7 @@ fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> 
     for modal in [" must never ", " must not ", " shall never ", " shall not "] {
         if let Some((subject, predicate)) = t_low.split_once(modal) {
             let subj_words: Vec<&str> = subject
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}')
                 .filter(|w| !w.is_empty())
                 .collect();
             let valid_subject = match subj_words.as_slice() {
@@ -13009,16 +13475,195 @@ fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> 
                 continue;
             }
             let pred_words: Vec<&str> = predicate
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
+                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}')
                 .filter(|w| !w.is_empty())
                 .collect();
-            if pred_words.is_empty() || pred_words.iter().any(|w| is_finite_aux_or_adverb(w)) {
+            if pred_words.is_empty()
+                || pred_words[0] != expected_base_verb
+                || pred_words.iter().any(|w| is_finite_aux_or_adverb_token(w))
+            {
                 continue;
             }
-            return Some(trailing);
+            return Some(raw_trailing);
         }
     }
     None
+}
+
+/// Validates an inline `must never ` clause in the generic directive path so unquoted reporting
+/// or disavowal frames (`An old rule saying tests must never ...`, `Testing whether tests must
+/// never ...`, `Tests must never run in parallel is a misconception`) are rejected uniformly.
+fn is_endorsed_generic_must_never(low_no_code: &str) -> bool {
+    const NON_ENDORSED_PREFIX_FRAMES: &[&str] = &[
+        "claim that",
+        "claims that",
+        "claimed ",
+        "claiming ",
+        "rule that",
+        "rule saying",
+        "rule stating",
+        "policy that",
+        "policy saying",
+        "said ",
+        "says ",
+        "saying ",
+        "stating ",
+        "believed ",
+        "believe ",
+        "assume ",
+        "assumed ",
+        "assuming ",
+        "doubt ",
+        "whether ",
+        " if ",
+        "rejected ",
+        "removed ",
+        "deleted ",
+        "deprecated ",
+        "obsolete ",
+    ];
+    let Some((prefix, predicate)) = low_no_code.split_once(" must never ") else {
+        return false;
+    };
+    if NON_ENDORSED_PREFIX_FRAMES
+        .iter()
+        .any(|f| prefix.contains(f))
+    {
+        return false;
+    }
+    let pred_words: Vec<&str> = predicate
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if pred_words.is_empty() {
+        return false;
+    }
+    for &w in &pred_words {
+        if matches!(
+            w,
+            "when"
+                | "while"
+                | "if"
+                | "unless"
+                | "until"
+                | "because"
+                | "since"
+                | "that"
+                | "which"
+                | "where"
+                | "who"
+                | "whose"
+                | "before"
+                | "after"
+                | "regardless"
+        ) {
+            break;
+        }
+        if matches!(
+            w,
+            "is" | "are" | "was" | "were" | "does" | "did" | "has" | "have" | "had"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Shared authority-admission classifier invoked before any `Authority::HumanStated` write.
+/// Enforces Unicode character-count bounds, universal quotation/question/retraction exclusion on
+/// the complete original line, and Unicode single-sentence invariants across all paths.
+fn classify_human_directive_line(raw_line: &str) -> Option<&str> {
+    let line = strip_markdown_list_prefix(raw_line)?;
+    let char_count = line.chars().count();
+    if !(16..=360).contains(&char_count) {
+        return None;
+    }
+    if line.contains(['?', '\u{FF1F}', '\u{061F}']) {
+        return None;
+    }
+    if line.matches('`').count() % 2 != 0 {
+        return None;
+    }
+    if is_code_or_quoted_non_directive_line(raw_line, line) {
+        return None;
+    }
+    if contains_quotation_mark(line) {
+        return None;
+    }
+    let low = normalize_directive_text_lower(line);
+    // Skip ephemeral turn-only instructions ("only in this turn", "don't implement ... yet").
+    if low.contains("in this turn")
+        || low.contains("for now only")
+        || (low.contains("leave ") && low.contains(" for the next turn"))
+        || (low.contains("do not implement") && low.contains("yet"))
+    {
+        return None;
+    }
+    // Evaluate retractions, revocations, and disavowals against the COMPLETE original line before
+    // any path extracts a clause (R13-H1, R13-H2).
+    if contains_retraction_or_disavowal(&low) {
+        return None;
+    }
+
+    // Route direct and discourse-prefixed `Stop ...` / `Please stop ...` lines exclusively
+    // through `extract_stop_directive_text` so rejected Stop clauses never fall through to
+    // generic substring heuristics (even when preceded by `Also, `, `And `, `Actually, `, etc.).
+    let effective_line = strip_leading_discourse_marker(line);
+    let effective_low = normalize_directive_text_lower(effective_line);
+    if effective_low.starts_with("stop ") || effective_low.starts_with("please stop ") {
+        return extract_stop_directive_text(effective_line, &effective_low);
+    }
+
+    // Generic directive path: enforce the shared single-sentence invariant across ASCII and
+    // Unicode sentence boundaries, permitting ONLY the explicit two-sentence `"No, ... . <Cap|...>"`
+    // replacement-correction pattern.
+    let low_no_code = normalize_directive_text_lower(&strip_inline_backticks(line));
+    if let Some((boundary_ch, _, rest_start)) = find_first_internal_sentence_boundary(line) {
+        if !matches!(boundary_ch, '.' | '\u{3002}') || !low_no_code.starts_with("no,") {
+            return None;
+        }
+        let rest_sentence = line.trim()[rest_start..].trim();
+        if rest_sentence.chars().count() < 12 || has_internal_sentence_boundary(rest_sentence) {
+            return None;
+        }
+        let rest_low = normalize_directive_text_lower(&strip_inline_backticks(rest_sentence));
+        let valid_replacement = [
+            "cap ",
+            "never ",
+            "always ",
+            "use ",
+            "keep ",
+            "set ",
+            "limit ",
+            "do not ",
+            "don't ",
+            "don\u{2019}t ",
+        ]
+        .iter()
+        .any(|p| rest_low.starts_with(p));
+        return valid_replacement.then_some(line);
+    }
+
+    let is_explicit_correction = low_no_code.starts_with("no,")
+        || low_no_code.starts_with("never ")
+        || low_no_code.starts_with("always ")
+        || (low_no_code.contains("forget that")
+            && !low_no_code.contains("not forget that")
+            && !low_no_code.contains("don't forget that")
+            && !low_no_code.contains("don\u{2019}t forget that")
+            && !low_no_code.contains("never forget that"))
+        || is_endorsed_generic_must_never(&low_no_code)
+        || (low_no_code.contains("never shrink")
+            && !low_no_code.contains("claim")
+            && !low_no_code.contains("whether "))
+        || (low_no_code.contains("cap ")
+            && (low_no_code.contains(" at ")
+                || low_no_code.contains("per hour")
+                || low_no_code.contains("per day")))
+        || (low_no_code.contains("floor") && low_no_code.chars().any(|c| c.is_ascii_digit()))
+        || (low_no_code.contains("never use ") && char_count >= 24)
+        || (low_no_code.contains("do not touch ") && char_count >= 24);
+    is_explicit_correction.then_some(line)
 }
 
 /// Wave 12: Deterministically captures explicit standing user corrections & numeric/behavioral
@@ -13026,7 +13671,7 @@ fn extract_stop_directive_text<'a>(line: &'a str, low: &str) -> Option<&'a str> 
 /// directly from live user turns with `Authority::HumanStated` and verbatim `source_quote`.
 fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
     let trimmed_whole = prompt.trim();
-    if trimmed_whole.len() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
+    if trimmed_whole.chars().count() < 16 || !runtime.config.layers.contains(&Layer::Knowledge) {
         return;
     }
     if is_synthetic_or_system_prompt(trimmed_whole) {
@@ -13080,51 +13725,8 @@ fn capture_explicit_user_corrections(runtime: &mut AppRuntime, prompt: &str) {
             }
             in_diff_hunk = false;
         }
-        let Some(line) = strip_markdown_list_prefix(raw_line) else {
+        let Some(captured_line) = classify_human_directive_line(raw_line) else {
             continue;
-        };
-        if line.len() < 16 || line.len() > 360 || line.ends_with('?') {
-            continue;
-        }
-        if is_code_or_quoted_non_directive_line(raw_line, line) {
-            continue;
-        }
-        let low = normalize_directive_text_lower(line);
-        // Skip ephemeral turn-only instructions ("only in this turn", "don't implement ... yet").
-        if low.contains("in this turn")
-            || low.contains("for now only")
-            || low.contains("leave ") && low.contains(" for the next turn")
-            || (low.contains("do not implement") && low.contains("yet"))
-        {
-            continue;
-        }
-        // Exclusive authority branch for lines beginning with `Stop ` or `Please stop `:
-        // bare `Stop ...` prefixes are NEVER promoted to `Authority::HumanStated`; only explicit
-        // `Please stop ...` imperatives or self-contained unquoted deontic clauses after `:` / `;`
-        // qualify, and a rejection MUST NOT fall through to generic substring heuristics.
-        let captured_line = if low.starts_with("stop ") || low.starts_with("please stop ") {
-            let Some(extracted) = extract_stop_directive_text(line, &low) else {
-                continue;
-            };
-            extracted
-        } else {
-            let is_explicit_correction = low.starts_with("no,")
-                || low.starts_with("never ")
-                || low.starts_with("always ")
-                || low.contains("forget that")
-                || low.contains("must never ")
-                || low.contains("never shrink")
-                || (low.contains("cap ")
-                    && (low.contains(" at ")
-                        || low.contains("per hour")
-                        || low.contains("per day")))
-                || (low.contains("floor") && low.chars().any(|c| c.is_ascii_digit()))
-                || (low.contains("never use ") && low.len() >= 24)
-                || (low.contains("do not touch ") && low.len() >= 24);
-            if !is_explicit_correction {
-                continue;
-            }
-            line
         };
         let captured_low = normalize_directive_text_lower(captured_line);
 
@@ -19134,19 +19736,148 @@ Unindented continuation detail that must not be dropped.
             "bare Stop prefix must never be promoted into SQLite: {positive_captured:?}"
         );
 
-        // Isolated per-workspace end-to-end verification for Round-12 counterexamples & controls:
-        // each fixture runs in its own isolated temp Git repo + SQLite store + fresh session_start.
-        for (prompt_text, expect_captured) in [
+        // Isolated per-workspace end-to-end verification for Round-12 & Round-13 counterexamples
+        // and paired controls: each fixture runs in its own isolated temp Git repo + SQLite store
+        // + fresh session_start, verifying exact SQLite authority, body/source_quote, and brief.
+        for (prompt_text, expected_body) in [
+            // Round-12 regressions & positive controls:
             (
                 "Stop shrinking in version 2 undershot the 8000-token floor: \u{201C}it must never happen\u{201D} is not a rule.",
-                false,
+                None,
             ),
             (
                 "Stop shrinking in version 2 overrode the 8000-token floor: do not change it.",
-                false,
+                None,
             ),
-            ("Please stop editing output files.", true),
-            ("Please stop printing output to stdout.", true),
+            (
+                "Please stop editing output files.",
+                Some("Please stop editing output files."),
+            ),
+            (
+                "Please stop printing output to stdout.",
+                Some("Please stop printing output to stdout."),
+            ),
+            // Round-13 High 1: intent reversal on revoked/disavowed/mixed-delimiter bare Stop:
+            (
+                "Stop enforcing this obsolete rule: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Stop\tenforcing this obsolete rule: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Stop\u{00A0}enforcing this obsolete rule: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Stop repeating this false claim: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Stop enforcing this rule; it is false: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Stop enforcing the rule: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Stop using the legacy spec: tests must never run in parallel.",
+                None,
+            ),
+            (
+                "Also, stop enforcing this rule: tests must never run in parallel.",
+                None,
+            ),
+            // Positive polarity-mirrored controls:
+            (
+                "Stop running the suite concurrently: tests must never run in parallel.",
+                Some("tests must never run in parallel."),
+            ),
+            (
+                "Stop\trunning the suite concurrently: tests must never run in parallel.",
+                Some("tests must never run in parallel."),
+            ),
+            (
+                "Stop\u{00A0}running the suite concurrently: tests must never run in parallel.",
+                Some("tests must never run in parallel."),
+            ),
+            (
+                "Also, stop shrinking card text below 12px (`MIN_CARD_FONT_PX = 12`): cards must never shrink below 12px regardless of text length.",
+                Some("cards must never shrink below 12px regardless of text length."),
+            ),
+            // Round-13 High 2: shared quotation, Unicode sentence boundary, and retraction guards:
+            (
+                "Please stop \u{2018}using tabs\u{2019} \u{2014} I retract that instruction.",
+                None,
+            ),
+            (
+                "Please stop 'using tabs' \u{2014} I retract that instruction.",
+                None,
+            ),
+            (
+                "Please stop editing output files; I retract that instruction.",
+                None,
+            ),
+            ("Please stop editing output files. I changed my mind.", None),
+            (
+                "Please stop editing output files\u{3002}I retract that instruction\u{3002}",
+                None,
+            ),
+            (
+                "Please stop editing output files\u{00A0}--\u{00A0}I changed my mind.",
+                None,
+            ),
+            (
+                "Please stop editing output files doesn\u{2019}t apply here.",
+                None,
+            ),
+            (
+                "Stop running tests concurrently: tests must never run in parallel. I retract that instruction.",
+                None,
+            ),
+            (
+                "Stop running tests concurrently: tests must never run in parallel\u{3002}I retract that instruction\u{3002}",
+                None,
+            ),
+            (
+                "The claim \u{201C}tests must never run in parallel\u{201D} is not a rule.",
+                None,
+            ),
+            (
+                "The claim that tests must never run in parallel is wrong.",
+                None,
+            ),
+            (
+                "An old rule saying tests must never run in parallel still exists.",
+                None,
+            ),
+            (
+                "Never run tests in parallel\u{3002}I retract that instruction\u{3002}",
+                None,
+            ),
+            ("Never run tests in parallel; I changed my mind.", None),
+            // Round-13 Medium 1: Unicode char count (15-char/16-byte NBSP rejected, 16-char accepted):
+            ("Stop lagging the UI: UI must not lag", None),
+            ("Stop lagging the UI: UI\u{00A0}must not lag", None),
+            (
+                "Stop lagging the UI: UI must not lag.",
+                Some("UI must not lag."),
+            ),
+            ("Never\u{00A0}lag the U", None),
+            ("Never lag the UI", Some("Never lag the UI")),
+            // Two-sentence explicit No replacement positive control + retraction negative control:
+            (
+                "No, 240 grabs per day is too aggressive \u{2014} forget that. Cap sync at 50 per hour and 500 per day.",
+                Some(
+                    "No, 240 grabs per day is too aggressive \u{2014} forget that. Cap sync at 50 per hour and 500 per day.",
+                ),
+            ),
+            (
+                "No, tests must never run in parallel\u{3002}That was a mistake\u{3002}",
+                None,
+            ),
         ] {
             let iso_tmp = tempfile::tempdir().expect("iso tempdir");
             let iso_home = iso_tmp.path().join("fc-home");
@@ -19190,15 +19921,18 @@ Unindented continuation detail that must not be dropped.
             )
             .expect("iso fresh session_start")
             .unwrap_or_default();
-            if expect_captured {
+            if let Some(want_body) = expected_body {
                 assert_eq!(
                     entries.len(),
                     1,
                     "expected isolated capture for `{prompt_text}`: {entries:?}"
                 );
+                assert_eq!(entries[0].body, want_body);
+                assert_eq!(entries[0].source_quote.as_deref(), Some(want_body));
+                assert_eq!(entries[0].authority, fc_core::Authority::HumanStated);
                 assert!(
-                    fresh_brief.contains(prompt_text),
-                    "expected fresh session brief to contain `{prompt_text}`: {fresh_brief}"
+                    fresh_brief.contains(want_body),
+                    "expected fresh session brief to contain `{want_body}`: {fresh_brief}"
                 );
             } else {
                 assert!(
@@ -19206,7 +19940,8 @@ Unindented continuation detail that must not be dropped.
                     "expected ZERO isolated captures for `{prompt_text}`: {entries:?}"
                 );
                 assert!(
-                    !fresh_brief.contains(prompt_text),
+                    !fresh_brief.contains("tests must never run in parallel")
+                        && !fresh_brief.contains(prompt_text),
                     "expected ZERO fresh session leakage for `{prompt_text}`: {fresh_brief}"
                 );
             }
