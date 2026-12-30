@@ -12895,47 +12895,74 @@ fn is_imperative_stop_directive(low: &str) -> bool {
     let is_irregular_past_verb = |w: &str| -> bool {
         matches!(
             w,
-            "ate"
+            "arose"
+                | "ate"
+                | "awoke"
+                | "beat"
                 | "became"
                 | "began"
                 | "bent"
+                | "bet"
+                | "bid"
                 | "bit"
+                | "bled"
                 | "blew"
                 | "bore"
                 | "bought"
                 | "bound"
+                | "bred"
+                | "broadcast"
                 | "broke"
                 | "brought"
                 | "built"
+                | "burnt"
                 | "burst"
                 | "came"
                 | "cast"
                 | "caught"
                 | "chose"
+                | "clung"
                 | "cost"
+                | "crept"
                 | "cut"
                 | "dealt"
+                | "drank"
+                | "dreamt"
                 | "drew"
                 | "drove"
                 | "dug"
                 | "fell"
                 | "fed"
                 | "felt"
+                | "fit"
+                | "fled"
                 | "flew"
+                | "flung"
+                | "forbade"
+                | "forgot"
+                | "forgave"
                 | "fought"
                 | "found"
                 | "froze"
                 | "gave"
                 | "got"
                 | "grew"
+                | "ground"
+                | "heard"
                 | "held"
                 | "hid"
                 | "hit"
                 | "hung"
                 | "hurt"
                 | "kept"
+                | "knelt"
+                | "knit"
                 | "knew"
                 | "laid"
+                | "lay"
+                | "leant"
+                | "leapt"
+                | "learnt"
                 | "led"
                 | "left"
                 | "lent"
@@ -12945,47 +12972,97 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                 | "made"
                 | "meant"
                 | "met"
+                | "misled"
+                | "misread"
+                | "offset"
+                | "outgrew"
+                | "output"
+                | "overcame"
+                | "overran"
+                | "overtook"
                 | "paid"
                 | "put"
+                | "quit"
                 | "ran"
+                | "rang"
                 | "read"
+                | "rebuilt"
+                | "reset"
+                | "rewrote"
+                | "rid"
                 | "rode"
                 | "rose"
                 | "said"
+                | "sang"
+                | "sank"
                 | "sat"
                 | "saw"
                 | "sent"
                 | "set"
+                | "shed"
+                | "shone"
                 | "shook"
                 | "shot"
                 | "shrank"
                 | "shut"
                 | "slept"
                 | "slid"
+                | "slit"
+                | "smelt"
                 | "sold"
                 | "sought"
+                | "spat"
                 | "sped"
+                | "spelt"
                 | "spent"
+                | "spilt"
+                | "spit"
                 | "split"
+                | "spoilt"
                 | "spoke"
+                | "sprang"
                 | "spread"
+                | "spun"
+                | "stank"
                 | "stood"
                 | "stole"
+                | "strode"
+                | "strove"
                 | "struck"
+                | "strung"
                 | "stuck"
+                | "stung"
+                | "swam"
+                | "swept"
                 | "swore"
+                | "swung"
                 | "taught"
                 | "thought"
                 | "threw"
+                | "thrust"
                 | "told"
                 | "took"
                 | "tore"
+                | "trod"
                 | "understood"
+                | "undertook"
+                | "underwent"
+                | "undid"
+                | "upset"
+                | "wed"
                 | "went"
+                | "wept"
+                | "wet"
+                | "withdrew"
+                | "withheld"
+                | "withstood"
                 | "woke"
                 | "won"
                 | "wore"
+                | "wound"
+                | "wove"
                 | "wrote"
+                | "wrung"
         )
     };
 
@@ -13010,9 +13087,79 @@ fn is_imperative_stop_directive(low: &str) -> bool {
     // Bare `stop ...` lines MUST carry an affirmative anchored standing prohibition in
     // `trailing_clause` — either starting directly with an imperative prohibition (`do not `,
     // `don't `, `never `, `must never `, `must not `, `shall never `, `shall not `) OR having a
-    // short clean noun-phrase subject (1..=3 words with zero reporting/negation words) directly
-    // preceding a deontic modal (`cards must never shrink below 12px.`), NEVER accepting embedded
-    // or negated reports like `"tests do not say it must never happen."`.
+    // strictly positive minimal noun-phrase subject directly preceding a deontic modal:
+    //   - 1 single affirmative subject word (`cards must never ...`, `it must not ...`), OR
+    //   - 2 words strictly of shape `[closed_affirmative_determiner, non_pronoun_noun]`
+    //     (`the buffer must never ...`, `these files must not ...`).
+    // Because an embedded reporting clause (`<reporter> <verb> <subject>`, e.g. `nobody asserted it`,
+    // `docs assert it`, `docs deny it`) cannot structurally fit inside 1 word or
+    // `[closed_determiner, non_pronoun_noun]`, ambiguous/reported deontic clauses fail closed
+    // without relying on an open-ended reporting-verb denylist (R11-H1).
+    let is_affirmative_closed_determiner = |w: &str| -> bool {
+        matches!(
+            w,
+            "the"
+                | "a"
+                | "an"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "all"
+                | "any"
+                | "every"
+                | "each"
+                | "my"
+                | "our"
+                | "your"
+        )
+    };
+    let is_non_affirmative_or_clause_word = |w: &str| -> bool {
+        is_finite_aux_or_adverb(w)
+            || is_irregular_past_verb(w)
+            || matches!(
+                w,
+                "nobody"
+                    | "no-one"
+                    | "noone"
+                    | "nothing"
+                    | "none"
+                    | "neither"
+                    | "no"
+                    | "if"
+                    | "whether"
+                    | "that"
+                    | "which"
+                    | "who"
+                    | "what"
+                    | "when"
+                    | "where"
+                    | "why"
+                    | "how"
+                    | "do"
+                    | "not"
+            )
+    };
+    let is_standalone_pronoun = |w: &str| -> bool {
+        matches!(
+            w,
+            "it" | "they"
+                | "he"
+                | "she"
+                | "we"
+                | "you"
+                | "i"
+                | "there"
+                | "one"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "who"
+                | "what"
+                | "which"
+        )
+    };
     let has_anchored_prohibition = trailing_clause.is_some_and(|raw_t| {
         let t = raw_t.trim();
         if t.starts_with("do not ")
@@ -13031,44 +13178,20 @@ fn is_imperative_stop_directive(low: &str) -> bool {
                     .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'')
                     .filter(|w| !w.is_empty())
                     .collect();
-                let clean_subject = !subj_words.is_empty()
-                    && subj_words.len() <= 3
-                    && subj_words.iter().all(|w| {
-                        !is_finite_aux_or_adverb(w)
-                            && !is_irregular_past_verb(w)
-                            && !matches!(
-                                *w,
-                                "say"
-                                    | "says"
-                                    | "claim"
-                                    | "claims"
-                                    | "report"
-                                    | "reports"
-                                    | "state"
-                                    | "states"
-                                    | "imply"
-                                    | "implies"
-                                    | "mean"
-                                    | "means"
-                                    | "show"
-                                    | "shows"
-                                    | "prove"
-                                    | "proves"
-                                    | "think"
-                                    | "thinks"
-                                    | "believe"
-                                    | "believes"
-                                    | "assume"
-                                    | "assumes"
-                                    | "suggest"
-                                    | "suggests"
-                                    | "that"
-                                    | "if"
-                                    | "whether"
-                                    | "do"
-                            )
-                    });
-                if clean_subject {
+                let valid_positive_subject = match subj_words.as_slice() {
+                    [noun] => {
+                        !is_non_affirmative_or_clause_word(noun)
+                            && !is_affirmative_closed_determiner(noun)
+                    }
+                    [det, noun] => {
+                        is_affirmative_closed_determiner(det)
+                            && !is_non_affirmative_or_clause_word(noun)
+                            && !is_standalone_pronoun(noun)
+                            && !is_affirmative_closed_determiner(noun)
+                    }
+                    _ => false,
+                };
+                if valid_positive_subject {
                     return true;
                 }
             }
@@ -19085,6 +19208,17 @@ Unindented continuation detail that must not be dropped.
             "Stop shrinking in version 2 starts below the 8000-token floor: tests do not say it must never happen.",
             "Stop shrinking card text below 12px: tests do not say it must never happen.",
             "Stop shrinking card text below 12px: docs say it must never happen.",
+            "Stop shrinking card text below 12px: nobody said it must never happen.",
+            "Stop shrinking card text below 12px: nobody asserted it must never happen.",
+            "Stop\tshrinking card text below 12px: nobody asserted it must never happen.",
+            "Stop\u{00A0}shrinking card text below 12px: nobody asserted it must never happen.",
+            "Stop shrinking card text below 12px: docs assert it must never happen.",
+            "Stop shrinking card text below 12px: docs deny it must never happen.",
+            "Stop shrinking card text below 12px: nobody must never happen.",
+            "Stop shrinking card text below 12px: that it must never happen.",
+            "Stop shrinking card text below 12px: assert it must never happen.",
+            "Stop shrinking in version 2 quit working below the 8000-token floor: nobody asserted it must never happen.",
+            "Stop shrinking in version 2 quit working below the 8000-token floor: do not change it.",
             "Stop archiving is idempotent across duplicate event IDs.",
             "Stop hook runs on agent_end and archives turns cleanly.",
             "**Never commit generated artifacts to the repo.**",
@@ -19118,7 +19252,7 @@ Unindented continuation detail that must not be dropped.
             noisy_captured.is_empty(),
             "code/system/diff/nested-fence/stop-hook-noun lines must not be captured as human rules: {noisy_captured:?}"
         );
-        // Verify fresh SessionStart brief injects ZERO of the rejected declarative sentences.
+        // Verify fresh SessionStart brief injects ZERO of the rejected declarative fixtures.
         let fresh_brief_after_noisy = handle_hook_with_runtime(
             &mut rt,
             HookTarget::Pi,
@@ -19129,12 +19263,18 @@ Unindented continuation detail that must not be dropped.
         )
         .expect("fresh session_start after noisy")
         .unwrap_or_default();
-        assert!(
-            !fresh_brief_after_noisy.contains("version 2 starts below")
-                && !fresh_brief_after_noisy.contains("tests do not say it must never happen")
-                && !fresh_brief_after_noisy.contains("tests do not exercise it"),
-            "rejected declarative controls must NEVER leak into fresh SessionStart brief: {fresh_brief_after_noisy}"
-        );
+        for noisy in &noisy_prompts {
+            let first_line = noisy.lines().next().unwrap_or(noisy).trim();
+            if first_line.len() >= 16
+                && !first_line.starts_with('<')
+                && !first_line.starts_with("diff ")
+            {
+                assert!(
+                    !fresh_brief_after_noisy.contains(first_line),
+                    "rejected fixture `{first_line}` must NEVER leak into fresh SessionStart brief: {fresh_brief_after_noisy}"
+                );
+            }
+        }
 
         // Positive controls through real hook entrypoint: genuine technical directives with `::`,
         // explicit grammatical `Please stop ...` imperatives (including plural direct objects like
