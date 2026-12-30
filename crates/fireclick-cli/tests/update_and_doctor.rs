@@ -3,17 +3,18 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fireclick_cli::update::{
     HarnessKind, HarnessStatus, HostPaths, PLUGINS_ARCHIVE_ASSET, UpdateOptions,
-    inspect_host_health, platform_binary_asset, run_update,
+    inspect_host_health, inspect_mcp_processes_for_host, platform_binary_asset,
+    render_update_human, run_update,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -803,6 +804,11 @@ fn update_stage_only_stages_binary_and_plugins_without_touching_harness_configs(
         plugins_only_check.health.all_ok,
         "staged plugins match latest v0.9.2 so --check --stage-only --plugins-only must be ok"
     );
+    let plugins_only_human = render_update_human(&plugins_only_check);
+    assert!(
+        plugins_only_human.contains("requested staged artifacts are up-to-date"),
+        "STAGE-08: expected artifact-scoped wording, got:\n{plugins_only_human}"
+    );
 
     seed_plugin_tree(&fc_home.join("plugins"), "0.9.1");
     let pinned_check = run_update(
@@ -820,6 +826,35 @@ fn update_stage_only_stages_binary_and_plugins_without_touching_harness_configs(
     assert!(
         pinned_check.health.all_ok,
         "pinned --check --stage-only --version v0.9.1 must not fail just because v0.9.2 exists remotely"
+    );
+
+    // STAGE-05 regression (pinned standalone): standalone `--check --version v0.9.1` STILL
+    // checks remote freshness when latest v0.9.2 exists, preserving master behavior.
+    let clean_home = tmp.path().join("clean-standalone-home");
+    let clean_fc_home = clean_home.join(".agents/fireclick");
+    write_executable_script(
+        &clean_fc_home.join("bin/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.9.1\"}'\n",
+    );
+    let clean_paths = HostPaths {
+        home_dir: clean_home,
+        fireclick_home: clean_fc_home,
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+    let standalone_pinned_check = run_update(
+        &clean_paths,
+        &UpdateOptions {
+            check_only: true,
+            plugins_only: true,
+            version: Some("v0.9.1".to_string()),
+            api_url: Some(format!("{}/api/latest", server.addr)),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("standalone pinned check");
+    assert!(
+        !standalone_pinned_check.health.all_ok,
+        "standalone --check --plugins-only --version v0.9.1 must still flag published v0.9.2 drift"
     );
 
     // 8. STAGE-05 regression: standalone `--check --plugins-only --from-repo` still requires
@@ -1015,4 +1050,240 @@ fn update_cli_from_repo_stage_only_json_and_conflict_exit_codes() {
     let stale_parsed: Value =
         serde_json::from_slice(&stale_bin_run.stdout).expect("parse stale json report");
     assert_eq!(stale_parsed["health"]["all_ok"], json!(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_process() {
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Compile a tiny (~490 KB) real native Mach-O/ELF binary so kernel exe inspection
+    // (`proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux) is exercised at full speed without
+    // hashing the ~130 MB debug CLI binary under unoptimized SHA-256.
+    let stub_src = tmp.path().join("stub_fireclick.rs");
+    let stub_bin = tmp.path().join("stub_fireclick");
+    fs::write(
+        &stub_src,
+        r##"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version-json") {
+        println!(r#"{{"name":"fireclick","version":"0.9.1"}}"#);
+        return;
+    }
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+}
+"##,
+    )
+    .expect("write stub src");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let compile_status = Command::new(&rustc)
+        .args(["-o"])
+        .arg(&stub_bin)
+        .arg(&stub_src)
+        .status()
+        .expect("run rustc for stub binary");
+    assert!(compile_status.success(), "rustc failed to build test stub");
+
+    let home_a = tmp.path().join("home-a");
+    let fc_a = home_a.join(".agents/fireclick");
+    let bin_a = fc_a.join("bin/fireclick");
+    fs::create_dir_all(bin_a.parent().expect("parent")).expect("mkdir bin_a");
+    fs::copy(&stub_bin, &bin_a).expect("copy bin_a");
+
+    let home_b = tmp.path().join("home-b");
+    let fc_b = home_b.join(".agents/fireclick");
+    let bin_b = fc_b.join("bin/fireclick");
+    fs::create_dir_all(bin_b.parent().expect("parent")).expect("mkdir bin_b");
+    fs::copy(&stub_bin, &bin_b).expect("copy bin_b");
+
+    let paths_a = HostPaths {
+        home_dir: home_a.clone(),
+        fireclick_home: fc_a.clone(),
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+    let paths_b = HostPaths {
+        home_dir: home_b.clone(),
+        fireclick_home: fc_b.clone(),
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+
+    // 1. Matching absolute path `bin_a mcp` -> MUST be recycled.
+    let mut proc_a_abs = ChildGuard(
+        Command::new(&bin_a)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn target abs mcp"),
+    );
+    // 2. Matching bare argv0 `fireclick mcp` launched via PATH from `bin_a` -> MUST be recycled
+    //    via kernel-verified exe identity even though `paths_a.path_env` excludes `fc_a/bin`.
+    let mut proc_a_bare = ChildGuard(
+        Command::new("fireclick")
+            .arg("mcp")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fc_a.join("bin").display()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn target bare mcp"),
+    );
+    // 3. Same binary `bin_a` running non-MCP subcommand (`ui --filter mcp`) -> MUST NOT be recycled.
+    let mut proc_a_ui = ChildGuard(
+        Command::new(&bin_a)
+            .args(["ui", "--filter", "mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn decoy ui --filter mcp"),
+    );
+    // 4. Different installation `bin_b mcp` -> MUST NOT be recycled.
+    let mut proc_b_mcp = ChildGuard(
+        Command::new(&bin_b)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn unrelated install mcp"),
+    );
+
+    let pid_a_abs = proc_a_abs.0.id();
+    let pid_a_bare = proc_a_bare.0.id();
+    let pid_a_ui = proc_a_ui.0.id();
+    let pid_b_mcp = proc_b_mcp.0.id();
+
+    // Wait briefly until kernel inspection sees the exact matching MCP PIDs for each installation.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen_a = inspect_mcp_processes_for_host(&paths_a);
+        let seen_b = inspect_mcp_processes_for_host(&paths_b);
+        if seen_a.iter().any(|p| p.pid == pid_a_abs)
+            && seen_a.iter().any(|p| p.pid == pid_a_bare)
+            && seen_b.iter().any(|p| p.pid == pid_b_mcp)
+        {
+            assert!(
+                !seen_a.iter().any(|p| p.pid == pid_a_ui),
+                "non-MCP subcommand `ui --filter mcp` must never match MCP inspection"
+            );
+            assert!(
+                !seen_a.iter().any(|p| p.pid == pid_b_mcp),
+                "installation A must never inspect installation B's MCP process"
+            );
+            assert!(
+                !seen_b
+                    .iter()
+                    .any(|p| p.pid == pid_a_abs || p.pid == pid_a_bare),
+                "installation B must never inspect installation A's MCP processes"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for spawned MCP processes; seen_a={seen_a:?}, seen_b={seen_b:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Build a `--from-repo` update targeting v9.9.9 with a DIFFERENT binary and an intentionally
+    // broken plugin bundle (missing pi manifest) to verify STAGE-07 two-phase atomicity.
+    let repo = tmp.path().join("repo-v999");
+    seed_plugin_tree(&repo, "9.9.9");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"9.9.9\"\n",
+    )
+    .expect("write Cargo.toml");
+    write_executable_script(
+        &repo.join("target/release/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"9.9.9\"}'\n",
+    );
+    fs::remove_file(repo.join("plugins/pi/package.json")).expect("break pi manifest");
+
+    let orig_bin_a_sha = sha256_hex(&fs::read(&bin_a).expect("read orig bin_a"));
+
+    // 1. STAGE-07 negative control: broken plugin bundle MUST abort BEFORE replacing `bin_a`,
+    //    leaving `bin_a` untouched and all 4 processes running.
+    let bad_res = run_update(
+        &paths_a,
+        &UpdateOptions {
+            from_repo: Some(repo.clone()),
+            stage_only: true,
+            ..UpdateOptions::default()
+        },
+    );
+    assert!(
+        bad_res.is_err(),
+        "incomplete plugin bundle must fail before committing binary"
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&bin_a).expect("read bin_a after failed update")),
+        orig_bin_a_sha,
+        "binary must remain untouched when plugin bundle validation fails"
+    );
+    assert!(proc_a_abs.0.try_wait().expect("try_wait a_abs").is_none());
+    assert!(proc_a_bare.0.try_wait().expect("try_wait a_bare").is_none());
+    assert!(proc_a_ui.0.try_wait().expect("try_wait a_ui").is_none());
+    assert!(proc_b_mcp.0.try_wait().expect("try_wait b_mcp").is_none());
+
+    // 2. Repair the plugin bundle and retry: binary commits, ONLY `proc_a_abs` and `proc_a_bare`
+    //    are recycled (2 total), while `proc_a_ui` and `proc_b_mcp` stay alive!
+    fs::write(
+        repo.join("plugins/pi/package.json"),
+        json!({"name": "fireclick-pi", "version": "9.9.9"}).to_string(),
+    )
+    .expect("restore pi manifest");
+
+    let rep = run_update(
+        &paths_a,
+        &UpdateOptions {
+            from_repo: Some(repo),
+            stage_only: true,
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("retry update after fixing bundle");
+    assert!(rep.binary_updated);
+    assert!(rep.plugins_updated);
+    assert!(rep.health.all_ok);
+    assert_eq!(
+        rep.mcp_recycled, 2,
+        "retry must recycle exactly the 2 matching MCP processes (abs + bare) for installation A"
+    );
+
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if proc_a_abs.0.try_wait().expect("try_wait a_abs").is_some()
+            && proc_a_bare.0.try_wait().expect("try_wait a_bare").is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "expected matching MCP processes ({pid_a_abs}, {pid_a_bare}) to exit after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        proc_a_ui.0.try_wait().expect("try_wait a_ui").is_none(),
+        "same-binary non-MCP process `ui --filter mcp` pid={pid_a_ui} must remain running"
+    );
+    assert!(
+        proc_b_mcp.0.try_wait().expect("try_wait b_mcp").is_none(),
+        "unrelated installation B MCP process pid={pid_b_mcp} must remain running"
+    );
 }

@@ -902,19 +902,67 @@ fn canonicalize_binary_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn command_starts_with_path_prefix(cmd: &str, prefix: &Path) -> bool {
+fn command_strip_path_prefix<'a>(cmd: &'a str, prefix: &Path) -> Option<&'a str> {
     let prefix_str = prefix.to_string_lossy();
     if prefix_str.is_empty() {
-        return false;
+        return None;
     }
-    match cmd.strip_prefix(prefix_str.as_ref()) {
-        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
-        None => false,
+    let rest = cmd.strip_prefix(prefix_str.as_ref())?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest)
+    } else {
+        None
     }
 }
 
+fn is_mcp_subcommand_tokens<'a>(mut tokens: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(tok) = tokens.next() {
+        match tok {
+            "--json" | "--version-json" => {}
+            "--cwd" | "--backend" | "--remote-url" => {
+                if tokens.next().is_none() {
+                    return false;
+                }
+            }
+            s if s.starts_with("--cwd=")
+                || s.starts_with("--backend=")
+                || s.starts_with("--remote-url=") => {}
+            "--" => return false,
+            s if s.starts_with('-') => return false,
+            subcmd => return subcmd == "mcp",
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn verified_process_exe(pid: u32) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    unsafe extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut u8, buffersize: u32) -> i32;
+    }
+
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let mut buf = vec![0_u8; PROC_PIDPATHINFO_MAXSIZE];
+    // SAFETY: `proc_pidpath` writes at most `buffersize` bytes into `buf` and returns
+    // the byte length written (> 0) on success or <= 0 on failure.
+    let len = unsafe { proc_pidpath(pid_i32, buf.as_mut_ptr(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let len_usize = usize::try_from(len).ok()?;
+    if len_usize > buf.len() {
+        return None;
+    }
+    buf.truncate(len_usize);
+    Some(PathBuf::from(OsString::from_vec(buf)))
+}
+
 #[cfg(target_os = "linux")]
-fn linux_proc_exe(pid: u32) -> Option<PathBuf> {
+fn verified_process_exe(pid: u32) -> Option<PathBuf> {
     let raw = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let raw_str = raw.to_string_lossy();
     if let Some(stripped) = raw_str.strip_suffix(" (deleted)") {
@@ -924,40 +972,56 @@ fn linux_proc_exe(pid: u32) -> Option<PathBuf> {
     }
 }
 
-fn mcp_process_matches_host(pid: u32, cmd: &str, paths: &HostPaths) -> bool {
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn verified_process_exe(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+fn mcp_process_matches_host_with_exe(
+    cmd: &str,
+    verified_exe: Option<&Path>,
+    paths: &HostPaths,
+) -> bool {
     let installed_bin = paths.installed_binary_path();
     let target_bin = canonicalize_binary_path(&installed_bin);
 
-    // Handle paths containing spaces cleanly when argv0 matches raw or canonicalized binary path.
-    if command_starts_with_path_prefix(cmd, &installed_bin) {
-        let rest = &cmd[installed_bin.to_string_lossy().len()..];
-        return rest.split_whitespace().any(|tok| tok == "mcp");
-    }
-    if command_starts_with_path_prefix(cmd, &target_bin) {
-        let rest = &cmd[target_bin.to_string_lossy().len()..];
-        return rest.split_whitespace().any(|tok| tok == "mcp");
-    }
-
-    if !is_fireclick_mcp_command(cmd) {
-        return false;
-    }
-    let Some(argv0) = cmd.split_whitespace().next() else {
-        return false;
+    // 1. Verify executable identity strictly; fail closed whenever ambiguous.
+    let rest_after_prefix = if let Some(exe) = verified_exe {
+        if !exe.is_absolute() || canonicalize_binary_path(exe) != target_bin {
+            return false;
+        }
+        command_strip_path_prefix(cmd, &installed_bin)
+            .or_else(|| command_strip_path_prefix(cmd, &target_bin))
+            .or_else(|| command_strip_path_prefix(cmd, exe))
+    } else if let Some(rest) = command_strip_path_prefix(cmd, &installed_bin)
+        .or_else(|| command_strip_path_prefix(cmd, &target_bin))
+    {
+        if !installed_bin.is_absolute() && !target_bin.is_absolute() {
+            return false;
+        }
+        Some(rest)
+    } else {
+        let Some(argv0) = cmd.split_whitespace().next() else {
+            return false;
+        };
+        let argv0_path = Path::new(argv0);
+        if !argv0_path.is_absolute() || canonicalize_binary_path(argv0_path) != target_bin {
+            return false;
+        }
+        None
     };
 
-    if argv0.contains('/') || argv0.contains(std::path::MAIN_SEPARATOR) {
-        return canonicalize_binary_path(Path::new(argv0)) == target_bin;
+    // 2. Verify actual `mcp` subcommand position (rejects e.g. `fireclick ui --filter mcp`).
+    if let Some(rest) = rest_after_prefix {
+        is_mcp_subcommand_tokens(rest.split_whitespace())
+    } else {
+        is_mcp_subcommand_tokens(cmd.split_whitespace().skip(1))
     }
+}
 
-    #[cfg(target_os = "linux")]
-    if let Some(exe) = linux_proc_exe(pid) {
-        return canonicalize_binary_path(&exe) == target_bin;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = pid;
-
-    find_executable_in_path(argv0, &paths.path_env)
-        .is_some_and(|resolved| canonicalize_binary_path(&resolved) == target_bin)
+fn mcp_process_matches_host(pid: u32, cmd: &str, paths: &HostPaths) -> bool {
+    let exe = verified_process_exe(pid);
+    mcp_process_matches_host_with_exe(cmd, exe.as_deref(), paths)
 }
 
 pub fn inspect_mcp_processes_for_host(paths: &HostPaths) -> Vec<McpProcessStatus> {
@@ -1007,7 +1071,7 @@ fn is_fireclick_mcp_command(cmd: &str) -> bool {
     if bin_name != "fireclick" {
         return false;
     }
-    tokens.any(|tok| tok == "mcp")
+    is_mcp_subcommand_tokens(tokens)
 }
 
 pub fn check_latest_release(
@@ -1824,10 +1888,78 @@ fn reconcile_pi(paths: &HostPaths, plugin_root: &Path) -> Result<UpdateActionRes
     })
 }
 
-fn recycle_mcp_processes_for_host(paths: &HostPaths) -> usize {
-    let procs = inspect_mcp_processes_for_host(paths);
+struct TempDirCleanup(PathBuf);
+
+impl TempDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+enum PreparedBinary {
+    Skipped,
+    UpToDate {
+        detail: String,
+    },
+    DryRun {
+        detail: String,
+    },
+    Ready {
+        src_path: PathBuf,
+        cleanup: Option<TempDirCleanup>,
+        detail: String,
+    },
+}
+
+enum PreparedPlugins {
+    Skipped,
+    UpToDate {
+        detail: String,
+    },
+    Failed {
+        detail: String,
+    },
+    DryRun {
+        detail: String,
+    },
+    Ready {
+        stage_dir: TempDirCleanup,
+        detail: String,
+    },
+}
+
+fn process_command_matches(pid: u32, expected_cmd: &str) -> bool {
+    let Ok(output) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout).trim() == expected_cmd
+}
+
+fn recycle_captured_mcp_processes(procs: &[McpProcessStatus]) -> usize {
     let mut signaled = 0usize;
     for proc_info in procs {
+        // Guard against PID reuse between pre-replacement capture and SIGTERM delivery.
+        if !process_command_matches(proc_info.pid, &proc_info.command) {
+            continue;
+        }
         let status = Command::new("kill")
             .args(["-TERM", &proc_info.pid.to_string()])
             .status();
@@ -1853,7 +1985,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
     let previous_health = inspect_host_health(
         paths,
         env!("CARGO_PKG_VERSION"),
-        opts.check_only && opts.from_repo.is_none() && opts.version.is_none(),
+        opts.check_only && opts.from_repo.is_none() && !(opts.stage_only && opts.version.is_some()),
         opts.api_url.as_deref(),
     );
     let previous_version = previous_health
@@ -1936,7 +2068,6 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
 
     let mut actions = Vec::new();
     let mut binary_updated = false;
-    let mut binary_changed = false;
     let mut plugins_updated = false;
 
     let release_base = opts
@@ -1946,30 +2077,28 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{DEFAULT_RELEASE_DOWNLOAD_BASE}/{target_tag}"));
 
-    // 1. Update binary.
-    if !opts.plugins_only {
-        let dest_bin = paths.installed_binary_path();
-        let prev_bin_sha = file_sha256_hex(&dest_bin);
-        let prev_bin_exec = is_executable_file(&dest_bin);
+    // Phase 1: Prepare & validate requested binary and plugin artifacts BEFORE mutating disk,
+    // so a failing or skewed plugin bundle never leaves a half-applied binary or skipped MCP recycle.
+    let dest_bin = paths.installed_binary_path();
+    let prev_bin_sha = file_sha256_hex(&dest_bin);
+    let prev_bin_exec = is_executable_file(&dest_bin);
+
+    let prepared_binary = if opts.plugins_only {
+        PreparedBinary::Skipped
+    } else {
         let need_bin = opts.force
             || !previous_health.installed_binary_exists
             || !prev_bin_exec
             || previous_health.installed_binary_version.as_deref() != Some(target_version.as_str());
 
         if !need_bin {
-            actions.push(UpdateActionResult {
-                target: "binary".to_string(),
-                status: "up_to_date".to_string(),
+            PreparedBinary::UpToDate {
                 detail: format!("already at v{target_version}"),
-            });
+            }
         } else if opts.dry_run {
-            actions.push(UpdateActionResult {
-                target: "binary".to_string(),
-                status: "updated".to_string(),
+            PreparedBinary::DryRun {
                 detail: format!("[dry-run] would install v{target_version}"),
-            });
-            binary_updated = true;
-            binary_changed = true;
+            }
         } else if let Some(ref repo) = opts.from_repo {
             let repo_bin = repo.join("target/release/fireclick");
             if !is_executable_file(&repo_bin) {
@@ -1978,189 +2107,214 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
                     repo_bin.display()
                 )));
             }
-            let outcome = reconcile_binary_from_staged_file(
-                &repo_bin,
-                &dest_bin,
-                prev_bin_sha.as_deref(),
-                prev_bin_exec,
-                &target_version,
-                format!("installed v{target_version} from {}", repo_bin.display()),
-            )?;
-            binary_updated = outcome.binary_updated;
-            binary_changed = outcome.binary_changed;
-            actions.push(outcome.action);
+            let detail = format!("installed v{target_version} from {}", repo_bin.display());
+            PreparedBinary::Ready {
+                src_path: repo_bin,
+                cleanup: None,
+                detail,
+            }
         } else {
             let asset = platform_binary_asset()?;
             let archive_bytes =
                 download_verified_asset(&release_base, asset, MAX_BINARY_ARCHIVE_BYTES)?;
-            let stage_dir = paths
+            let stage_dir_path = paths
                 .fireclick_home
                 .join(format!(".update-bin-stage.{}", std::process::id()));
-            let extract_res = extract_tar_gz_safe(&archive_bytes, &stage_dir);
-            if let Err(err) = extract_res {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err(err);
+            if stage_dir_path.exists() {
+                let _ = fs::remove_dir_all(&stage_dir_path);
             }
-            let extracted_bin = stage_dir.join("fireclick");
+            let stage_cleanup = TempDirCleanup::new(stage_dir_path);
+            extract_tar_gz_safe(&archive_bytes, stage_cleanup.path())?;
+            let extracted_bin = stage_cleanup.path().join("fireclick");
             if !extracted_bin.is_file() {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return Err(CliError::Usage(format!(
                     "downloaded archive {asset} did not contain top-level `fireclick` binary"
                 )));
             }
-            let outcome_res = reconcile_binary_from_staged_file(
-                &extracted_bin,
+            PreparedBinary::Ready {
+                src_path: extracted_bin,
+                cleanup: Some(stage_cleanup),
+                detail: format!("downloaded & verified {asset} (v{target_version})"),
+            }
+        }
+    };
+
+    let staged_dir = paths.staged_plugins_dir();
+    let prepared_plugins = if opts.binary_only {
+        PreparedPlugins::Skipped
+    } else if let Some(ref repo) = opts.from_repo {
+        let need_plugins = opts.force
+            || previous_health.staged_plugins_version.as_deref() != Some(target_version.as_str());
+        if !need_plugins {
+            PreparedPlugins::UpToDate {
+                detail: format!("staged bundle already at v{target_version}"),
+            }
+        } else if opts.dry_run {
+            PreparedPlugins::DryRun {
+                detail: format!(
+                    "[dry-run] would stage plugins from {} into {} (v{target_version})",
+                    repo.display(),
+                    staged_dir.display()
+                ),
+            }
+        } else {
+            let stage_dir_path = paths
+                .fireclick_home
+                .join(format!("plugins.new.{}", std::process::id()));
+            if stage_dir_path.exists() {
+                let _ = fs::remove_dir_all(&stage_dir_path);
+            }
+            let stage_cleanup = TempDirCleanup::new(stage_dir_path);
+            stage_plugins_from_repo(repo, stage_cleanup.path())?;
+            validate_staged_plugin_bundle(
+                stage_cleanup.path(),
+                &target_version,
+                &format!("staged repo '{}'", repo.display()),
+            )?;
+            PreparedPlugins::Ready {
+                stage_dir: stage_cleanup,
+                detail: format!(
+                    "staged v{target_version} from {} into {}",
+                    repo.display(),
+                    staged_dir.display()
+                ),
+            }
+        }
+    } else if local_ahead_of_remote {
+        let staged_matches =
+            previous_health.staged_plugins_version.as_deref() == Some(target_version.as_str());
+        if staged_matches {
+            PreparedPlugins::UpToDate {
+                detail: format!("staged bundle already at v{target_version}"),
+            }
+        } else if opts.stage_only {
+            PreparedPlugins::Failed {
+                detail: format!(
+                    "local v{target_version} is ahead of latest published release and staged plugins do not match v{target_version}; pass --from-repo or wait for v{target_version} release"
+                ),
+            }
+        } else {
+            PreparedPlugins::UpToDate {
+                detail: format!(
+                    "local v{target_version} is ahead of latest published release; skipping older bundle"
+                ),
+            }
+        }
+    } else {
+        let need_plugins = opts.force
+            || previous_health.staged_plugins_version.as_deref() != Some(target_version.as_str());
+        if !need_plugins {
+            PreparedPlugins::UpToDate {
+                detail: format!("staged bundle already at v{target_version}"),
+            }
+        } else if opts.dry_run {
+            PreparedPlugins::DryRun {
+                detail: format!(
+                    "[dry-run] would stage {PLUGINS_ARCHIVE_ASSET} (v{target_version})"
+                ),
+            }
+        } else {
+            let archive_bytes = download_verified_asset(
+                &release_base,
+                PLUGINS_ARCHIVE_ASSET,
+                MAX_PLUGINS_ARCHIVE_BYTES,
+            )?;
+            let stage_dir_path = paths
+                .fireclick_home
+                .join(format!("plugins.new.{}", std::process::id()));
+            if stage_dir_path.exists() {
+                let _ = fs::remove_dir_all(&stage_dir_path);
+            }
+            let stage_cleanup = TempDirCleanup::new(stage_dir_path);
+            extract_tar_gz_safe(&archive_bytes, stage_cleanup.path())?;
+            validate_staged_plugin_bundle(
+                stage_cleanup.path(),
+                &target_version,
+                PLUGINS_ARCHIVE_ASSET,
+            )?;
+            PreparedPlugins::Ready {
+                stage_dir: stage_cleanup,
+                detail: format!("staged & verified {PLUGINS_ARCHIVE_ASSET} (v{target_version})"),
+            }
+        }
+    };
+
+    // Phase 2: Commit validated binary -> immediately recycle captured host-scoped stale MCP
+    // processes before any later fallible step -> atomically swap validated plugins.
+    let mut mcp_recycled = 0usize;
+    match prepared_binary {
+        PreparedBinary::Skipped => {}
+        PreparedBinary::UpToDate { detail } => {
+            actions.push(UpdateActionResult {
+                target: "binary".to_string(),
+                status: "up_to_date".to_string(),
+                detail,
+            });
+        }
+        PreparedBinary::DryRun { detail } => {
+            actions.push(UpdateActionResult {
+                target: "binary".to_string(),
+                status: "updated".to_string(),
+                detail,
+            });
+            binary_updated = true;
+        }
+        PreparedBinary::Ready {
+            src_path,
+            cleanup,
+            detail,
+        } => {
+            // Capture verified MCP PIDs while the prior binary's executable vnode is still intact.
+            let pre_replace_mcp_procs = inspect_mcp_processes_for_host(paths);
+            let outcome = reconcile_binary_from_staged_file(
+                &src_path,
                 &dest_bin,
                 prev_bin_sha.as_deref(),
                 prev_bin_exec,
                 &target_version,
-                format!("downloaded & verified {asset} (v{target_version})"),
-            );
-            let _ = fs::remove_dir_all(&stage_dir);
-            let outcome = outcome_res?;
+                detail,
+            )?;
             binary_updated = outcome.binary_updated;
-            binary_changed = outcome.binary_changed;
             actions.push(outcome.action);
+            if outcome.binary_changed {
+                mcp_recycled = recycle_captured_mcp_processes(&pre_replace_mcp_procs);
+            }
+            drop(cleanup);
         }
     }
 
-    // 2. Stage versioned plugins bundle into `~/.agents/fireclick/plugins` (both release and --from-repo)
-    //    so live harnesses never point directly at a mutable source checkout.
-    let staged_dir = paths.staged_plugins_dir();
-    if !opts.binary_only {
-        if let Some(ref repo) = opts.from_repo {
-            let need_plugins = opts.force
-                || previous_health.staged_plugins_version.as_deref()
-                    != Some(target_version.as_str());
-
-            if !need_plugins {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "up_to_date".to_string(),
-                    detail: format!("staged bundle already at v{target_version}"),
-                });
-            } else if opts.dry_run {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "updated".to_string(),
-                    detail: format!(
-                        "[dry-run] would stage plugins from {} into {} (v{target_version})",
-                        repo.display(),
-                        staged_dir.display()
-                    ),
-                });
-                plugins_updated = true;
-            } else {
-                let stage_dir = paths
-                    .fireclick_home
-                    .join(format!("plugins.new.{}", std::process::id()));
-                if stage_dir.exists() {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                }
-                if let Err(err) = stage_plugins_from_repo(repo, &stage_dir) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(err);
-                }
-                if let Err(err) = validate_staged_plugin_bundle(
-                    &stage_dir,
-                    &target_version,
-                    &format!("staged repo '{}'", repo.display()),
-                ) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(err);
-                }
-                swap_directory_atomically(&stage_dir, &staged_dir)?;
-                plugins_updated = true;
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "updated".to_string(),
-                    detail: format!(
-                        "staged v{target_version} from {} into {}",
-                        repo.display(),
-                        staged_dir.display()
-                    ),
-                });
-            }
-        } else if local_ahead_of_remote {
-            let staged_matches =
-                previous_health.staged_plugins_version.as_deref() == Some(target_version.as_str());
-            if staged_matches {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "up_to_date".to_string(),
-                    detail: format!("staged bundle already at v{target_version}"),
-                });
-            } else if opts.stage_only {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "failed".to_string(),
-                    detail: format!(
-                        "local v{target_version} is ahead of latest published release and staged plugins do not match v{target_version}; pass --from-repo or wait for v{target_version} release"
-                    ),
-                });
-            } else {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "up_to_date".to_string(),
-                    detail: format!(
-                        "local v{target_version} is ahead of latest published release; skipping older bundle"
-                    ),
-                });
-            }
-        } else {
-            let need_plugins = opts.force
-                || previous_health.staged_plugins_version.as_deref()
-                    != Some(target_version.as_str());
-
-            if !need_plugins {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "up_to_date".to_string(),
-                    detail: format!("staged bundle already at v{target_version}"),
-                });
-            } else if opts.dry_run {
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "updated".to_string(),
-                    detail: format!(
-                        "[dry-run] would stage {PLUGINS_ARCHIVE_ASSET} (v{target_version})"
-                    ),
-                });
-                plugins_updated = true;
-            } else {
-                let archive_bytes = download_verified_asset(
-                    &release_base,
-                    PLUGINS_ARCHIVE_ASSET,
-                    MAX_PLUGINS_ARCHIVE_BYTES,
-                )?;
-                let stage_dir = paths
-                    .fireclick_home
-                    .join(format!("plugins.new.{}", std::process::id()));
-                if stage_dir.exists() {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                }
-                if let Err(err) = extract_tar_gz_safe(&archive_bytes, &stage_dir) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(err);
-                }
-                if let Err(err) = validate_staged_plugin_bundle(
-                    &stage_dir,
-                    &target_version,
-                    PLUGINS_ARCHIVE_ASSET,
-                ) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(err);
-                }
-                swap_directory_atomically(&stage_dir, &staged_dir)?;
-                plugins_updated = true;
-                actions.push(UpdateActionResult {
-                    target: "plugins".to_string(),
-                    status: "updated".to_string(),
-                    detail: format!(
-                        "staged & verified {PLUGINS_ARCHIVE_ASSET} (v{target_version})"
-                    ),
-                });
-            }
+    match prepared_plugins {
+        PreparedPlugins::Skipped => {}
+        PreparedPlugins::UpToDate { detail } => {
+            actions.push(UpdateActionResult {
+                target: "plugins".to_string(),
+                status: "up_to_date".to_string(),
+                detail,
+            });
+        }
+        PreparedPlugins::Failed { detail } => {
+            actions.push(UpdateActionResult {
+                target: "plugins".to_string(),
+                status: "failed".to_string(),
+                detail,
+            });
+        }
+        PreparedPlugins::DryRun { detail } => {
+            actions.push(UpdateActionResult {
+                target: "plugins".to_string(),
+                status: "updated".to_string(),
+                detail,
+            });
+            plugins_updated = true;
+        }
+        PreparedPlugins::Ready { stage_dir, detail } => {
+            swap_directory_atomically(stage_dir.path(), &staged_dir)?;
+            plugins_updated = true;
+            actions.push(UpdateActionResult {
+                target: "plugins".to_string(),
+                status: "updated".to_string(),
+                detail,
+            });
         }
     }
     let effective_plugin_root = staged_dir;
@@ -2234,15 +2388,7 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
         });
     }
 
-    // 4. Gracefully signal stale local MCP processes ONLY when the installed binary actually changed,
-    //    strictly scoped to processes running this HostPaths installation's binary.
-    let mcp_recycled = if !opts.dry_run && !opts.plugins_only && binary_changed {
-        recycle_mcp_processes_for_host(paths)
-    } else {
-        0
-    };
-
-    // 5. Re-inspect final host health.
+    // 4. Re-inspect final host health.
     let mut final_health =
         inspect_host_health(paths, &target_version, false, opts.api_url.as_deref());
     if let Some(mut rem) = remote_status {
@@ -2348,13 +2494,13 @@ pub fn render_update_human(report: &UpdateReport) -> String {
         out.push_str(&render_install_health_human(&report.health));
         if report.health.all_ok {
             if report.stage_only {
-                out.push_str("Status: staged binary and plugins are up-to-date.\n");
+                out.push_str("Status: requested staged artifacts are up-to-date.\n");
             } else {
                 out.push_str("Status: up-to-date and all detected harnesses healthy.\n");
             }
         } else if report.stage_only {
             out.push_str(
-                "Status: staged binary or plugins need update (run `fireclick update --stage-only`).\n",
+                "Status: requested staged artifacts need update (run `fireclick update --stage-only`).\n",
             );
         } else {
             out.push_str("Status: update or harness repair needed (run `fireclick update`).\n");
@@ -2429,7 +2575,13 @@ mod tests {
     fn is_fireclick_mcp_command_matches_only_mcp_subcommand() {
         assert!(is_fireclick_mcp_command("/opt/fireclick/bin/fireclick mcp"));
         assert!(is_fireclick_mcp_command("fireclick --cwd /tmp/repo mcp"));
+        assert!(is_fireclick_mcp_command(
+            "fireclick --cwd=/tmp/repo --json --backend local mcp"
+        ));
         assert!(!is_fireclick_mcp_command("fireclick doctor"));
+        assert!(!is_fireclick_mcp_command("fireclick ui --filter mcp"));
+        assert!(!is_fireclick_mcp_command("fireclick --cwd mcp doctor"));
+        assert!(!is_fireclick_mcp_command("fireclick -- mcp"));
         assert!(!is_fireclick_mcp_command("node scripts/mcp.js"));
     }
 
@@ -2686,19 +2838,63 @@ mod tests {
 
         let cmd_a = format!("{} --cwd /tmp/repo mcp", bin_a.display());
         let cmd_b = format!("{} mcp", bin_b.display());
-        let cmd_non_mcp = format!("{} doctor", bin_a.display());
+        let cmd_ui_filter_mcp = format!("{} ui --filter mcp", bin_a.display());
+        let cmd_cwd_mcp_doctor = format!("{} --cwd mcp doctor", bin_a.display());
 
-        assert!(mcp_process_matches_host(999_991, &cmd_a, &paths_a));
-        assert!(!mcp_process_matches_host(999_991, &cmd_b, &paths_a));
-        assert!(!mcp_process_matches_host(999_991, &cmd_a, &paths_b));
-        assert!(!mcp_process_matches_host(999_991, &cmd_non_mcp, &paths_a));
+        // Absolute path match (including paths with spaces) without kernel exe still requires mcp subcommand position.
+        assert!(mcp_process_matches_host_with_exe(&cmd_a, None, &paths_a));
+        assert!(!mcp_process_matches_host_with_exe(&cmd_b, None, &paths_a));
+        assert!(!mcp_process_matches_host_with_exe(&cmd_a, None, &paths_b));
+        assert!(!mcp_process_matches_host_with_exe(
+            &cmd_ui_filter_mcp,
+            None,
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_with_exe(
+            &cmd_cwd_mcp_doctor,
+            None,
+            &paths_a
+        ));
 
-        // Bare `fireclick mcp` resolves strictly via `paths.path_env` to `paths.installed_binary_path()`.
-        assert!(mcp_process_matches_host(999_992, "fireclick mcp", &paths_a));
-        assert!(!mcp_process_matches_host(
-            999_992,
+        // Fail closed when executable identity is relative or bare without kernel-verified exe
+        // (never guess against updater cwd or updater PATH).
+        assert!(!mcp_process_matches_host_with_exe(
+            "./fireclick mcp",
+            None,
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_with_exe(
             "fireclick mcp",
-            &paths_b
+            None,
+            &paths_a
+        ));
+
+        // Kernel-verified executable identity accepts bare/relative argv0 ONLY when exe matches target_bin,
+        // and overrides spoofed argv0 when exe belongs to another installation.
+        assert!(mcp_process_matches_host_with_exe(
+            "fireclick mcp",
+            Some(&bin_a),
+            &paths_a
+        ));
+        assert!(mcp_process_matches_host_with_exe(
+            "./fireclick --json mcp",
+            Some(&bin_a),
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_with_exe(
+            "fireclick ui --filter mcp",
+            Some(&bin_a),
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_with_exe(
+            "fireclick mcp",
+            Some(&bin_b),
+            &paths_a
+        ));
+        assert!(!mcp_process_matches_host_with_exe(
+            &cmd_a,
+            Some(&bin_b),
+            &paths_a
         ));
     }
 }
