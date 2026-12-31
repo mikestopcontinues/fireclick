@@ -365,64 +365,34 @@ export function normalizeRoamModelKey(raw: string): string {
   return norm;
 }
 
-export function inferRoamModelFamily(providerOrFull: string, modelId?: string): string {
-  const rawProvider = providerOrFull.trim().toLowerCase().replace(/^~+/, "");
-  const directProvider =
-    modelId === undefined && rawProvider.includes("/")
-      ? rawProvider.slice(0, rawProvider.indexOf("/"))
-      : rawProvider;
-  const rawModel =
-    modelId !== undefined
-      ? modelId.trim().toLowerCase()
-      : rawProvider.includes("/")
-        ? rawProvider.slice(rawProvider.indexOf("/") + 1)
-        : rawProvider;
+const MULTI_VENDOR_CLOUD_PROVIDERS = new Set<string>([
+  "google-vertex",
+  "vertex",
+  "agy",
+  "antigravity",
+  "openrouter",
+  "amazon-bedrock",
+  "bedrock",
+  "azure",
+  "azure-openai-responses",
+  "vercel-ai-gateway",
+  "litellm",
+  "together",
+  "fireworks",
+  "github-copilot",
+]);
 
-  if (directProvider.length > 0 && !AGGREGATOR_PROVIDERS.has(directProvider)) {
-    switch (directProvider) {
-      case "anthropic":
-        return "anthropic";
-      case "google":
-      case "google-ai-ultra":
-      case "google-vertex":
-      case "google-gemini-cli":
-      case "google-antigravity":
-        return "google";
-      case "openai":
-      case "openai-codex":
-        return "openai";
-      case "x-ai":
-      case "xai":
-        return "xai";
-      case "deepseek":
-        return "deepseek";
-      case "qwen":
-      case "alibaba":
-        return "qwen";
-      case "mistralai":
-      case "mistral":
-        return "mistral";
-      case "meta-llama":
-      case "meta":
-        return "meta";
-      case "moonshotai":
-      case "moonshot":
-        return "moonshot";
-      case "z-ai":
-      case "zhipu":
-        return "zhipu";
-      default:
-        break;
-    }
-  }
-
-  if (rawModel.includes("/")) {
-    const nestedProv = rawModel.slice(0, rawModel.indexOf("/"));
-    const nestedFam = inferRoamModelFamily(nestedProv, rawModel.slice(rawModel.indexOf("/") + 1));
+function inferRoamModelLineageFromKey(rawModel: string): string {
+  const lower = rawModel.trim().toLowerCase();
+  if (lower.includes("/")) {
+    const slash = lower.indexOf("/");
+    const nestedProv = lower.slice(0, slash);
+    const nestedTail = lower.slice(slash + 1);
+    const nestedFam = inferRoamModelFamily(nestedProv, nestedTail);
     if (nestedFam !== "other") return nestedFam;
   }
 
-  const key = normalizeRoamModelKey(rawModel);
+  const key = normalizeRoamModelKey(lower);
   if (key.startsWith("claude")) return "anthropic";
   if (
     key.startsWith("gpt-") ||
@@ -453,7 +423,110 @@ export function inferRoamModelFamily(providerOrFull: string, modelId?: string): 
   ) {
     return "google";
   }
+  for (const seg of key.split("-")) {
+    switch (seg) {
+      case "claude":
+      case "anthropic":
+        return "anthropic";
+      case "gpt":
+      case "codex":
+      case "openai":
+      case "o1":
+      case "o3":
+      case "o4":
+        return "openai";
+      case "grok":
+      case "xai":
+        return "xai";
+      case "deepseek":
+        return "deepseek";
+      case "qwen":
+        return "qwen";
+      case "kimi":
+      case "moonshot":
+        return "moonshot";
+      case "mistral":
+      case "codestral":
+        return "mistral";
+      case "llama":
+      case "muse":
+        return "meta";
+      case "glm":
+      case "zhipu":
+        return "zhipu";
+      default:
+        break;
+    }
+  }
   return "other";
+}
+
+function directProviderFamily(provider: string): string | null {
+  switch (provider) {
+    case "anthropic":
+      return "anthropic";
+    case "google":
+    case "google-ai-ultra":
+    case "google-gemini-cli":
+      return "google";
+    case "openai":
+    case "openai-codex":
+      return "openai";
+    case "x-ai":
+    case "xai":
+      return "xai";
+    case "deepseek":
+      return "deepseek";
+    case "qwen":
+    case "alibaba":
+      return "qwen";
+    case "mistralai":
+    case "mistral":
+      return "mistral";
+    case "meta-llama":
+    case "meta":
+      return "meta";
+    case "moonshotai":
+    case "moonshot":
+      return "moonshot";
+    case "z-ai":
+    case "zhipu":
+      return "zhipu";
+    default:
+      return null;
+  }
+}
+
+export function inferRoamModelFamily(providerOrFull: string, modelId?: string): string {
+  const rawProvider = providerOrFull.trim().toLowerCase().replace(/^~+/, "");
+  const hasSlash = modelId === undefined && rawProvider.includes("/");
+  const directProvider =
+    modelId !== undefined ? rawProvider : hasSlash ? rawProvider.slice(0, rawProvider.indexOf("/")) : "";
+  const rawModel =
+    modelId !== undefined
+      ? modelId.trim().toLowerCase()
+      : hasSlash
+        ? rawProvider.slice(rawProvider.indexOf("/") + 1)
+        : rawProvider;
+
+  const modelLineage = inferRoamModelLineageFromKey(rawModel);
+
+  if (directProvider.length > 0) {
+    // Multi-vendor hosting clouds (`google-vertex`, `amazon-bedrock`, `openrouter`, etc.) serve
+    // models across families; resolve strictly from model lineage (failing closed to `"other"`).
+    if (MULTI_VENDOR_CLOUD_PROVIDERS.has(directProvider) || AGGREGATOR_PROVIDERS.has(directProvider)) {
+      return modelLineage;
+    }
+    const provFam = directProviderFamily(directProvider);
+    if (provFam !== null) {
+      if (modelLineage === "other") return provFam;
+      // Conflicting direct provider vs recognizable model lineage (e.g. `google/claude-opus-5-6`)
+      // is ambiguous — fail closed to `"other"`.
+      return modelLineage === provFam ? provFam : "other";
+    }
+  }
+
+  return modelLineage;
 }
 
 function isReadOnlyRoamToolsAllowlist(rawTools: unknown): boolean {
@@ -474,9 +547,9 @@ function isReadOnlyRoamToolsAllowlist(rawTools: unknown): boolean {
 }
 
 export interface RoamRoutePolicy {
-  readonly allowed_models?: readonly string[] | undefined;
-  readonly denied_models?: readonly string[] | undefined;
-  readonly allowed_families?: readonly string[] | undefined;
+  readonly allowed_models: readonly string[];
+  readonly denied_models: readonly string[];
+  readonly allowed_families: readonly string[];
 }
 
 export function globMatchesCaseInsensitive(pattern: string, text: string): boolean {
@@ -508,49 +581,65 @@ export function globMatchesCaseInsensitive(pattern: string, text: string): boole
   return pi === pat.length;
 }
 
-function parseRoutePolicy(raw: unknown): RoamRoutePolicy | undefined {
-  if (!isRecord(raw)) return undefined;
-  const toStringList = (v: unknown): string[] =>
-    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+function parseValidatedStringArray(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") return null;
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Validates the mandatory wire-boundary `[model_routing]` policy carried on `fireclick models route`
+ * JSON responses. Returns `null` when missing or malformed so automatic routing fails closed.
+ */
+export function parseValidatedRoutePolicy(raw: unknown): RoamRoutePolicy | null {
+  if (!isRecord(raw)) return null;
+  const allowedModels = parseValidatedStringArray(raw["allowed_models"]);
+  const deniedModels = parseValidatedStringArray(raw["denied_models"]);
+  const allowedFamilies = parseValidatedStringArray(raw["allowed_families"]);
+  if (allowedModels === null || deniedModels === null || allowedFamilies === null) {
+    return null;
+  }
   return {
-    allowed_models: toStringList(raw["allowed_models"]),
-    denied_models: toStringList(raw["denied_models"]),
-    allowed_families: toStringList(raw["allowed_families"]),
+    allowed_models: allowedModels,
+    denied_models: deniedModels,
+    allowed_families: allowedFamilies,
   };
 }
 
 function isConcreteRoamModelAllowedByPolicy(
   model: RoamAvailableModel,
-  policy: RoamRoutePolicy | undefined,
+  policy: RoamRoutePolicy,
 ): boolean {
-  if (policy === undefined) return true;
   const fullId = `${model.provider}/${model.id}`.trim().toLowerCase();
   const rawId = model.id.trim().toLowerCase();
   const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
   const normKey = normalizeRoamModelKey(model.id);
   const candidates = [fullId, rawId, shortId, normKey].filter((c) => c.length > 0);
 
-  const deniedModels = policy.denied_models ?? [];
   if (
-    deniedModels.some((pat) => candidates.some((cand) => globMatchesCaseInsensitive(pat, cand)))
+    policy.denied_models.some((pat) =>
+      candidates.some((cand) => globMatchesCaseInsensitive(pat, cand)),
+    )
   ) {
     return false;
   }
 
-  const allowedModels = policy.allowed_models ?? [];
   if (
-    allowedModels.length > 0 &&
-    !allowedModels.some((pat) =>
+    policy.allowed_models.length > 0 &&
+    !policy.allowed_models.some((pat) =>
       [fullId, rawId, shortId].some((cand) => globMatchesCaseInsensitive(pat, cand)),
     )
   ) {
     return false;
   }
 
-  const allowedFamilies = policy.allowed_families ?? [];
-  if (allowedFamilies.length > 0) {
+  if (policy.allowed_families.length > 0) {
     const fam = inferRoamModelFamily(model.provider, model.id);
-    if (!allowedFamilies.some((pat) => globMatchesCaseInsensitive(pat, fam))) {
+    if (!policy.allowed_families.some((pat) => globMatchesCaseInsensitive(pat, fam))) {
       return false;
     }
   }
@@ -700,25 +789,42 @@ type RoamCostState =
   | { readonly kind: "paid"; readonly effPer1m: number }
   | { readonly kind: "unknown" };
 
+function readNonNegativeRate(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return raw;
+}
+
 function classifyRoamEffectiveCost(model: RoamAvailableModel | undefined): RoamCostState {
   const cost = model?.cost;
   if (cost === undefined) return { kind: "unknown" };
-  const input =
-    typeof cost.input === "number" && Number.isFinite(cost.input) && cost.input >= 0
-      ? cost.input
-      : undefined;
-  if (input === undefined) return { kind: "unknown" };
-  const output =
-    typeof cost.output === "number" && Number.isFinite(cost.output) && cost.output >= 0
-      ? cost.output
-      : input * 4;
-  const cacheRead =
-    typeof cost.cacheRead === "number" && Number.isFinite(cost.cacheRead) && cost.cacheRead >= 0
-      ? cost.cacheRead
-      : input * 0.1;
-  const eff = 0.8 * cacheRead + 0.1 * input + 0.1 * output;
-  if (!Number.isFinite(eff) || eff < 0) return { kind: "unknown" };
-  return eff === 0 ? { kind: "zero" } : { kind: "paid", effPer1m: eff };
+  // Require BOTH input and output to be valid finite non-negative numbers; any missing/negative
+  // or invalid optional rate (`cacheRead`, `cacheWrite`) fails closed to `"unknown"`.
+  const input = readNonNegativeRate(cost.input);
+  const output = readNonNegativeRate(cost.output);
+  if (input === null || output === null) return { kind: "unknown" };
+
+  let cacheRead = 0;
+  if (cost.cacheRead !== undefined) {
+    const parsed = readNonNegativeRate(cost.cacheRead);
+    if (parsed === null) return { kind: "unknown" };
+    cacheRead = parsed;
+  }
+  let cacheWrite = 0;
+  if (cost.cacheWrite !== undefined) {
+    const parsed = readNonNegativeRate(cost.cacheWrite);
+    if (parsed === null) return { kind: "unknown" };
+    cacheWrite = parsed;
+  }
+
+  // Strict proof of zero billing: EVERY applicable billing dimension must be explicitly zero.
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) {
+    return { kind: "zero" };
+  }
+
+  const effectiveCacheRead = cost.cacheRead !== undefined ? cacheRead : input * 0.1;
+  const eff = 0.8 * effectiveCacheRead + 0.1 * input + 0.1 * output + 0.05 * cacheWrite;
+  if (!Number.isFinite(eff) || eff <= 0) return { kind: "unknown" };
+  return { kind: "paid", effPer1m: eff };
 }
 
 function isCostEligibleForBoundedRole(
@@ -773,9 +879,15 @@ export function selectRoamModelChoiceFromRoute(
     readonly clampThinkingLevel?:
       | ((model: RoamAvailableModel, level: RoamThinkingLevel) => RoamThinkingLevel)
       | undefined;
+    readonly isExpired?: (() => boolean) | undefined;
   },
 ): RoamModelChoice | null {
   if (!isRecord(route) || availableModels.length === 0) return null;
+  if (options?.isExpired?.() === true) return null;
+
+  // Fail closed when route policy is missing or malformed at the wire boundary.
+  const policy = parseValidatedRoutePolicy(route["policy"]);
+  if (policy === null) return null;
 
   const currentFamily =
     currentModel !== undefined
@@ -786,8 +898,6 @@ export function selectRoamModelChoiceFromRoute(
     return null;
   }
   const requireCrossFamily = role === "critic";
-
-  const policy = parseRoutePolicy(route["policy"]);
 
   const candidates: Record<string, unknown>[] = [];
   if (isRecord(route["recommended"])) {
@@ -803,7 +913,7 @@ export function selectRoamModelChoiceFromRoute(
   if (candidates.length === 0) return null;
 
   const safeGetModel = (provider: string, id: string): RoamAvailableModel | undefined => {
-    if (options?.getModel === undefined) return undefined;
+    if (options?.getModel === undefined || options.isExpired?.() === true) return undefined;
     try {
       return options.getModel(provider, id);
     } catch {
@@ -811,15 +921,15 @@ export function selectRoamModelChoiceFromRoute(
     }
   };
 
-  const verifiedPool = availableModels.filter((m) => {
-    if (m.provider.trim().length === 0 || m.id.trim().length === 0) return false;
-    if (!isConcreteRoamModelAllowedByPolicy(m, policy)) return false;
-    if (options?.getModel !== undefined) {
-      return safeGetModel(m.provider, m.id) !== undefined;
-    }
-    return true;
-  });
-  if (verifiedPool.length === 0) return null;
+  const verifiedPool: RoamAvailableModel[] = [];
+  for (const m of availableModels) {
+    if (options?.isExpired?.() === true) return null;
+    if (m.provider.trim().length === 0 || m.id.trim().length === 0) continue;
+    if (!isConcreteRoamModelAllowedByPolicy(m, policy)) continue;
+    if (options?.getModel !== undefined && safeGetModel(m.provider, m.id) === undefined) continue;
+    verifiedPool.push(m);
+  }
+  if (verifiedPool.length === 0 || options?.isExpired?.() === true) return null;
 
   const parentModelObj =
     currentModel !== undefined
@@ -830,6 +940,7 @@ export function selectRoamModelChoiceFromRoute(
             m.id.toLowerCase() === currentModel.modelId.toLowerCase(),
         ))
       : undefined;
+  if (options?.isExpired?.() === true) return null;
   const parentCost = classifyRoamEffectiveCost(parentModelObj);
 
   const byKey = new Map<string, RoamAvailableModel[]>();
@@ -860,6 +971,7 @@ export function selectRoamModelChoiceFromRoute(
   };
 
   for (const cand of candidates) {
+    if (options?.isExpired?.() === true) return null;
     const sources = Array.isArray(cand["sources"]) ? cand["sources"] : [];
     const effortRaw = typeof cand["effort"] === "string" ? cand["effort"] : "medium";
     if (sources.includes("system1-decisions") || effortRaw === "0-tok") {
@@ -890,16 +1002,6 @@ export function selectRoamModelChoiceFromRoute(
       if (requireCrossFamily) {
         const fam = inferRoamModelFamily(m.provider, m.id);
         if (fam === "other" || fam === currentFamily) return;
-      }
-      // Without explicit launch authorization, never let a `-preview` concrete model satisfy a
-      // non-preview base canonical key when policy is absent (and policy already enforces globs).
-      if (
-        !fromExplicitLaunch &&
-        policy === undefined &&
-        !isStrictNonPreviewMatch(m.id, canonicalKey) &&
-        m.id.toLowerCase().includes("preview")
-      ) {
-        return;
       }
       seenExact.add(exactKey);
       matches.push(m);
@@ -934,8 +1036,12 @@ export function selectRoamModelChoiceFromRoute(
 
     const desiredThinking = normalizeRoamThinkingLevel(effortRaw);
     for (const matched of matches) {
-      if (role !== "critic" && currentModel !== undefined) {
+      if (options?.isExpired?.() === true) return null;
+      if (role !== "critic") {
+        // Always apply the billing guard for bounded roles, even when parent metadata is absent
+        // (unknown parent cost + different provider permits only proven zero-billing candidates).
         const sameProvider =
+          currentModel !== undefined &&
           matched.provider.toLowerCase() === currentModel.provider.toLowerCase();
         const candCost = classifyRoamEffectiveCost(matched);
         if (!isCostEligibleForBoundedRole(parentCost, candCost, sameProvider)) {
@@ -954,6 +1060,7 @@ export function selectRoamModelChoiceFromRoute(
         thinking = "off";
       }
 
+      if (options?.isExpired?.() === true) return null;
       return {
         provider: matched.provider,
         model: matched.id,
@@ -2103,7 +2210,7 @@ export class FireclickRoamBridge<TContext = unknown> {
         remainingMs,
         opCtx,
       );
-      if (!routeRes.ok || routeRes.output === null) {
+      if (!routeRes.ok || routeRes.output === null || this.#now() >= deadlineAt) {
         return { currentModel, rewrittenArgs: undefined };
       }
 
@@ -2118,9 +2225,10 @@ export class FireclickRoamBridge<TContext = unknown> {
               ? (provider, id) => api.models?.getModel?.(provider, id)
               : undefined,
           clampThinkingLevel: this.#runtime.clampThinkingLevel,
+          isExpired: () => this.#now() >= deadlineAt,
         },
       );
-      if (chosen === null) {
+      if (chosen === null || this.#now() >= deadlineAt) {
         return { currentModel, rewrittenArgs: undefined };
       }
       return {

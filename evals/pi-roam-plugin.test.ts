@@ -1987,8 +1987,10 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     ];
 
     // 3. Falls through unavailable recommended candidate to Pareto alternative, preferring parent provider.
+    const openPolicy = { allowed_models: [], denied_models: [], allowed_families: [] };
     const execChoice = selectRoamModelChoiceFromRoute(
       {
+        policy: openPolicy,
         recommended: {
           canonical_key: "gemini-4-hydrogen",
           family: "google",
@@ -2017,6 +2019,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     // 4. Non-reasoning model clamps thinking to "off" (and honors custom clampThinkingLevel).
     const scoutChoice = selectRoamModelChoiceFromRoute(
       {
+        policy: openPolicy,
         recommended: {
           canonical_key: "gemini-3-8-flash",
           family: "google",
@@ -2038,6 +2041,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     // 5. Critic enforces cross-family separation and prefers direct provider over openrouter.
     const criticChoice = selectRoamModelChoiceFromRoute(
       {
+        policy: openPolicy,
         recommended: {
           canonical_key: "gemini-4-neon",
           family: "google",
@@ -2069,6 +2073,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     // 6. Never upgrades a cheaper parent (`gemini-3-8-flash`) to a costlier executor (`gemini-helium`).
     const noUpgrade = selectRoamModelChoiceFromRoute(
       {
+        policy: openPolicy,
         recommended: {
           canonical_key: "gemini-helium",
           family: "google",
@@ -2086,6 +2091,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     // 7. Skips models not offered by `getModel`.
     const filteredOut = selectRoamModelChoiceFromRoute(
       {
+        policy: openPolicy,
         recommended: {
           canonical_key: "gemini-helium",
           family: "google",
@@ -2110,8 +2116,45 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       thinking: "high",
     });
 
-    // 8. Concrete policy enforcement rejects `*preview*` concrete models even if normalized key
-    //    matches base `gemini-helium`, AND rejects provider-qualified `openrouter/*` denials!
+    // 8. Mandatory validated policy: missing or malformed `policy` MUST fail closed (`null`),
+    //    and concrete denials (`*preview*`, `openrouter/*`) reject matching concrete models!
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        available,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "missing policy must fail closed",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: { denied_models: "openrouter/*", allowed_models: [], allowed_families: [] },
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        available,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "malformed non-array policy field must fail closed",
+    );
     const previewOnlyPool: RoamAvailableModel[] = [
       {
         provider: "google-ai-ultra",
@@ -2155,24 +2198,6 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
             sources: ["openrouter"],
           },
           alternatives: [],
-        },
-        "executor",
-        previewOnlyPool,
-        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
-      ),
-      null,
-      "even without policy, unverified -preview concrete model must not match base canonical_key",
-    );
-    assert.equal(
-      selectRoamModelChoiceFromRoute(
-        {
-          recommended: {
-            canonical_key: "gemini-helium",
-            family: "google",
-            effort: "xhigh",
-            sources: ["openrouter"],
-          },
-          alternatives: [],
           policy: { denied_models: ["openrouter/*"], allowed_models: [], allowed_families: [] },
         },
         "executor",
@@ -2190,10 +2215,41 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "provider-qualified denial openrouter/* must reject openrouter/google/gemini-helium",
     );
 
-    // 9. Critic fails closed when parent model metadata is missing or family is unknown!
+    // 9. Critic fails closed on missing/unknown parent AND Vertex-hosted Claude resolves as
+    //    `anthropic` (rejecting same-family Anthropic Claude critic!).
+    assert.equal(inferRoamModelFamily("google-vertex", "claude-opus-5-6"), "anthropic");
+    assert.equal(inferRoamModelFamily("google-vertex", "gemini-4-neon"), "google");
+    assert.equal(inferRoamModelFamily("google", "claude-opus-5-6"), "other");
     assert.equal(
       selectRoamModelChoiceFromRoute(
         {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "claude-fable-5",
+            family: "anthropic",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        [
+          {
+            provider: "anthropic",
+            id: "claude-fable-5",
+            reasoning: true,
+            cost: { input: 5, output: 25, cacheRead: 0.5 },
+          },
+        ],
+        { provider: "google-vertex", modelId: "claude-opus-5-6" },
+      ),
+      null,
+      "Vertex-hosted Claude parent must NEVER receive an Anthropic Claude critic",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
           recommended: {
             canonical_key: "gpt-6-3-astra",
             family: "openai",
@@ -2212,6 +2268,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     assert.equal(
       selectRoamModelChoiceFromRoute(
         {
+          policy: openPolicy,
           recommended: {
             canonical_key: "gpt-6-3-astra",
             family: "openai",
@@ -2228,25 +2285,67 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "critic must fail closed when parent family is unknown",
     );
 
-    // 10. Zero-cost subscription parent NEVER switches to a paid metered OpenRouter provider,
-    //     while a zero-cost candidate on the subscription provider IS eligible!
-    const zeroSubParentAndPaidOpenRouter: RoamAvailableModel[] = [
-      {
-        provider: "google-ai-ultra",
-        id: "gemini-4-neon",
-        reasoning: true,
-        cost: { input: 0, output: 0, cacheRead: 0 },
-      },
+    // 10. Strict zero-billing proof & unknown-parent billing guard:
+    //     Rejects cacheWrite-only charges, incomplete `{ input: 0 }`, negative output rates,
+    //     and metered switches when parent metadata is absent!
+    const zeroSubParent: RoamAvailableModel = {
+      provider: "google-ai-ultra",
+      id: "gemini-4-neon",
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const hazardousCandidates: RoamAvailableModel[] = [
       {
         provider: "openrouter",
         id: "google/gemini-helium",
         reasoning: true,
         cost: { input: 15.0, output: 60.0, cacheRead: 1.5 },
       },
+      {
+        provider: "google",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 5.0 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: 0 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: 0, output: -1 },
+      },
     ];
+    for (const badCand of hazardousCandidates) {
+      assert.equal(
+        selectRoamModelChoiceFromRoute(
+          {
+            policy: openPolicy,
+            recommended: {
+              canonical_key: "gemini-helium",
+              family: "google",
+              effort: "xhigh",
+              sources: ["openrouter"],
+            },
+            alternatives: [],
+          },
+          "executor",
+          [zeroSubParent, badCand],
+          { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+        ),
+        null,
+        `zero-cost parent must reject unsafe pricing candidate ${JSON.stringify(badCand.cost)}`,
+      );
+    }
+    // Absent parent metadata must NEVER allow switching onto a metered external provider!
     assert.equal(
       selectRoamModelChoiceFromRoute(
         {
+          policy: openPolicy,
           recommended: {
             canonical_key: "gemini-helium",
             family: "google",
@@ -2256,14 +2355,22 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           alternatives: [],
         },
         "executor",
-        zeroSubParentAndPaidOpenRouter,
-        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+        [
+          {
+            provider: "openrouter",
+            id: "google/gemini-helium",
+            reasoning: true,
+            cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+          },
+        ],
+        undefined,
       ),
       null,
-      "zero-cost subscription parent must never auto-switch to paid metered provider",
+      "missing parent metadata must never auto-switch bounded worker onto metered OpenRouter",
     );
     const zeroSubWithZeroHelium = selectRoamModelChoiceFromRoute(
       {
+        policy: openPolicy,
         recommended: {
           canonical_key: "gemini-helium",
           family: "google",
@@ -2274,12 +2381,12 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       },
       "executor",
       [
-        ...zeroSubParentAndPaidOpenRouter,
+        zeroSubParent,
         {
           provider: "google-ai-ultra",
           id: "gemini-helium",
           reasoning: true,
-          cost: { input: 0, output: 0, cacheRead: 0 },
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         },
       ],
       { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
@@ -2698,6 +2805,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
                 options.onStdout(
                   new TextEncoder().encode(
                     JSON.stringify({
+                      policy: { allowed_models: [], denied_models: [], allowed_families: [] },
                       recommended: {
                         canonical_key: "gemini-helium",
                         family: "google",
@@ -2778,15 +2886,101 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       assert.deepEqual(throwRes, { block: "blocked by policy after registry failure" });
       assert.equal(hookRanAfterThrow, true);
 
-      // 9. Real compiled CLI `--cache-only --prompt` fails cleanly (forbids online classification),
-      //    and `--cache-only` under empty PATH marks `cache_hit: false` and drops missing CLIs.
-      const cacheOnlyPrompt = spawnSync(
-        fcBin,
-        ["--cwd", repo, "models", "route", "--cache-only", "--prompt", "debug race", "--json"],
-        { cwd: repo, env: envVars, encoding: "utf8" },
+      // 8b. Synchronous selection exceeding `autoRouteMs` deadline MUST NOT commit a rewrite.
+      let fakeNow = 1_000;
+      const slowSyncStarter: RoamMachineProcessStarter<undefined> = {
+        start: async (_env, options) => {
+          let resolveExit!: (code: number) => void;
+          const exited = new Promise<number>((res) => {
+            resolveExit = res;
+          });
+          return {
+            write(_data) {},
+            closeStdin() {
+              if (options.argv.includes("hook")) {
+                options.onStdout(new TextEncoder().encode("{}"));
+              } else {
+                options.onStdout(
+                  new TextEncoder().encode(
+                    JSON.stringify({
+                      policy: { allowed_models: [], denied_models: [], allowed_families: [] },
+                      recommended: {
+                        canonical_key: "gemini-helium",
+                        family: "google",
+                        effort: "high",
+                        sources: ["openrouter"],
+                      },
+                      alternatives: [],
+                    }),
+                  ),
+                );
+              }
+              resolveExit(0);
+            },
+            close() {
+              resolveExit(-1);
+            },
+            exited,
+          };
+        },
+      };
+      const slowSyncBridge = new FireclickRoamBridge<undefined>({
+        sessionId: "roam-slow-sync",
+        memoKey: "fireclick.harness.turn-brief",
+        resolveEnv: async () => env,
+        getStarter: () => slowSyncStarter,
+        now: () => fakeNow,
+        timeouts: { autoRouteMs: 40, beforeToolMs: 500 },
+        autoRoute: true,
+      });
+      const slowSyncApi: RoamHookApiLike<undefined> = {
+        ...createMockHookApi("task-slow-sync", "conv-slow-sync", {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        }),
+        models: {
+          getAvailable: async () => availableModels,
+          getModel: (p, id) => {
+            fakeNow += 50; // exceeds 40ms budget during synchronous selection!
+            return availableModels.find((m) => m.provider === p && m.id === id);
+          },
+        },
+      };
+      const slowSyncRes = await slowSyncBridge.beforeTool(
+        {
+          id: "spawn-slow-sync",
+          name: "pi__subagents__tools__spawn",
+          arguments: { name: "fix-auth", task: "Fix bug", model: null },
+        },
+        slowSyncApi,
+        undefined,
       );
-      assert.notEqual(cacheOnlyPrompt.status, 0, "--cache-only --prompt must be rejected");
-      assert.match(cacheOnlyPrompt.stderr, /--cache-only/);
+      assert.equal(
+        slowSyncRes,
+        undefined,
+        "expired synchronous selection must not commit argument rewrite",
+      );
+
+      // 9. Real compiled CLI `--cache-only` rejects `--prompt` (even empty) and `--prompt-file`
+      //    (even nonexistent, before filesystem reads), and empty PATH marks `cache_hit: false`.
+      for (const badArgs of [
+        ["--cwd", repo, "models", "route", "--cache-only", "--prompt", "debug race", "--json"],
+        ["--cwd", repo, "models", "route", "--cache-only", "--prompt", "   ", "--json"],
+        [
+          "--cwd",
+          repo,
+          "models",
+          "route",
+          "--cache-only",
+          "--prompt-file",
+          join(tmp, "does-not-exist.txt"),
+          "--json",
+        ],
+      ]) {
+        const res = spawnSync(fcBin, badArgs, { cwd: repo, env: envVars, encoding: "utf8" });
+        assert.notEqual(res.status, 0, `${badArgs.join(" ")} must be rejected`);
+        assert.match(res.stderr, /--cache-only/);
+      }
 
       const cacheOnlyEmptyPath = spawnSync(
         fcBin,

@@ -2030,25 +2030,127 @@ export function createFireclickPiExtension(
       return piIdx === pat.length;
     };
 
-    const isConcretePiModelAllowed = (m: PiModelLike, rec: Record<string, unknown>): boolean => {
+    const parseValidatedPiStringArray = (raw: unknown): readonly string[] | null => {
+      if (!Array.isArray(raw)) return null;
+      const out: string[] = [];
+      for (const item of raw) {
+        if (typeof item !== "string") return null;
+        out.push(item);
+      }
+      return out;
+    };
+
+    const inferPiModelFamily = (provider: string | undefined, rawId: string): string => {
+      const prov = (provider ?? "").trim().toLowerCase().replace(/^~+/, "");
+      const key = normalizeKey(rawId);
+      let modelFam = "other";
+      if (key.startsWith("claude")) modelFam = "anthropic";
+      else if (
+        key.startsWith("gpt-") ||
+        key.startsWith("o1") ||
+        key.startsWith("o3") ||
+        key.startsWith("o4") ||
+        key.startsWith("codex")
+      ) {
+        modelFam = "openai";
+      } else if (key.startsWith("grok")) modelFam = "xai";
+      else if (key.startsWith("deepseek")) modelFam = "deepseek";
+      else if (key.startsWith("qwen")) modelFam = "qwen";
+      else if (key.startsWith("kimi")) modelFam = "moonshot";
+      else if (key.startsWith("mistral") || key.startsWith("codestral")) modelFam = "mistral";
+      else if (key.startsWith("llama") || key.startsWith("muse")) modelFam = "meta";
+      else if (key.startsWith("glm")) modelFam = "zhipu";
+      else if (
+        key === "pro" ||
+        key === "flash" ||
+        key === "flash-lite" ||
+        key.startsWith("gemini") ||
+        key.startsWith("neon") ||
+        key.startsWith("carbon") ||
+        key.startsWith("helium") ||
+        key.startsWith("hydrogen")
+      ) {
+        modelFam = "google";
+      }
+      const multiVendor = new Set([
+        "google-vertex",
+        "vertex",
+        "agy",
+        "antigravity",
+        "openrouter",
+        "amazon-bedrock",
+        "bedrock",
+        "azure",
+        "azure-openai-responses",
+        "vercel-ai-gateway",
+        "litellm",
+        "together",
+        "fireworks",
+        "github-copilot",
+      ]);
+      if (prov.length > 0 && !multiVendor.has(prov)) {
+        const directProv =
+          prov === "anthropic"
+            ? "anthropic"
+            : prov === "google" || prov === "google-ai-ultra" || prov === "google-gemini-cli"
+              ? "google"
+              : prov === "openai" || prov === "openai-codex"
+                ? "openai"
+                : prov === "x-ai" || prov === "xai"
+                  ? "xai"
+                  : null;
+        if (directProv !== null) {
+          if (modelFam === "other") return directProv;
+          return modelFam === directProv ? directProv : "other";
+        }
+      }
+      return modelFam;
+    };
+
+    const parseValidatedPiRoutePolicy = (
+      rec: Record<string, unknown>,
+    ): {
+      readonly allowedModels: readonly string[];
+      readonly deniedModels: readonly string[];
+      readonly allowedFamilies: readonly string[];
+    } | null => {
       const policy = isRecord(rec["policy"]) ? rec["policy"] : null;
-      if (policy === null) return true;
-      const denied = Array.isArray(policy["denied_models"])
-        ? policy["denied_models"].filter((x): x is string => typeof x === "string")
-        : [];
-      const allowed = Array.isArray(policy["allowed_models"])
-        ? policy["allowed_models"].filter((x): x is string => typeof x === "string")
-        : [];
+      if (policy === null) return null;
+      const allowedModels = parseValidatedPiStringArray(policy["allowed_models"]);
+      const deniedModels = parseValidatedPiStringArray(policy["denied_models"]);
+      const allowedFamilies = parseValidatedPiStringArray(policy["allowed_families"]);
+      if (allowedModels === null || deniedModels === null || allowedFamilies === null) {
+        return null;
+      }
+      return { allowedModels, deniedModels, allowedFamilies };
+    };
+
+    const isConcretePiModelAllowed = (
+      m: PiModelLike,
+      policy: {
+        readonly allowedModels: readonly string[];
+        readonly deniedModels: readonly string[];
+        readonly allowedFamilies: readonly string[];
+      },
+    ): boolean => {
       const rawId = m.id.trim().toLowerCase();
       const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
       const fullId = m.provider !== undefined ? `${m.provider.toLowerCase()}/${rawId}` : rawId;
       const candidates = [fullId, rawId, shortId, normalizeKey(rawId)].filter((c) => c.length > 0);
-      if (denied.some((p) => candidates.some((c) => globMatchesCi(p, c)))) return false;
+      if (policy.deniedModels.some((p) => candidates.some((c) => globMatchesCi(p, c)))) {
+        return false;
+      }
       if (
-        allowed.length > 0 &&
-        !allowed.some((p) => [fullId, rawId, shortId].some((c) => globMatchesCi(p, c)))
+        policy.allowedModels.length > 0 &&
+        !policy.allowedModels.some((p) => [fullId, rawId, shortId].some((c) => globMatchesCi(p, c)))
       ) {
         return false;
+      }
+      if (policy.allowedFamilies.length > 0) {
+        const fam = inferPiModelFamily(m.provider, m.id);
+        if (!policy.allowedFamilies.some((p) => globMatchesCi(p, fam))) {
+          return false;
+        }
       }
       return true;
     };
@@ -2057,6 +2159,8 @@ export function createFireclickPiExtension(
       ctx: PiExtensionContext,
       rec: Record<string, unknown>,
     ): { model: PiModelLike; thinking: string; label: string; band: string } | null => {
+      const policy = parseValidatedPiRoutePolicy(rec);
+      if (policy === null) return null;
       const recommended = isRecord(rec["recommended"]) ? rec["recommended"] : null;
       if (recommended === null) return null;
       const band = typeof rec["target_band"] === "string" ? rec["target_band"] : "band1-workhorse";
@@ -2080,7 +2184,7 @@ export function createFireclickPiExtension(
           : undefined;
       const rawPool: readonly PiModelLike[] =
         scoped ?? ctx.modelRegistry?.getAvailable?.() ?? ctx.modelRegistry?.getAll?.() ?? [];
-      const pool = rawPool.filter((m) => isConcretePiModelAllowed(m, rec));
+      const pool = rawPool.filter((m) => isConcretePiModelAllowed(m, policy));
 
       const matchInPool = (candidateArg: string): PiModelLike | undefined => {
         const slashIdx = candidateArg.indexOf("/");
@@ -2089,7 +2193,7 @@ export function createFireclickPiExtension(
           const id = candidateArg.slice(slashIdx + 1);
           if (scoped === undefined) {
             const direct = ctx.modelRegistry?.find?.(prov, id);
-            if (direct !== undefined && isConcretePiModelAllowed(direct, rec)) return direct;
+            if (direct !== undefined && isConcretePiModelAllowed(direct, policy)) return direct;
           }
           const exact = pool.find(
             (m) =>

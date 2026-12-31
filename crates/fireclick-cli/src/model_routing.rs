@@ -437,8 +437,8 @@ pub struct RouteRecommendation {
     pub cli: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<RoutePolicy>,
+    #[serde(default)]
+    pub policy: RoutePolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_signals: Option<PromptRoutingSignals>,
     #[serde(default)]
@@ -1634,55 +1634,83 @@ fn is_established_antigravity_google_alias(key: &str) -> bool {
         || starts_with_alias_token(key, "orchestrator")
 }
 
-pub fn infer_model_family(raw_or_canonical: &str) -> String {
-    let lower = raw_or_canonical.trim().to_ascii_lowercase();
-    if let Some((prov, tail)) = lower.split_once('/') {
-        let p = prov.trim_start_matches('~');
-        match p {
-            "anthropic" => return "anthropic".to_string(),
-            "google" | "google-ai-ultra" | "google-vertex" => return "google".to_string(),
-            "openai" | "openai-codex" => return "openai".to_string(),
-            "x-ai" | "xai" => return "xai".to_string(),
-            "deepseek" => return "deepseek".to_string(),
-            "qwen" | "alibaba" => return "qwen".to_string(),
-            "mistralai" | "mistral" => return "mistral".to_string(),
-            "meta-llama" | "meta" => return "meta".to_string(),
-            "moonshotai" | "moonshot" => return "moonshot".to_string(),
-            "z-ai" | "zhipu" => return "zhipu".to_string(),
-            "agy" | "antigravity" => {
-                let tail_key = normalize_model_key(tail);
-                if let Some(vendor) = infer_non_google_vendor_in_key(&tail_key) {
-                    return vendor.to_string();
-                }
-                if is_established_antigravity_google_alias(&tail_key) {
-                    return "google".to_string();
-                }
-                return "other".to_string();
-            }
-            _ => {}
-        }
-    }
-    let key = normalize_model_key(&lower);
-    if let Some(vendor) = infer_non_google_vendor_from_key(&key) {
-        return vendor.to_string();
+fn infer_model_lineage_from_key(key: &str) -> Option<&'static str> {
+    if let Some(vendor) = infer_non_google_vendor_from_key(key) {
+        return Some(vendor);
     }
     if let Some(rest) = key
         .strip_prefix("antigravity-")
         .or_else(|| key.strip_prefix("agy-"))
     {
         if let Some(vendor) = infer_non_google_vendor_in_key(rest) {
-            return vendor.to_string();
+            return Some(vendor);
         }
         if is_established_antigravity_google_alias(rest) {
-            return "google".to_string();
+            return Some("google");
+        }
+        return None;
+    }
+    if is_established_antigravity_google_alias(key) {
+        return Some("google");
+    }
+    infer_non_google_vendor_in_key(key)
+}
+
+pub fn infer_model_family(raw_or_canonical: &str) -> String {
+    let lower = raw_or_canonical.trim().to_ascii_lowercase();
+    if let Some((prov, tail)) = lower.split_once('/') {
+        let p = prov.trim_start_matches('~');
+        let tail_key = normalize_model_key(tail);
+        let tail_lineage = infer_model_lineage_from_key(&tail_key);
+        let direct_provider_family: Option<&'static str> = match p {
+            "anthropic" => Some("anthropic"),
+            "google" | "google-ai-ultra" | "google-gemini-cli" => Some("google"),
+            "openai" | "openai-codex" => Some("openai"),
+            "x-ai" | "xai" => Some("xai"),
+            "deepseek" => Some("deepseek"),
+            "qwen" | "alibaba" => Some("qwen"),
+            "mistralai" | "mistral" => Some("mistral"),
+            "meta-llama" | "meta" => Some("meta"),
+            "moonshotai" | "moonshot" => Some("moonshot"),
+            "z-ai" | "zhipu" => Some("zhipu"),
+            // Multi-vendor hosting clouds (`google-vertex`, `amazon-bedrock`, `azure*`,
+            // `openrouter`, `agy`/`antigravity`, etc.) can serve models from multiple model
+            // families, so resolve strictly from model lineage (failing closed to `"other"`
+            // when model lineage is unknown).
+            "google-vertex"
+            | "vertex"
+            | "agy"
+            | "antigravity"
+            | "openrouter"
+            | "amazon-bedrock"
+            | "bedrock"
+            | "azure"
+            | "azure-openai-responses"
+            | "vercel-ai-gateway"
+            | "litellm"
+            | "together"
+            | "fireworks"
+            | "github-copilot" => return tail_lineage.unwrap_or("other").to_string(),
+            _ => None,
+        };
+        if let Some(prov_fam) = direct_provider_family {
+            return match tail_lineage {
+                Some(model_fam) if model_fam == prov_fam => prov_fam.to_string(),
+                // Conflicting direct provider vs recognizable model lineage (e.g.
+                // `google/claude-opus-5-6`) is ambiguous — fail closed to `"other"`.
+                Some(_) => "other".to_string(),
+                None => prov_fam.to_string(),
+            };
+        }
+        if let Some(model_fam) = tail_lineage {
+            return model_fam.to_string();
         }
         return "other".to_string();
     }
-    if is_established_antigravity_google_alias(&key) {
-        "google".to_string()
-    } else {
-        "other".to_string()
-    }
+    let key = normalize_model_key(&lower);
+    infer_model_lineage_from_key(&key)
+        .unwrap_or("other")
+        .to_string()
 }
 
 /// Computes realistic blended agentic cost per 1M tokens (80% cached reads, 10% fresh input, 10% output),
@@ -3785,7 +3813,7 @@ pub fn recommend_route_with_context(
             alternatives: Vec::new(),
             cli: Some("unavailable".to_string()),
             cli_command: None,
-            policy: Some(RoutePolicy::from_config(cfg)),
+            policy: RoutePolicy::from_config(cfg),
             prompt_signals: req.prompt_signals.clone(),
             reasons,
             skipped_unhealthy: Vec::new(),
@@ -4316,6 +4344,11 @@ pub fn recommend_route_with_context(
                 },
                 command_hint: agy_cmd.clone(),
             };
+            let effective_band = if agy_model == "pro" {
+                ModelBand::Band0Apex
+            } else {
+                target_band
+            };
             recommended = Some(BandedCandidate {
                 canonical_key: format!("antigravity-{}", normalize_model_key(agy_model)),
                 display_name: format!("Antigravity Native Subagent ({agy_model})"),
@@ -4325,7 +4358,7 @@ pub fn recommend_route_with_context(
                 score: None,
                 effective_cost_per_1m: None,
                 speed_tok_s: None,
-                band: target_band,
+                band: effective_band,
                 pareto_optimal: true,
                 dominated_by: None,
                 allowed: true,
@@ -4455,7 +4488,7 @@ pub fn recommend_route_with_context(
         alternatives,
         cli,
         cli_command,
-        policy: Some(RoutePolicy::from_config(cfg)),
+        policy: RoutePolicy::from_config(cfg),
         prompt_signals: req.prompt_signals.clone(),
         reasons,
         skipped_unhealthy,
@@ -4530,36 +4563,51 @@ pub fn is_cache_fresh(
             < cache_ttl_secs
 }
 
-/// Zero-network, zero-subprocess loader reading only the local `model-bands.json` cache.
-/// Validates provenance against the live config/PATH fingerprint via shared `is_cache_fresh`,
-/// drops CLIs no longer present on `PATH`, and re-applies current CLI allowlists.
-pub fn load_cached_model_bands(
+fn sanitize_cached_clis_for_live_env(
+    cached: &mut ModelBandsCache,
+    cfg: &ModelRoutingConfig,
+    fast_clis: &[DetectedCli],
+    now_epoch_s: i64,
+) {
+    // Drop local CLIs no longer installed at the cached binary path/mtime on live PATH.
+    cached.detected_clis.retain(|c| {
+        c.name == "fireclick-decisions"
+            || fast_clis.iter().any(|live| {
+                live.name == c.name
+                    && live.binary_path == c.binary_path
+                    && live.binary_mtime_secs == c.binary_mtime_secs
+            })
+    });
+    for c in &mut cached.detected_clis {
+        c.allowed = cfg.allows_cli(&c.name);
+        // Expire stale preserved subprocess inventory once its recorded origin exceeds 24h.
+        if let Some(origin_epoch) = parse_preserved_origin_epoch(&c.discovery_source)
+            && (now_epoch_s < origin_epoch
+                || now_epoch_s - origin_epoch > MAX_PRESERVED_CLI_CACHE_AGE_SECS)
+        {
+            c.models.clear();
+        }
+    }
+}
+
+/// Pure-core cache-only reader using caller-supplied `fast_clis` (used directly by
+/// `load_cached_model_bands` with live PATH probes and by hermetic unit tests).
+pub fn load_cached_model_bands_with_live_clis(
     config: &ResolvedConfig,
     home: &FireclickHome,
+    fast_clis: &[DetectedCli],
+    now_s: i64,
 ) -> (ModelBandsCache, bool, bool) {
     let cfg = &config.model_routing;
     let aa_source_sig = aa_key_source_signature(config, home);
-    let fast_clis = discover_local_clis(cfg, false);
-    let fingerprint = compute_config_fingerprint(cfg, &fast_clis, &aa_source_sig);
+    let fingerprint = compute_config_fingerprint(cfg, fast_clis, &aa_source_sig);
     let cache_path = model_bands_cache_path(home);
-    let now_s = jiff::Timestamp::now().as_second();
     if let Ok(raw) = fs::read_to_string(&cache_path)
         && let Ok(mut cached) = serde_json::from_str::<ModelBandsCache>(&raw)
         && cached.schema_version == MODEL_BANDS_CACHE_SCHEMA_VERSION
     {
         let fresh = is_cache_fresh(&cached, &fingerprint, cfg.cache_ttl_secs, now_s);
-        // Only advertise local CLIs still installed at the cached binary path/mtime on PATH.
-        cached.detected_clis.retain(|c| {
-            c.name == "fireclick-decisions"
-                || fast_clis.iter().any(|live| {
-                    live.name == c.name
-                        && live.binary_path == c.binary_path
-                        && live.binary_mtime_secs == c.binary_mtime_secs
-                })
-        });
-        for c in &mut cached.detected_clis {
-            c.allowed = cfg.allows_cli(&c.name);
-        }
+        sanitize_cached_clis_for_live_env(&mut cached, cfg, fast_clis, now_s);
         return (cached, fresh, !fresh);
     }
 
@@ -4581,6 +4629,19 @@ pub fn load_cached_model_bands(
         false,
         true,
     )
+}
+
+/// Zero-network, zero-subprocess loader reading only the local `model-bands.json` cache.
+/// Validates provenance against the live config/PATH fingerprint via shared `is_cache_fresh`,
+/// drops CLIs no longer present on `PATH`, expires stale preserved CLI inventory, and re-applies
+/// current CLI allowlists.
+pub fn load_cached_model_bands(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+) -> (ModelBandsCache, bool, bool) {
+    let fast_clis = discover_local_clis(&config.model_routing, false);
+    let now_s = jiff::Timestamp::now().as_second();
+    load_cached_model_bands_with_live_clis(config, home, &fast_clis, now_s)
 }
 
 pub fn load_or_refresh_model_bands(
@@ -4685,10 +4746,9 @@ pub fn load_or_refresh_model_bands(
     }
 
     if !any_network_ok && let Some(mut stale) = existing_cache {
-        // Re-apply latest CLI allowlist even on stale network fallback.
-        for c in &mut stale.detected_clis {
-            c.allowed = cfg.allows_cli(&c.name);
-        }
+        // Apply the same live PATH intersection, preserved-origin expiry, and CLI allowlist
+        // sanitization as `load_cached_model_bands` on stale network fallback.
+        sanitize_cached_clis_for_live_env(&mut stale, cfg, &fast_clis, now_s);
         stale.sources_status = sources_status;
         return Ok((stale, false, true));
     }
@@ -8613,10 +8673,7 @@ mod tests {
         );
         assert!(denied.recommended.is_none());
         assert_eq!(denied.cli.as_deref(), Some("unavailable"));
-        assert_eq!(
-            denied.policy.as_ref().map(|p| p.denied_clis.clone()),
-            Some(vec!["pi".to_string()])
-        );
+        assert_eq!(denied.policy.denied_clis, vec!["pi".to_string()]);
 
         // 4. Active `pi` provider-health cooldown ALSO blocks `pi-roam` catalog_pool routing!
         let mut pi_cooling = ProviderHealthState::default();
@@ -8660,6 +8717,79 @@ mod tests {
                 .skipped_unhealthy
                 .iter()
                 .any(|s| s.contains("pi"))
+        );
+    }
+
+    #[test]
+    fn vertex_hosted_and_contradictory_provider_model_lineage_preserves_critic_independence() {
+        // Vertex-hosted Claude resolves to `anthropic` (NOT `google`)!
+        assert_eq!(
+            infer_model_family("google-vertex/claude-opus-5-6"),
+            "anthropic"
+        );
+        assert_eq!(infer_model_family("google-vertex/gemini-4-neon"), "google");
+        assert_eq!(
+            infer_model_family("google-vertex/unknown-custom-v1"),
+            "other"
+        );
+        // Contradictory direct provider vs model lineage fails closed to `other`.
+        assert_eq!(infer_model_family("google/claude-opus-5-6"), "other");
+        assert_eq!(infer_model_family("openai/gemini-4-neon"), "other");
+        assert_eq!(infer_model_family("anthropic/claude-fable-5"), "anthropic");
+
+        // End-to-end check: Vertex-hosted Claude parent + `--need-alt` MUST NOT select Anthropic
+        // Claude Fable as a cross-family critic!
+        let mut cache = sample_cache();
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "claude-fable-5".to_string(),
+            display_name: "Claude Fable 5".to_string(),
+            family: "anthropic".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(98.0),
+                general: Some(98.0),
+                autonomy: Some(98.0),
+                writing: Some(98.0),
+            },
+            speed_tok_s: Some(80.0),
+            input_per_1m: Some(5.0),
+            output_per_1m: Some(25.0),
+            cache_read_per_1m: Some(0.5),
+            effective_cost_per_1m: Some(8.5),
+            context_length: Some(200_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["high".into()],
+            sources: vec!["openrouter".into()],
+        });
+        let rec = recommend_route_with_context(
+            &cache,
+            &ModelRoutingConfig::default(),
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google-vertex/claude-opus-5-6".to_string()),
+                stuck_attempts: 0,
+                need_alt: true,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            RouteContext {
+                health: None,
+                active_harness: Some("pi-roam"),
+                cache_hit: true,
+                stale_fallback: false,
+                now_epoch_s: 1_500,
+                catalog_pool: true,
+            },
+        );
+        assert_eq!(rec.current_family.as_deref(), Some("anthropic"));
+        assert_eq!(rec.achieved_cross_family, Some(true));
+        assert_ne!(
+            rec.recommended.as_ref().map(|r| r.family.as_str()),
+            Some("anthropic"),
+            "Vertex-hosted Claude parent must never receive an Anthropic critic"
         );
     }
 }

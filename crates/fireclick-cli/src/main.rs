@@ -901,7 +901,7 @@ enum ModelsCommand {
         #[arg(long)]
         refresh: bool,
         /// Read only the local `model-bands.json` cache (zero network, zero subprocess discovery).
-        #[arg(long, conflicts_with = "refresh")]
+        #[arg(long, conflicts_with_all = ["refresh", "prompt", "prompt_file"])]
         cache_only: bool,
         /// Route over all user-allowed cached catalog models without requiring a matching local CLI binary (for multi-provider harnesses like Pi Roam that intersect against their own authenticated models).
         #[arg(long)]
@@ -2658,6 +2658,14 @@ fn run_models_command(
                 },
                 None => None,
             };
+            if cache_only
+                && (prompt.is_some() || prompt_file.is_some() || free_text_task_prompt.is_some())
+            {
+                return Err(CliError::Usage(
+                    "`--cache-only` guarantees zero network/subprocess execution and cannot be combined with `--prompt`, `--prompt-file`, or free-text `--task`; pass explicit `--role` and `--task` values."
+                        .to_string(),
+                ));
+            }
             let prompt_text = if let Some(p) = prompt {
                 Some(p)
             } else if let Some(path) = prompt_file {
@@ -2670,17 +2678,6 @@ fn run_models_command(
             } else {
                 free_text_task_prompt
             };
-            if cache_only
-                && prompt_text
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty())
-            {
-                return Err(CliError::Usage(
-                    "`--cache-only` guarantees zero network/subprocess execution and cannot be combined with `--prompt`, `--prompt-file`, or free-text `--task`; pass explicit `--role` and `--task` values."
-                        .to_string(),
-                ));
-            }
             let home = FireclickHome::resolve()?;
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
             let prompt_signals = match prompt_text

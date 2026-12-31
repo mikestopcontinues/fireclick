@@ -14419,13 +14419,25 @@ fn active_cli_for_hook_target(target: HookTarget) -> &'static str {
 }
 
 /// Wave 13: `<2 ms` deterministic `PreToolUse` subagent cost-routing advisory reading only the
-/// cached 4-hour Pareto `model-bands.json` (zero network, zero subprocess).
+/// cached 4-hour Pareto `model-bands.json` via the shared provenance-validated cache loader
+/// (zero network, zero subprocess).
 fn advise_subagent_model_route(
     runtime: &AppRuntime,
     target: HookTarget,
     tool_name: &str,
     tool_args: &Value,
     payload: &Value,
+) -> Option<String> {
+    advise_subagent_model_route_with_live_clis(runtime, target, tool_name, tool_args, payload, None)
+}
+
+fn advise_subagent_model_route_with_live_clis(
+    runtime: &AppRuntime,
+    target: HookTarget,
+    tool_name: &str,
+    tool_args: &Value,
+    payload: &Value,
+    live_clis_override: Option<&[crate::model_routing::DetectedCli]>,
 ) -> Option<String> {
     let low_tool = tool_name.to_ascii_lowercase();
     if !matches!(
@@ -14500,12 +14512,25 @@ fn advise_subagent_model_route(
         }
     }
 
-    // Zero-network, zero-subprocess lookup from cached model-bands.json when present.
-    let cache_path = crate::model_routing::model_bands_cache_path(&runtime.home);
-    if let Ok(raw) = fs::read_to_string(&cache_path)
-        && let Ok(cached) = serde_json::from_str::<crate::model_routing::ModelBandsCache>(&raw)
-    {
-        let now_s = jiff::Timestamp::now().as_second();
+    // Zero-network, zero-subprocess lookup using the shared provenance-validated cache loader.
+    // Lazily probe PATH only AFTER confirming this is an eligible subagent spawn inheriting Band-0.
+    let owned_live_clis;
+    let live_clis = if let Some(clis) = live_clis_override {
+        clis
+    } else {
+        owned_live_clis =
+            crate::model_routing::discover_local_clis(&runtime.config.model_routing, false);
+        &owned_live_clis
+    };
+    let now_s = jiff::Timestamp::now().as_second();
+    let (cached, cache_hit, stale_fallback) =
+        crate::model_routing::load_cached_model_bands_with_live_clis(
+            &runtime.config,
+            &runtime.home,
+            live_clis,
+            now_s,
+        );
+    if !cached.variants.is_empty() {
         let provider_health = crate::model_routing::load_provider_health(&runtime.home);
         let active_cli = active_cli_for_hook_target(target);
         let initial_cli_filter =
@@ -14533,8 +14558,8 @@ fn advise_subagent_model_route(
         let route_ctx = crate::model_routing::RouteContext {
             health: Some(&provider_health),
             active_harness: Some(target.harness_id()),
-            cache_hit: true,
-            stale_fallback: false,
+            cache_hit,
+            stale_fallback,
             now_epoch_s: now_s,
             catalog_pool: false,
         };
@@ -19037,12 +19062,13 @@ Unindented continuation detail that must not be dropped.
             "Model": "inherit",
             "Prompt": "Explore routing modules"
         });
-        let hint = advise_subagent_model_route(
+        let hint = advise_subagent_model_route_with_live_clis(
             &rt,
             HookTarget::ClaudeCode,
             "invoke_subagent",
             &args,
             &json!({}),
+            Some(&cache.detected_clis),
         )
         .expect("expected route hint");
         assert!(
@@ -19241,9 +19267,11 @@ Unindented continuation detail that must not be dropped.
         )
         .expect("write model-bands cache");
 
+        let live_clis = cache.detected_clis.clone();
+
         // 1. Antigravity Implementation Worker inheriting Band-0 (even with "security" in prompt)
         //    classifies as `executor` and scopes to native `agy` (`Gemini Helium (XHigh)`).
-        let worker_hint = advise_subagent_model_route(
+        let worker_hint = advise_subagent_model_route_with_live_clis(
             &rt,
             HookTarget::Antigravity,
             "invoke_subagent",
@@ -19254,6 +19282,7 @@ Unindented continuation detail that must not be dropped.
                 "Prompt": "Implement parser and check security edge cases"
             }),
             &json!({ "model": "google/gemini-4-neon" }),
+            Some(&live_clis),
         )
         .expect("expected Band-1 hint for Antigravity worker");
         assert!(worker_hint.contains("`executor`"), "got: {worker_hint}");
@@ -19274,7 +19303,7 @@ Unindented continuation detail that must not be dropped.
             "flash_lite",
         ] {
             assert!(
-                advise_subagent_model_route(
+                advise_subagent_model_route_with_live_clis(
                     &rt,
                     HookTarget::Antigravity,
                     "invoke_subagent",
@@ -19285,6 +19314,7 @@ Unindented continuation detail that must not be dropped.
                         "Prompt": "Implement helper"
                     }),
                     &json!({}),
+                    Some(&live_clis),
                 )
                 .is_none(),
                 "affordable model {model} should not trigger advisory"
@@ -19293,7 +19323,7 @@ Unindented continuation detail that must not be dropped.
 
         // 3. Architect / Director / browser / image-generator skip Band-1 downgrade advisories.
         assert!(
-            advise_subagent_model_route(
+            advise_subagent_model_route_with_live_clis(
                 &rt,
                 HookTarget::Antigravity,
                 "invoke_subagent",
@@ -19304,11 +19334,12 @@ Unindented continuation detail that must not be dropped.
                     "Prompt": "Design schema migration"
                 }),
                 &json!({}),
+                Some(&live_clis),
             )
             .is_none()
         );
         assert!(
-            advise_subagent_model_route(
+            advise_subagent_model_route_with_live_clis(
                 &rt,
                 HookTarget::Antigravity,
                 "invoke_subagent",
@@ -19318,13 +19349,14 @@ Unindented continuation detail that must not be dropped.
                     "Prompt": "Inspect preview page"
                 }),
                 &json!({}),
+                Some(&live_clis),
             )
             .is_none()
         );
 
         // 4. Pi Roam `pi__subagents__tools__spawn`: null model advises; read-only tools -> scout;
         //    explicit affordable model object skips advisory.
-        let roam_exec = advise_subagent_model_route(
+        let roam_exec = advise_subagent_model_route_with_live_clis(
             &rt,
             HookTarget::Pi,
             "pi__subagents__tools__spawn",
@@ -19334,12 +19366,13 @@ Unindented continuation detail that must not be dropped.
                 "model": null
             }),
             &json!({ "model": "google/gemini-4-neon" }),
+            Some(&live_clis),
         )
         .expect("expected hint for Pi Roam null-model worker");
         assert!(roam_exec.contains("`executor`"), "got: {roam_exec}");
         assert!(roam_exec.contains("gemini-helium"), "got: {roam_exec}");
 
-        let roam_scout = advise_subagent_model_route(
+        let roam_scout = advise_subagent_model_route_with_live_clis(
             &rt,
             HookTarget::Pi,
             "pi__subagents__tools__spawn",
@@ -19349,13 +19382,14 @@ Unindented continuation detail that must not be dropped.
                 "tools": ["read", "grep", "find"]
             }),
             &json!({ "model": "google/gemini-4-neon" }),
+            Some(&live_clis),
         )
         .expect("expected scout hint for read-only tools allowlist");
         assert!(roam_scout.contains("`scout`"), "got: {roam_scout}");
         assert!(roam_scout.contains("gemini-3-8-flash"), "got: {roam_scout}");
 
         // Read-only tools allowlist with explicit critic task classifies as `critic` (NOT scout!).
-        let roam_ro_critic = advise_subagent_model_route(
+        let roam_ro_critic = advise_subagent_model_route_with_live_clis(
             &rt,
             HookTarget::Pi,
             "pi__subagents__tools__spawn",
@@ -19365,12 +19399,13 @@ Unindented continuation detail that must not be dropped.
                 "tools": ["read", "grep", "find"]
             }),
             &json!({ "model": "google/gemini-4-neon" }),
+            Some(&live_clis),
         )
         .expect("expected critic hint for read-only security audit");
         assert!(roam_ro_critic.contains("`critic`"), "got: {roam_ro_critic}");
 
         assert!(
-            advise_subagent_model_route(
+            advise_subagent_model_route_with_live_clis(
                 &rt,
                 HookTarget::Pi,
                 "pi__subagents__tools__spawn",
@@ -19380,6 +19415,7 @@ Unindented continuation detail that must not be dropped.
                     "model": { "provider": "google", "model": "gemini-helium", "thinking": "high" }
                 }),
                 &json!({ "model": "google/gemini-4-neon" }),
+                Some(&live_clis),
             )
             .is_none(),
             "explicit affordable Pi Roam model object must not nag"
@@ -19387,7 +19423,7 @@ Unindented continuation detail that must not be dropped.
 
         // 5. Explicit cross-family Band-0 critic is already well-routed -> no nag.
         assert!(
-            advise_subagent_model_route(
+            advise_subagent_model_route_with_live_clis(
                 &rt,
                 HookTarget::Antigravity,
                 "invoke_subagent",
@@ -19398,6 +19434,7 @@ Unindented continuation detail that must not be dropped.
                     "Prompt": "Review diff"
                 }),
                 &json!({ "model": "google/gemini-4-neon" }),
+                Some(&live_clis),
             )
             .is_none()
         );
@@ -19405,7 +19442,7 @@ Unindented continuation detail that must not be dropped.
         // 6. Token-boundary regressions: `mini` inside `gemini` MUST NOT suppress advisories for
         //    Gemini Neon, and `preview`/`critical`/`leaderboard` MUST NOT misclassify as critic/lead.
         for neon_model in ["Gemini Neon (XHigh)", "google/gemini-4-neon"] {
-            let neon_hint = advise_subagent_model_route(
+            let neon_hint = advise_subagent_model_route_with_live_clis(
                 &rt,
                 HookTarget::Antigravity,
                 "invoke_subagent",
@@ -19416,6 +19453,7 @@ Unindented continuation detail that must not be dropped.
                     "Prompt": "Implement helper"
                 }),
                 &json!({ "model": "google/gemini-4-neon" }),
+                Some(&live_clis),
             )
             .expect(
                 "Gemini Neon must trigger Band-1 advisory (never suppressed by `mini` substring)",
@@ -19431,7 +19469,7 @@ Unindented continuation detail that must not be dropped.
             ("implement-critical-fix", "Fix critical timeout bug"),
             ("leaderboard-builder", "Build leaderboard table"),
         ] {
-            let hint = advise_subagent_model_route(
+            let hint = advise_subagent_model_route_with_live_clis(
                 &rt,
                 HookTarget::Antigravity,
                 "invoke_subagent",
@@ -19442,6 +19480,7 @@ Unindented continuation detail that must not be dropped.
                     "Prompt": prompt
                 }),
                 &json!({ "model": "google/gemini-4-neon" }),
+                Some(&live_clis),
             )
             .expect("incidental substrings must classify as executor, not critic/exempt lead");
             assert!(

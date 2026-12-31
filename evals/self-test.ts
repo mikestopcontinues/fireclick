@@ -589,7 +589,7 @@ if [ "$1" = "hook" ]; then
   exit 0
 fi
 if [ "$1" = "models" ] && [ "$2" = "route" ]; then
-  printf '%s\\n' '{"target_band":"band1-workhorse","recommended":{"canonical_key":"gemini-helium","display_name":"Gemini Helium","effort":"xhigh","available_via":[{"cli":"pi","model_arg":"google/gemini-helium"}]}}'
+  printf '%s\\n' '{"target_band":"band1-workhorse","policy":{"allowed_models":[],"denied_models":[],"allowed_families":[]},"recommended":{"canonical_key":"gemini-helium","display_name":"Gemini Helium","effort":"xhigh","available_via":[{"cli":"pi","model_arg":"google/gemini-helium"}]}}'
   exit 0
 fi
 if [ "$1" = "fleet" ] && [ "$2" = "poll" ]; then
