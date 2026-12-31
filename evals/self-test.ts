@@ -970,6 +970,52 @@ printf '%s\\n' '{"ok":true}'
         "M1: pre-alias denied_models=[ergo-1-0] must reject openrouter/amazon/ergo-1.0 in Pi CLI",
       );
 
+      // N2 + N3 + N4: Real Bedrock IDs match canonical keys and outrank metered OpenRouter;
+      // Vertex `@date` IDs pass strict GA checks; alias deny spellings (`mistral-5-0-flash`)
+      // and excluded OpenRouter variants (`:batch`, `~latest`) are rejected in Pi CLI.
+      const bedrockHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const bedrockSwitched: string[] = [];
+      createFireclickPiExtension({
+        launcherPath: copilotLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          bedrockHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+        },
+        async setModel(m) {
+          bedrockSwitched.push(`${m.provider ?? ""}/${m.id}`);
+          return true;
+        },
+        setThinkingLevel() {},
+        getThinkingLevel() {
+          return "high";
+        },
+      });
+      await bedrockHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Fix parser bug", systemPrompt: "sys" },
+        {
+          cwd: sandbox,
+          model: { provider: "amazon-bedrock", id: "global.anthropic.claude-opus-5-6" },
+          modelRegistry: {
+            getAvailable() {
+              return [
+                { provider: "amazon-bedrock", id: "global.anthropic.claude-opus-5-6" },
+                { provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-5-6-20260115-v1:0" },
+                { provider: "openrouter", id: "anthropic/claude-sonnet-5.6" },
+                { provider: "openrouter", id: "anthropic/claude-sonnet-5.6:batch" },
+              ];
+            },
+          },
+          thinkingLevel: "high",
+        },
+      );
+      assert.deepEqual(
+        bedrockSwitched,
+        ["amazon-bedrock/us.anthropic.claude-sonnet-5-6-20260115-v1:0"],
+        "N2: Bedrock session must match real Bedrock ID and stay on Bedrock ahead of OpenRouter",
+      );
+
       // 2. Director mode registers 5 fc_fleet_* tools, injects Director prompt block, and wakes via sendMessage
       const dirTools = new Map<string, PiToolDefinition>();
       const dirHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();

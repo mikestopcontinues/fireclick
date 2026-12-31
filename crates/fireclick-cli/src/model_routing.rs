@@ -1593,15 +1593,93 @@ pub fn is_excluded_openrouter_variant(raw_id: &str) -> bool {
     EXCLUDED_SUFFIXES.iter().any(|s| inner.ends_with(s))
 }
 
+fn strip_bedrock_and_vertex_decorations(raw_tail: &str, has_bedrock_colon_ver: bool) -> String {
+    const BEDROCK_REGIONS: &[&str] = &[
+        "us.", "eu.", "ap.", "apac.", "global.", "ca.", "sa.", "me.", "af.",
+    ];
+    const BEDROCK_VENDORS: &[&str] = &[
+        "anthropic.",
+        "amazon.",
+        "meta.",
+        "mistral.",
+        "deepseek.",
+        "cohere.",
+        "qwen.",
+        "openai.",
+        "google.",
+        "moonshot.",
+        "z-ai.",
+        "minimax.",
+        "ai21.",
+        "writer.",
+        "nvidia.",
+    ];
+    let mut s = raw_tail.to_string();
+    // Strip Vertex `@YYYYMMDD` (6-8 digit date revision) suffix, e.g. `claude-sonnet-5-5@20260115`.
+    if let Some((head, tail)) = s.rsplit_once('@')
+        && !head.is_empty()
+        && (6..=8).contains(&tail.len())
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = head.to_string();
+    }
+    // Strip Bedrock `<region>.<vendor>.` or `<vendor>.` prefix (e.g. `global.anthropic.`, `us.anthropic.`, `amazon.`).
+    let mut is_bedrock = has_bedrock_colon_ver;
+    let mut after_region = s.as_str();
+    for reg in BEDROCK_REGIONS {
+        if let Some(rest) = after_region.strip_prefix(reg) {
+            after_region = rest;
+            break;
+        }
+    }
+    for vendor in BEDROCK_VENDORS {
+        if let Some(rest) = after_region.strip_prefix(vendor)
+            && !rest.is_empty()
+        {
+            s = rest.to_string();
+            is_bedrock = true;
+            break;
+        }
+    }
+    if is_bedrock {
+        // Strip trailing Bedrock `-v<digits>` version tag (e.g. `-v1`, `-v2`) and any
+        // trailing `-YYYYMMDD` Bedrock release stamp (e.g. `-20250929-v1` or `-20250929`).
+        if let Some((head, tail)) = s.rsplit_once("-v")
+            && !head.is_empty()
+            && !tail.is_empty()
+            && tail.len() <= 3
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = head.to_string();
+        }
+        if let Some((head2, date_tail)) = s.rsplit_once('-')
+            && !head2.is_empty()
+            && date_tail.len() == 8
+            && date_tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = head2.to_string();
+        }
+    }
+    s
+}
+
 fn normalize_strict_pre_alias_model_key_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim().to_ascii_lowercase();
     s = s.trim_start_matches('~').to_string();
     if let Some((_, tail)) = s.rsplit_once('/') {
         s = tail.to_string();
     }
-    if let Some((head, _)) = s.split_once(':') {
+    let mut has_bedrock_colon_ver = false;
+    if let Some((head, colon_tail)) = s.split_once(':') {
+        if !colon_tail.is_empty()
+            && colon_tail.len() <= 3
+            && colon_tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            has_bedrock_colon_ver = true;
+        }
         s = head.to_string();
     }
+    s = strip_bedrock_and_vertex_decorations(&s, has_bedrock_colon_ver);
 
     let mut extracted_effort: Option<String> = None;
     for suffix in [
@@ -3432,10 +3510,22 @@ fn launch_option_provider_qualified_id(
 
 fn matches_any_policy_glob(patterns: &[String], candidates: &[String]) -> bool {
     patterns.iter().any(|p| {
-        candidates
-            .iter()
-            .filter(|c| !c.is_empty())
-            .any(|c| fc_core::config::glob_matches_case_insensitive(p, c))
+        let trimmed = p.trim();
+        let canonical_pat = (!trimmed.is_empty()
+            && !trimmed.contains('*')
+            && !trimmed.contains('?')
+            && !trimmed.contains('/'))
+        .then(|| {
+            let (strict, _) = normalize_strict_pre_alias_model_key_and_effort(trimmed);
+            apply_canonical_key_aliases(&strict)
+        })
+        .filter(|cp| !cp.is_empty());
+        candidates.iter().filter(|c| !c.is_empty()).any(|c| {
+            fc_core::config::glob_matches_case_insensitive(p, c)
+                || canonical_pat
+                    .as_deref()
+                    .is_some_and(|cp| fc_core::config::glob_matches_case_insensitive(cp, c))
+        })
     })
 }
 
@@ -3459,12 +3549,16 @@ fn cfg_allows_openrouter_catalog_id(
     let strict_canon = apply_canonical_key_aliases(&strict_pre_alias);
     let canon = canonical_key.trim().to_ascii_lowercase();
 
+    // Deny candidates are always a strict superset of allow candidates so any allowlisted
+    // spelling (including dashed `-preview` IDs and alias spellings) can always be denied.
     let deny_cands = vec![
         full_id.clone(),
         oid,
         short_id.clone(),
+        strict_pre_alias.clone(),
+        strict_canon.clone(),
         pre_alias,
-        canon.clone(),
+        canon,
     ];
     if matches_any_policy_glob(&cfg.denied_models, &deny_cands) {
         return false;
@@ -3472,7 +3566,9 @@ fn cfg_allows_openrouter_catalog_id(
     if cfg.allowed_models.is_empty() {
         return true;
     }
-    let allow_cands = vec![full_id, short_id, strict_pre_alias, strict_canon, canon];
+    // Omit preview-stripped `canon` from allow candidates so `allowed_models = ["gemini-3-1-pro"]`
+    // never admits `google/gemini-3.1-pro-preview` (GA models still match via `strict_canon`).
+    let allow_cands = vec![full_id, short_id, strict_pre_alias, strict_canon];
     matches_any_policy_glob(&cfg.allowed_models, &allow_cands)
 }
 
@@ -3502,6 +3598,8 @@ fn cfg_allows_launch_access(
         qualified.clone(),
         raw.clone(),
         short.clone(),
+        strict_pre_alias.clone(),
+        strict_canon.clone(),
         pre_alias,
         canon,
     ];
@@ -3509,7 +3607,11 @@ fn cfg_allows_launch_access(
         deny_cands.push(inner_or.to_string());
     }
     if let Some(oid) = variant_openrouter_id {
-        let oid_pre = normalize_pre_alias_model_key(oid);
+        let (oid_strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(oid);
+        let oid_pre = strip_release_channel_suffix(&oid_strict_pre);
+        if !oid_strict_pre.is_empty() {
+            deny_cands.push(oid_strict_pre);
+        }
         if !oid_pre.is_empty() {
             deny_cands.push(oid_pre);
         }
@@ -3530,7 +3632,10 @@ fn cfg_allows_launch_access(
         && !strict_pre_alias.ends_with("-latest")
     {
         let (oid_strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(oid);
-        if !oid_strict_pre.is_empty() {
+        if !oid_strict_pre.is_empty()
+            && !oid_strict_pre.ends_with("-preview")
+            && !oid_strict_pre.ends_with("-latest")
+        {
             allow_cands.push(oid_strict_pre);
         }
     }
@@ -3547,8 +3652,17 @@ fn cfg_allows_catalog_variant(
     }
     let canon = v.canonical_key.trim().to_ascii_lowercase();
     let mut bare_deny_cands = vec![canon.clone()];
+    let mut oid_is_prerelease = false;
+    let mut oid_strict_pre_opt = None;
     if let Some(ref oid) = v.openrouter_id {
-        let oid_pre = normalize_pre_alias_model_key(oid);
+        let (oid_strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(oid);
+        oid_is_prerelease =
+            oid_strict_pre.ends_with("-preview") || oid_strict_pre.ends_with("-latest");
+        let oid_pre = strip_release_channel_suffix(&oid_strict_pre);
+        if !oid_strict_pre.is_empty() {
+            bare_deny_cands.push(oid_strict_pre.clone());
+            oid_strict_pre_opt = Some(oid_strict_pre);
+        }
         if !oid_pre.is_empty() {
             bare_deny_cands.push(oid_pre);
         }
@@ -3559,12 +3673,12 @@ fn cfg_allows_catalog_variant(
     if cfg.allowed_models.is_empty() || has_allowed_cli_options {
         return true;
     }
-    let mut bare_allow_cands = vec![canon];
-    if let Some(ref oid) = v.openrouter_id {
-        let (oid_strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(oid);
-        if !oid_strict_pre.is_empty() {
-            bare_allow_cands.push(oid_strict_pre);
-        }
+    let mut bare_allow_cands = Vec::new();
+    if !oid_is_prerelease {
+        bare_allow_cands.push(canon);
+    }
+    if let Some(oid_strict_pre) = oid_strict_pre_opt {
+        bare_allow_cands.push(oid_strict_pre);
     }
     if matches_any_policy_glob(&cfg.allowed_models, &bare_allow_cands) {
         return true;
@@ -4487,9 +4601,10 @@ pub fn recommend_route_with_context(
         .map(infer_model_family)
         .filter(|f| f != "other")
         .or_else(|| {
-            if current_model_supplied {
-                // Do not fall back to `preferred_family` when an explicit `--current-model` was
-                // supplied with an unknown or contradictory family; fail closed on alt checks.
+            if trigger_alt && current_model_supplied {
+                // Only suppress `preferred_family` fallback on cross-family alt routes when an
+                // explicit `--current-model` was supplied with an unknown or contradictory family,
+                // so non-alt in-family routes continue honoring `preferred_family`.
                 None
             } else {
                 cfg.preferred_family
@@ -10939,6 +11054,163 @@ mod tests {
         assert!(
             pi_row["allowed_model_count"].as_u64().unwrap_or(0) >= 3,
             "L4: available_summary_json must count openrouter/* models as allowed: {pi_row}"
+        );
+
+        // N1: Non-alt in-family route with unknown current model still honors `preferred_family`,
+        // while cross-family `--role critic` with contradictory parent still fails closed!
+        let pref_anthro_cfg = ModelRoutingConfig {
+            preferred_family: Some("anthropic".into()),
+            ..ModelRoutingConfig::default()
+        };
+        let non_alt_pref = recommend_route_with_context(
+            &cache,
+            &pref_anthro_cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                current_model: Some("openrouter/amazon/ergo-1.0".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            non_alt_pref.recommended.as_ref().map(|r| r.family.as_str()),
+            Some("anthropic"),
+            "N1: non-alt route must still honor preferred_family when current-model family is unknown"
+        );
+        let alt_bad_parent_with_pref = recommend_route_with_context(
+            &cache,
+            &pref_anthro_cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("google/claude-opus-5-6".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            alt_bad_parent_with_pref.recommended.is_none(),
+            "N1/M3: critic with contradictory parent must STILL fail closed even with preferred_family set"
+        );
+
+        // N2: Bedrock & Vertex IDs normalize cleanly to canonical keys.
+        assert_eq!(
+            normalize_model_key("global.anthropic.claude-opus-5-6"),
+            "claude-opus-5-6"
+        );
+        assert_eq!(
+            normalize_model_key("us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(normalize_model_key("amazon.nova-pro-v1:0"), "nova-pro");
+        assert_eq!(
+            normalize_model_key("publishers/anthropic/models/claude-sonnet-5-5@20260115"),
+            "claude-sonnet-5-5"
+        );
+        // Positive control: non-Bedrock `-v1` is preserved.
+        assert_eq!(normalize_model_key("deepseek-v1"), "deepseek-v1");
+
+        // N3: Symmetric alias deny spellings (`mistral-5-0-flash`, `amazon-ergo-1-0`, `tencent-hy4`,
+        // `qwen-3-8-max`) AND dashed `-preview` deny rules block their targets.
+        let alias_deny_cfg = ModelRoutingConfig {
+            denied_models: vec![
+                "amazon-ergo-1-0".into(),
+                "mistral-5-0-flash".into(),
+                "tencent-hy4".into(),
+                "qwen-3-8-max".into(),
+                "gemini-3-1-pro-preview".into(),
+            ],
+            ..ModelRoutingConfig::default()
+        };
+        assert!(!cfg_allows_openrouter_catalog_id(
+            &alias_deny_cfg,
+            "ergo",
+            "other",
+            "amazon/ergo-1.0"
+        ));
+        assert!(!cfg_allows_openrouter_catalog_id(
+            &alias_deny_cfg,
+            "mistral-5-flash",
+            "mistral",
+            "mistralai/mistral-5-flash"
+        ));
+        assert!(!cfg_allows_openrouter_catalog_id(
+            &alias_deny_cfg,
+            "hy4",
+            "other",
+            "tencent/hy4"
+        ));
+        assert!(!cfg_allows_openrouter_catalog_id(
+            &alias_deny_cfg,
+            "qwen3-8-max",
+            "qwen",
+            "qwen/qwen3.8-max"
+        ));
+        assert!(!cfg_allows_openrouter_catalog_id(
+            &alias_deny_cfg,
+            "gemini-3-1-pro",
+            "google",
+            "google/gemini-3.1-pro-preview"
+        ));
+        // Positive control: denying `gemini-3-1-pro-preview` must NOT deny GA `gemini-3.1-pro`.
+        assert!(cfg_allows_openrouter_catalog_id(
+            &alias_deny_cfg,
+            "gemini-3-1-pro",
+            "google",
+            "google/gemini-3.1-pro"
+        ));
+
+        // N5: `allowed_models = ["gemini-3-1-pro"]` must NOT admit `google/gemini-3.1-pro-preview`
+        // in catalog-only `--catalog-pool` output.
+        let ga_only_allow = ModelRoutingConfig {
+            allowed_models: vec!["gemini-3-1-pro".into()],
+            ..ModelRoutingConfig::default()
+        };
+        assert!(!cfg_allows_openrouter_catalog_id(
+            &ga_only_allow,
+            "gemini-3-1-pro",
+            "google",
+            "google/gemini-3.1-pro-preview"
+        ));
+        assert!(cfg_allows_openrouter_catalog_id(
+            &ga_only_allow,
+            "gemini-3-1-pro",
+            "google",
+            "google/gemini-3.1-pro"
+        ));
+        let preview_variant = CatalogModelVariant {
+            canonical_key: "gemini-3-1-pro".to_string(),
+            display_name: "Gemini 3.1 Pro Preview".to_string(),
+            family: "google".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(95.0),
+                ..AxisScores::default()
+            },
+            speed_tok_s: Some(90.0),
+            input_per_1m: Some(2.0),
+            output_per_1m: Some(10.0),
+            cache_read_per_1m: Some(0.2),
+            effective_cost_per_1m: Some(1.5),
+            context_length: Some(1_000_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["high".into()],
+            sources: vec!["openrouter".into()],
+            openrouter_id: Some("google/gemini-3.1-pro-preview".into()),
+            supports_tools: Some(true),
+        };
+        assert!(
+            !cfg_allows_catalog_variant(&ga_only_allow, &preview_variant, false),
+            "N5: catalog variant backed by -preview OpenRouter ID must not match GA-only allowlist"
         );
     }
 }

@@ -2804,6 +2804,178 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       },
       "L3: supports_tools=false skips openrouter while preserving direct xai provider",
     );
+
+    // 13. Round 2 regression guards (N2, N3, N4):
+    //     - N2: Real Bedrock & Vertex `@date` IDs normalize cleanly and beat metered OpenRouter.
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "claude-sonnet-5-5",
+            openrouter_id: "anthropic/claude-sonnet-5.5",
+            family: "anthropic",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        [
+          {
+            provider: "amazon-bedrock",
+            id: "global.anthropic.claude-opus-5-6",
+            reasoning: true,
+            cost: { input: 5.0, output: 25.0, cacheRead: 0.5, cacheWrite: 1.0 },
+          },
+          {
+            provider: "openrouter",
+            id: "anthropic/claude-sonnet-5.5",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+          {
+            provider: "amazon-bedrock",
+            id: "us.anthropic.claude-sonnet-5-5-20260115-v1:0",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+        ],
+        { provider: "amazon-bedrock", modelId: "global.anthropic.claude-opus-5-6" },
+      ),
+      {
+        provider: "amazon-bedrock",
+        model: "us.anthropic.claude-sonnet-5-5-20260115-v1:0",
+        thinking: "high",
+      },
+      "N2: real Bedrock ID normalizes and beats metered OpenRouter",
+    );
+
+    //     - N3: Alias deny spellings (`mistral-5-0-flash`, `qwen-3-8-max`, `tencent-hy4`, `gemini-3-1-pro-preview`) block targets.
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: {
+            allowed_models: [],
+            denied_models: [
+              "mistral-5-0-flash",
+              "qwen-3-8-max",
+              "tencent-hy4",
+              "gemini-3-1-pro-preview",
+            ],
+            allowed_families: [],
+          },
+          recommended: {
+            canonical_key: "mistral-5-flash",
+            openrouter_id: "mistralai/mistral-5-flash",
+            family: "mistral",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [
+            {
+              canonical_key: "qwen3-8-max",
+              openrouter_id: "qwen/qwen3.8-max",
+              family: "qwen",
+              effort: "high",
+              sources: ["openrouter"],
+            },
+            {
+              canonical_key: "hy4",
+              openrouter_id: "tencent/hy4",
+              family: "other",
+              effort: "high",
+              sources: ["openrouter"],
+            },
+            {
+              canonical_key: "gemini-3-1-pro",
+              openrouter_id: "google/gemini-3.1-pro-preview",
+              family: "google",
+              effort: "high",
+              sources: ["openrouter"],
+            },
+          ],
+        },
+        "executor",
+        [
+          {
+            provider: "google-ai-ultra",
+            id: "gemini-4-neon",
+            reasoning: true,
+            cost: { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0.5 },
+          },
+          {
+            provider: "openrouter",
+            id: "mistralai/mistral-5-flash",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+          {
+            provider: "openrouter",
+            id: "qwen/qwen3.8-max",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+          {
+            provider: "openrouter",
+            id: "tencent/hy4",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+          {
+            provider: "openrouter",
+            id: "google/gemini-3.1-pro-preview",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "N3: alias deny spellings and dashed preview denials must reject all matching targets",
+    );
+
+    //     - N4: Excluded OpenRouter variants (`:batch`, `~latest`, `openrouter/auto-beta`) are
+    //       never selected in Pi Roam even when half-price `:batch` passes the billing guard!
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "gemini-helium",
+            openrouter_id: "google/gemini-helium",
+            family: "google",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        [
+          {
+            provider: "openrouter",
+            id: "google/gemini-3.8-flash",
+            reasoning: true,
+            cost: { input: 0.25, output: 1.5, cacheRead: 0.025, cacheWrite: 0.05 },
+          },
+          {
+            provider: "openrouter",
+            id: "google/gemini-helium:batch",
+            reasoning: true,
+            cost: { input: 0.2, output: 1.0, cacheRead: 0.02, cacheWrite: 0.04 },
+          },
+          {
+            provider: "openrouter",
+            id: "~google/gemini-helium-latest",
+            reasoning: true,
+            cost: { input: 0.2, output: 1.0, cacheRead: 0.02, cacheWrite: 0.04 },
+          },
+        ],
+        { provider: "openrouter", modelId: "google/gemini-3.8-flash" },
+      ),
+      null,
+      "N4: Pi Roam must exclude :batch and ~latest OpenRouter variants from selection",
+    );
   });
 
   it("auto-routes pi__subagents__tools__spawn end-to-end via REAL compiled fireclick binary without local CLIs", async () => {

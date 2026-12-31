@@ -67,12 +67,124 @@ function collapsePiMistralZeroMinor(norm: string): string {
   return out.join("-");
 }
 
+const PI_EXCLUDED_OPENROUTER_SUFFIXES = [
+  ":batch",
+  ":free",
+  ":tee",
+  ":nitro",
+  ":floor",
+  ":exacto",
+  ":extended",
+  ":online",
+  ":beta",
+] as const;
+
+const PI_BEDROCK_REGIONS = [
+  "us.",
+  "eu.",
+  "ap.",
+  "apac.",
+  "global.",
+  "ca.",
+  "sa.",
+  "me.",
+  "af.",
+] as const;
+const PI_BEDROCK_VENDORS = [
+  "anthropic.",
+  "amazon.",
+  "meta.",
+  "mistral.",
+  "deepseek.",
+  "cohere.",
+  "qwen.",
+  "openai.",
+  "google.",
+  "moonshot.",
+  "z-ai.",
+  "minimax.",
+  "ai21.",
+  "writer.",
+  "nvidia.",
+] as const;
+
+export function isExcludedPiOpenRouterVariant(rawId: string): boolean {
+  const lower = rawId.trim().toLowerCase();
+  if (lower.length === 0) return true;
+  let inner = lower;
+  if (lower.startsWith("openrouter/")) {
+    const rest = lower.slice("openrouter/".length);
+    if (!rest.includes("/")) return true;
+    inner = rest;
+  }
+  if (inner.length === 0 || inner.startsWith("~") || inner.startsWith("openrouter/")) {
+    return true;
+  }
+  if (
+    inner === "auto" ||
+    inner === "auto-code" ||
+    inner === "auto-beta" ||
+    inner === "fusion" ||
+    inner === "pareto-code" ||
+    inner === "bodybuilder" ||
+    inner === "free"
+  ) {
+    return true;
+  }
+  return PI_EXCLUDED_OPENROUTER_SUFFIXES.some((s) => inner.endsWith(s));
+}
+
+function stripPiBedrockAndVertexDecorations(rawTail: string, hasBedrockColonVer: boolean): string {
+  let s = rawTail;
+  const atIdx = s.lastIndexOf("@");
+  if (atIdx > 0) {
+    const atTail = s.slice(atIdx + 1);
+    if (/^[0-9]{6,8}$/.test(atTail)) {
+      s = s.slice(0, atIdx);
+    }
+  }
+  let isBedrock = hasBedrockColonVer;
+  let afterRegion = s;
+  for (const reg of PI_BEDROCK_REGIONS) {
+    if (afterRegion.startsWith(reg)) {
+      afterRegion = afterRegion.slice(reg.length);
+      break;
+    }
+  }
+  for (const vendor of PI_BEDROCK_VENDORS) {
+    if (afterRegion.startsWith(vendor) && afterRegion.length > vendor.length) {
+      s = afterRegion.slice(vendor.length);
+      isBedrock = true;
+      break;
+    }
+  }
+  if (isBedrock) {
+    const vMatch = /^(.*)-v[0-9]{1,3}$/.exec(s);
+    if (vMatch !== null && (vMatch[1] ?? "").length > 0) {
+      s = vMatch[1]!;
+    }
+    const dMatch = /^(.*)-[0-9]{8}$/.exec(s);
+    if (dMatch !== null && (dMatch[1] ?? "").length > 0) {
+      s = dMatch[1]!;
+    }
+  }
+  return s;
+}
+
 function normalizePiStrictPreAliasKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
   const slashIdx = s.lastIndexOf("/");
   if (slashIdx >= 0) s = s.slice(slashIdx + 1);
+  let hasBedrockColonVer = false;
   const colonIdx = s.indexOf(":");
-  if (colonIdx >= 0) s = s.slice(0, colonIdx);
+  if (colonIdx >= 0) {
+    const colonTail = s.slice(colonIdx + 1);
+    if (/^[0-9]{1,3}$/.test(colonTail)) {
+      hasBedrockColonVer = true;
+    }
+    s = s.slice(0, colonIdx);
+  }
+  s = stripPiBedrockAndVertexDecorations(s, hasBedrockColonVer);
   for (const suffix of PI_EFFORT_SUFFIXES) {
     if (s.endsWith(suffix)) {
       s = s.slice(0, s.length - suffix.length);
@@ -2341,6 +2453,21 @@ export function createFireclickPiExtension(
       return { allowedModels, deniedModels, allowedFamilies };
     };
 
+    const matchesPiPolicyPattern = (pattern: string, candidates: readonly string[]): boolean => {
+      const trimmed = pattern.trim();
+      const canonicalPat =
+        trimmed.length > 0 &&
+        !trimmed.includes("*") &&
+        !trimmed.includes("?") &&
+        !trimmed.includes("/")
+          ? applyPiCanonicalKeyAliases(normalizePiStrictPreAliasKey(trimmed))
+          : "";
+      return candidates.some(
+        (c) =>
+          globMatchesCi(pattern, c) || (canonicalPat.length > 0 && globMatchesCi(canonicalPat, c)),
+      );
+    };
+
     const isConcretePiModelAllowed = (
       m: PiModelLike,
       policy: {
@@ -2349,18 +2476,29 @@ export function createFireclickPiExtension(
         readonly allowedFamilies: readonly string[];
       },
     ): boolean => {
+      const prov = (m.provider ?? "").trim().toLowerCase();
+      if (prov === "openrouter" && isExcludedPiOpenRouterVariant(m.id)) {
+        return false;
+      }
       const rawId = m.id.trim().toLowerCase();
       const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
-      const hasProvider = m.provider !== undefined && m.provider.trim().length > 0;
-      const fullId = hasProvider ? `${m.provider!.trim().toLowerCase()}/${rawId}` : rawId;
+      const hasProvider = prov.length > 0;
+      const fullId = hasProvider ? `${prov}/${rawId}` : rawId;
       const strictPreAlias = normalizePiStrictPreAliasKey(rawId);
       const preAlias = stripPiReleaseChannelSuffix(strictPreAlias);
       const strictCanon = applyPiCanonicalKeyAliases(strictPreAlias);
       const normKey = applyPiCanonicalKeyAliases(preAlias);
-      const denyCandidates = [fullId, rawId, shortId, preAlias, normKey].filter(
-        (c) => c.length > 0,
-      );
-      if (policy.deniedModels.some((p) => denyCandidates.some((c) => globMatchesCi(p, c)))) {
+      // Deny candidates are always a strict superset of allow candidates.
+      const denyCandidates = [
+        fullId,
+        rawId,
+        shortId,
+        strictPreAlias,
+        strictCanon,
+        preAlias,
+        normKey,
+      ].filter((c) => c.length > 0);
+      if (policy.deniedModels.some((p) => matchesPiPolicyPattern(p, denyCandidates))) {
         return false;
       }
       if (policy.allowedModels.length > 0) {
@@ -2371,7 +2509,7 @@ export function createFireclickPiExtension(
           strictCanon,
           ...(!hasProvider || !rawId.includes("/") ? [rawId] : []),
         ].filter((c) => c.length > 0);
-        if (!policy.allowedModels.some((p) => allowCandidates.some((c) => globMatchesCi(p, c)))) {
+        if (!policy.allowedModels.some((p) => matchesPiPolicyPattern(p, allowCandidates))) {
           return false;
         }
       }

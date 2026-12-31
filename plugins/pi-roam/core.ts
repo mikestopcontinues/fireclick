@@ -367,16 +367,119 @@ function collapseMistralZeroMinor(norm: string): string {
   return out.join("-");
 }
 
+const EXCLUDED_OPENROUTER_SUFFIXES = [
+  ":batch",
+  ":free",
+  ":tee",
+  ":nitro",
+  ":floor",
+  ":exacto",
+  ":extended",
+  ":online",
+  ":beta",
+] as const;
+
+const ROAM_BEDROCK_REGIONS = ["us.", "eu.", "ap.", "apac.", "global.", "ca.", "sa.", "me.", "af."] as const;
+const ROAM_BEDROCK_VENDORS = [
+  "anthropic.",
+  "amazon.",
+  "meta.",
+  "mistral.",
+  "deepseek.",
+  "cohere.",
+  "qwen.",
+  "openai.",
+  "google.",
+  "moonshot.",
+  "z-ai.",
+  "minimax.",
+  "ai21.",
+  "writer.",
+  "nvidia.",
+] as const;
+
+export function isExcludedRoamOpenRouterVariant(rawId: string): boolean {
+  const lower = rawId.trim().toLowerCase();
+  if (lower.length === 0) return true;
+  let inner = lower;
+  if (lower.startsWith("openrouter/")) {
+    const rest = lower.slice("openrouter/".length);
+    if (!rest.includes("/")) return true;
+    inner = rest;
+  }
+  if (inner.length === 0 || inner.startsWith("~") || inner.startsWith("openrouter/")) {
+    return true;
+  }
+  if (
+    inner === "auto" ||
+    inner === "auto-code" ||
+    inner === "auto-beta" ||
+    inner === "fusion" ||
+    inner === "pareto-code" ||
+    inner === "bodybuilder" ||
+    inner === "free"
+  ) {
+    return true;
+  }
+  return EXCLUDED_OPENROUTER_SUFFIXES.some((s) => inner.endsWith(s));
+}
+
+function stripRoamBedrockAndVertexDecorations(
+  rawTail: string,
+  hasBedrockColonVer: boolean,
+): string {
+  let s = rawTail;
+  const atIdx = s.lastIndexOf("@");
+  if (atIdx > 0) {
+    const atTail = s.slice(atIdx + 1);
+    if (/^[0-9]{6,8}$/.test(atTail)) {
+      s = s.slice(0, atIdx);
+    }
+  }
+  let isBedrock = hasBedrockColonVer;
+  let afterRegion = s;
+  for (const reg of ROAM_BEDROCK_REGIONS) {
+    if (afterRegion.startsWith(reg)) {
+      afterRegion = afterRegion.slice(reg.length);
+      break;
+    }
+  }
+  for (const vendor of ROAM_BEDROCK_VENDORS) {
+    if (afterRegion.startsWith(vendor) && afterRegion.length > vendor.length) {
+      s = afterRegion.slice(vendor.length);
+      isBedrock = true;
+      break;
+    }
+  }
+  if (isBedrock) {
+    const vMatch = /^(.*)-v[0-9]{1,3}$/.exec(s);
+    if (vMatch !== null && (vMatch[1] ?? "").length > 0) {
+      s = vMatch[1]!;
+    }
+    const dMatch = /^(.*)-[0-9]{8}$/.exec(s);
+    if (dMatch !== null && (dMatch[1] ?? "").length > 0) {
+      s = dMatch[1]!;
+    }
+  }
+  return s;
+}
+
 function normalizeRoamStrictPreAliasKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
   const slashIdx = s.lastIndexOf("/");
   if (slashIdx >= 0) {
     s = s.slice(slashIdx + 1);
   }
+  let hasBedrockColonVer = false;
   const colonIdx = s.indexOf(":");
   if (colonIdx >= 0) {
+    const colonTail = s.slice(colonIdx + 1);
+    if (/^[0-9]{1,3}$/.test(colonTail)) {
+      hasBedrockColonVer = true;
+    }
     s = s.slice(0, colonIdx);
   }
+  s = stripRoamBedrockAndVertexDecorations(s, hasBedrockColonVer);
   for (const suffix of EFFORT_SUFFIXES) {
     if (s.endsWith(suffix)) {
       s = s.slice(0, s.length - suffix.length);
@@ -695,11 +798,27 @@ export function parseValidatedRoutePolicy(raw: unknown): RoamRoutePolicy | null 
   };
 }
 
+function matchesRoamPolicyPattern(pattern: string, candidates: readonly string[]): boolean {
+  const trimmed = pattern.trim();
+  const canonicalPat =
+    trimmed.length > 0 && !trimmed.includes("*") && !trimmed.includes("?") && !trimmed.includes("/")
+      ? applyRoamCanonicalKeyAliases(normalizeRoamStrictPreAliasKey(trimmed))
+      : "";
+  return candidates.some(
+    (cand) =>
+      globMatchesCaseInsensitive(pattern, cand) ||
+      (canonicalPat.length > 0 && globMatchesCaseInsensitive(canonicalPat, cand)),
+  );
+}
+
 function isConcreteRoamModelAllowedByPolicy(
   model: RoamAvailableModel,
   policy: RoamRoutePolicy,
 ): boolean {
   const prov = model.provider.trim().toLowerCase();
+  if (prov === "openrouter" && isExcludedRoamOpenRouterVariant(model.id)) {
+    return false;
+  }
   const rawId = model.id.trim().toLowerCase();
   const fullId = prov.length > 0 ? `${prov}/${rawId}` : rawId;
   const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
@@ -707,13 +826,18 @@ function isConcreteRoamModelAllowedByPolicy(
   const preAlias = stripRoamReleaseChannelSuffix(strictPreAlias);
   const strictCanon = applyRoamCanonicalKeyAliases(strictPreAlias);
   const normKey = applyRoamCanonicalKeyAliases(preAlias);
-  const denyCandidates = [fullId, rawId, shortId, preAlias, normKey].filter((c) => c.length > 0);
+  // Deny candidates are always a strict superset of allow candidates.
+  const denyCandidates = [
+    fullId,
+    rawId,
+    shortId,
+    strictPreAlias,
+    strictCanon,
+    preAlias,
+    normKey,
+  ].filter((c) => c.length > 0);
 
-  if (
-    policy.denied_models.some((pat) =>
-      denyCandidates.some((cand) => globMatchesCaseInsensitive(pat, cand)),
-    )
-  ) {
+  if (policy.denied_models.some((pat) => matchesRoamPolicyPattern(pat, denyCandidates))) {
     return false;
   }
 
@@ -725,11 +849,7 @@ function isConcreteRoamModelAllowedByPolicy(
       strictCanon,
       ...(prov.length === 0 || !rawId.includes("/") ? [rawId] : []),
     ].filter((c) => c.length > 0);
-    if (
-      !policy.allowed_models.some((pat) =>
-        allowCandidates.some((cand) => globMatchesCaseInsensitive(pat, cand)),
-      )
-    ) {
+    if (!policy.allowed_models.some((pat) => matchesRoamPolicyPattern(pat, allowCandidates))) {
       return false;
     }
   }
