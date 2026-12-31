@@ -2976,6 +2976,99 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       null,
       "N4: Pi Roam must exclude :batch and ~latest OpenRouter variants from selection",
     );
+
+    // 14. Round 3 regression guards (R3-1..R3-4):
+    //     - R3-1: Bare Bedrock/Vertex allowlist entries must NOT admit OpenRouter.
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: {
+            allowed_models: [
+              "us.anthropic.claude-sonnet-5-5-20260115-v1:0",
+              "claude-sonnet-5-5@20260115",
+            ],
+            denied_models: [],
+            allowed_families: [],
+          },
+          recommended: {
+            canonical_key: "claude-sonnet-5-5",
+            openrouter_id: "anthropic/claude-sonnet-5.5",
+            family: "anthropic",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        [
+          {
+            provider: "openrouter",
+            id: "anthropic/claude-sonnet-5.5",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "R3-1: bare Bedrock/Vertex allowlist entries must NOT admit OpenRouter",
+    );
+    //     - R3-2: Qualified `:free` / `_low` deny entries must NOT block the paid base model.
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: {
+            allowed_models: [],
+            denied_models: ["claude-sonnet-5.5:free", "claude-sonnet-5-5_low"],
+            allowed_families: [],
+          },
+          recommended: {
+            canonical_key: "claude-sonnet-5-5",
+            openrouter_id: "anthropic/claude-sonnet-5.5",
+            family: "anthropic",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        [
+          {
+            provider: "anthropic",
+            id: "claude-sonnet-5.5",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-5.5",
+        thinking: "high",
+      },
+      "R3-2: :free / _low deny entries must NOT block base model",
+    );
+    //     - R3-3 + R3-4: Bedrock vendor prefixes preserve family for DeepSeek R1 / Ministral / Mixtral
+    //       and cover jp. / us-gov. / moonshotai. prefixes.
+    assert.equal(inferRoamModelFamily("amazon-bedrock", "us.deepseek.r1-v1:0"), "deepseek");
+    assert.equal(
+      inferRoamModelFamily("amazon-bedrock", "mistral.ministral-3-8b-instruct"),
+      "mistral",
+    );
+    assert.equal(
+      inferRoamModelFamily("amazon-bedrock", "mistral.mixtral-8x7b-instruct-v0:1"),
+      "mistral",
+    );
+    assert.equal(
+      normalizeRoamModelKey("jp.anthropic.claude-sonnet-5-5-20260115-v1:0"),
+      "claude-sonnet-5-5",
+    );
+    assert.equal(
+      normalizeRoamModelKey("us-gov.anthropic.claude-sonnet-5-5-20260115-v1:0"),
+      "claude-sonnet-5-5",
+    );
+    assert.equal(normalizeRoamModelKey("moonshotai.kimi-k3-2-flash-v1:0"), "kimi-k3-2-flash");
   });
 
   it("auto-routes pi__subagents__tools__spawn end-to-end via REAL compiled fireclick binary without local CLIs", async () => {

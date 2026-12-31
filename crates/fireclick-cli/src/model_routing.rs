@@ -1593,27 +1593,62 @@ pub fn is_excluded_openrouter_variant(raw_id: &str) -> bool {
     EXCLUDED_SUFFIXES.iter().any(|s| inner.ends_with(s))
 }
 
+const BEDROCK_REGIONS: &[&str] = &[
+    "us.", "us-gov.", "eu.", "ap.", "apac.", "jp.", "global.", "ca.", "sa.", "me.", "af.",
+];
+const BEDROCK_VENDORS: &[&str] = &[
+    "anthropic.",
+    "amazon.",
+    "meta.",
+    "mistral.",
+    "deepseek.",
+    "cohere.",
+    "qwen.",
+    "openai.",
+    "google.",
+    "moonshot.",
+    "moonshotai.",
+    "z-ai.",
+    "minimax.",
+    "ai21.",
+    "writer.",
+    "nvidia.",
+];
+
+fn extract_bedrock_vendor_prefix(raw_tail: &str) -> Option<&'static str> {
+    let mut after_region = raw_tail;
+    for reg in BEDROCK_REGIONS {
+        if let Some(rest) = after_region.strip_prefix(reg) {
+            after_region = rest;
+            break;
+        }
+    }
+    for &vendor in BEDROCK_VENDORS {
+        if let Some(rest) = after_region.strip_prefix(vendor)
+            && !rest.is_empty()
+        {
+            return Some(vendor.trim_end_matches('.'));
+        }
+    }
+    None
+}
+
+fn bedrock_vendor_family(vendor: &str) -> Option<&'static str> {
+    match vendor {
+        "anthropic" => Some("anthropic"),
+        "google" => Some("google"),
+        "openai" => Some("openai"),
+        "deepseek" => Some("deepseek"),
+        "qwen" => Some("qwen"),
+        "mistral" => Some("mistral"),
+        "meta" => Some("meta"),
+        "moonshot" | "moonshotai" => Some("moonshot"),
+        "z-ai" => Some("zhipu"),
+        _ => None,
+    }
+}
+
 fn strip_bedrock_and_vertex_decorations(raw_tail: &str, has_bedrock_colon_ver: bool) -> String {
-    const BEDROCK_REGIONS: &[&str] = &[
-        "us.", "eu.", "ap.", "apac.", "global.", "ca.", "sa.", "me.", "af.",
-    ];
-    const BEDROCK_VENDORS: &[&str] = &[
-        "anthropic.",
-        "amazon.",
-        "meta.",
-        "mistral.",
-        "deepseek.",
-        "cohere.",
-        "qwen.",
-        "openai.",
-        "google.",
-        "moonshot.",
-        "z-ai.",
-        "minimax.",
-        "ai21.",
-        "writer.",
-        "nvidia.",
-    ];
     let mut s = raw_tail.to_string();
     // Strip Vertex `@YYYYMMDD` (6-8 digit date revision) suffix, e.g. `claude-sonnet-5-5@20260115`.
     if let Some((head, tail)) = s.rsplit_once('@')
@@ -1661,6 +1696,44 @@ fn strip_bedrock_and_vertex_decorations(raw_tail: &str, has_bedrock_colon_ver: b
         }
     }
     s
+}
+
+/// Canonicalizes a plain bare model-name policy pattern (e.g. `mistral-5-0-flash` -> `mistral-5-flash`,
+/// `amazon-ergo-1-0` -> `ergo`) WITHOUT stripping region/vendor prefixes, `@date` revisions,
+/// `:tags`, or `_effort` suffixes so qualified allow/deny rules never widen onto base models.
+fn canonicalize_bare_policy_pattern(pattern: &str) -> Option<String> {
+    let lower = pattern.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains('*')
+        || lower.contains('?')
+        || lower.contains('/')
+        || lower.contains(':')
+        || lower.contains('@')
+        || lower.contains('_')
+        || lower.contains('(')
+        || extract_bedrock_vendor_prefix(&lower).is_some()
+    {
+        return None;
+    }
+    let mut norm = String::with_capacity(lower.len());
+    let mut prev_dash = false;
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            norm.push(ch);
+            prev_dash = false;
+        } else if !norm.is_empty() && !prev_dash {
+            norm.push('-');
+            prev_dash = true;
+        }
+    }
+    while norm.ends_with('-') {
+        norm.pop();
+    }
+    if norm.is_empty() {
+        None
+    } else {
+        Some(apply_canonical_key_aliases(&norm))
+    }
 }
 
 fn normalize_strict_pre_alias_model_key_and_effort(raw: &str) -> (String, Option<String>) {
@@ -1796,7 +1869,11 @@ fn infer_non_google_vendor_from_key(key: &str) -> Option<&'static str> {
         Some("qwen")
     } else if key.starts_with("kimi") {
         Some("moonshot")
-    } else if key.starts_with("mistral") || key.starts_with("codestral") {
+    } else if key.starts_with("mistral")
+        || key.starts_with("ministral")
+        || key.starts_with("mixtral")
+        || key.starts_with("codestral")
+    {
         Some("mistral")
     } else if key.starts_with("llama") || key.starts_with("muse") {
         Some("meta")
@@ -1819,7 +1896,7 @@ fn infer_non_google_vendor_in_key(key: &str) -> Option<&'static str> {
             "deepseek" => return Some("deepseek"),
             "qwen" => return Some("qwen"),
             "kimi" | "moonshot" => return Some("moonshot"),
-            "mistral" | "codestral" => return Some("mistral"),
+            "mistral" | "ministral" | "mixtral" | "codestral" => return Some("mistral"),
             "meta" | "llama" | "muse" => return Some("meta"),
             "glm" | "zhipu" => return Some("zhipu"),
             _ if starts_with_alias_token(seg, "llama") => return Some("meta"),
@@ -1874,6 +1951,26 @@ fn infer_model_lineage_from_key(key: &str) -> Option<&'static str> {
     infer_non_google_vendor_in_key(key)
 }
 
+fn infer_model_lineage_from_raw(raw_tail: &str) -> Option<&'static str> {
+    let key = normalize_model_key(raw_tail);
+    let key_lineage = infer_model_lineage_from_key(&key);
+    let clean_tail = raw_tail
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches('~')
+        .to_string();
+    let tail_after_slash = clean_tail
+        .rsplit_once('/')
+        .map_or(clean_tail.as_str(), |(_, t)| t);
+    let vendor_fam =
+        extract_bedrock_vendor_prefix(tail_after_slash).and_then(bedrock_vendor_family);
+    match (vendor_fam, key_lineage) {
+        (Some(vf), Some(kf)) => (vf == kf).then_some(vf),
+        (Some(vf), None) => Some(vf),
+        (None, kl) => kl,
+    }
+}
+
 pub fn infer_model_family(raw_or_canonical: &str) -> String {
     let lower = raw_or_canonical.trim().to_ascii_lowercase();
     if let Some((prov, tail)) = lower.split_once('/') {
@@ -1911,8 +2008,7 @@ pub fn infer_model_family(raw_or_canonical: &str) -> String {
                 if tail.contains('/') {
                     return infer_model_family(tail);
                 }
-                let tail_key = normalize_model_key(tail);
-                return infer_model_lineage_from_key(&tail_key)
+                return infer_model_lineage_from_raw(tail)
                     .unwrap_or("other")
                     .to_string();
             }
@@ -1927,8 +2023,7 @@ pub fn infer_model_family(raw_or_canonical: &str) -> String {
                     "other".to_string()
                 };
             }
-            let tail_key = normalize_model_key(tail);
-            let tail_lineage = infer_model_lineage_from_key(&tail_key);
+            let tail_lineage = infer_model_lineage_from_raw(tail);
             return match tail_lineage {
                 Some(model_fam) if model_fam == prov_fam => prov_fam.to_string(),
                 // Conflicting direct provider vs recognizable model lineage (e.g.
@@ -1941,14 +2036,12 @@ pub fn infer_model_family(raw_or_canonical: &str) -> String {
         if tail.contains('/') {
             return infer_model_family(tail);
         }
-        let tail_key = normalize_model_key(tail);
-        if let Some(model_fam) = infer_model_lineage_from_key(&tail_key) {
+        if let Some(model_fam) = infer_model_lineage_from_raw(tail) {
             return model_fam.to_string();
         }
         return "other".to_string();
     }
-    let key = normalize_model_key(&lower);
-    infer_model_lineage_from_key(&key)
+    infer_model_lineage_from_raw(&lower)
         .unwrap_or("other")
         .to_string()
 }
@@ -3510,16 +3603,7 @@ fn launch_option_provider_qualified_id(
 
 fn matches_any_policy_glob(patterns: &[String], candidates: &[String]) -> bool {
     patterns.iter().any(|p| {
-        let trimmed = p.trim();
-        let canonical_pat = (!trimmed.is_empty()
-            && !trimmed.contains('*')
-            && !trimmed.contains('?')
-            && !trimmed.contains('/'))
-        .then(|| {
-            let (strict, _) = normalize_strict_pre_alias_model_key_and_effort(trimmed);
-            apply_canonical_key_aliases(&strict)
-        })
-        .filter(|cp| !cp.is_empty());
+        let canonical_pat = canonicalize_bare_policy_pattern(p);
         candidates.iter().filter(|c| !c.is_empty()).any(|c| {
             fc_core::config::glob_matches_case_insensitive(p, c)
                 || canonical_pat
@@ -11211,6 +11295,66 @@ mod tests {
         assert!(
             !cfg_allows_catalog_variant(&ga_only_allow, &preview_variant, false),
             "N5: catalog variant backed by -preview OpenRouter ID must not match GA-only allowlist"
+        );
+
+        // R3-1..R3-4: Qualified allow/deny patterns must NOT widen onto base models; Bedrock
+        // vendor prefixes preserve family (`us.deepseek.r1-v1:0`, `mistral.ministral-*`,
+        // `mistral.mixtral-*`) and cover `jp.`, `us-gov.`, `moonshotai.`.
+        let bedrock_only_allow = ModelRoutingConfig {
+            allowed_models: vec![
+                "us.anthropic.claude-sonnet-5-5-20260115-v1:0".into(),
+                "claude-sonnet-5-5@20260115".into(),
+            ],
+            ..ModelRoutingConfig::default()
+        };
+        assert!(
+            !cfg_allows_openrouter_catalog_id(
+                &bedrock_only_allow,
+                "claude-sonnet-5-5",
+                "anthropic",
+                "anthropic/claude-sonnet-5.5"
+            ),
+            "R3-1: bare Bedrock/Vertex allowlist entries must NOT admit OpenRouter"
+        );
+        let qualified_deny = ModelRoutingConfig {
+            denied_models: vec![
+                "claude-sonnet-5.5:free".into(),
+                "claude-sonnet-5-5_low".into(),
+            ],
+            ..ModelRoutingConfig::default()
+        };
+        assert!(
+            cfg_allows_openrouter_catalog_id(
+                &qualified_deny,
+                "claude-sonnet-5-5",
+                "anthropic",
+                "anthropic/claude-sonnet-5.5"
+            ),
+            "R3-2: :free / _low qualified deny entries must NOT block paid base model"
+        );
+        assert_eq!(
+            infer_model_family("amazon-bedrock/us.deepseek.r1-v1:0"),
+            "deepseek"
+        );
+        assert_eq!(
+            infer_model_family("amazon-bedrock/mistral.ministral-3-8b-instruct"),
+            "mistral"
+        );
+        assert_eq!(
+            infer_model_family("amazon-bedrock/mistral.mixtral-8x7b-instruct-v0:1"),
+            "mistral"
+        );
+        assert_eq!(
+            normalize_model_key("jp.anthropic.claude-sonnet-5-5-20260115-v1:0"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            normalize_model_key("us-gov.anthropic.claude-sonnet-5-5-20260115-v1:0"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            normalize_model_key("moonshotai.kimi-k3-2-flash-v1:0"),
+            "kimi-k3-2-flash"
         );
     }
 }

@@ -81,9 +81,11 @@ const PI_EXCLUDED_OPENROUTER_SUFFIXES = [
 
 const PI_BEDROCK_REGIONS = [
   "us.",
+  "us-gov.",
   "eu.",
   "ap.",
   "apac.",
+  "jp.",
   "global.",
   "ca.",
   "sa.",
@@ -101,12 +103,74 @@ const PI_BEDROCK_VENDORS = [
   "openai.",
   "google.",
   "moonshot.",
+  "moonshotai.",
   "z-ai.",
   "minimax.",
   "ai21.",
   "writer.",
   "nvidia.",
 ] as const;
+
+function extractPiBedrockVendorPrefix(rawTail: string): string | null {
+  let afterRegion = rawTail;
+  for (const reg of PI_BEDROCK_REGIONS) {
+    if (afterRegion.startsWith(reg)) {
+      afterRegion = afterRegion.slice(reg.length);
+      break;
+    }
+  }
+  for (const vendor of PI_BEDROCK_VENDORS) {
+    if (afterRegion.startsWith(vendor) && afterRegion.length > vendor.length) {
+      return vendor.slice(0, -1);
+    }
+  }
+  return null;
+}
+
+function piBedrockVendorFamily(vendor: string): string | null {
+  switch (vendor) {
+    case "anthropic":
+      return "anthropic";
+    case "google":
+      return "google";
+    case "openai":
+      return "openai";
+    case "deepseek":
+      return "deepseek";
+    case "qwen":
+      return "qwen";
+    case "mistral":
+      return "mistral";
+    case "meta":
+      return "meta";
+    case "moonshot":
+    case "moonshotai":
+      return "moonshot";
+    case "z-ai":
+      return "zhipu";
+    default:
+      return null;
+  }
+}
+
+function canonicalizePiBarePolicyPattern(pattern: string): string {
+  const lower = pattern.trim().toLowerCase();
+  if (
+    lower.length === 0 ||
+    lower.includes("*") ||
+    lower.includes("?") ||
+    lower.includes("/") ||
+    lower.includes(":") ||
+    lower.includes("@") ||
+    lower.includes("_") ||
+    lower.includes("(") ||
+    extractPiBedrockVendorPrefix(lower) !== null
+  ) {
+    return "";
+  }
+  const norm = lower.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return norm.length > 0 ? applyPiCanonicalKeyAliases(norm) : "";
+}
 
 export function isExcludedPiOpenRouterVariant(rawId: string): boolean {
   const lower = rawId.trim().toLowerCase();
@@ -273,7 +337,14 @@ function inferPiNonGoogleVendorFromKey(key: string): string | null {
   if (key.startsWith("deepseek")) return "deepseek";
   if (key.startsWith("qwen")) return "qwen";
   if (key.startsWith("kimi")) return "moonshot";
-  if (key.startsWith("mistral") || key.startsWith("codestral")) return "mistral";
+  if (
+    key.startsWith("mistral") ||
+    key.startsWith("ministral") ||
+    key.startsWith("mixtral") ||
+    key.startsWith("codestral")
+  ) {
+    return "mistral";
+  }
   if (key.startsWith("llama") || key.startsWith("muse")) return "meta";
   if (key.startsWith("glm")) return "zhipu";
   return null;
@@ -305,6 +376,8 @@ function inferPiNonGoogleVendorInKey(key: string): string | null {
       case "moonshot":
         return "moonshot";
       case "mistral":
+      case "ministral":
+      case "mixtral":
       case "codestral":
         return "mistral";
       case "meta":
@@ -328,15 +401,31 @@ function inferPiNonGoogleVendorInKey(key: string): string | null {
 function inferPiModelLineageFromKey(rawModel: string): string | null {
   const key = normalizePiLineageKey(rawModel);
   const directVendor = inferPiNonGoogleVendorFromKey(key);
-  if (directVendor !== null) return directVendor;
-  if (key.startsWith("antigravity-") || key.startsWith("agy-")) {
+  let keyLineage: string | null;
+  if (directVendor !== null) {
+    keyLineage = directVendor;
+  } else if (key.startsWith("antigravity-") || key.startsWith("agy-")) {
     const rest = key.startsWith("antigravity-") ? key.slice("antigravity-".length) : key.slice(4);
     const restVendor = inferPiNonGoogleVendorInKey(rest);
-    if (restVendor !== null) return restVendor;
-    return isEstablishedPiGoogleAlias(rest) ? "google" : null;
+    if (restVendor !== null) {
+      keyLineage = restVendor;
+    } else {
+      keyLineage = isEstablishedPiGoogleAlias(rest) ? "google" : null;
+    }
+  } else if (isEstablishedPiGoogleAlias(key)) {
+    keyLineage = "google";
+  } else {
+    keyLineage = inferPiNonGoogleVendorInKey(key);
   }
-  if (isEstablishedPiGoogleAlias(key)) return "google";
-  return inferPiNonGoogleVendorInKey(key);
+  const cleanTail = rawModel.trim().toLowerCase().replace(/^~+/, "");
+  const slashIdx = cleanTail.lastIndexOf("/");
+  const tailAfterSlash = slashIdx >= 0 ? cleanTail.slice(slashIdx + 1) : cleanTail;
+  const bedrockVendor = extractPiBedrockVendorPrefix(tailAfterSlash);
+  const vendorFam = bedrockVendor !== null ? piBedrockVendorFamily(bedrockVendor) : null;
+  if (vendorFam !== null && keyLineage !== null) {
+    return vendorFam === keyLineage ? vendorFam : null;
+  }
+  return vendorFam ?? keyLineage;
 }
 
 function directPiProviderFamily(provider: string): string | null {
@@ -2454,14 +2543,7 @@ export function createFireclickPiExtension(
     };
 
     const matchesPiPolicyPattern = (pattern: string, candidates: readonly string[]): boolean => {
-      const trimmed = pattern.trim();
-      const canonicalPat =
-        trimmed.length > 0 &&
-        !trimmed.includes("*") &&
-        !trimmed.includes("?") &&
-        !trimmed.includes("/")
-          ? applyPiCanonicalKeyAliases(normalizePiStrictPreAliasKey(trimmed))
-          : "";
+      const canonicalPat = canonicalizePiBarePolicyPattern(pattern);
       return candidates.some(
         (c) =>
           globMatchesCi(pattern, c) || (canonicalPat.length > 0 && globMatchesCi(canonicalPat, c)),
