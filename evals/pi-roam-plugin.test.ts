@@ -2608,6 +2608,202 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       null,
       "zero-cost subscription parent must still refuse paid openrouter_alternatives",
     );
+
+    // 12. Round 1 validator regression guards (H1, M1, M4, L3, L4):
+    //     - M4: GA `mistral-large-4-0` beats preview `mistral-large-4-0-preview` for canonical `mistral-large-4`.
+    const mistralRoute = {
+      policy: openPolicy,
+      recommended: {
+        canonical_key: "mistral-large-4",
+        openrouter_id: "mistralai/mistral-large-4.0",
+        family: "mistral",
+        effort: "high",
+        sources: ["openrouter"],
+      },
+      alternatives: [],
+    };
+    const mistralGaVsPreview = selectRoamModelChoiceFromRoute(
+      mistralRoute,
+      "executor",
+      [
+        {
+          provider: "google-ai-ultra",
+          id: "gemini-4-neon",
+          reasoning: true,
+          cost: { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0.5 },
+        },
+        {
+          provider: "mistral",
+          id: "mistral-large-4-0-preview",
+          reasoning: true,
+          cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0.1 },
+        },
+        {
+          provider: "openrouter",
+          id: "mistralai/mistral-large-4.0",
+          reasoning: true,
+          cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0.1 },
+        },
+      ],
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+    );
+    assert.deepEqual(
+      mistralGaVsPreview,
+      {
+        provider: "openrouter",
+        model: "mistralai/mistral-large-4.0",
+        thinking: "high",
+      },
+      "M4: GA mistralai/mistral-large-4.0 must beat mistral-large-4-0-preview",
+    );
+
+    //     - M1: Pre-alias denial `denied_models = ["ergo-1-0"]` rejects `openrouter/amazon/ergo-1.0`.
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: { allowed_models: [], denied_models: ["ergo-1-0"], allowed_families: [] },
+          recommended: {
+            canonical_key: "ergo",
+            openrouter_id: "amazon/ergo-1.0",
+            family: "other",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "scout",
+        [
+          {
+            provider: "google-ai-ultra",
+            id: "gemini-4-neon",
+            reasoning: true,
+            cost: { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0.5 },
+          },
+          {
+            provider: "openrouter",
+            id: "amazon/ergo-1.0",
+            reasoning: true,
+            cost: { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.05 },
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "M1: pre-alias denied_models=[ergo-1-0] must reject openrouter/amazon/ergo-1.0",
+    );
+
+    //     - H1 + L4: Enterprise Copilot outranks metered OpenRouter when both are allowed, AND
+    //       `allowed_models = ["openrouter/*"]` cleanly selects OpenRouter while rejecting direct models.
+    const paidSonnetCost = { input: 1.0, output: 5.0, cacheRead: 0.1, cacheWrite: 0.2 };
+    const sonnetCopilotAndOr: RoamAvailableModel[] = [
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-4-neon",
+        reasoning: true,
+        cost: { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0.5 },
+      },
+      {
+        provider: "openrouter",
+        id: "anthropic/claude-sonnet-5.6",
+        reasoning: true,
+        cost: paidSonnetCost,
+      },
+      {
+        provider: "github-copilot",
+        id: "claude-sonnet-5.6",
+        reasoning: true,
+        cost: paidSonnetCost,
+      },
+    ];
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "claude-sonnet-5-6",
+            openrouter_id: "anthropic/claude-sonnet-5.6",
+            family: "anthropic",
+            effort: "high",
+            sources: ["openrouter"],
+            available_via: [{ cli: "pi", model_arg: "openrouter/anthropic/claude-sonnet-5.6" }],
+          },
+          alternatives: [],
+        },
+        "critic",
+        sonnetCopilotAndOr,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      {
+        provider: "github-copilot",
+        model: "claude-sonnet-5.6",
+        thinking: "high",
+      },
+      "H1: enterprise github-copilot must outrank metered openrouter in Pi Roam",
+    );
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: { allowed_models: ["openrouter/*"], denied_models: [], allowed_families: [] },
+          recommended: {
+            canonical_key: "claude-sonnet-5-6",
+            openrouter_id: "anthropic/claude-sonnet-5.6",
+            family: "anthropic",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        sonnetCopilotAndOr,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      {
+        provider: "openrouter",
+        model: "anthropic/claude-sonnet-5.6",
+        thinking: "high",
+      },
+      "L4: allowed_models=[openrouter/*] must allow openrouter/anthropic/claude-sonnet-5.6",
+    );
+
+    //     - L3: `supports_tools: false` skips OpenRouter while still allowing direct `xai` provider.
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "grok-4-20-multi-agent",
+            openrouter_id: "x-ai/grok-4.20-multi-agent",
+            family: "xai",
+            effort: "high",
+            supports_tools: false,
+            sources: ["openrouter", "epoch-cursorbench"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        [
+          {
+            provider: "openrouter",
+            id: "x-ai/grok-4.20-multi-agent",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+          {
+            provider: "xai",
+            id: "grok-4.20-multi-agent",
+            reasoning: true,
+            cost: paidSonnetCost,
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      {
+        provider: "xai",
+        model: "grok-4.20-multi-agent",
+        thinking: "high",
+      },
+      "L3: supports_tools=false skips openrouter while preserving direct xai provider",
+    );
   });
 
   it("auto-routes pi__subagents__tools__spawn end-to-end via REAL compiled fireclick binary without local CLIs", async () => {

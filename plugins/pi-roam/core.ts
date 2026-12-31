@@ -340,6 +340,16 @@ export function normalizeRoamThinkingLevel(effort: string | undefined): RoamThin
   }
 }
 
+const ENTERPRISE_MULTI_VENDOR_PROVIDERS = new Set<string>([
+  "github-copilot",
+  "google-vertex",
+  "vertex",
+  "amazon-bedrock",
+  "bedrock",
+  "azure",
+  "azure-openai-responses",
+]);
+
 function collapseMistralZeroMinor(norm: string): string {
   if (!norm.startsWith("mistral-")) return norm;
   const segs = norm.split("-");
@@ -357,7 +367,7 @@ function collapseMistralZeroMinor(norm: string): string {
   return out.join("-");
 }
 
-export function normalizeRoamModelKey(raw: string): string {
+function normalizeRoamStrictPreAliasKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
   const slashIdx = s.lastIndexOf("/");
   if (slashIdx >= 0) {
@@ -373,26 +383,43 @@ export function normalizeRoamModelKey(raw: string): string {
       break;
     }
   }
-  let norm = s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function stripRoamReleaseChannelSuffix(norm: string): string {
+  let out = norm;
   for (const strip of ["-latest", "-preview"]) {
-    if (norm.endsWith(strip)) {
-      norm = norm.slice(0, norm.length - strip.length);
+    if (out.endsWith(strip)) {
+      out = out.slice(0, out.length - strip.length);
     }
   }
-  if (norm.startsWith("qwen-")) {
-    const rest = norm.slice(5);
+  return out;
+}
+
+function applyRoamCanonicalKeyAliases(norm: string): string {
+  let out = norm;
+  if (out.startsWith("qwen-")) {
+    const rest = out.slice(5);
     if (rest.length >= 2 && rest[0]! >= "0" && rest[0]! <= "9" && rest[1] === "-") {
-      norm = `qwen${rest}`;
+      out = `qwen${rest}`;
     }
   }
-  norm = collapseMistralZeroMinor(norm);
-  if (norm.startsWith("tencent-hy")) {
-    norm = norm.slice("tencent-".length);
+  out = collapseMistralZeroMinor(out);
+  if (out.startsWith("tencent-hy")) {
+    out = out.slice("tencent-".length);
   }
-  if (norm === "amazon-ergo" || norm === "amazon-ergo-1-0" || norm === "ergo-1-0") {
-    norm = "ergo";
+  if (out === "amazon-ergo" || out === "amazon-ergo-1-0" || out === "ergo-1-0") {
+    out = "ergo";
   }
-  return norm;
+  return out;
+}
+
+export function normalizeRoamPreAliasModelKey(raw: string): string {
+  return stripRoamReleaseChannelSuffix(normalizeRoamStrictPreAliasKey(raw));
+}
+
+export function normalizeRoamModelKey(raw: string): string {
+  return applyRoamCanonicalKeyAliases(normalizeRoamPreAliasModelKey(raw));
 }
 
 const MULTI_VENDOR_CLOUD_PROVIDERS = new Set<string>([
@@ -672,27 +699,39 @@ function isConcreteRoamModelAllowedByPolicy(
   model: RoamAvailableModel,
   policy: RoamRoutePolicy,
 ): boolean {
-  const fullId = `${model.provider}/${model.id}`.trim().toLowerCase();
+  const prov = model.provider.trim().toLowerCase();
   const rawId = model.id.trim().toLowerCase();
+  const fullId = prov.length > 0 ? `${prov}/${rawId}` : rawId;
   const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
-  const normKey = normalizeRoamModelKey(model.id);
-  const candidates = [fullId, rawId, shortId, normKey].filter((c) => c.length > 0);
+  const strictPreAlias = normalizeRoamStrictPreAliasKey(model.id);
+  const preAlias = stripRoamReleaseChannelSuffix(strictPreAlias);
+  const strictCanon = applyRoamCanonicalKeyAliases(strictPreAlias);
+  const normKey = applyRoamCanonicalKeyAliases(preAlias);
+  const denyCandidates = [fullId, rawId, shortId, preAlias, normKey].filter((c) => c.length > 0);
 
   if (
     policy.denied_models.some((pat) =>
-      candidates.some((cand) => globMatchesCaseInsensitive(pat, cand)),
+      denyCandidates.some((cand) => globMatchesCaseInsensitive(pat, cand)),
     )
   ) {
     return false;
   }
 
-  if (
-    policy.allowed_models.length > 0 &&
-    !policy.allowed_models.some((pat) =>
-      [fullId, rawId, shortId].some((cand) => globMatchesCaseInsensitive(pat, cand)),
-    )
-  ) {
-    return false;
+  if (policy.allowed_models.length > 0) {
+    const allowCandidates = [
+      fullId,
+      shortId,
+      strictPreAlias,
+      strictCanon,
+      ...(prov.length === 0 || !rawId.includes("/") ? [rawId] : []),
+    ].filter((c) => c.length > 0);
+    if (
+      !policy.allowed_models.some((pat) =>
+        allowCandidates.some((cand) => globMatchesCaseInsensitive(pat, cand)),
+      )
+    ) {
+      return false;
+    }
   }
 
   if (policy.allowed_families.length > 0) {
@@ -919,19 +958,7 @@ function isCostEligibleForBoundedRole(
 }
 
 function isStrictNonPreviewMatch(rawModelId: string, canonicalKey: string): boolean {
-  let s = rawModelId.trim().toLowerCase().replace(/^~+/, "");
-  const slashIdx = s.lastIndexOf("/");
-  if (slashIdx >= 0) s = s.slice(slashIdx + 1);
-  const colonIdx = s.indexOf(":");
-  if (colonIdx >= 0) s = s.slice(0, colonIdx);
-  for (const suffix of EFFORT_SUFFIXES) {
-    if (s.endsWith(suffix)) {
-      s = s.slice(0, s.length - suffix.length);
-      break;
-    }
-  }
-  const strictNorm = s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return strictNorm === canonicalKey;
+  return applyRoamCanonicalKeyAliases(normalizeRoamStrictPreAliasKey(rawModelId)) === canonicalKey;
 }
 
 /**
@@ -1042,10 +1069,16 @@ export function selectRoamModelChoiceFromRoute(
     ) {
       return 0;
     }
-    if (!AGGREGATOR_PROVIDERS.has(low)) {
+    if (!MULTI_VENDOR_CLOUD_PROVIDERS.has(low) && !AGGREGATOR_PROVIDERS.has(low)) {
       return 1;
     }
-    return 2;
+    if (ENTERPRISE_MULTI_VENDOR_PROVIDERS.has(low)) {
+      return 2;
+    }
+    if (low === "openrouter") {
+      return 3;
+    }
+    return 4;
   };
 
   for (const cand of candidates) {
@@ -1055,6 +1088,7 @@ export function selectRoamModelChoiceFromRoute(
     if (sources.includes("system1-decisions") || effortRaw === "0-tok") {
       continue;
     }
+    const openrouterNoTools = cand["supports_tools"] === false;
     const canonicalRaw = typeof cand["canonical_key"] === "string" ? cand["canonical_key"] : "";
     const canonicalKey = normalizeRoamModelKey(canonicalRaw);
     if (canonicalKey.length === 0) continue;
@@ -1072,6 +1106,7 @@ export function selectRoamModelChoiceFromRoute(
     const authorizedExplicitExact = new Set<string>();
     const addMatch = (m: RoamAvailableModel | undefined, fromExplicitLaunch: boolean): void => {
       if (m === undefined) return;
+      if (openrouterNoTools && m.provider.trim().toLowerCase() === "openrouter") return;
       const exactKey = `${m.provider.toLowerCase()}/${m.id.toLowerCase()}`;
       if (fromExplicitLaunch) {
         authorizedExplicitExact.add(exactKey);
@@ -1093,7 +1128,7 @@ export function selectRoamModelChoiceFromRoute(
         addMatch(byExact.get(arg), true);
       }
     }
-    if (typeof cand["openrouter_id"] === "string") {
+    if (typeof cand["openrouter_id"] === "string" && !openrouterNoTools) {
       const orId = cand["openrouter_id"].trim().toLowerCase();
       if (orId.length > 0) {
         addMatch(byExact.get(`openrouter/${orId}`), false);
@@ -1108,14 +1143,15 @@ export function selectRoamModelChoiceFromRoute(
       const strictA = isStrictNonPreviewMatch(a.id, canonicalKey) ? 0 : 1;
       const strictB = isStrictNonPreviewMatch(b.id, canonicalKey) ? 0 : 1;
       if (strictA !== strictB) return strictA - strictB;
+      const provDiff = providerRank(a.provider) - providerRank(b.provider);
+      if (provDiff !== 0) return provDiff;
       const authA = authorizedExplicitExact.has(`${a.provider.toLowerCase()}/${a.id.toLowerCase()}`)
         ? 0
         : 1;
       const authB = authorizedExplicitExact.has(`${b.provider.toLowerCase()}/${b.id.toLowerCase()}`)
         ? 0
         : 1;
-      if (authA !== authB) return authA - authB;
-      return providerRank(a.provider) - providerRank(b.provider);
+      return authA - authB;
     });
 
     const desiredThinking = normalizeRoamThinkingLevel(effortRaw);

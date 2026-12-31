@@ -1565,22 +1565,35 @@ pub fn is_excluded_openrouter_variant(raw_id: &str) -> bool {
         ":beta",
     ];
     let lower = raw_id.trim().to_ascii_lowercase();
-    let inner = lower.strip_prefix("openrouter/").unwrap_or(&lower);
-    if inner.is_empty() || inner.starts_with('~') {
+    if lower.is_empty() {
+        return true;
+    }
+    // Distinguish a Pi/OpenCode provider-prefixed OpenRouter slug (`openrouter/<vendor>/<model>`,
+    // which has >= 2 slashes) from an OpenRouter-owned meta-router ID (`openrouter/<router>`,
+    // which has exactly 1 slash such as `openrouter/auto`, `openrouter/auto-beta`,
+    // `openrouter/fusion`, `openrouter/pareto-code`).
+    let inner = if let Some(rest) = lower.strip_prefix("openrouter/") {
+        if rest.contains('/') {
+            rest
+        } else {
+            return true;
+        }
+    } else {
+        lower.as_str()
+    };
+    if inner.is_empty() || inner.starts_with('~') || inner.starts_with("openrouter/") {
         return true;
     }
     if matches!(
         inner,
-        "auto" | "auto-code" | "bodybuilder" | "free" | "openrouter/auto" | "openrouter/auto-code"
-    ) || inner.starts_with("openrouter/")
-    {
+        "auto" | "auto-code" | "auto-beta" | "fusion" | "pareto-code" | "bodybuilder" | "free"
+    ) {
         return true;
     }
     EXCLUDED_SUFFIXES.iter().any(|s| inner.ends_with(s))
 }
 
-/// Canonicalizes vendor/harness/leaderboard model identifiers into `(canonical_key, extracted_effort)`.
-pub fn normalize_model_key_and_effort(raw: &str) -> (String, Option<String>) {
+fn normalize_strict_pre_alias_model_key_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim().to_ascii_lowercase();
     s = s.trim_start_matches('~').to_string();
     if let Some((_, tail)) = s.rsplit_once('/') {
@@ -1633,35 +1646,54 @@ pub fn normalize_model_key_and_effort(raw: &str) -> (String, Option<String>) {
     while norm.ends_with('-') {
         norm.pop();
     }
+    (norm, extracted_effort)
+}
+
+fn strip_release_channel_suffix(norm: &str) -> String {
+    let mut out = norm.to_string();
     for strip in ["-latest", "-preview"] {
-        if let Some(trimmed) = norm.strip_suffix(strip) {
-            norm = trimmed.to_string();
+        if let Some(trimmed) = out.strip_suffix(strip) {
+            out = trimmed.to_string();
         }
     }
+    out
+}
+
+fn apply_canonical_key_aliases(norm: &str) -> String {
+    let mut out = norm.to_string();
     // Unify OpenRouter / Epoch AI / Artificial Analysis naming conventions:
     // - `qwen-3-8-max` / `qwen-4-max` -> `qwen3-8-max` / `qwen4-max`
-    if let Some(rest) = norm.strip_prefix("qwen-") {
+    if let Some(rest) = out.strip_prefix("qwen-") {
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_digit() && bytes[1] == b'-' {
-            norm = format!("qwen{rest}");
+            out = format!("qwen{rest}");
         }
     }
     // - `mistral-5-0-flash` / `mistral-5-0-nano` / `mistral-large-4-0` -> drop redundant `.0`
-    norm = collapse_mistral_zero_minor(&norm);
+    out = collapse_mistral_zero_minor(&out);
     // - `tencent-hy4*` -> `hy4*` (matches OpenRouter `tencent/hy4*`)
-    if let Some(rest) = norm.strip_prefix("tencent-")
+    if let Some(rest) = out.strip_prefix("tencent-")
         && rest.starts_with("hy")
     {
-        norm = rest.to_string();
+        out = rest.to_string();
     }
     // - `amazon-ergo` / `amazon-ergo-1-0` / `ergo-1-0` -> `ergo` (matches OpenRouter `amazon/ergo-1.0`)
-    if matches!(
-        norm.as_str(),
-        "amazon-ergo" | "amazon-ergo-1-0" | "ergo-1-0"
-    ) {
-        norm = "ergo".to_string();
+    if matches!(out.as_str(), "amazon-ergo" | "amazon-ergo-1-0" | "ergo-1-0") {
+        out = "ergo".to_string();
     }
-    (norm, extracted_effort)
+    out
+}
+
+pub fn normalize_pre_alias_model_key(raw: &str) -> String {
+    let (strict, _) = normalize_strict_pre_alias_model_key_and_effort(raw);
+    strip_release_channel_suffix(&strict)
+}
+
+/// Canonicalizes vendor/harness/leaderboard model identifiers into `(canonical_key, extracted_effort)`.
+pub fn normalize_model_key_and_effort(raw: &str) -> (String, Option<String>) {
+    let (strict, extracted_effort) = normalize_strict_pre_alias_model_key_and_effort(raw);
+    let pre_alias = strip_release_channel_suffix(&strict);
+    (apply_canonical_key_aliases(&pre_alias), extracted_effort)
 }
 
 pub fn normalize_model_key(raw: &str) -> String {
@@ -3350,21 +3382,203 @@ fn provider_priority_for_launch(provider: Option<&str>, model_arg: &str) -> u8 {
         })
         .unwrap_or_default();
     match prov.as_str() {
-        "openrouter" => 1,
-        "vercel-ai-gateway" | "litellm" | "together" | "fireworks" | "github-copilot" => 2,
+        "github-copilot"
+        | "google-vertex"
+        | "vertex"
+        | "amazon-bedrock"
+        | "bedrock"
+        | "azure"
+        | "azure-openai-responses" => 1,
+        "openrouter" => 2,
+        "vercel-ai-gateway" | "litellm" | "together" | "fireworks" => 3,
         _ => 0,
     }
 }
 
-fn role_requires_tools(role: RoutingRole, task: Option<RoutingTask>) -> bool {
-    !matches!(role, RoutingRole::Writer)
-        && !matches!(task, Some(RoutingTask::Writing | RoutingTask::Extraction))
+fn role_requires_tools(
+    role: RoutingRole,
+    task: Option<RoutingTask>,
+    prompt_signals: Option<&PromptRoutingSignals>,
+) -> bool {
+    if matches!(role, RoutingRole::Writer)
+        || matches!(task, Some(RoutingTask::Writing | RoutingTask::Extraction))
+    {
+        return false;
+    }
+    if prompt_signals
+        .is_some_and(|s| s.is_pure_classification && s.complexity <= 1 && s.blast_radius == 0)
+    {
+        return false;
+    }
+    true
+}
+
+fn launch_option_provider_qualified_id(
+    provider_prefix: Option<&str>,
+    cli_model_id: &str,
+) -> String {
+    let raw = cli_model_id.trim();
+    if let Some(prov) = provider_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+        let prefix = format!("{prov}/");
+        if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            raw.to_string()
+        } else {
+            format!("{prov}/{raw}")
+        }
+    } else {
+        raw.to_string()
+    }
+}
+
+fn matches_any_policy_glob(patterns: &[String], candidates: &[String]) -> bool {
+    patterns.iter().any(|p| {
+        candidates
+            .iter()
+            .filter(|c| !c.is_empty())
+            .any(|c| fc_core::config::glob_matches_case_insensitive(p, c))
+    })
+}
+
+fn cfg_allows_openrouter_catalog_id(
+    cfg: &ModelRoutingConfig,
+    canonical_key: &str,
+    family: &str,
+    openrouter_id: &str,
+) -> bool {
+    if !cfg.allows_family(family) {
+        return false;
+    }
+    let oid = openrouter_id.trim().to_ascii_lowercase();
+    if oid.is_empty() {
+        return false;
+    }
+    let full_id = format!("openrouter/{oid}");
+    let short_id = oid.rsplit('/').next().unwrap_or(&oid).to_string();
+    let (strict_pre_alias, _) = normalize_strict_pre_alias_model_key_and_effort(&oid);
+    let pre_alias = strip_release_channel_suffix(&strict_pre_alias);
+    let strict_canon = apply_canonical_key_aliases(&strict_pre_alias);
+    let canon = canonical_key.trim().to_ascii_lowercase();
+
+    let deny_cands = vec![
+        full_id.clone(),
+        oid,
+        short_id.clone(),
+        pre_alias,
+        canon.clone(),
+    ];
+    if matches_any_policy_glob(&cfg.denied_models, &deny_cands) {
+        return false;
+    }
+    if cfg.allowed_models.is_empty() {
+        return true;
+    }
+    let allow_cands = vec![full_id, short_id, strict_pre_alias, strict_canon, canon];
+    matches_any_policy_glob(&cfg.allowed_models, &allow_cands)
+}
+
+fn cfg_allows_launch_access(
+    cfg: &ModelRoutingConfig,
+    m: &CliModelAccess,
+    variant_openrouter_id: Option<&str>,
+    variant_family: Option<&str>,
+) -> bool {
+    let qualified =
+        launch_option_provider_qualified_id(m.provider_prefix.as_deref(), &m.cli_model_id)
+            .to_ascii_lowercase();
+    let fam = variant_family
+        .filter(|f| !f.is_empty())
+        .map_or_else(|| infer_model_family(&qualified), str::to_string);
+    if !cfg.allows_family(&fam) {
+        return false;
+    }
+    let raw = m.cli_model_id.trim().to_ascii_lowercase();
+    let short = raw.rsplit('/').next().unwrap_or(&raw).to_string();
+    let (strict_pre_alias, _) = normalize_strict_pre_alias_model_key_and_effort(&raw);
+    let pre_alias = strip_release_channel_suffix(&strict_pre_alias);
+    let strict_canon = apply_canonical_key_aliases(&strict_pre_alias);
+    let canon = m.canonical_key.trim().to_ascii_lowercase();
+
+    let mut deny_cands = vec![
+        qualified.clone(),
+        raw.clone(),
+        short.clone(),
+        pre_alias,
+        canon,
+    ];
+    if let Some(inner_or) = qualified.strip_prefix("openrouter/") {
+        deny_cands.push(inner_or.to_string());
+    }
+    if let Some(oid) = variant_openrouter_id {
+        let oid_pre = normalize_pre_alias_model_key(oid);
+        if !oid_pre.is_empty() {
+            deny_cands.push(oid_pre);
+        }
+    }
+    if matches_any_policy_glob(&cfg.denied_models, &deny_cands) {
+        return false;
+    }
+
+    if cfg.allowed_models.is_empty() {
+        return true;
+    }
+    let mut allow_cands = vec![qualified, short, strict_pre_alias.clone(), strict_canon];
+    if m.provider_prefix.is_none() || !raw.contains('/') {
+        allow_cands.push(raw);
+    }
+    if let Some(oid) = variant_openrouter_id
+        && !strict_pre_alias.ends_with("-preview")
+        && !strict_pre_alias.ends_with("-latest")
+    {
+        let (oid_strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(oid);
+        if !oid_strict_pre.is_empty() {
+            allow_cands.push(oid_strict_pre);
+        }
+    }
+    matches_any_policy_glob(&cfg.allowed_models, &allow_cands)
+}
+
+fn cfg_allows_catalog_variant(
+    cfg: &ModelRoutingConfig,
+    v: &CatalogModelVariant,
+    has_allowed_cli_options: bool,
+) -> bool {
+    if !cfg.allows_family(&v.family) {
+        return false;
+    }
+    let canon = v.canonical_key.trim().to_ascii_lowercase();
+    let mut bare_deny_cands = vec![canon.clone()];
+    if let Some(ref oid) = v.openrouter_id {
+        let oid_pre = normalize_pre_alias_model_key(oid);
+        if !oid_pre.is_empty() {
+            bare_deny_cands.push(oid_pre);
+        }
+    }
+    if matches_any_policy_glob(&cfg.denied_models, &bare_deny_cands) {
+        return false;
+    }
+    if cfg.allowed_models.is_empty() || has_allowed_cli_options {
+        return true;
+    }
+    let mut bare_allow_cands = vec![canon];
+    if let Some(ref oid) = v.openrouter_id {
+        let (oid_strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(oid);
+        if !oid_strict_pre.is_empty() {
+            bare_allow_cands.push(oid_strict_pre);
+        }
+    }
+    if matches_any_policy_glob(&cfg.allowed_models, &bare_allow_cands) {
+        return true;
+    }
+    v.openrouter_id
+        .as_deref()
+        .is_some_and(|oid| cfg_allows_openrouter_catalog_id(cfg, &v.canonical_key, &v.family, oid))
 }
 
 pub fn filter_banded_candidates_by_provider(
     mut candidates: Vec<BandedCandidate>,
     provider_filter: Option<&str>,
     allow_catalog_openrouter: bool,
+    enforce_policy: bool,
     cfg: &ModelRoutingConfig,
 ) -> Vec<BandedCandidate> {
     let Some(raw_prov) = provider_filter.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -3378,17 +3592,21 @@ pub fn filter_banded_candidates_by_provider(
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(&target_prov))
         });
+        if is_openrouter
+            && let Some(ref oid) = c.openrouter_id
+            && !cfg_allows_openrouter_catalog_id(cfg, &c.canonical_key, &c.family, oid)
+        {
+            c.allowed = false;
+        }
     }
     candidates.retain(|c| {
         if !c.available_via.is_empty() {
-            return true;
+            return !enforce_policy || c.allowed;
         }
-        allow_catalog_openrouter
-            && is_openrouter
-            && c.allowed
-            && c.openrouter_id.as_deref().is_some_and(|oid| {
-                cfg.allows_model(&format!("openrouter/{oid}")) && cfg.allows_model(oid)
-            })
+        if allow_catalog_openrouter && is_openrouter && c.openrouter_id.is_some() {
+            return !enforce_policy || c.allowed;
+        }
+        false
     });
     candidates
 }
@@ -3425,11 +3643,17 @@ pub fn cluster_variants_into_bands(
 
     let mut raw_candidates: Vec<BandedCandidate> = Vec::new();
     for v in variants {
-        let model_allowed = cfg.allows_family(&v.family) && cfg.allows_model(&v.canonical_key);
         let mut cli_options: Vec<CliLaunchOption> =
             launch_map.get(&v.canonical_key).map_or_default(|list| {
                 list.iter()
-                    .filter(|m| cfg.allows_model(&m.cli_model_id))
+                    .filter(|m| {
+                        cfg_allows_launch_access(
+                            cfg,
+                            m,
+                            v.openrouter_id.as_deref(),
+                            Some(v.family.as_str()),
+                        )
+                    })
                     .map(|m| CliLaunchOption {
                         cli: m.cli.clone(),
                         model_arg: m.cli_model_id.clone(),
@@ -3443,6 +3667,7 @@ pub fn cluster_variants_into_bands(
                     })
                     .collect()
             });
+        let model_allowed = cfg_allows_catalog_variant(cfg, v, !cli_options.is_empty());
         cli_options.sort_by(|a, b| {
             cli_priority_for_family(&a.cli, &v.family)
                 .cmp(&cli_priority_for_family(&b.cli, &v.family))
@@ -4138,19 +4363,36 @@ pub fn recommend_route_with_context(
     } else {
         cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true)
     };
+    let trigger_alt = !req.same_family
+        && !req.any_family
+        && (req.need_alt
+            || signal_alt
+            || matches!(effective_role, RoutingRole::Critic)
+            || matches!(req.task, Some(RoutingTask::Security))
+            || req.stuck_attempts >= 2);
+    let requires_tools = role_requires_tools(effective_role, req.task, req.prompt_signals.as_ref());
+    let allow_system1_classifiers = target_band == ModelBand::Band3Micro
+        && !requires_tools
+        && !matches!(effective_role, RoutingRole::Critic)
+        && !trigger_alt;
+
+    if !allow_system1_classifiers {
+        candidates.retain(|c| !c.sources.iter().any(|s| s == "system1-decisions"));
+    }
     if let Some(ref cli_name) = req.cli_filter {
         let target_cli = cli_name.trim().to_ascii_lowercase();
         if !target_cli.is_empty() {
             for c in &mut candidates {
                 c.available_via.retain(|opt| {
-                    opt.cli.eq_ignore_ascii_case(&target_cli) || opt.cli == "fireclick-decisions"
+                    opt.cli.eq_ignore_ascii_case(&target_cli)
+                        || (allow_system1_classifiers && opt.cli == "fireclick-decisions")
                 });
             }
             candidates.retain(|c| {
                 c.available_via
                     .iter()
                     .any(|opt| opt.cli.eq_ignore_ascii_case(&target_cli))
-                    || (target_band == ModelBand::Band3Micro
+                    || (allow_system1_classifiers
                         && c.sources.iter().any(|s| s == "system1-decisions"))
             });
         }
@@ -4160,11 +4402,35 @@ pub fn recommend_route_with_context(
             candidates,
             Some(target_prov),
             use_catalog_pool,
+            true,
             cfg,
         );
     }
-    if role_requires_tools(effective_role, req.task) {
-        candidates.retain(|c| c.supports_tools != Some(false));
+    if requires_tools {
+        for c in &mut candidates {
+            if c.supports_tools == Some(false) {
+                c.available_via.retain(|opt| {
+                    !opt.provider
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
+                });
+            }
+        }
+        candidates.retain(|c| {
+            if c.supports_tools != Some(false) {
+                return true;
+            }
+            // `supports_tools == Some(false)` comes from OpenRouter metadata: strip OpenRouter
+            // options and OpenRouter-only catalog entries while keeping direct non-OpenRouter
+            // CLIs (such as native `grok` CLI for `grok-4-20-multi-agent`).
+            if normalized_provider_filter.as_deref() == Some("openrouter") {
+                return false;
+            }
+            if !c.available_via.is_empty() {
+                return true;
+            }
+            use_catalog_pool && !c.sources.iter().all(|s| s == "openrouter")
+        });
     }
 
     let mut reasons = Vec::new();
@@ -4211,17 +4477,27 @@ pub fn recommend_route_with_context(
         }
     }
 
-    let current_family = req
+    let current_model_trimmed = req
         .current_model
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let current_model_supplied = current_model_trimmed.is_some();
+    let current_family = current_model_trimmed
         .map(infer_model_family)
         .filter(|f| f != "other")
         .or_else(|| {
-            cfg.preferred_family
-                .as_deref()
-                .map(str::trim)
-                .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("other"))
-                .map(str::to_string)
+            if current_model_supplied {
+                // Do not fall back to `preferred_family` when an explicit `--current-model` was
+                // supplied with an unknown or contradictory family; fail closed on alt checks.
+                None
+            } else {
+                cfg.preferred_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("other"))
+                    .map(str::to_string)
+            }
         });
     let current_is_google = current_family
         .as_deref()
@@ -4278,13 +4554,6 @@ pub fn recommend_route_with_context(
         candidates.retain(|c| !c.available_via.is_empty());
     }
 
-    let trigger_alt = !req.same_family
-        && !req.any_family
-        && (req.need_alt
-            || signal_alt
-            || matches!(effective_role, RoutingRole::Critic)
-            || matches!(req.task, Some(RoutingTask::Security))
-            || req.stuck_attempts >= 2);
     let open_family_frontier = !req.same_family
         && !trigger_alt
         && (req.any_family
@@ -4349,7 +4618,11 @@ pub fn recommend_route_with_context(
     }
 
     let hard_need_alt = req.need_alt && !req.same_family && !req.any_family;
+    let unresolvable_alt_parent = trigger_alt && current_model_supplied && current_family.is_none();
     let matches_family = |c: &BandedCandidate| -> bool {
+        if unresolvable_alt_parent {
+            return false;
+        }
         if hard_need_alt {
             match current_family.as_deref() {
                 Some(cf) => {
@@ -4361,7 +4634,9 @@ pub fn recommend_route_with_context(
             true
         } else {
             match (&current_family, trigger_alt) {
-                (Some(cf), true) => !c.family.eq_ignore_ascii_case(cf),
+                (Some(cf), true) => {
+                    !c.family.eq_ignore_ascii_case("other") && !c.family.eq_ignore_ascii_case(cf)
+                }
                 (Some(cf), false) => c.family.eq_ignore_ascii_case(cf),
                 (None, _) => true,
             }
@@ -4440,7 +4715,13 @@ pub fn recommend_route_with_context(
         .cloned()
         .collect();
     let ranked = if filtered.is_empty() {
-        if hard_need_alt {
+        if unresolvable_alt_parent {
+            reasons.push(format!(
+                "Refusing fail-open cross-family selection: supplied --current-model '{}' could not be positively resolved (unknown or contradictory model family), so cross-family independence cannot be verified. Pass a canonical --current-model (e.g. anthropic/claude-opus-5-6 or google/gemini-4-neon), or pass --any-family to intentionally disable independence enforcement.",
+                current_model_trimmed.unwrap_or("")
+            ));
+            Vec::new()
+        } else if hard_need_alt {
             if let Some(cf) = current_family.as_deref() {
                 if candidates.is_empty() {
                     reasons.push(format!(
@@ -4492,12 +4773,14 @@ pub fn recommend_route_with_context(
             candidates,
             Some("openrouter"),
             use_catalog_pool,
+            true,
             cfg,
         )
         .into_iter()
         .filter(|c| {
             c.band == target_band
                 && c.pareto_optimal
+                && (!requires_tools || c.supports_tools != Some(false))
                 && !c.sources.iter().any(|s| s == "system1-decisions")
                 && !excluded_keys.contains(&c.canonical_key)
                 && (!trigger_alt
@@ -4629,6 +4912,7 @@ pub fn recommend_route_with_context(
                 }
             }
         } else if matches!(effective_role, RoutingRole::Critic)
+            && !unresolvable_alt_parent
             && (!hard_need_alt || (current_family.is_some() && !current_is_google))
             && cfg_allows_antigravity_native_model(cfg, "pro", None)
         {
@@ -4673,6 +4957,7 @@ pub fn recommend_route_with_context(
                     .to_string(),
             );
         } else if !matches!(effective_role, RoutingRole::Critic)
+            && !unresolvable_alt_parent
             && native_google_satisfies_alt
             && (!hard_need_alt || current_family.is_some())
             && let Some((type_name, role_label, agy_model)) =
@@ -4735,9 +5020,9 @@ pub fn recommend_route_with_context(
     let (family_mode, achieved_cross_family) = if trigger_alt {
         match (&current_family, &recommended) {
             (Some(cf), Some(rec)) => {
-                if rec.family.eq_ignore_ascii_case(cf) {
+                if rec.family.eq_ignore_ascii_case(cf) || rec.family.eq_ignore_ascii_case("other") {
                     reasons.push(format!(
-                        "WARNING: cross-family independence was NOT achieved — selected {} ({}) is in the same family as current_model ({}); remove restrictive --cli/allowlist filters or wait for unhealthy cross-family providers to recover.",
+                        "WARNING: cross-family independence was NOT achieved — selected {} ({}) cannot be proven cross-family relative to current_model ({}); remove restrictive --cli/allowlist filters or wait for unhealthy cross-family providers to recover.",
                         rec.display_name, rec.family, cf
                     ));
                     ("same-family-fallback".to_string(), Some(false))
@@ -4748,17 +5033,47 @@ pub fn recommend_route_with_context(
             (_, None) => ("cross-family-unavailable".to_string(), Some(false)),
             (None, Some(_)) => {
                 reasons.push(
-                    "No --current-model was supplied; pass --current-model to verify cross-family independence."
+                    "WARNING: No --current-model was supplied (and no preferred_family is configured); cross-family independence is UNVERIFIED. Pass --current-model <model> to enforce strict cross-family selection."
                         .to_string(),
                 );
-                ("cross-family-alt".to_string(), None)
+                ("unverified-parent-family".to_string(), Some(false))
             }
         }
     } else if open_family_frontier {
-        if normalized_provider_filter.is_some() {
-            ("provider-frontier".to_string(), None)
+        let mode = if normalized_provider_filter.is_some() {
+            "provider-frontier".to_string()
         } else {
-            ("any-family".to_string(), None)
+            "any-family".to_string()
+        };
+        if req.any_family && matches!(effective_role, RoutingRole::Critic) {
+            match (&current_family, &recommended) {
+                (Some(cf), Some(rec))
+                    if !rec.family.eq_ignore_ascii_case(cf)
+                        && !rec.family.eq_ignore_ascii_case("other") =>
+                {
+                    reasons.push(
+                        "WARNING: --any-family explicitly disabled cross-family independence enforcement for critic role (alternatives may include same-family models); omit --any-family for guaranteed independent review."
+                            .to_string(),
+                    );
+                    (mode, Some(true))
+                }
+                (Some(cf), Some(rec)) => {
+                    reasons.push(format!(
+                        "WARNING: --any-family explicitly disabled cross-family independence for critic role — selected {} ({}) is not proven cross-family relative to current_model ({}); omit --any-family for independent review.",
+                        rec.display_name, rec.family, cf
+                    ));
+                    (mode, Some(false))
+                }
+                _ => {
+                    reasons.push(
+                        "WARNING: --any-family explicitly disabled cross-family independence enforcement for critic role and parent family is unverified; omit --any-family and pass --current-model for independent review."
+                            .to_string(),
+                    );
+                    (mode, Some(false))
+                }
+            }
+        } else {
+            (mode, None)
         }
     } else {
         ("in-family".to_string(), None)
@@ -5170,7 +5485,7 @@ fn inject_system1_decision_engines(
             supported_efforts: vec!["0-tok".to_string()],
             sources: vec!["system1-decisions".to_string()],
             openrouter_id: None,
-            supports_tools: None,
+            supports_tools: Some(false),
         });
         sys1_models.push(CliModelAccess {
             cli: "fireclick-decisions".to_string(),
@@ -5198,7 +5513,7 @@ fn inject_system1_decision_engines(
             supported_efforts: vec!["0-tok".to_string()],
             sources: vec!["system1-decisions".to_string()],
             openrouter_id: Some("typesafe/jev-1.14".to_string()),
-            supports_tools: None,
+            supports_tools: Some(false),
         });
         sys1_models.push(CliModelAccess {
             cli: "fireclick-decisions".to_string(),
@@ -5226,7 +5541,7 @@ fn inject_system1_decision_engines(
             supported_efforts: vec!["local".to_string()],
             sources: vec!["system1-decisions".to_string()],
             openrouter_id: None,
-            supports_tools: None,
+            supports_tools: Some(false),
         });
         sys1_models.push(CliModelAccess {
             cli: "fireclick-decisions".to_string(),
@@ -5553,6 +5868,14 @@ pub fn available_summary_json(
     cache_hit: bool,
     stale_fallback: bool,
 ) -> Value {
+    let mut openrouter_id_by_canon: BTreeMap<&str, &str> = BTreeMap::new();
+    for v in &cache.variants {
+        if let Some(ref oid) = v.openrouter_id {
+            openrouter_id_by_canon
+                .entry(v.canonical_key.as_str())
+                .or_insert(oid.as_str());
+        }
+    }
     let clis_json: Vec<Value> = cache
         .detected_clis
         .iter()
@@ -5562,9 +5885,13 @@ pub fn available_summary_json(
                 .iter()
                 .filter(|m| {
                     cli.allowed
-                        && cfg.allows_model(&m.cli_model_id)
-                        && cfg.allows_model(&m.canonical_key)
-                        && cfg.allows_family(&infer_model_family(&m.cli_model_id))
+                        && cfg.allows_cli(&cli.name)
+                        && cfg_allows_launch_access(
+                            cfg,
+                            m,
+                            openrouter_id_by_canon.get(m.canonical_key.as_str()).copied(),
+                            None,
+                        )
                 })
                 .collect();
             let openrouter_model_count = allowed_models
@@ -10027,7 +10354,8 @@ mod tests {
         assert!(denied_or.openrouter_alternatives.is_empty());
 
         // 9. `filter_banded_candidates_by_provider` preserves global bands while filtering to OpenRouter.
-        let or_bands = filter_banded_candidates_by_provider(bands, Some("openrouter"), false, &cfg);
+        let or_bands =
+            filter_banded_candidates_by_provider(bands, Some("openrouter"), false, true, &cfg);
         assert!(or_bands.iter().all(|c| {
             !c.available_via.is_empty()
                 && c.available_via
@@ -10040,5 +10368,577 @@ mod tests {
                 .any(|c| c.canonical_key == "deepseek-v4-1-flash")
         );
         assert!(or_bands.iter().any(|c| c.canonical_key == "grok-4-7"));
+    }
+
+    #[test]
+    fn openrouter_round1_validator_regression_suite() {
+        // M2: ALL `openrouter/<router>` meta-routers (including auto-beta, fusion, pareto-code,
+        // and double-prefixed Pi IDs) are excluded while real `<vendor>/<model>` slugs survive.
+        for excluded in [
+            "openrouter/auto",
+            "openrouter/auto-beta",
+            "openrouter/fusion",
+            "openrouter/pareto-code",
+            "openrouter/any-future-router",
+            "openrouter/openrouter/auto-beta",
+            "openrouter/openrouter/fusion",
+            "openrouter/~google/gemini-helium-latest",
+            "openrouter/anthropic/claude-opus-5.6:free",
+            "auto-beta",
+            "fusion",
+            "pareto-code",
+        ] {
+            assert!(
+                is_excluded_openrouter_variant(excluded),
+                "M2: expected meta-router/variant exclusion for {excluded}"
+            );
+        }
+        for kept in [
+            "openrouter/anthropic/claude-opus-5.6",
+            "openrouter/amazon/ergo-1.0",
+            "anthropic/claude-opus-5.6",
+            "amazon/ergo-1.0",
+        ] {
+            assert!(
+                !is_excluded_openrouter_variant(kept),
+                "M2: expected real OpenRouter model to survive: {kept}"
+            );
+        }
+
+        // Build rich fixture containing:
+        // - System-1 `fireclick-decisions` with OpenRouter-backed `typesafe/jev-1.14` (H2)
+        // - Renamed canonical keys (`amazon/ergo-1.0` -> `ergo`, `mistral-5.0-flash` -> `mistral-5-flash`) (M1)
+        // - Enterprise multi-vendor host (`github-copilot`) vs metered `openrouter` (H1)
+        // - Direct `grok` CLI + OpenRouter launch option for `grok-4-20-multi-agent` with `supports_tools: Some(false)` (L3)
+        // - Catalog-only OpenRouter model with no local CLI option (L1)
+        let cache = ModelBandsCache {
+            schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: 1_000,
+            cache_ttl_secs: 14_400,
+            config_fingerprint: "r1-reg".to_string(),
+            sources_status: BTreeMap::new(),
+            detected_clis: vec![
+                DetectedCli {
+                    name: "fireclick-decisions".to_string(),
+                    binary_path: "builtin".to_string(),
+                    binary_mtime_secs: 0,
+                    allowed: true,
+                    discovery_source: "system1-decisions".to_string(),
+                    models: vec![CliModelAccess {
+                        cli: "fireclick-decisions".to_string(),
+                        cli_model_id: "typesafe/jev-1.14".to_string(),
+                        canonical_key: "jev-1-14".to_string(),
+                        supported_efforts: vec!["0-tok".into()],
+                        provider_prefix: Some("openrouter".into()),
+                    }],
+                },
+                DetectedCli {
+                    name: "grok".to_string(),
+                    binary_path: "/opt/bin/grok".to_string(),
+                    binary_mtime_secs: 1,
+                    allowed: true,
+                    discovery_source: "catalog-family:xai".to_string(),
+                    models: vec![CliModelAccess {
+                        cli: "grok".to_string(),
+                        cli_model_id: "grok-4-20-multi-agent".to_string(),
+                        canonical_key: "grok-4-20-multi-agent".to_string(),
+                        supported_efforts: vec!["high".into()],
+                        provider_prefix: Some("xai".into()),
+                    }],
+                },
+                DetectedCli {
+                    name: "pi".to_string(),
+                    binary_path: "/opt/bin/pi".to_string(),
+                    binary_mtime_secs: 1,
+                    allowed: true,
+                    discovery_source: "pi --list-models".to_string(),
+                    models: vec![
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/anthropic/claude-opus-5.6".to_string(),
+                            canonical_key: "claude-opus-5-6".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "github-copilot/claude-opus-5.6".to_string(),
+                            canonical_key: "claude-opus-5-6".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("github-copilot".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/amazon/ergo-1.0".to_string(),
+                            canonical_key: "ergo".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/google/gemini-4-neon".to_string(),
+                            canonical_key: "gemini-4-neon".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "google-ai-ultra/gemini-4-neon".to_string(),
+                            canonical_key: "gemini-4-neon".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("google-ai-ultra".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/x-ai/grok-4.20-multi-agent".to_string(),
+                            canonical_key: "grok-4-20-multi-agent".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                    ],
+                },
+            ],
+            variants: vec![
+                CatalogModelVariant {
+                    canonical_key: "jev-1-14".to_string(),
+                    display_name: "Jev 1.14 (System-1)".to_string(),
+                    family: "other".to_string(),
+                    effort: "0-tok".to_string(),
+                    scores: AxisScores::default(),
+                    speed_tok_s: None,
+                    input_per_1m: Some(0.05),
+                    output_per_1m: Some(0.0),
+                    cache_read_per_1m: Some(0.01),
+                    effective_cost_per_1m: Some(0.05),
+                    context_length: Some(128_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["0-tok".into()],
+                    sources: vec!["system1-decisions".into()],
+                    openrouter_id: Some("typesafe/jev-1.14".into()),
+                    supports_tools: Some(false),
+                },
+                CatalogModelVariant {
+                    canonical_key: "claude-opus-5-6".to_string(),
+                    display_name: "Claude Opus 5.6".to_string(),
+                    family: "anthropic".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(98.0),
+                        general: Some(98.0),
+                        autonomy: Some(97.0),
+                        writing: Some(98.0),
+                    },
+                    speed_tok_s: Some(85.0),
+                    input_per_1m: Some(5.0),
+                    output_per_1m: Some(25.0),
+                    cache_read_per_1m: Some(0.5),
+                    effective_cost_per_1m: Some(3.5),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("anthropic/claude-opus-5.6".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "gemini-4-neon".to_string(),
+                    display_name: "Gemini 4 Neon".to_string(),
+                    family: "google".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(99.0),
+                        general: Some(98.0),
+                        autonomy: Some(96.0),
+                        writing: Some(95.0),
+                    },
+                    speed_tok_s: Some(115.0),
+                    input_per_1m: Some(3.0),
+                    output_per_1m: Some(15.0),
+                    cache_read_per_1m: Some(0.15),
+                    effective_cost_per_1m: Some(2.0),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("google/gemini-4-neon".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "ergo".to_string(),
+                    display_name: "Amazon Ergo".to_string(),
+                    family: "other".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(74.0),
+                        general: Some(74.0),
+                        autonomy: Some(72.0),
+                        writing: Some(73.0),
+                    },
+                    speed_tok_s: Some(327.0),
+                    input_per_1m: Some(0.1),
+                    output_per_1m: Some(0.4),
+                    cache_read_per_1m: Some(0.01),
+                    effective_cost_per_1m: Some(0.06),
+                    context_length: Some(500_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("amazon/ergo-1.0".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "grok-4-20-multi-agent".to_string(),
+                    display_name: "Grok 4.20 Multi-Agent".to_string(),
+                    family: "xai".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(96.0),
+                        general: Some(95.0),
+                        autonomy: Some(95.0),
+                        writing: Some(90.0),
+                    },
+                    speed_tok_s: Some(90.0),
+                    input_per_1m: Some(2.0),
+                    output_per_1m: Some(10.0),
+                    cache_read_per_1m: Some(0.2),
+                    effective_cost_per_1m: Some(1.8),
+                    context_length: Some(500_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into(), "epoch-cursorbench".into()],
+                    openrouter_id: Some("x-ai/grok-4.20-multi-agent".into()),
+                    supports_tools: Some(false),
+                },
+                CatalogModelVariant {
+                    canonical_key: "catalog-only-deepseek".to_string(),
+                    display_name: "Catalog Only DeepSeek".to_string(),
+                    family: "deepseek".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(82.0),
+                        general: Some(80.0),
+                        autonomy: Some(78.0),
+                        writing: Some(77.0),
+                    },
+                    speed_tok_s: Some(200.0),
+                    input_per_1m: Some(0.1),
+                    output_per_1m: Some(0.4),
+                    cache_read_per_1m: Some(0.01),
+                    effective_cost_per_1m: Some(0.06),
+                    context_length: Some(500_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("deepseek/catalog-only-deepseek".into()),
+                    supports_tools: Some(true),
+                },
+            ],
+        };
+
+        let open_cfg = ModelRoutingConfig::default();
+
+        // H1 (Rust provider ranking): enterprise `github-copilot` sorts ahead of metered `openrouter`.
+        let bands = cluster_variants_into_bands(
+            &cache.variants,
+            &cache.detected_clis,
+            &open_cfg,
+            RoutingAxis::Coding,
+            true,
+        );
+        let opus = bands
+            .iter()
+            .find(|c| c.canonical_key == "claude-opus-5-6")
+            .expect("opus present");
+        assert_eq!(
+            opus.available_via.first().map(|o| o.model_arg.as_str()),
+            Some("github-copilot/claude-opus-5.6"),
+            "H1: enterprise github-copilot must sort ahead of metered openrouter"
+        );
+
+        // H2: `denied_models = ["openrouter/*"]` (and `denied_clis = ["pi"]`) NEVER returns
+        // System-1 `typesafe/jev-1.14` for director/executor/critic/scout (nor under extraction
+        // when `openrouter/*` is denied!).
+        let deny_or_cfg = ModelRoutingConfig {
+            denied_models: vec!["openrouter/*".into()],
+            ..ModelRoutingConfig::default()
+        };
+        for role in [
+            RoutingRole::Director,
+            RoutingRole::Executor,
+            RoutingRole::Scout,
+            RoutingRole::Critic,
+        ] {
+            let rec = recommend_route_with_context(
+                &cache,
+                &deny_or_cfg,
+                &RouteRequest {
+                    role,
+                    explicit_role: true,
+                    current_model: Some("anthropic/claude-opus-5-6".into()),
+                    provider_filter: Some("openrouter".into()),
+                    ..RouteRequest::default()
+                },
+                RouteContext {
+                    cache_hit: true,
+                    now_epoch_s: 1_500,
+                    ..RouteContext::default()
+                },
+            );
+            assert!(
+                rec.recommended.is_none(),
+                "H2: denied_models=[openrouter/*] must never return System-1 for {role:?}, got {:?}",
+                rec.recommended
+            );
+            assert_ne!(rec.achieved_cross_family, Some(true));
+        }
+        let deny_or_extraction = recommend_route_with_context(
+            &cache,
+            &deny_or_cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                task: Some(RoutingTask::Extraction),
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext::default(),
+        );
+        assert!(
+            deny_or_extraction.recommended.is_none(),
+            "H2: denied_models=[openrouter/*] must also deny OpenRouter-backed jev-1.14 on extraction"
+        );
+        let deny_pi_cfg = ModelRoutingConfig {
+            denied_clis: vec!["pi".into()],
+            ..ModelRoutingConfig::default()
+        };
+        let deny_pi_scout = recommend_route_with_context(
+            &cache,
+            &deny_pi_cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext::default(),
+        );
+        assert!(
+            deny_pi_scout.recommended.is_none(),
+            "H2: denied_clis=[pi] must never return System-1 jev-1.14 for agent scout"
+        );
+
+        // M1: Pre-alias deny rule `denied_models = ["ergo-1-0"]` blocks `openrouter/amazon/ergo-1.0`.
+        let deny_ergo_cfg = ModelRoutingConfig {
+            denied_models: vec!["ergo-1-0".into()],
+            ..ModelRoutingConfig::default()
+        };
+        let ergo_bands = cluster_variants_into_bands(
+            &cache.variants,
+            &cache.detected_clis,
+            &deny_ergo_cfg,
+            RoutingAxis::Coding,
+            true,
+        );
+        assert!(
+            !ergo_bands.iter().any(|c| c.canonical_key == "ergo"),
+            "M1: denied_models=[ergo-1-0] must block canonicalized ergo"
+        );
+
+        // M3: Contradictory/unknown `--current-model` on `--role critic` (even without `--need-alt`)
+        // FAILS CLOSED with accurate reason instead of failing open labelled `cross-family-alt`.
+        let bad_parent_critic = recommend_route_with_context(
+            &cache,
+            &open_cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("google/claude-opus-5-6".into()),
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            bad_parent_critic.recommended.is_none(),
+            "M3: contradictory parent must fail closed"
+        );
+        assert!(bad_parent_critic.alternatives.is_empty());
+        assert!(bad_parent_critic.openrouter_alternatives.is_empty());
+        assert_eq!(bad_parent_critic.family_mode, "cross-family-unavailable");
+        assert_eq!(bad_parent_critic.achieved_cross_family, Some(false));
+        assert!(
+            bad_parent_critic
+                .reasons
+                .iter()
+                .any(|r| r.contains("google/claude-opus-5-6")),
+            "M3: reason must accurately cite contradictory --current-model: {:?}",
+            bad_parent_critic.reasons
+        );
+
+        // M3b: `--role critic` with NO `--current-model` must NOT be falsely labelled `cross-family-alt`.
+        let no_parent_critic = recommend_route_with_context(
+            &cache,
+            &open_cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(no_parent_critic.family_mode, "unverified-parent-family");
+        assert_eq!(no_parent_critic.achieved_cross_family, Some(false));
+
+        // L1: `bands --all --provider openrouter` with `allowed_families = ["google"]` treats
+        // disallowed rows consistently (both with and without local launch options) and marks
+        // `allowed` truthfully.
+        let google_only_cfg = ModelRoutingConfig {
+            allowed_families: vec!["google".into()],
+            ..ModelRoutingConfig::default()
+        };
+        let all_bands = cluster_variants_into_bands(
+            &cache.variants,
+            &cache.detected_clis,
+            &google_only_cfg,
+            RoutingAxis::Coding,
+            false,
+        );
+        let all_or = filter_banded_candidates_by_provider(
+            all_bands,
+            Some("openrouter"),
+            true,
+            false,
+            &google_only_cfg,
+        );
+        assert!(
+            all_or
+                .iter()
+                .any(|c| c.canonical_key == "catalog-only-deepseek" && !c.allowed),
+            "L1: bands --all --provider openrouter must include disallowed catalog-only rows consistently"
+        );
+        assert!(
+            all_or
+                .iter()
+                .any(|c| c.canonical_key == "gemini-4-neon" && c.allowed),
+            "L1: allowed Google row must remain allowed=true"
+        );
+
+        // L2: `--any-family --role critic` emits an explicit independence warning and truthful status.
+        let any_fam_critic = recommend_route_with_context(
+            &cache,
+            &open_cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                any_family: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(any_fam_critic.family_mode, "any-family");
+        assert_eq!(any_fam_critic.achieved_cross_family, Some(false));
+        assert!(
+            any_fam_critic
+                .reasons
+                .iter()
+                .any(|r| r.contains("WARNING:") && r.contains("--any-family")),
+            "L2: --any-family --role critic must emit independence warning: {:?}",
+            any_fam_critic.reasons
+        );
+
+        // L3: `supports_tools == Some(false)` prunes OpenRouter launch options for tool-requiring
+        // roles while preserving direct `grok` CLI access for `grok-4-20-multi-agent`!
+        let direct_grok_rec = recommend_route_with_context(
+            &cache,
+            &open_cfg,
+            &RouteRequest {
+                role: RoutingRole::Architect,
+                explicit_role: true,
+                current_model: Some("xai/grok-4-20-multi-agent".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            direct_grok_rec
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("grok-4-20-multi-agent"),
+            "L3: direct grok CLI must survive OpenRouter supports_tools=false"
+        );
+        assert_eq!(direct_grok_rec.cli.as_deref(), Some("grok"));
+        assert!(
+            direct_grok_rec.recommended.as_ref().is_some_and(|r| r
+                .available_via
+                .iter()
+                .all(|o| o.provider.as_deref() != Some("openrouter"))),
+            "L3: OpenRouter launch option must be pruned when supports_tools=false"
+        );
+
+        // L4: `allowed_models = ["openrouter/*"]` routes cleanly over OpenRouter models instead of
+        // returning unavailable!
+        let allow_or_cfg = ModelRoutingConfig {
+            allowed_models: vec!["openrouter/*".into()],
+            ..ModelRoutingConfig::default()
+        };
+        let allow_or_rec = recommend_route_with_context(
+            &cache,
+            &allow_or_cfg,
+            &RouteRequest {
+                role: RoutingRole::Architect,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            allow_or_rec
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("gemini-4-neon"),
+            "L4: allowed_models=[openrouter/*] must route over OpenRouter launch options"
+        );
+        assert!(
+            allow_or_rec
+                .cli_command
+                .as_deref()
+                .is_some_and(|c| c.contains("openrouter/google/gemini-4-neon")),
+            "L4: command must use openrouter/ launch option, got {:?}",
+            allow_or_rec.cli_command
+        );
+        let avail_json = available_summary_json(&cache, &allow_or_cfg, true, false);
+        let pi_row = avail_json["clis"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|c| c["cli"] == "pi"))
+            .expect("pi row present");
+        assert!(
+            pi_row["allowed_model_count"].as_u64().unwrap_or(0) >= 3,
+            "L4: available_summary_json must count openrouter/* models as allowed: {pi_row}"
+        );
     }
 }

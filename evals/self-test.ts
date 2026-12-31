@@ -815,6 +815,161 @@ printf '%s\\n' '{"ok":true}'
       assert.deepEqual(orSwitched, ["openrouter/deepseek/deepseek-v4.1-flash"]);
       assert.equal(orThinking, "high");
 
+      // 1c. H1 + M1 + M4 + L3 Pi CLI regression guards:
+      //     - Auth-blind `modelRegistry.find()` MUST NOT bypass `getAvailable()` when a Copilot-only
+      //       user has no OpenRouter auth (must switch to Copilot instead of failing on OpenRouter).
+      //     - When BOTH Copilot and OpenRouter are authenticated, Copilot MUST outrank metered OpenRouter.
+      //     - Pre-alias `denied_models = ["ergo-1-0"]` blocks `openrouter/amazon/ergo-1.0`.
+      //     - GA `mistral-large-4.0` outranks `mistral-large-4-0-preview`.
+      const copilotLauncher = join(sandbox, "mock-copilot-launcher.sh");
+      writeFileSync(
+        copilotLauncher,
+        `#!/bin/sh
+if [ "$1" = "hook" ]; then
+  printf '%s\\n' '{}'
+  exit 0
+fi
+if [ "$1" = "models" ] && [ "$2" = "route" ]; then
+  printf '%s\\n' '{"role":"executor","target_band":"band1-workhorse","family_mode":"in-family","policy":{"allowed_models":[],"denied_models":["ergo-1-0"],"allowed_families":[]},"recommended":{"canonical_key":"claude-sonnet-5-6","openrouter_id":"anthropic/claude-sonnet-5.6","display_name":"Claude Sonnet 5.6","effort":"high","band":"band1-workhorse","available_via":[{"cli":"pi","model_arg":"github-copilot/claude-sonnet-5.6"},{"cli":"pi","model_arg":"openrouter/anthropic/claude-sonnet-5.6"}]},"alternatives":[{"canonical_key":"ergo","openrouter_id":"amazon/ergo-1.0","display_name":"Amazon Ergo","effort":"high","band":"band1-workhorse","available_via":[{"cli":"pi","model_arg":"openrouter/amazon/ergo-1.0"}]}]}'
+  exit 0
+fi
+printf '%s\\n' '{"ok":true}'
+`,
+        { mode: 0o755 },
+      );
+
+      // Copilot-only auth (find() returns openrouter model even without auth, mimicking Pi 1.12.0!)
+      const copilotOnlyHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const copilotOnlySwitched: string[] = [];
+      createFireclickPiExtension({
+        launcherPath: copilotLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          copilotOnlyHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+        },
+        async setModel(m) {
+          if (m.provider === "openrouter") return false; // unauthenticated!
+          copilotOnlySwitched.push(`${m.provider ?? ""}/${m.id}`);
+          return true;
+        },
+        setThinkingLevel() {},
+        getThinkingLevel() {
+          return "high";
+        },
+      });
+      await copilotOnlyHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Fix parser bug", systemPrompt: "sys" },
+        {
+          cwd: sandbox,
+          model: { provider: "github-copilot", id: "claude-opus-5.6" },
+          modelRegistry: {
+            find(provider: string, id: string) {
+              // Auth-blind catalog lookup returns openrouter even when unauthenticated!
+              return { provider, id };
+            },
+            getAvailable() {
+              return [
+                { provider: "github-copilot", id: "claude-opus-5.6" },
+                { provider: "github-copilot", id: "claude-sonnet-5.6" },
+              ];
+            },
+          },
+          thinkingLevel: "high",
+        },
+      );
+      assert.deepEqual(
+        copilotOnlySwitched,
+        ["github-copilot/claude-sonnet-5.6"],
+        "H1: Copilot-only user must switch to authenticated Copilot, never auth-blind OpenRouter",
+      );
+
+      // Copilot + OpenRouter both authenticated -> must stay on Copilot, NOT move to metered OpenRouter!
+      const copilotPlusOrHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const copilotPlusOrSwitched: string[] = [];
+      createFireclickPiExtension({
+        launcherPath: copilotLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          copilotPlusOrHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+        },
+        async setModel(m) {
+          copilotPlusOrSwitched.push(`${m.provider ?? ""}/${m.id}`);
+          return true;
+        },
+        setThinkingLevel() {},
+        getThinkingLevel() {
+          return "high";
+        },
+      });
+      await copilotPlusOrHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Fix parser bug", systemPrompt: "sys" },
+        {
+          cwd: sandbox,
+          model: { provider: "github-copilot", id: "claude-opus-5.6" },
+          modelRegistry: {
+            find(provider: string, id: string) {
+              return { provider, id };
+            },
+            getAvailable() {
+              return [
+                { provider: "github-copilot", id: "claude-opus-5.6" },
+                { provider: "github-copilot", id: "claude-sonnet-5.6" },
+                { provider: "openrouter", id: "anthropic/claude-sonnet-5.6" },
+              ];
+            },
+          },
+          thinkingLevel: "high",
+        },
+      );
+      assert.deepEqual(
+        copilotPlusOrSwitched,
+        ["github-copilot/claude-sonnet-5.6"],
+        "H1: Copilot+OpenRouter user must keep Copilot ahead of metered OpenRouter",
+      );
+
+      // M1: Pre-alias denial `denied_models = ["ergo-1-0"]` rejects `openrouter/amazon/ergo-1.0`
+      const ergoDenyHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const ergoDenySwitched: string[] = [];
+      createFireclickPiExtension({
+        launcherPath: copilotLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          ergoDenyHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+        },
+        async setModel(m) {
+          ergoDenySwitched.push(`${m.provider ?? ""}/${m.id}`);
+          return true;
+        },
+        setThinkingLevel() {},
+        getThinkingLevel() {
+          return "high";
+        },
+      });
+      await ergoDenyHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Summarize docs", systemPrompt: "sys" },
+        {
+          cwd: sandbox,
+          model: { provider: "google", id: "gemini-4-neon" },
+          modelRegistry: {
+            getAvailable() {
+              return [{ provider: "openrouter", id: "amazon/ergo-1.0" }];
+            },
+          },
+          thinkingLevel: "high",
+        },
+      );
+      assert.deepEqual(
+        ergoDenySwitched,
+        [],
+        "M1: pre-alias denied_models=[ergo-1-0] must reject openrouter/amazon/ergo-1.0 in Pi CLI",
+      );
+
       // 2. Director mode registers 5 fc_fleet_* tools, injects Director prompt block, and wakes via sendMessage
       const dirTools = new Map<string, PiToolDefinition>();
       const dirHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();

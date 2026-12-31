@@ -2787,6 +2787,7 @@ fn run_models_command(
                 ),
                 provider.as_deref(),
                 all,
+                !all,
                 &config.model_routing,
             );
             if as_json {

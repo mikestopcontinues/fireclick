@@ -40,6 +40,16 @@ const PI_EFFORT_SUFFIXES = [
   " (max)",
 ] as const;
 
+const PI_ENTERPRISE_MULTI_VENDOR_PROVIDERS = new Set<string>([
+  "github-copilot",
+  "google-vertex",
+  "vertex",
+  "amazon-bedrock",
+  "bedrock",
+  "azure",
+  "azure-openai-responses",
+]);
+
 function collapsePiMistralZeroMinor(norm: string): string {
   if (!norm.startsWith("mistral-")) return norm;
   const segs = norm.split("-");
@@ -57,7 +67,7 @@ function collapsePiMistralZeroMinor(norm: string): string {
   return out.join("-");
 }
 
-export function normalizePiModelKey(raw: string): string {
+function normalizePiStrictPreAliasKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
   const slashIdx = s.lastIndexOf("/");
   if (slashIdx >= 0) s = s.slice(slashIdx + 1);
@@ -69,10 +79,19 @@ export function normalizePiModelKey(raw: string): string {
       break;
     }
   }
-  s = s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function stripPiReleaseChannelSuffix(norm: string): string {
+  let out = norm;
   for (const strip of ["-latest", "-preview"]) {
-    if (s.endsWith(strip)) s = s.slice(0, s.length - strip.length);
+    if (out.endsWith(strip)) out = out.slice(0, out.length - strip.length);
   }
+  return out;
+}
+
+function applyPiCanonicalKeyAliases(norm: string): string {
+  let s = norm;
   if (s.startsWith("qwen-")) {
     const rest = s.slice(5);
     if (rest.length >= 2 && rest[0]! >= "0" && rest[0]! <= "9" && rest[1] === "-") {
@@ -87,6 +106,18 @@ export function normalizePiModelKey(raw: string): string {
     s = "ergo";
   }
   return s;
+}
+
+function normalizePiPreAliasModelKey(raw: string): string {
+  return stripPiReleaseChannelSuffix(normalizePiStrictPreAliasKey(raw));
+}
+
+export function normalizePiModelKey(raw: string): string {
+  return applyPiCanonicalKeyAliases(normalizePiPreAliasModelKey(raw));
+}
+
+function isStrictNonPreviewPiMatch(rawModelId: string, canonicalKey: string): boolean {
+  return applyPiCanonicalKeyAliases(normalizePiStrictPreAliasKey(rawModelId)) === canonicalKey;
 }
 
 function normalizePiLineageKey(raw: string): string {
@@ -2320,16 +2351,29 @@ export function createFireclickPiExtension(
     ): boolean => {
       const rawId = m.id.trim().toLowerCase();
       const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
-      const fullId = m.provider !== undefined ? `${m.provider.toLowerCase()}/${rawId}` : rawId;
-      const candidates = [fullId, rawId, shortId, normalizeKey(rawId)].filter((c) => c.length > 0);
-      if (policy.deniedModels.some((p) => candidates.some((c) => globMatchesCi(p, c)))) {
+      const hasProvider = m.provider !== undefined && m.provider.trim().length > 0;
+      const fullId = hasProvider ? `${m.provider!.trim().toLowerCase()}/${rawId}` : rawId;
+      const strictPreAlias = normalizePiStrictPreAliasKey(rawId);
+      const preAlias = stripPiReleaseChannelSuffix(strictPreAlias);
+      const strictCanon = applyPiCanonicalKeyAliases(strictPreAlias);
+      const normKey = applyPiCanonicalKeyAliases(preAlias);
+      const denyCandidates = [fullId, rawId, shortId, preAlias, normKey].filter(
+        (c) => c.length > 0,
+      );
+      if (policy.deniedModels.some((p) => denyCandidates.some((c) => globMatchesCi(p, c)))) {
         return false;
       }
-      if (
-        policy.allowedModels.length > 0 &&
-        !policy.allowedModels.some((p) => [fullId, rawId, shortId].some((c) => globMatchesCi(p, c)))
-      ) {
-        return false;
+      if (policy.allowedModels.length > 0) {
+        const allowCandidates = [
+          fullId,
+          shortId,
+          strictPreAlias,
+          strictCanon,
+          ...(!hasProvider || !rawId.includes("/") ? [rawId] : []),
+        ].filter((c) => c.length > 0);
+        if (!policy.allowedModels.some((p) => allowCandidates.some((c) => globMatchesCi(p, c)))) {
+          return false;
+        }
       }
       if (policy.allowedFamilies.length > 0) {
         const fam = inferPiModelFamily(m.provider, m.id);
@@ -2371,22 +2415,33 @@ export function createFireclickPiExtension(
         return null;
       }
 
+      const roleRequiresTools =
+        rec["role"] !== "writer" && rec["task"] !== "writing" && rec["task"] !== "extraction";
+
       const defaultBand =
         typeof rec["target_band"] === "string" ? rec["target_band"] : "band1-workhorse";
       const scoped =
         Array.isArray(ctx.scopedModels) && ctx.scopedModels.length > 0
           ? ctx.scopedModels.map((s) => s.model)
           : undefined;
+      const available =
+        scoped === undefined && typeof ctx.modelRegistry?.getAvailable === "function"
+          ? ctx.modelRegistry.getAvailable()
+          : undefined;
+      const hasAuthenticatedPool = scoped !== undefined || available !== undefined;
       const rawPool: readonly PiModelLike[] =
-        scoped ?? ctx.modelRegistry?.getAvailable?.() ?? ctx.modelRegistry?.getAll?.() ?? [];
+        scoped ?? available ?? ctx.modelRegistry?.getAll?.() ?? [];
       const pool = rawPool.filter((m) => isConcretePiModelAllowed(m, policy));
-      if (pool.length === 0 && scoped !== undefined) return null;
+      if (pool.length === 0 && hasAuthenticatedPool) return null;
 
+      const parentProvider = (ctx.model?.provider ?? "").trim().toLowerCase();
       const piProviderRank = (provider: string | undefined): number => {
         const p = (provider ?? "").trim().toLowerCase();
-        if (p === "openrouter") return 1;
-        if (PI_MULTI_VENDOR_PROVIDERS.has(p)) return 2;
-        return 0;
+        if (!requireCrossFamily && parentProvider.length > 0 && p === parentProvider) return 0;
+        if (!PI_MULTI_VENDOR_PROVIDERS.has(p)) return 1;
+        if (PI_ENTERPRISE_MULTI_VENDOR_PROVIDERS.has(p)) return 2;
+        if (p === "openrouter") return 3;
+        return 4;
       };
 
       const isCrossFamilyEligible = (m: PiModelLike): boolean => {
@@ -2401,26 +2456,25 @@ export function createFireclickPiExtension(
         if (sources.includes("system1-decisions") || effortRaw === "0-tok") {
           return undefined;
         }
+        const openrouterNoTools = roleRequiresTools && cand["supports_tools"] === false;
         const canonical =
           typeof cand["canonical_key"] === "string" ? normalizeKey(cand["canonical_key"]) : "";
         const avail = Array.isArray(cand["available_via"]) ? cand["available_via"] : [];
         const openrouterId =
           typeof cand["openrouter_id"] === "string" ? cand["openrouter_id"].trim() : "";
 
-        const explicitArgs: string[] = [];
+        const explicitLaunchArgs: string[] = [];
         for (const o of avail) {
           if (isRecord(o) && o["cli"] === "pi" && typeof o["model_arg"] === "string") {
             const arg = o["model_arg"].trim();
-            if (arg.length > 0) explicitArgs.push(arg);
+            if (arg.length > 0) explicitLaunchArgs.push(arg);
           }
-        }
-        if (openrouterId.length > 0) {
-          explicitArgs.push(`openrouter/${openrouterId}`);
         }
 
         const matches: PiModelLike[] = [];
         const seen = new Set<string>();
-        const add = (m: PiModelLike | undefined): void => {
+        const authorizedExplicitExact = new Set<string>();
+        const add = (m: PiModelLike | undefined, fromExplicitLaunch: boolean): void => {
           if (
             m === undefined ||
             !isConcretePiModelAllowed(m, policy) ||
@@ -2428,45 +2482,72 @@ export function createFireclickPiExtension(
           ) {
             return;
           }
+          if (openrouterNoTools && (m.provider ?? "").trim().toLowerCase() === "openrouter") {
+            return;
+          }
           const k = `${(m.provider ?? "").toLowerCase()}/${m.id.toLowerCase()}`;
+          if (fromExplicitLaunch) {
+            authorizedExplicitExact.add(k);
+          }
           if (seen.has(k)) return;
           seen.add(k);
           matches.push(m);
         };
 
-        for (const arg of explicitArgs) {
+        const matchArgInPool = (arg: string, fromExplicitLaunch: boolean): void => {
           const slashIdx = arg.indexOf("/");
-          if (slashIdx > 0) {
-            const prov = arg.slice(0, slashIdx);
-            const id = arg.slice(slashIdx + 1);
-            if (scoped === undefined) {
-              add(ctx.modelRegistry?.find?.(prov, id));
-            }
-            for (const m of pool) {
-              if (
-                m.id.toLowerCase() === id.toLowerCase() &&
-                (m.provider === undefined || m.provider.toLowerCase() === prov.toLowerCase())
-              ) {
-                add(m);
-              }
+          if (slashIdx <= 0) return;
+          const prov = arg.slice(0, slashIdx);
+          const id = arg.slice(slashIdx + 1);
+          // Never bypass `getAvailable()` or `scopedModels` with auth-blind `modelRegistry.find()`.
+          if (!hasAuthenticatedPool) {
+            add(ctx.modelRegistry?.find?.(prov, id), fromExplicitLaunch);
+          }
+          for (const m of pool) {
+            if (
+              m.id.toLowerCase() === id.toLowerCase() &&
+              (m.provider === undefined || m.provider.toLowerCase() === prov.toLowerCase())
+            ) {
+              add(m, fromExplicitLaunch);
             }
           }
+        };
+
+        for (const arg of explicitLaunchArgs) {
+          matchArgInPool(arg, true);
+        }
+        if (openrouterId.length > 0 && !openrouterNoTools) {
+          matchArgInPool(`openrouter/${openrouterId}`, false);
         }
 
         if (canonical.length > 0) {
           for (const m of pool) {
             if (normalizeKey(m.id) === canonical) {
-              add(m);
+              add(m, false);
             }
           }
         }
         if (matches.length === 0) return undefined;
 
         matches.sort((a, b) => {
-          const strictA = a.id.toLowerCase().includes("preview") ? 1 : 0;
-          const strictB = b.id.toLowerCase().includes("preview") ? 1 : 0;
+          const strictA =
+            canonical.length > 0 && isStrictNonPreviewPiMatch(a.id, canonical) ? 0 : 1;
+          const strictB =
+            canonical.length > 0 && isStrictNonPreviewPiMatch(b.id, canonical) ? 0 : 1;
           if (strictA !== strictB) return strictA - strictB;
-          return piProviderRank(a.provider) - piProviderRank(b.provider);
+          const provDiff = piProviderRank(a.provider) - piProviderRank(b.provider);
+          if (provDiff !== 0) return provDiff;
+          const authA = authorizedExplicitExact.has(
+            `${(a.provider ?? "").toLowerCase()}/${a.id.toLowerCase()}`,
+          )
+            ? 0
+            : 1;
+          const authB = authorizedExplicitExact.has(
+            `${(b.provider ?? "").toLowerCase()}/${b.id.toLowerCase()}`,
+          )
+            ? 0
+            : 1;
+          return authA - authB;
         });
         return matches[0];
       };
