@@ -12,7 +12,8 @@ All notable changes to `fireclick` are documented here. `fireclick` follows [Sem
 
 ### Fixed
 - **Unix Process-Group Detachment for Background Workers (`crates/fireclick-cli/src/{hooks,runtime}.rs`):** Detached `worker --after-stop`, `worker --drain-remote-outbox`, and background `skills index` spawns with `.process_group(0)` on Unix so process-group-reaping supervisors like Pi Roam's `MachineProcess` never terminate background extraction or indexing when `fireclick hook pi` exits.
-- **User-Correction Auto-Capture Hygiene (`crates/fireclick-cli/src/hooks.rs`):** Hardened `capture_explicit_user_corrections` to skip synthetic `<SYSTEM_MESSAGE>` / background task-result envelopes, fenced/indented code blocks, unified diff lines, blockquotes, quoted string literals, and test assertion fragments so code snippets are never captured as `human_stated` rules.
+- **Transactional Stop Archival & Generation Fencing (`crates/fc-core/src/{sessions,store}.rs`, `crates/fireclick-cli/src/hooks.rs`):** Enforced atomic `BEGIN IMMEDIATE` generation-ordered L2 archival (`sessions.db::ensure_inline_stop_generation_seq`) paired with atomic `store.db::apply_stop_decisions_atomic` watermark fencing (`session_stop_finalizations`), preventing out-of-order Stop replays from retiring newer unanswered decisions and guaranteeing exact rollback/replay recovery.
+- **Zero-Authority-Forgery TurnStart Observation (`crates/fireclick-cli/src/hooks.rs`):** Downgraded deterministic TurnStart correction capture from `EntryKind::Rule` + `Authority::HumanStated` + `always_include: true` to `EntryKind::Fact` + `Authority::AgentObserved` (`always_include: false`, `source_quote: None`, `obs-user-corr-*`), preserving full verbatim context without prefix discarding and adding whole-prompt retraction checking, terminal non-endorsed framing rejection, object-stem alignment, and Unicode character-count/punctuation hygiene.
 
 ## [0.9.2]
 
