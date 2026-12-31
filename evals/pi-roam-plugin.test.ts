@@ -2243,6 +2243,11 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       ["x-ai", "grok-4", "xai"],
       ["agy", "Gemini Helium (XHigh)", "google"],
       ["agy", "Orchestrator (Neon)", "google"],
+      ["agy", "pro (high)", "google"],
+      ["google-vertex", "pro (xhigh)", "google"],
+      ["deepseek", "flash_low", "other"],
+      ["deepseek", "flash-lite_medium", "other"],
+      ["anthropic", "flash (low)", "other"],
       ["agy", "claude-opus-5-6", "anthropic"],
       ["agy", "antigravity-claude-opus-5-6", "anthropic"],
       ["custom", "mystery-model", "other"],
@@ -3130,7 +3135,9 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       for (const [modelStr, expectedFam] of [
         ["google-vertex/claude-opus-5-6", "anthropic"],
         ["amazon-bedrock/us.anthropic.claude-sonnet-4-5-v1:0", "anthropic"],
+        ["agy/pro (high)", "google"],
         ["deepseek/claude-opus-5-6", undefined],
+        ["deepseek/flash_low", undefined],
         ["openrouter/deepseek/claude-opus-5-6", undefined],
       ] as const) {
         const famRes = spawnSync(

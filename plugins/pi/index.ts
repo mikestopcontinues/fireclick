@@ -23,10 +23,35 @@ const PI_MULTI_VENDOR_PROVIDERS = new Set<string>([
   "github-copilot",
 ]);
 
+const PI_EFFORT_SUFFIXES = [
+  "_xhigh",
+  "_high",
+  "_medium",
+  "_low",
+  "_minimal",
+  "_max",
+  "_none",
+  "_unknown",
+  " (xhigh)",
+  " (high)",
+  " (medium)",
+  " (low)",
+  " (minimal)",
+  " (max)",
+] as const;
+
 function normalizePiLineageKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
+  const slashIdx = s.lastIndexOf("/");
+  if (slashIdx >= 0) s = s.slice(slashIdx + 1);
   const colonIdx = s.indexOf(":");
   if (colonIdx >= 0) s = s.slice(0, colonIdx);
+  for (const suffix of PI_EFFORT_SUFFIXES) {
+    if (s.endsWith(suffix)) {
+      s = s.slice(0, s.length - suffix.length);
+      break;
+    }
+  }
   s = s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   for (const strip of ["-latest", "-preview"]) {
     if (s.endsWith(strip)) s = s.slice(0, s.length - strip.length);
