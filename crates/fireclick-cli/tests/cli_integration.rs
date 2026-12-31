@@ -6474,7 +6474,8 @@ fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_repl
     )?;
     assert_eq!(turn_out.code, 0, "stderr: {}", turn_out.stderr);
 
-    // Verify captured rules are immediately queryable as human_stated.
+    // Verify auto-captured prompt observations are immediately queryable as untrusted
+    // `agent_observed` facts (never forging `human_stated` authority or `always_include: true`).
     let kb_q = run_cli(
         &repo,
         &fc_home,
@@ -6486,6 +6487,13 @@ fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_repl
     assert!(
         kb_q.stdout.contains("500 per day") && kb_q.stdout.contains("12px"),
         "expected both auto-captured user corrections in L1: {}",
+        kb_q.stdout
+    );
+    assert!(
+        kb_q.stdout.contains("\"authority\": \"agent_observed\"")
+            && !kb_q.stdout.contains("\"authority\": \"human_stated\"")
+            && !kb_q.stdout.contains("\"always_include\": true"),
+        "TurnStart heuristic must persist agent_observed facts without forging human_stated authority: {}",
         kb_q.stdout
     );
 
