@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inferPiModelFamily } from "../plugins/pi/index.ts";
 import {
   assembleBoundedNotices,
   classifyRoamSubagentRole,
@@ -2215,11 +2216,56 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "provider-qualified denial openrouter/* must reject openrouter/google/gemini-helium",
     );
 
-    // 9. Critic fails closed on missing/unknown parent AND Vertex-hosted Claude resolves as
-    //    `anthropic` (rejecting same-family Anthropic Claude critic!).
-    assert.equal(inferRoamModelFamily("google-vertex", "claude-opus-5-6"), "anthropic");
-    assert.equal(inferRoamModelFamily("google-vertex", "gemini-4-neon"), "google");
-    assert.equal(inferRoamModelFamily("google", "claude-opus-5-6"), "other");
+    // 9. Critic fails closed on missing/unknown parent AND 3-way family inference conformance
+    //    between Pi Roam (`inferRoamModelFamily`) and Pi CLI (`inferPiModelFamily`) holds across
+    //    Vertex, Bedrock prefixed IDs, nested OpenRouter conflicts, and direct-provider conflicts!
+    const familyConformanceCases: ReadonlyArray<
+      readonly [provider: string, modelId: string, expected: string]
+    > = [
+      ["anthropic", "claude-opus-5-6", "anthropic"],
+      ["google-vertex", "claude-opus-5-6", "anthropic"],
+      ["google-vertex", "gemini-4-neon", "google"],
+      ["google-vertex", "publishers/anthropic/models/claude-opus-5-6", "anthropic"],
+      ["amazon-bedrock", "us.anthropic.claude-sonnet-4-5-v1:0", "anthropic"],
+      ["amazon-bedrock", "eu.meta.llama3-3-70b-instruct-v1:0", "meta"],
+      ["amazon-bedrock", "us.amazon.nova-pro-v1:0", "other"],
+      ["google", "claude-opus-5-6", "other"],
+      ["deepseek", "claude-opus-5-6", "other"],
+      ["anthropic", "gpt-6.3-astra", "other"],
+      ["openai", "gemini-4-neon", "other"],
+      ["openrouter", "deepseek/claude-opus-5-6", "other"],
+      ["openrouter", "anthropic/claude-opus-5-6", "anthropic"],
+      ["openrouter", "openai/gpt-6.3-astra", "openai"],
+      ["openrouter", "google/gemini-helium", "google"],
+      ["google-ai-ultra", "gemini-4-neon", "google"],
+      ["google-ai-ultra", "custom-google-model", "google"],
+      ["deepseek", "deepseek-r1", "deepseek"],
+      ["x-ai", "grok-4", "xai"],
+      ["agy", "Gemini Helium (XHigh)", "google"],
+      ["agy", "Orchestrator (Neon)", "google"],
+      ["agy", "claude-opus-5-6", "anthropic"],
+      ["agy", "antigravity-claude-opus-5-6", "anthropic"],
+      ["custom", "mystery-model", "other"],
+      ["google-vertex", "mystery-model", "other"],
+      ["qwen", "qwen3-coder", "qwen"],
+      ["mistral", "codestral-latest", "mistral"],
+      ["zhipu", "glm-5", "zhipu"],
+      ["moonshot", "kimi-k2", "moonshot"],
+      ["openai-codex", "gpt-6.3-astra", "openai"],
+      ["google", "gemini-3-8-flash", "google"],
+    ];
+    for (const [prov, modelId, expected] of familyConformanceCases) {
+      assert.equal(
+        inferRoamModelFamily(prov, modelId),
+        expected,
+        `Roam family mismatch for ${prov}/${modelId}`,
+      );
+      assert.equal(
+        inferPiModelFamily(prov, modelId),
+        expected,
+        `Pi CLI family mismatch for ${prov}/${modelId}`,
+      );
+    }
     assert.equal(
       selectRoamModelChoiceFromRoute(
         {
@@ -2317,7 +2363,31 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         provider: "google-ai-ultra",
         id: "gemini-helium",
         reasoning: true,
+        cost: { input: 0, output: 0 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheWrite: 0 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
         cost: { input: 0, output: -1 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: Number.POSITIVE_INFINITY, output: 0, cacheRead: 0, cacheWrite: 0 },
       },
     ];
     for (const badCand of hazardousCandidates) {
@@ -2341,7 +2411,8 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         `zero-cost parent must reject unsafe pricing candidate ${JSON.stringify(badCand.cost)}`,
       );
     }
-    // Absent parent metadata must NEVER allow switching onto a metered external provider!
+    // Absent OR unpriced parent metadata must NEVER allow switching onto ANY metered model (even
+    // same-provider!), permitting ONLY strictly proven all-4-zero candidates!
     assert.equal(
       selectRoamModelChoiceFromRoute(
         {
@@ -2367,6 +2438,67 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       ),
       null,
       "missing parent metadata must never auto-switch bounded worker onto metered OpenRouter",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        [
+          {
+            provider: "google-ai-ultra",
+            id: "gemini-4-neon",
+            reasoning: true,
+          },
+          {
+            provider: "google-ai-ultra",
+            id: "gemini-helium",
+            reasoning: true,
+            cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "unknown parent pricing must reject paid same-provider upgrade",
+    );
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          policy: openPolicy,
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        [
+          {
+            provider: "google-ai-ultra",
+            id: "gemini-helium",
+            reasoning: true,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          },
+        ],
+        undefined,
+      ),
+      {
+        provider: "google-ai-ultra",
+        model: "gemini-helium",
+        thinking: "xhigh",
+      },
+      "unknown parent permits strictly proven all-4-zero candidate",
     );
     const zeroSubWithZeroHelium = selectRoamModelChoiceFromRoute(
       {
@@ -2991,6 +3123,90 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       const emptyPathJson = JSON.parse(cacheOnlyEmptyPath.stdout) as Record<string, unknown>;
       assert.equal(emptyPathJson["cache_hit"], false);
       assert.equal(emptyPathJson["stale_fallback"], true);
+
+      // 10. Live 3-way conformance check against REAL compiled Rust binary (`current_family`):
+      //     Resolved families serialize as their string; `"other"` (unknown/contradictory)
+      //     serializes as omitted/`undefined` and fails closed under `--need-alt`.
+      for (const [modelStr, expectedFam] of [
+        ["google-vertex/claude-opus-5-6", "anthropic"],
+        ["amazon-bedrock/us.anthropic.claude-sonnet-4-5-v1:0", "anthropic"],
+        ["deepseek/claude-opus-5-6", undefined],
+        ["openrouter/deepseek/claude-opus-5-6", undefined],
+      ] as const) {
+        const famRes = spawnSync(
+          fcBin,
+          [
+            "--cwd",
+            repo,
+            "models",
+            "route",
+            "--role",
+            "critic",
+            "--need-alt",
+            "--cache-only",
+            "--catalog-pool",
+            "--current-model",
+            modelStr,
+            "--json",
+          ],
+          { cwd: repo, env: envVars, encoding: "utf8" },
+        );
+        assert.equal(famRes.status, 0, famRes.stderr);
+        const famJson = JSON.parse(famRes.stdout) as Record<string, unknown>;
+        assert.equal(
+          famJson["current_family"],
+          expectedFam,
+          `compiled CLI family mismatch for ${modelStr}`,
+        );
+        if (expectedFam === undefined) {
+          assert.equal(
+            famJson["recommended"],
+            undefined,
+            `contradictory/unknown family ${modelStr} must fail closed under --need-alt`,
+          );
+        }
+      }
+
+      // 11. Live compiled CLI empty-cache Antigravity critic fallback emits `band0-apex` (never
+      //     `band2-scout` or `band3-micro`) even for `--task lookup` and `--task extraction`.
+      const emptyFcHome = join(tmp, "fc-home-empty");
+      mkdirSync(emptyFcHome, { recursive: true });
+      for (const taskName of ["lookup", "extraction"]) {
+        const agyRes = spawnSync(
+          fcBin,
+          [
+            "--cwd",
+            repo,
+            "models",
+            "route",
+            "--role",
+            "critic",
+            "--task",
+            taskName,
+            "--need-alt",
+            "--harness",
+            "antigravity",
+            "--current-model",
+            "anthropic/claude-opus-5-6",
+            "--cache-only",
+            "--json",
+          ],
+          {
+            cwd: repo,
+            env: { ...envVars, FIRECLICK_HOME: emptyFcHome, PATH: "" },
+            encoding: "utf8",
+          },
+        );
+        assert.equal(agyRes.status, 0, agyRes.stderr);
+        const agyJson = JSON.parse(agyRes.stdout) as Record<string, unknown>;
+        const rec = agyJson["recommended"] as Record<string, unknown> | undefined;
+        assert.equal(rec?.["canonical_key"], "antigravity-pro");
+        assert.equal(
+          rec?.["band"],
+          "band0-apex",
+          `Antigravity pro critic fallback for --task ${taskName} must emit band0-apex`,
+        );
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

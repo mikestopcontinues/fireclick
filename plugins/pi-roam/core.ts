@@ -382,17 +382,29 @@ const MULTI_VENDOR_CLOUD_PROVIDERS = new Set<string>([
   "github-copilot",
 ]);
 
-function inferRoamModelLineageFromKey(rawModel: string): string {
-  const lower = rawModel.trim().toLowerCase();
-  if (lower.includes("/")) {
-    const slash = lower.indexOf("/");
-    const nestedProv = lower.slice(0, slash);
-    const nestedTail = lower.slice(slash + 1);
-    const nestedFam = inferRoamModelFamily(nestedProv, nestedTail);
-    if (nestedFam !== "other") return nestedFam;
-  }
+function startsWithRoamAliasToken(key: string, prefix: string): boolean {
+  if (!key.startsWith(prefix)) return false;
+  if (key.length === prefix.length) return true;
+  const next = key.charCodeAt(prefix.length);
+  return next === 45 || (next >= 48 && next <= 57); // '-' or '0'..'9'
+}
 
-  const key = normalizeRoamModelKey(lower);
+function isEstablishedGoogleAliasKey(key: string): boolean {
+  return (
+    key === "pro" ||
+    key === "flash" ||
+    key === "flash-lite" ||
+    key === "flashlite" ||
+    startsWithRoamAliasToken(key, "gemini") ||
+    startsWithRoamAliasToken(key, "neon") ||
+    startsWithRoamAliasToken(key, "carbon") ||
+    startsWithRoamAliasToken(key, "helium") ||
+    startsWithRoamAliasToken(key, "hydrogen") ||
+    startsWithRoamAliasToken(key, "orchestrator")
+  );
+}
+
+function inferNonGoogleVendorFromKey(key: string): string | null {
   if (key.startsWith("claude")) return "anthropic";
   if (
     key.startsWith("gpt-") ||
@@ -410,19 +422,12 @@ function inferRoamModelLineageFromKey(rawModel: string): string {
   if (key.startsWith("mistral") || key.startsWith("codestral")) return "mistral";
   if (key.startsWith("llama") || key.startsWith("muse")) return "meta";
   if (key.startsWith("glm")) return "zhipu";
-  if (
-    key === "pro" ||
-    key === "flash" ||
-    key === "flash-lite" ||
-    key === "flashlite" ||
-    key.startsWith("gemini") ||
-    key.startsWith("neon") ||
-    key.startsWith("carbon") ||
-    key.startsWith("helium") ||
-    key.startsWith("hydrogen")
-  ) {
-    return "google";
-  }
+  return null;
+}
+
+function inferNonGoogleVendorInKey(key: string): string | null {
+  const direct = inferNonGoogleVendorFromKey(key);
+  if (direct !== null) return direct;
   for (const seg of key.split("-")) {
     switch (seg) {
       case "claude":
@@ -448,6 +453,7 @@ function inferRoamModelLineageFromKey(rawModel: string): string {
       case "mistral":
       case "codestral":
         return "mistral";
+      case "meta":
       case "llama":
       case "muse":
         return "meta";
@@ -455,10 +461,28 @@ function inferRoamModelLineageFromKey(rawModel: string): string {
       case "zhipu":
         return "zhipu";
       default:
+        if (startsWithRoamAliasToken(seg, "llama")) return "meta";
+        if (startsWithRoamAliasToken(seg, "qwen")) return "qwen";
+        if (startsWithRoamAliasToken(seg, "grok")) return "xai";
+        if (startsWithRoamAliasToken(seg, "glm")) return "zhipu";
         break;
     }
   }
-  return "other";
+  return null;
+}
+
+function inferRoamModelLineageFromKey(rawModel: string): string | null {
+  const key = normalizeRoamModelKey(rawModel);
+  const directVendor = inferNonGoogleVendorFromKey(key);
+  if (directVendor !== null) return directVendor;
+  if (key.startsWith("antigravity-") || key.startsWith("agy-")) {
+    const rest = key.startsWith("antigravity-") ? key.slice("antigravity-".length) : key.slice(4);
+    const restVendor = inferNonGoogleVendorInKey(rest);
+    if (restVendor !== null) return restVendor;
+    return isEstablishedGoogleAliasKey(rest) ? "google" : null;
+  }
+  if (isEstablishedGoogleAliasKey(key)) return "google";
+  return inferNonGoogleVendorInKey(key);
 }
 
 function directProviderFamily(provider: string): string | null {
@@ -497,36 +521,40 @@ function directProviderFamily(provider: string): string | null {
   }
 }
 
-export function inferRoamModelFamily(providerOrFull: string, modelId?: string): string {
-  const rawProvider = providerOrFull.trim().toLowerCase().replace(/^~+/, "");
-  const hasSlash = modelId === undefined && rawProvider.includes("/");
-  const directProvider =
-    modelId !== undefined ? rawProvider : hasSlash ? rawProvider.slice(0, rawProvider.indexOf("/")) : "";
-  const rawModel =
-    modelId !== undefined
-      ? modelId.trim().toLowerCase()
-      : hasSlash
-        ? rawProvider.slice(rawProvider.indexOf("/") + 1)
-        : rawProvider;
-
-  const modelLineage = inferRoamModelLineageFromKey(rawModel);
-
-  if (directProvider.length > 0) {
-    // Multi-vendor hosting clouds (`google-vertex`, `amazon-bedrock`, `openrouter`, etc.) serve
-    // models across families; resolve strictly from model lineage (failing closed to `"other"`).
-    if (MULTI_VENDOR_CLOUD_PROVIDERS.has(directProvider) || AGGREGATOR_PROVIDERS.has(directProvider)) {
-      return modelLineage;
+function inferRoamModelFamilySingle(rawFull: string): string {
+  const lower = rawFull.trim().toLowerCase();
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx >= 0) {
+    const p = lower.slice(0, slashIdx).replace(/^~+/, "");
+    const tail = lower.slice(slashIdx + 1);
+    if (MULTI_VENDOR_CLOUD_PROVIDERS.has(p) || AGGREGATOR_PROVIDERS.has(p)) {
+      if (tail.includes("/")) return inferRoamModelFamilySingle(tail);
+      return inferRoamModelLineageFromKey(tail) ?? "other";
     }
-    const provFam = directProviderFamily(directProvider);
+    const provFam = directProviderFamily(p);
     if (provFam !== null) {
-      if (modelLineage === "other") return provFam;
-      // Conflicting direct provider vs recognizable model lineage (e.g. `google/claude-opus-5-6`)
-      // is ambiguous — fail closed to `"other"`.
-      return modelLineage === provFam ? provFam : "other";
+      if (tail.includes("/")) {
+        const nested = inferRoamModelFamilySingle(tail);
+        return nested === provFam ? provFam : "other";
+      }
+      const tailLineage = inferRoamModelLineageFromKey(tail);
+      if (tailLineage === null) return provFam;
+      // Conflicting direct provider vs recognizable model lineage (e.g. `google/claude-opus-5-6`
+      // or `deepseek/claude-opus-5-6`) is ambiguous — fail closed to `"other"`.
+      return tailLineage === provFam ? provFam : "other";
     }
+    if (tail.includes("/")) return inferRoamModelFamilySingle(tail);
+    return inferRoamModelLineageFromKey(tail) ?? "other";
   }
+  return inferRoamModelLineageFromKey(lower) ?? "other";
+}
 
-  return modelLineage;
+export function inferRoamModelFamily(providerOrFull: string, modelId?: string): string {
+  const left = providerOrFull.trim();
+  if (modelId === undefined) return inferRoamModelFamilySingle(left);
+  const right = modelId.trim();
+  if (left.length === 0) return inferRoamModelFamilySingle(right);
+  return inferRoamModelFamilySingle(`${left}/${right}`);
 }
 
 function isReadOnlyRoamToolsAllowlist(rawTools: unknown): boolean {
@@ -797,32 +825,45 @@ function readNonNegativeRate(raw: unknown): number | null {
 function classifyRoamEffectiveCost(model: RoamAvailableModel | undefined): RoamCostState {
   const cost = model?.cost;
   if (cost === undefined) return { kind: "unknown" };
-  // Require BOTH input and output to be valid finite non-negative numbers; any missing/negative
-  // or invalid optional rate (`cacheRead`, `cacheWrite`) fails closed to `"unknown"`.
+  // Validate every present billing dimension; any invalid/negative/NaN/infinite rate fails closed.
   const input = readNonNegativeRate(cost.input);
   const output = readNonNegativeRate(cost.output);
   if (input === null || output === null) return { kind: "unknown" };
 
-  let cacheRead = 0;
-  if (cost.cacheRead !== undefined) {
-    const parsed = readNonNegativeRate(cost.cacheRead);
-    if (parsed === null) return { kind: "unknown" };
-    cacheRead = parsed;
-  }
-  let cacheWrite = 0;
-  if (cost.cacheWrite !== undefined) {
-    const parsed = readNonNegativeRate(cost.cacheWrite);
-    if (parsed === null) return { kind: "unknown" };
-    cacheWrite = parsed;
-  }
+  const hasCacheRead = cost.cacheRead !== undefined;
+  const cacheRead = hasCacheRead ? readNonNegativeRate(cost.cacheRead) : null;
+  if (hasCacheRead && cacheRead === null) return { kind: "unknown" };
 
-  // Strict proof of zero billing: EVERY applicable billing dimension must be explicitly zero.
-  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) {
+  const hasCacheWrite = cost.cacheWrite !== undefined;
+  const cacheWrite = hasCacheWrite ? readNonNegativeRate(cost.cacheWrite) : null;
+  if (hasCacheWrite && cacheWrite === null) return { kind: "unknown" };
+
+  // Strict proof of zero billing (independent of weighted cost estimation): ALL FOUR dimensions
+  // (`input`, `output`, `cacheRead`, `cacheWrite`) must be explicitly present and `=== 0`.
+  // Missing `cacheRead` or `cacheWrite` when `input === 0 && output === 0` is `"unknown"`, NEVER `"zero"`.
+  if (
+    hasCacheRead &&
+    hasCacheWrite &&
+    input === 0 &&
+    output === 0 &&
+    cacheRead === 0 &&
+    cacheWrite === 0
+  ) {
     return { kind: "zero" };
   }
 
-  const effectiveCacheRead = cost.cacheRead !== undefined ? cacheRead : input * 0.1;
-  const eff = 0.8 * effectiveCacheRead + 0.1 * input + 0.1 * output + 0.05 * cacheWrite;
+  const anyPositive =
+    input > 0 ||
+    output > 0 ||
+    (cacheRead !== null && cacheRead > 0) ||
+    (cacheWrite !== null && cacheWrite > 0);
+  if (!anyPositive) {
+    return { kind: "unknown" };
+  }
+
+  const effectiveCacheRead = cacheRead ?? input * 0.1;
+  const effectiveCacheWrite = cacheWrite ?? 0;
+  const eff = 0.8 * effectiveCacheRead + 0.1 * input + 0.1 * output + 0.05 * effectiveCacheWrite;
   if (!Number.isFinite(eff) || eff <= 0) return { kind: "unknown" };
   return { kind: "paid", effPer1m: eff };
 }
@@ -830,10 +871,9 @@ function classifyRoamEffectiveCost(model: RoamAvailableModel | undefined): RoamC
 function isCostEligibleForBoundedRole(
   parentCost: RoamCostState,
   candidateCost: RoamCostState,
-  sameProvider: boolean,
 ): boolean {
   if (parentCost.kind === "zero") {
-    // Never automatically migrate a zero-cost/subscription parent to a metered or unknown-cost provider.
+    // Never automatically migrate a zero-cost/subscription parent to a metered or unknown-cost model.
     return candidateCost.kind === "zero";
   }
   if (parentCost.kind === "paid") {
@@ -841,10 +881,11 @@ function isCostEligibleForBoundedRole(
     if (candidateCost.kind === "paid") {
       return candidateCost.effPer1m <= parentCost.effPer1m * 1.05;
     }
-    return sameProvider;
+    return false;
   }
-  // Parent cost is unknown: only allow known zero-cost or staying on the same billing provider.
-  return candidateCost.kind === "zero" || sameProvider;
+  // Parent cost is unknown (missing parent metadata or incomplete/unproven pricing):
+  // fail closed — ONLY proven-zero automatic switches are permitted!
+  return candidateCost.kind === "zero";
 }
 
 function isStrictNonPreviewMatch(rawModelId: string, canonicalKey: string): boolean {
@@ -1038,13 +1079,10 @@ export function selectRoamModelChoiceFromRoute(
     for (const matched of matches) {
       if (options?.isExpired?.() === true) return null;
       if (role !== "critic") {
-        // Always apply the billing guard for bounded roles, even when parent metadata is absent
-        // (unknown parent cost + different provider permits only proven zero-billing candidates).
-        const sameProvider =
-          currentModel !== undefined &&
-          matched.provider.toLowerCase() === currentModel.provider.toLowerCase();
+        // Always apply the strict billing guard for bounded roles, even when parent metadata is
+        // absent or unpriced (unknown parent permits only proven all-4-zero automatic switches).
         const candCost = classifyRoamEffectiveCost(matched);
-        if (!isCostEligibleForBoundedRole(parentCost, candCost, sameProvider)) {
+        if (!isCostEligibleForBoundedRole(parentCost, candCost)) {
           continue;
         }
       }

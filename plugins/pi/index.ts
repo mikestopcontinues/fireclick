@@ -6,6 +6,206 @@ import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "no
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
+const PI_MULTI_VENDOR_PROVIDERS = new Set<string>([
+  "google-vertex",
+  "vertex",
+  "agy",
+  "antigravity",
+  "openrouter",
+  "amazon-bedrock",
+  "bedrock",
+  "azure",
+  "azure-openai-responses",
+  "vercel-ai-gateway",
+  "litellm",
+  "together",
+  "fireworks",
+  "github-copilot",
+]);
+
+function normalizePiLineageKey(raw: string): string {
+  let s = raw.trim().toLowerCase().replace(/^~+/, "");
+  const colonIdx = s.indexOf(":");
+  if (colonIdx >= 0) s = s.slice(0, colonIdx);
+  s = s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  for (const strip of ["-latest", "-preview"]) {
+    if (s.endsWith(strip)) s = s.slice(0, s.length - strip.length);
+  }
+  return s;
+}
+
+function startsWithPiAliasToken(key: string, prefix: string): boolean {
+  if (!key.startsWith(prefix)) return false;
+  if (key.length === prefix.length) return true;
+  const next = key.charCodeAt(prefix.length);
+  return next === 45 || (next >= 48 && next <= 57);
+}
+
+function isEstablishedPiGoogleAlias(key: string): boolean {
+  return (
+    key === "pro" ||
+    key === "flash" ||
+    key === "flash-lite" ||
+    key === "flashlite" ||
+    startsWithPiAliasToken(key, "gemini") ||
+    startsWithPiAliasToken(key, "neon") ||
+    startsWithPiAliasToken(key, "carbon") ||
+    startsWithPiAliasToken(key, "helium") ||
+    startsWithPiAliasToken(key, "hydrogen") ||
+    startsWithPiAliasToken(key, "orchestrator")
+  );
+}
+
+function inferPiNonGoogleVendorFromKey(key: string): string | null {
+  if (key.startsWith("claude")) return "anthropic";
+  if (
+    key.startsWith("gpt-") ||
+    key.startsWith("o1") ||
+    key.startsWith("o3") ||
+    key.startsWith("o4") ||
+    key.startsWith("codex")
+  ) {
+    return "openai";
+  }
+  if (key.startsWith("grok")) return "xai";
+  if (key.startsWith("deepseek")) return "deepseek";
+  if (key.startsWith("qwen")) return "qwen";
+  if (key.startsWith("kimi")) return "moonshot";
+  if (key.startsWith("mistral") || key.startsWith("codestral")) return "mistral";
+  if (key.startsWith("llama") || key.startsWith("muse")) return "meta";
+  if (key.startsWith("glm")) return "zhipu";
+  return null;
+}
+
+function inferPiNonGoogleVendorInKey(key: string): string | null {
+  const direct = inferPiNonGoogleVendorFromKey(key);
+  if (direct !== null) return direct;
+  for (const seg of key.split("-")) {
+    switch (seg) {
+      case "claude":
+      case "anthropic":
+        return "anthropic";
+      case "gpt":
+      case "codex":
+      case "openai":
+      case "o1":
+      case "o3":
+      case "o4":
+        return "openai";
+      case "grok":
+      case "xai":
+        return "xai";
+      case "deepseek":
+        return "deepseek";
+      case "qwen":
+        return "qwen";
+      case "kimi":
+      case "moonshot":
+        return "moonshot";
+      case "mistral":
+      case "codestral":
+        return "mistral";
+      case "meta":
+      case "llama":
+      case "muse":
+        return "meta";
+      case "glm":
+      case "zhipu":
+        return "zhipu";
+      default:
+        if (startsWithPiAliasToken(seg, "llama")) return "meta";
+        if (startsWithPiAliasToken(seg, "qwen")) return "qwen";
+        if (startsWithPiAliasToken(seg, "grok")) return "xai";
+        if (startsWithPiAliasToken(seg, "glm")) return "zhipu";
+        break;
+    }
+  }
+  return null;
+}
+
+function inferPiModelLineageFromKey(rawModel: string): string | null {
+  const key = normalizePiLineageKey(rawModel);
+  const directVendor = inferPiNonGoogleVendorFromKey(key);
+  if (directVendor !== null) return directVendor;
+  if (key.startsWith("antigravity-") || key.startsWith("agy-")) {
+    const rest = key.startsWith("antigravity-") ? key.slice("antigravity-".length) : key.slice(4);
+    const restVendor = inferPiNonGoogleVendorInKey(rest);
+    if (restVendor !== null) return restVendor;
+    return isEstablishedPiGoogleAlias(rest) ? "google" : null;
+  }
+  if (isEstablishedPiGoogleAlias(key)) return "google";
+  return inferPiNonGoogleVendorInKey(key);
+}
+
+function directPiProviderFamily(provider: string): string | null {
+  switch (provider) {
+    case "anthropic":
+      return "anthropic";
+    case "google":
+    case "google-ai-ultra":
+    case "google-gemini-cli":
+      return "google";
+    case "openai":
+    case "openai-codex":
+      return "openai";
+    case "x-ai":
+    case "xai":
+      return "xai";
+    case "deepseek":
+      return "deepseek";
+    case "qwen":
+    case "alibaba":
+      return "qwen";
+    case "mistralai":
+    case "mistral":
+      return "mistral";
+    case "meta-llama":
+    case "meta":
+      return "meta";
+    case "moonshotai":
+    case "moonshot":
+      return "moonshot";
+    case "z-ai":
+    case "zhipu":
+      return "zhipu";
+    default:
+      return null;
+  }
+}
+
+function inferPiModelFamilySingle(rawFull: string): string {
+  const lower = rawFull.trim().toLowerCase();
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx >= 0) {
+    const p = lower.slice(0, slashIdx).replace(/^~+/, "");
+    const tail = lower.slice(slashIdx + 1);
+    if (PI_MULTI_VENDOR_PROVIDERS.has(p)) {
+      if (tail.includes("/")) return inferPiModelFamilySingle(tail);
+      return inferPiModelLineageFromKey(tail) ?? "other";
+    }
+    const provFam = directPiProviderFamily(p);
+    if (provFam !== null) {
+      if (tail.includes("/")) {
+        const nested = inferPiModelFamilySingle(tail);
+        return nested === provFam ? provFam : "other";
+      }
+      const tailLineage = inferPiModelLineageFromKey(tail);
+      if (tailLineage === null) return provFam;
+      return tailLineage === provFam ? provFam : "other";
+    }
+    if (tail.includes("/")) return inferPiModelFamilySingle(tail);
+    return inferPiModelLineageFromKey(tail) ?? "other";
+  }
+  return inferPiModelLineageFromKey(lower) ?? "other";
+}
+
+export function inferPiModelFamily(provider: string | undefined, rawId: string): string {
+  const prov = (provider ?? "").trim();
+  const id = rawId.trim();
+  if (prov.length === 0) return inferPiModelFamilySingle(id);
+  return inferPiModelFamilySingle(`${prov}/${id}`);
+}
+
 export interface PiTextContent {
   readonly type: "text";
   readonly text: string;
@@ -2038,73 +2238,6 @@ export function createFireclickPiExtension(
         out.push(item);
       }
       return out;
-    };
-
-    const inferPiModelFamily = (provider: string | undefined, rawId: string): string => {
-      const prov = (provider ?? "").trim().toLowerCase().replace(/^~+/, "");
-      const key = normalizeKey(rawId);
-      let modelFam = "other";
-      if (key.startsWith("claude")) modelFam = "anthropic";
-      else if (
-        key.startsWith("gpt-") ||
-        key.startsWith("o1") ||
-        key.startsWith("o3") ||
-        key.startsWith("o4") ||
-        key.startsWith("codex")
-      ) {
-        modelFam = "openai";
-      } else if (key.startsWith("grok")) modelFam = "xai";
-      else if (key.startsWith("deepseek")) modelFam = "deepseek";
-      else if (key.startsWith("qwen")) modelFam = "qwen";
-      else if (key.startsWith("kimi")) modelFam = "moonshot";
-      else if (key.startsWith("mistral") || key.startsWith("codestral")) modelFam = "mistral";
-      else if (key.startsWith("llama") || key.startsWith("muse")) modelFam = "meta";
-      else if (key.startsWith("glm")) modelFam = "zhipu";
-      else if (
-        key === "pro" ||
-        key === "flash" ||
-        key === "flash-lite" ||
-        key.startsWith("gemini") ||
-        key.startsWith("neon") ||
-        key.startsWith("carbon") ||
-        key.startsWith("helium") ||
-        key.startsWith("hydrogen")
-      ) {
-        modelFam = "google";
-      }
-      const multiVendor = new Set([
-        "google-vertex",
-        "vertex",
-        "agy",
-        "antigravity",
-        "openrouter",
-        "amazon-bedrock",
-        "bedrock",
-        "azure",
-        "azure-openai-responses",
-        "vercel-ai-gateway",
-        "litellm",
-        "together",
-        "fireworks",
-        "github-copilot",
-      ]);
-      if (prov.length > 0 && !multiVendor.has(prov)) {
-        const directProv =
-          prov === "anthropic"
-            ? "anthropic"
-            : prov === "google" || prov === "google-ai-ultra" || prov === "google-gemini-cli"
-              ? "google"
-              : prov === "openai" || prov === "openai-codex"
-                ? "openai"
-                : prov === "x-ai" || prov === "xai"
-                  ? "xai"
-                  : null;
-        if (directProv !== null) {
-          if (modelFam === "other") return directProv;
-          return modelFam === directProv ? directProv : "other";
-        }
-      }
-      return modelFam;
     };
 
     const parseValidatedPiRoutePolicy = (
