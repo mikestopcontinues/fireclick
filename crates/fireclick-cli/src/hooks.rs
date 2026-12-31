@@ -10921,6 +10921,7 @@ fn handle_stop_inner(
     // executes ONCE before policy-block and partial-tail failure returns so any durably committed
     // prefix turns are never lost to passive extraction.
     let mut remote_stop_drained_early = false;
+    let had_ingested_delta = ingested_delta.is_some();
     if let Some((from_turn, to_turn, new_turns)) = ingested_delta {
         let should_push_remote = remote_push_url.is_some();
         if should_push_remote && remote_enqueued_atomically {
@@ -11015,12 +11016,23 @@ fn handle_stop_inner(
         return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
     }
 
+    let last_msg = payload
+        .get("last_assistant_message")
+        .or_else(|| payload.get("lastAssistantMessage"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
     prune_stale_hook_states(
         &runtime.config.workspace.store_dir,
         &runtime.config.workspace.workspace_root,
         session_id,
     );
-    let _ = runtime.store.remove_active_session(session_id);
+    // Preserve O(1) zero-write fast path on unchanged-transcript noop Stops while ensuring real
+    // Stop finalizations (ingested turns, generation-fenced final pages, or reply captures) clean
+    // up active_sessions reliably.
+    if had_ingested_delta || stop_generation_id.is_some() || !last_msg.trim().is_empty() {
+        let _ = runtime.store.remove_active_session(session_id);
+    }
 
     if remote_stop_drained_early {
         return stop_output_with_ack(target, require_archive_ack, archive_outcome, None);
@@ -11056,11 +11068,6 @@ fn handle_stop_inner(
             .as_ref()
             .map(|(seq, id)| (*seq, id.as_str()));
 
-        let last_msg = payload
-            .get("last_assistant_message")
-            .or_else(|| payload.get("lastAssistantMessage"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
         let capture_decisions = !is_agy_subagent
             && !is_ephemeral_subagent_stop(payload)
             && crate::runtime::exp_w12_stop_decision_capture_enabled()

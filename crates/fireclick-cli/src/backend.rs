@@ -931,8 +931,10 @@ fn execute_local_op_inner(
                 None => RuleEffect::Guide,
             };
             let anchors = runtime.parse_anchors_with_head(&anchor_specs)?;
-            let should_coerce_block = kind == EntryKind::Rule
-                && requested_effect == RuleEffect::Block
+            // `list_active_guardrail_rules` enforces `rule_effect IN ('block', 'verify')` across
+            // all entry kinds, so unflagged `rule_effect='block'` must coerce to `verify`
+            // uniformly regardless of `kind` unless `freeze_paths=true` is passed.
+            let should_coerce_block = requested_effect == RuleEffect::Block
                 && !freeze_paths
                 && (exp_safety_upsert_enabled()
                     || (safety_anchor_and_upsert_enabled()
@@ -1110,11 +1112,6 @@ fn execute_local_op_inner(
 
             let mut coerced_note: Option<String> = None;
             if rule_effect == Some(RuleEffect::Block) && !freeze_paths {
-                let effective_kind = kind.unwrap_or_else(|| {
-                    existing_for_checks
-                        .as_ref()
-                        .map_or(EntryKind::Rule, |e| e.kind)
-                });
                 let already_block = existing_for_checks
                     .as_ref()
                     .is_some_and(|e| e.rule_effect == RuleEffect::Block);
@@ -1131,8 +1128,9 @@ fn execute_local_op_inner(
                         .iter()
                         .any(|l| l.relation == LinkRelation::AppliesTo)
                 });
-                if effective_kind == EntryKind::Rule
-                    && !already_block
+                // Coerce unflagged `rule_effect='block'` across ALL entry kinds, matching
+                // `list_active_guardrail_rules`'s enforcement scope.
+                if !already_block
                     && (exp_safety_upsert_enabled()
                         || (safety_anchor_and_upsert_enabled() && has_anchors && !has_applies_to))
                 {
