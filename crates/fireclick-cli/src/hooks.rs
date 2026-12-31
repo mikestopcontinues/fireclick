@@ -44,7 +44,7 @@ impl HookTarget {
             "codex" => Some(Self::Codex),
             "grok" => Some(Self::Grok),
             "antigravity" | "agy" => Some(Self::Antigravity),
-            "pi" => Some(Self::Pi),
+            "pi" | "pi-roam" | "roam" => Some(Self::Pi),
             _ => None,
         }
     }
@@ -14219,6 +14219,154 @@ fn capture_needs_you_decisions_from_reply_atomic(
     Ok(outcome)
 }
 
+fn is_read_only_tools_allowlist(tool_args: &Value) -> bool {
+    let Some(arr) = tool_args.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return false;
+    }
+    !names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "bash"
+                | "shell"
+                | "run_command"
+                | "edit"
+                | "write"
+                | "write_file"
+                | "edit_file"
+                | "apply_patch"
+                | "notebook_edit"
+                | "codemode"
+        ) || name.ends_with("__write")
+            || name.ends_with("__edit")
+            || name.ends_with("__bash")
+            || name.ends_with("__exec")
+    })
+}
+
+fn classify_subagent_routing_role(tool_args: &Value) -> Option<crate::model_routing::RoutingRole> {
+    let type_name_raw = tool_args
+        .get("TypeName")
+        .or_else(|| tool_args.get("subagent_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(type_name_raw.as_str(), "browser" | "image-generator") {
+        return None;
+    }
+
+    let role_raw = tool_args
+        .get("Role")
+        .or_else(|| tool_args.get("role"))
+        .or_else(|| tool_args.get("name"))
+        .or_else(|| tool_args.get("TypeName"))
+        .or_else(|| tool_args.get("subagent_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let prompt_raw = tool_args
+        .get("Prompt")
+        .or_else(|| tool_args.get("prompt"))
+        .or_else(|| tool_args.get("description"))
+        .or_else(|| tool_args.get("task"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Strong role-label matches take precedence so incidental prompt words (e.g. "check security
+    // edge cases" inside an implementation worker prompt) never misclassify the role.
+    if role_raw.contains("critic")
+        || role_raw.contains("validator")
+        || role_raw.contains("auditor")
+        || role_raw.contains("reviewer")
+        || role_raw.contains("review")
+        || role_raw.contains("audit")
+        || role_raw.contains("security")
+        || role_raw.contains("skeptic")
+    {
+        return Some(crate::model_routing::RoutingRole::Critic);
+    }
+    if role_raw.contains("architect")
+        || role_raw.contains("planner")
+        || role_raw.contains("director")
+        || role_raw.contains("lead")
+    {
+        return None;
+    }
+    if role_raw.contains("verif")
+        || role_raw.contains("test")
+        || role_raw.contains("qa")
+        || role_raw.contains("probe")
+    {
+        return Some(crate::model_routing::RoutingRole::Verifier);
+    }
+    if role_raw.contains("research")
+        || role_raw.contains("scout")
+        || role_raw.contains("explore")
+        || role_raw.contains("search")
+        || role_raw.contains("survey")
+        || role_raw.contains("read-only")
+        || role_raw.contains("read only")
+    {
+        return Some(crate::model_routing::RoutingRole::Scout);
+    }
+    if role_raw.contains("worker")
+        || role_raw.contains("executor")
+        || role_raw.contains("implementer")
+        || role_raw.contains("editor")
+        || role_raw.contains("builder")
+        || role_raw.contains("fixer")
+        || role_raw.contains("engineer")
+    {
+        return Some(crate::model_routing::RoutingRole::Executor);
+    }
+
+    // Fall back to prompt classification for generic roles (e.g. TypeName="self" or generic Task).
+    if prompt_raw.contains("critic")
+        || prompt_raw.contains("security")
+        || prompt_raw.contains("review")
+        || prompt_raw.contains("audit")
+        || prompt_raw.contains("validator")
+        || prompt_raw.contains("skeptic")
+    {
+        Some(crate::model_routing::RoutingRole::Critic)
+    } else if is_read_only_tools_allowlist(tool_args) {
+        Some(crate::model_routing::RoutingRole::Scout)
+    } else if prompt_raw.contains("verif") || prompt_raw.contains("test") {
+        Some(crate::model_routing::RoutingRole::Verifier)
+    } else if prompt_raw.contains("research")
+        || prompt_raw.contains("scout")
+        || prompt_raw.contains("explore")
+        || prompt_raw.contains("search")
+        || prompt_raw.contains("survey")
+        || prompt_raw.contains("read-only")
+        || prompt_raw.contains("read only")
+    {
+        Some(crate::model_routing::RoutingRole::Scout)
+    } else {
+        Some(crate::model_routing::RoutingRole::Executor)
+    }
+}
+
+fn active_cli_for_hook_target(target: HookTarget) -> &'static str {
+    match target {
+        HookTarget::Antigravity => "agy",
+        HookTarget::ClaudeCode => "claude",
+        HookTarget::Codex => "codex",
+        HookTarget::Grok => "grok",
+        HookTarget::Pi => "pi",
+    }
+}
+
 /// Wave 13: `<2 ms` deterministic `PreToolUse` subagent cost-routing advisory reading only the
 /// cached 4-hour Pareto `model-bands.json` (zero network, zero subprocess).
 fn advise_subagent_model_route(
@@ -14231,61 +14379,52 @@ fn advise_subagent_model_route(
     let low_tool = tool_name.to_ascii_lowercase();
     if !matches!(
         low_tool.as_str(),
-        "invoke_subagent" | "subagent" | "agent" | "task"
+        "invoke_subagent" | "subagent" | "agent" | "task" | "pi__subagents__tools__spawn"
     ) {
         return None;
     }
 
-    let role_raw = tool_args
-        .get("Role")
-        .or_else(|| tool_args.get("role"))
-        .or_else(|| tool_args.get("TypeName"))
-        .or_else(|| tool_args.get("subagent_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let prompt_raw = tool_args
-        .get("Prompt")
-        .or_else(|| tool_args.get("prompt"))
-        .or_else(|| tool_args.get("description"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let role_hay = format!("{role_raw} {prompt_raw}");
+    let routing_role = classify_subagent_routing_role(tool_args)?;
 
-    let routing_role = if role_hay.contains("critic")
-        || role_hay.contains("security")
-        || role_hay.contains("review")
-        || role_hay.contains("audit")
-    {
-        crate::model_routing::RoutingRole::Critic
-    } else if role_hay.contains("verif") || role_hay.contains("test") {
-        crate::model_routing::RoutingRole::Verifier
-    } else if role_hay.contains("research")
-        || role_hay.contains("scout")
-        || role_hay.contains("explore")
-        || role_hay.contains("search")
-    {
-        crate::model_routing::RoutingRole::Scout
-    } else {
-        return None;
+    let requested_model_raw = tool_args.get("Model").or_else(|| tool_args.get("model"));
+    let requested_model = match requested_model_raw {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Object(obj)) => obj
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        Some(Value::Null) | None => "inherit".to_string(),
+        Some(_) => String::new(),
     };
 
-    let requested_model = tool_args
-        .get("Model")
-        .or_else(|| tool_args.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or("inherit")
-        .trim()
-        .to_ascii_lowercase();
+    let is_already_affordable = [
+        "flash",
+        "flash_lite",
+        "haiku",
+        "luna",
+        "helium",
+        "hydrogen",
+        "sonnet",
+        "sol",
+        "mini",
+    ]
+    .iter()
+    .any(|tok| requested_model.contains(tok));
+    if is_already_affordable {
+        return None;
+    }
 
     let is_heavy_or_inherit = requested_model.is_empty()
         || requested_model == "inherit"
         || requested_model.contains("neon")
         || requested_model.contains("opus")
+        || requested_model.contains("fable")
         || requested_model.contains("carbon")
         || requested_model == "pro"
-        || requested_model.contains("astra");
+        || requested_model.contains("astra")
+        || requested_model.contains("mythos");
     if !is_heavy_or_inherit {
         return None;
     }
@@ -14295,42 +14434,90 @@ fn advise_subagent_model_route(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
+    // An explicit cross-family Band-0 critic (e.g. GPT-6.3 Astra from a Gemini parent) is already
+    // well-routed; only advise when inheriting or staying in the same family.
+    if matches!(routing_role, crate::model_routing::RoutingRole::Critic)
+        && !requested_model.is_empty()
+        && requested_model != "inherit"
+        && let Some(ref cur) = current_model
+    {
+        let req_fam = crate::model_routing::infer_model_family(&requested_model);
+        let cur_fam = crate::model_routing::infer_model_family(cur);
+        if req_fam != "other" && cur_fam != "other" && !req_fam.eq_ignore_ascii_case(&cur_fam) {
+            return None;
+        }
+    }
+
     // Zero-network, zero-subprocess lookup from cached model-bands.json when present.
     let cache_path = crate::model_routing::model_bands_cache_path(&runtime.home);
     if let Ok(raw) = fs::read_to_string(&cache_path)
         && let Ok(cached) = serde_json::from_str::<crate::model_routing::ModelBandsCache>(&raw)
     {
-        let req = crate::model_routing::RouteRequest {
+        let now_s = jiff::Timestamp::now().as_second();
+        let provider_health = crate::model_routing::load_provider_health(&runtime.home);
+        let active_cli = active_cli_for_hook_target(target);
+        let initial_cli_filter =
+            if matches!(routing_role, crate::model_routing::RoutingRole::Critic) {
+                // Critics need cross-family models; only multi-family `pi` stays scoped to itself.
+                if matches!(target, HookTarget::Pi) {
+                    Some("pi".to_string())
+                } else {
+                    None
+                }
+            } else {
+                Some(active_cli.to_string())
+            };
+        let build_req = |cli_filter: Option<String>| crate::model_routing::RouteRequest {
             role: routing_role,
             explicit_role: true,
             task: None,
-            current_model,
-            cli_filter: None,
+            current_model: current_model.clone(),
+            cli_filter,
             need_alt: matches!(routing_role, crate::model_routing::RoutingRole::Critic),
             same_family: false,
             stuck_attempts: 0,
             prompt_signals: None,
         };
-        let now_s = jiff::Timestamp::now().as_second();
-        let provider_health = crate::model_routing::load_provider_health(&runtime.home);
-        let rec = crate::model_routing::recommend_route_with_context(
+        let route_ctx = crate::model_routing::RouteContext {
+            health: Some(&provider_health),
+            active_harness: Some(target.harness_id()),
+            cache_hit: true,
+            stale_fallback: false,
+            now_epoch_s: now_s,
+            catalog_pool: false,
+        };
+        let mut rec = crate::model_routing::recommend_route_with_context(
             &cached,
             &runtime.config.model_routing,
-            &req,
-            crate::model_routing::RouteContext {
-                health: Some(&provider_health),
-                active_harness: Some(target.harness_id()),
-                cache_hit: true,
-                stale_fallback: false,
-                now_epoch_s: now_s,
-            },
+            &build_req(initial_cli_filter.clone()),
+            route_ctx,
         );
+        if rec.recommended.is_none() && initial_cli_filter.is_some() {
+            rec = crate::model_routing::recommend_route_with_context(
+                &cached,
+                &runtime.config.model_routing,
+                &build_req(None),
+                route_ctx,
+            );
+        }
         if let Some(best) = rec.recommended {
+            let launch_detail = best.available_via.first().map_or_else(
+                || format!("`{}`", best.canonical_key),
+                |opt| {
+                    if opt.model_arg.eq_ignore_ascii_case(&best.canonical_key) {
+                        format!("`{}` (via `{}`)", best.canonical_key, opt.cli)
+                    } else {
+                        format!(
+                            "`{}` (via `{}`: `{}`)",
+                            best.canonical_key, opt.cli, opt.model_arg
+                        )
+                    }
+                },
+            );
             return Some(format!(
-                "[fc_model_route] Subagent role `{}` is inheriting a Band-0 model (`{}`); Pareto cache recommends `{}` (band: {}, effort: {}) to cut subagent token cost ~60% without losing quality.",
+                "[fc_model_route] Subagent role `{}` is inheriting a Band-0 model (`{}`); Pareto cache recommends {launch_detail} (band: {}, effort: {}) to cut subagent token cost ~60% without losing quality.",
                 routing_role.as_str(),
                 requested_model,
-                best.canonical_key,
                 best.band.as_str(),
                 best.effort
             ));
@@ -14339,14 +14526,17 @@ fn advise_subagent_model_route(
 
     let fallback_hint = match routing_role {
         crate::model_routing::RoutingRole::Critic => {
-            "cross-family Band-1 critic (e.g. `sonnet`/`helium`/`gpt-6.2-sol`) instead of Band-0 `inherit`"
+            "cross-family Band-0/1 critic via `fireclick models route --role critic` instead of same-family `inherit`"
         }
-        crate::model_routing::RoutingRole::Scout | crate::model_routing::RoutingRole::Verifier => {
-            "Band-1/2 workhorse (`flash`/`haiku`/`helium@medium`) instead of Band-0 `inherit`"
+        crate::model_routing::RoutingRole::Scout => {
+            "Band-2 scout (`flash`/`haiku`/`gpt-6-luna`) instead of Band-0 `inherit`"
+        }
+        crate::model_routing::RoutingRole::Verifier
+        | crate::model_routing::RoutingRole::Executor => {
+            "Band-1 workhorse (`Gemini Helium (High)`/`sonnet`/`gpt-6.1-sol`) instead of Band-0 `inherit`"
         }
         crate::model_routing::RoutingRole::Director
         | crate::model_routing::RoutingRole::Architect
-        | crate::model_routing::RoutingRole::Executor
         | crate::model_routing::RoutingRole::Researcher
         | crate::model_routing::RoutingRole::Writer
         | crate::model_routing::RoutingRole::Autonomous => {
@@ -14354,7 +14544,7 @@ fn advise_subagent_model_route(
         }
     };
     Some(format!(
-        "[fc_model_route] Subagent role `{}` is inheriting `{}`; route bounded scouts/verifiers/critics to a {fallback_hint} (run `fireclick models route --role {}` to inspect live Pareto bands).",
+        "[fc_model_route] Subagent role `{}` is inheriting `{}`; route bounded subagents to a {fallback_hint} (run `fireclick models route --role {}` to inspect live Pareto bands).",
         routing_role.as_str(),
         requested_model,
         routing_role.as_str()
@@ -18808,6 +18998,357 @@ Unindented continuation detail that must not be dropped.
             "subagent route advisory must skip cooled-down claude provider and pick healthy codex: {hint}"
         );
         assert!(!hint.contains("claude-sonnet-4-6"));
+    }
+
+    #[test]
+    fn advise_subagent_model_route_covers_workers_harness_scoping_affordable_skip_and_pi_roam() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fc_home_dir = tmp.path().join("fc-home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir repo/.git");
+        let rt = AppRuntime::open_for_home(&repo, fc_core::FireclickHome::from_path(&fc_home_dir))
+            .expect("open runtime");
+
+        let now_s = jiff::Timestamp::now().as_second();
+        let cache = crate::model_routing::ModelBandsCache {
+            schema_version: 2,
+            fetched_at_epoch_s: now_s,
+            cache_ttl_secs: 14_400,
+            config_fingerprint: "test-fp-workers".to_string(),
+            sources_status: BTreeMap::new(),
+            detected_clis: vec![
+                crate::model_routing::DetectedCli {
+                    name: "agy".to_string(),
+                    binary_path: "antigravity-builtin".to_string(),
+                    binary_mtime_secs: 0,
+                    allowed: true,
+                    discovery_source: "catalog-family:google".to_string(),
+                    models: vec![
+                        crate::model_routing::CliModelAccess {
+                            cli: "agy".to_string(),
+                            cli_model_id: "gemini-4-neon".to_string(),
+                            canonical_key: "gemini-4-neon".to_string(),
+                            supported_efforts: vec!["high".to_string()],
+                            provider_prefix: Some("google".to_string()),
+                        },
+                        crate::model_routing::CliModelAccess {
+                            cli: "agy".to_string(),
+                            cli_model_id: "gemini-helium".to_string(),
+                            canonical_key: "gemini-helium".to_string(),
+                            supported_efforts: vec!["high".to_string(), "xhigh".to_string()],
+                            provider_prefix: Some("google".to_string()),
+                        },
+                        crate::model_routing::CliModelAccess {
+                            cli: "agy".to_string(),
+                            cli_model_id: "gemini-3-8-flash".to_string(),
+                            canonical_key: "gemini-3-8-flash".to_string(),
+                            supported_efforts: vec!["low".to_string()],
+                            provider_prefix: Some("google".to_string()),
+                        },
+                    ],
+                },
+                crate::model_routing::DetectedCli {
+                    name: "pi".to_string(),
+                    binary_path: "/opt/bin/pi".to_string(),
+                    binary_mtime_secs: 1,
+                    allowed: true,
+                    discovery_source: "pi --list-models".to_string(),
+                    models: vec![
+                        crate::model_routing::CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "google/gemini-4-neon".to_string(),
+                            canonical_key: "gemini-4-neon".to_string(),
+                            supported_efforts: vec!["high".to_string()],
+                            provider_prefix: Some("google".to_string()),
+                        },
+                        crate::model_routing::CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "google/gemini-helium".to_string(),
+                            canonical_key: "gemini-helium".to_string(),
+                            supported_efforts: vec!["high".to_string(), "xhigh".to_string()],
+                            provider_prefix: Some("google".to_string()),
+                        },
+                        crate::model_routing::CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "google/gemini-3-8-flash".to_string(),
+                            canonical_key: "gemini-3-8-flash".to_string(),
+                            supported_efforts: vec!["low".to_string()],
+                            provider_prefix: Some("google".to_string()),
+                        },
+                    ],
+                },
+                crate::model_routing::DetectedCli {
+                    name: "codex".to_string(),
+                    binary_path: "/usr/local/bin/codex".to_string(),
+                    binary_mtime_secs: 1,
+                    allowed: true,
+                    discovery_source: "test".to_string(),
+                    models: vec![crate::model_routing::CliModelAccess {
+                        cli: "codex".to_string(),
+                        cli_model_id: "gpt-6.1-sol".to_string(),
+                        canonical_key: "gpt-6-1-sol".to_string(),
+                        supported_efforts: vec!["high".to_string()],
+                        provider_prefix: Some("openai".to_string()),
+                    }],
+                },
+            ],
+            variants: vec![
+                crate::model_routing::CatalogModelVariant {
+                    canonical_key: "gemini-4-neon".to_string(),
+                    display_name: "Gemini 4 Neon".to_string(),
+                    family: "google".to_string(),
+                    effort: "high".to_string(),
+                    scores: crate::model_routing::AxisScores {
+                        coding: Some(93.0),
+                        general: Some(93.0),
+                        autonomy: Some(93.0),
+                        writing: Some(90.0),
+                    },
+                    speed_tok_s: Some(120.0),
+                    input_per_1m: Some(3.0),
+                    output_per_1m: Some(15.0),
+                    cache_read_per_1m: Some(0.15),
+                    effective_cost_per_1m: Some(2.6),
+                    context_length: Some(1_048_576),
+                    created_epoch_s: Some(now_s - 86_400 * 30),
+                    supported_efforts: vec!["high".to_string()],
+                    sources: vec!["openrouter".to_string()],
+                },
+                crate::model_routing::CatalogModelVariant {
+                    canonical_key: "gemini-helium".to_string(),
+                    display_name: "Gemini Helium".to_string(),
+                    family: "google".to_string(),
+                    effort: "xhigh".to_string(),
+                    scores: crate::model_routing::AxisScores {
+                        coding: Some(85.0),
+                        general: Some(85.0),
+                        autonomy: Some(84.0),
+                        writing: Some(84.0),
+                    },
+                    speed_tok_s: Some(210.0),
+                    input_per_1m: Some(1.5),
+                    output_per_1m: Some(7.5),
+                    cache_read_per_1m: Some(0.075),
+                    effective_cost_per_1m: Some(1.523),
+                    context_length: Some(1_048_576),
+                    created_epoch_s: Some(now_s - 86_400 * 30),
+                    supported_efforts: vec!["high".to_string(), "xhigh".to_string()],
+                    sources: vec!["openrouter".to_string()],
+                },
+                crate::model_routing::CatalogModelVariant {
+                    canonical_key: "gemini-3-8-flash".to_string(),
+                    display_name: "Gemini 3.8 Flash".to_string(),
+                    family: "google".to_string(),
+                    effort: "low".to_string(),
+                    scores: crate::model_routing::AxisScores {
+                        coding: Some(72.0),
+                        general: Some(72.0),
+                        autonomy: Some(72.0),
+                        writing: Some(72.0),
+                    },
+                    speed_tok_s: Some(320.0),
+                    input_per_1m: Some(0.25),
+                    output_per_1m: Some(1.5),
+                    cache_read_per_1m: Some(0.025),
+                    effective_cost_per_1m: Some(0.165),
+                    context_length: Some(1_048_576),
+                    created_epoch_s: Some(now_s - 86_400 * 30),
+                    supported_efforts: vec!["low".to_string()],
+                    sources: vec!["openrouter".to_string()],
+                },
+                crate::model_routing::CatalogModelVariant {
+                    canonical_key: "gpt-6-1-sol".to_string(),
+                    display_name: "GPT 6.1 Sol".to_string(),
+                    family: "openai".to_string(),
+                    effort: "high".to_string(),
+                    scores: crate::model_routing::AxisScores {
+                        coding: Some(84.0),
+                        general: Some(84.0),
+                        autonomy: Some(83.0),
+                        writing: Some(83.0),
+                    },
+                    speed_tok_s: Some(250.0),
+                    input_per_1m: Some(0.8),
+                    output_per_1m: Some(4.0),
+                    cache_read_per_1m: Some(0.04),
+                    effective_cost_per_1m: Some(0.65),
+                    context_length: Some(256_000),
+                    created_epoch_s: Some(now_s - 86_400 * 30),
+                    supported_efforts: vec!["high".to_string()],
+                    sources: vec!["openrouter".to_string()],
+                },
+            ],
+        };
+        let cache_path = crate::model_routing::model_bands_cache_path(&rt.home);
+        if let Some(parent) = cache_path.parent() {
+            fs::create_dir_all(parent).expect("mkdir cache dir");
+        }
+        fs::write(
+            &cache_path,
+            serde_json::to_string_pretty(&cache).expect("ser cache"),
+        )
+        .expect("write model-bands cache");
+
+        // 1. Antigravity Implementation Worker inheriting Band-0 (even with "security" in prompt)
+        //    classifies as `executor` and scopes to native `agy` (`Gemini Helium (XHigh)`).
+        let worker_hint = advise_subagent_model_route(
+            &rt,
+            HookTarget::Antigravity,
+            "invoke_subagent",
+            &json!({
+                "TypeName": "self",
+                "Role": "Implementation Worker",
+                "Model": "inherit",
+                "Prompt": "Implement parser and check security edge cases"
+            }),
+            &json!({ "model": "google/gemini-4-neon" }),
+        )
+        .expect("expected Band-1 hint for Antigravity worker");
+        assert!(worker_hint.contains("`executor`"), "got: {worker_hint}");
+        assert!(
+            worker_hint.contains("Gemini Helium (XHigh)"),
+            "expected harness-scoped Antigravity Band-1 tier, got: {worker_hint}"
+        );
+        assert!(
+            !worker_hint.contains("gpt-6-1-sol"),
+            "in-family Antigravity worker must not suggest codex when agy is healthy: {worker_hint}"
+        );
+
+        // 2. Already-affordable Band-1/Band-2 models do not nag.
+        for model in [
+            "Gemini Helium (High)",
+            "Gemini Hydrogen (High)",
+            "flash",
+            "flash_lite",
+        ] {
+            assert!(
+                advise_subagent_model_route(
+                    &rt,
+                    HookTarget::Antigravity,
+                    "invoke_subagent",
+                    &json!({
+                        "TypeName": "self",
+                        "Role": "Implementation Worker",
+                        "Model": model,
+                        "Prompt": "Implement helper"
+                    }),
+                    &json!({}),
+                )
+                .is_none(),
+                "affordable model {model} should not trigger advisory"
+            );
+        }
+
+        // 3. Architect / Director / browser / image-generator skip Band-1 downgrade advisories.
+        assert!(
+            advise_subagent_model_route(
+                &rt,
+                HookTarget::Antigravity,
+                "invoke_subagent",
+                &json!({
+                    "TypeName": "self",
+                    "Role": "Architecture Designer",
+                    "Model": "inherit",
+                    "Prompt": "Design schema migration"
+                }),
+                &json!({}),
+            )
+            .is_none()
+        );
+        assert!(
+            advise_subagent_model_route(
+                &rt,
+                HookTarget::Antigravity,
+                "invoke_subagent",
+                &json!({
+                    "TypeName": "browser",
+                    "Role": "Browser Inspector",
+                    "Prompt": "Inspect preview page"
+                }),
+                &json!({}),
+            )
+            .is_none()
+        );
+
+        // 4. Pi Roam `pi__subagents__tools__spawn`: null model advises; read-only tools -> scout;
+        //    explicit affordable model object skips advisory.
+        let roam_exec = advise_subagent_model_route(
+            &rt,
+            HookTarget::Pi,
+            "pi__subagents__tools__spawn",
+            &json!({
+                "name": "fix-auth",
+                "task": "Fix retry loop in auth handler",
+                "model": null
+            }),
+            &json!({ "model": "google/gemini-4-neon" }),
+        )
+        .expect("expected hint for Pi Roam null-model worker");
+        assert!(roam_exec.contains("`executor`"), "got: {roam_exec}");
+        assert!(roam_exec.contains("gemini-helium"), "got: {roam_exec}");
+
+        let roam_scout = advise_subagent_model_route(
+            &rt,
+            HookTarget::Pi,
+            "pi__subagents__tools__spawn",
+            &json!({
+                "name": "inspect-config",
+                "task": "Check all callers of config loader",
+                "tools": ["read", "grep", "find"]
+            }),
+            &json!({ "model": "google/gemini-4-neon" }),
+        )
+        .expect("expected scout hint for read-only tools allowlist");
+        assert!(roam_scout.contains("`scout`"), "got: {roam_scout}");
+        assert!(roam_scout.contains("gemini-3-8-flash"), "got: {roam_scout}");
+
+        // Read-only tools allowlist with explicit critic task classifies as `critic` (NOT scout!).
+        let roam_ro_critic = advise_subagent_model_route(
+            &rt,
+            HookTarget::Pi,
+            "pi__subagents__tools__spawn",
+            &json!({
+                "name": "check-diff",
+                "task": "Security audit of OAuth flow",
+                "tools": ["read", "grep", "find"]
+            }),
+            &json!({ "model": "google/gemini-4-neon" }),
+        )
+        .expect("expected critic hint for read-only security audit");
+        assert!(roam_ro_critic.contains("`critic`"), "got: {roam_ro_critic}");
+
+        assert!(
+            advise_subagent_model_route(
+                &rt,
+                HookTarget::Pi,
+                "pi__subagents__tools__spawn",
+                &json!({
+                    "name": "fix-auth",
+                    "task": "Fix retry loop",
+                    "model": { "provider": "google", "model": "gemini-helium", "thinking": "high" }
+                }),
+                &json!({ "model": "google/gemini-4-neon" }),
+            )
+            .is_none(),
+            "explicit affordable Pi Roam model object must not nag"
+        );
+
+        // 5. Explicit cross-family Band-0 critic is already well-routed -> no nag.
+        assert!(
+            advise_subagent_model_route(
+                &rt,
+                HookTarget::Antigravity,
+                "invoke_subagent",
+                &json!({
+                    "TypeName": "research",
+                    "Role": "Fresh-Context Validator",
+                    "Model": "gpt-6.3-astra",
+                    "Prompt": "Review diff"
+                }),
+                &json!({ "model": "google/gemini-4-neon" }),
+            )
+            .is_none()
+        );
     }
 
     #[test]

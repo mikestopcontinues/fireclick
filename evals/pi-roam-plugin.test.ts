@@ -36,19 +36,26 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   assembleBoundedNotices,
+  classifyRoamSubagentRole,
   clipLastAssistantPreservingTail,
   FireclickRoamBridge,
   formatRoamSessionId,
   hasHarnessSynthesisDiagnostic,
+  inferRoamModelFamily,
+  isAutoRouteDisabledEnv,
   isFireclickSelfTool,
   isPureReadOnlyPreTool,
   isRecursiveFireclickShellCommand,
-  trimRustWhitespace,
+  normalizeRoamModelKey,
+  normalizeRoamThinkingLevel,
   replaceLoneSurrogates,
   sanitizeMessagesForStopHook,
+  selectRoamModelChoiceFromRoute,
   serializeHookPayloadJson,
   summarizeToolOutputForHook,
+  trimRustWhitespace,
   truncateUnicodeSafe,
+  type RoamAvailableModel,
   type RoamEntryRecord,
   type RoamExecutionEnv,
   type RoamHookApiLike,
@@ -1854,6 +1861,582 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         1,
         `expected final Needs you decision captured cleanly without duplicates: ${thinkingDecSearch.stdout}`,
       );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies Pi Roam subagent roles and intersects Pareto candidates against live authenticated models", () => {
+    // 1. Role classification precedence.
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "impl-worker",
+        task: "Implement OAuth refresh and check security edge cases",
+      }),
+      "executor",
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "check-diff",
+        task: "Security audit of token validation",
+        tools: ["read", "grep", "find"],
+      }),
+      "critic",
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "locate-callers",
+        task: "Find every call site of loadConfig",
+        tools: ["read", "grep", "find"],
+      }),
+      "scout",
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "live-verifier",
+        task: "Run end-to-end tests against dev server",
+      }),
+      "verifier",
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "system-architect",
+        task: "Design distributed storage schema",
+      }),
+      null,
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "fix-auth",
+        task: "Patch retry jitter",
+      }),
+      "executor",
+    );
+
+    // 2. Normalization & family inference helpers.
+    assert.equal(normalizeRoamModelKey("google/gemini-4-hydrogen:free"), "gemini-4-hydrogen");
+    assert.equal(normalizeRoamModelKey("Gemini Helium (XHigh)"), "gemini-helium");
+    assert.equal(normalizeRoamThinkingLevel("ultra"), "max");
+    assert.equal(normalizeRoamThinkingLevel("none"), "off");
+    assert.equal(inferRoamModelFamily("google-ai-ultra", "gemini-4-neon"), "google");
+    assert.equal(inferRoamModelFamily("openrouter", "openai/gpt-6.3-astra"), "openai");
+    assert.equal(isAutoRouteDisabledEnv({}), false);
+    assert.equal(isAutoRouteDisabledEnv({ FIRECLICK_PI_ROAM_AUTOROUTE: "0" }), true);
+    assert.equal(isAutoRouteDisabledEnv({ FIRECLICK_PI_ROAM_AUTOROUTE: "false" }), true);
+    assert.equal(isAutoRouteDisabledEnv({ FIRECLICK_PI_ROAM_AUTOROUTE: "1" }), false);
+
+    const available: RoamAvailableModel[] = [
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-4-neon",
+        reasoning: true,
+        cost: { input: 3.0, output: 15.0, cacheRead: 0.15 },
+      },
+      {
+        provider: "openrouter",
+        id: "google/gemini-helium",
+        reasoning: true,
+        cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium",
+        reasoning: true,
+        cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-3-8-flash",
+        reasoning: false,
+        cost: { input: 0.25, output: 1.5, cacheRead: 0.025 },
+      },
+      {
+        provider: "openrouter",
+        id: "openai/gpt-6.3-astra",
+        reasoning: true,
+        cost: { input: 8.0, output: 40.0, cacheRead: 0.4 },
+      },
+      {
+        provider: "openai",
+        id: "gpt-6.3-astra",
+        reasoning: true,
+        cost: { input: 8.0, output: 40.0, cacheRead: 0.4 },
+      },
+    ];
+
+    // 3. Falls through unavailable recommended candidate to Pareto alternative, preferring parent provider.
+    const execChoice = selectRoamModelChoiceFromRoute(
+      {
+        recommended: {
+          canonical_key: "gemini-4-hydrogen",
+          family: "google",
+          effort: "xhigh",
+          sources: ["openrouter"],
+        },
+        alternatives: [
+          {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+        ],
+      },
+      "executor",
+      available,
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+    );
+    assert.deepEqual(execChoice, {
+      provider: "google-ai-ultra",
+      model: "gemini-helium",
+      thinking: "xhigh",
+    });
+
+    // 4. Non-reasoning model clamps thinking to "off" (and honors custom clampThinkingLevel).
+    const scoutChoice = selectRoamModelChoiceFromRoute(
+      {
+        recommended: {
+          canonical_key: "gemini-3-8-flash",
+          family: "google",
+          effort: "low",
+          sources: ["openrouter"],
+        },
+        alternatives: [],
+      },
+      "scout",
+      available,
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+    );
+    assert.deepEqual(scoutChoice, {
+      provider: "google-ai-ultra",
+      model: "gemini-3-8-flash",
+      thinking: "off",
+    });
+
+    // 5. Critic enforces cross-family separation and prefers direct provider over openrouter.
+    const criticChoice = selectRoamModelChoiceFromRoute(
+      {
+        recommended: {
+          canonical_key: "gemini-4-neon",
+          family: "google",
+          effort: "high",
+          sources: ["openrouter"],
+        },
+        alternatives: [
+          {
+            canonical_key: "gpt-6-3-astra",
+            family: "openai",
+            effort: "max",
+            sources: ["openrouter"],
+          },
+        ],
+      },
+      "critic",
+      available,
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      {
+        clampThinkingLevel: (_m, lvl) => (lvl === "max" ? "high" : lvl),
+      },
+    );
+    assert.deepEqual(criticChoice, {
+      provider: "openai",
+      model: "gpt-6.3-astra",
+      thinking: "high",
+    });
+
+    // 6. Never upgrades a cheaper parent (`gemini-3-8-flash`) to a costlier executor (`gemini-helium`).
+    const noUpgrade = selectRoamModelChoiceFromRoute(
+      {
+        recommended: {
+          canonical_key: "gemini-helium",
+          family: "google",
+          effort: "xhigh",
+          sources: ["openrouter"],
+        },
+        alternatives: [],
+      },
+      "executor",
+      available,
+      { provider: "google-ai-ultra", modelId: "gemini-3-8-flash" },
+    );
+    assert.equal(noUpgrade, null);
+
+    // 7. Skips models not offered by `getModel`.
+    const filteredOut = selectRoamModelChoiceFromRoute(
+      {
+        recommended: {
+          canonical_key: "gemini-helium",
+          family: "google",
+          effort: "high",
+          sources: ["openrouter"],
+        },
+        alternatives: [],
+      },
+      "executor",
+      available,
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      {
+        getModel: (p, id) =>
+          p === "openrouter" && id === "google/gemini-helium"
+            ? available.find((m) => m.provider === p && m.id === id)
+            : undefined,
+      },
+    );
+    assert.deepEqual(filteredOut, {
+      provider: "openrouter",
+      model: "google/gemini-helium",
+      thinking: "high",
+    });
+  });
+
+  it("auto-routes pi__subagents__tools__spawn end-to-end via REAL compiled fireclick binary without local CLIs", async () => {
+    const fcBin = resolveCompiledFireclickBinary();
+    const tmp = mkdtempSync(join(tmpdir(), "fireclick-roam-autoroute-"));
+    try {
+      const repo = join(tmp, "repo");
+      const fcHome = join(tmp, "fc-home");
+      mkdirSync(join(repo, ".git"), { recursive: true });
+      mkdirSync(join(fcHome, "cache"), { recursive: true });
+
+      const nowS = Math.floor(Date.now() / 1000);
+      // Seed `model-bands.json` with ZERO detected local CLIs to prove `--catalog-pool` routes
+      // cleanly on Pi Roam hosts that authenticate via Roam's own `models.json`.
+      writeFileSync(
+        join(fcHome, "cache", "model-bands.json"),
+        JSON.stringify(
+          {
+            schema_version: 2,
+            fetched_at_epoch_s: nowS,
+            cache_ttl_secs: 14400,
+            config_fingerprint: "roam-autoroute-test",
+            sources_status: { openrouter: "ok (4 models)" },
+            detected_clis: [],
+            variants: [
+              {
+                canonical_key: "gpt-6-3-astra",
+                display_name: "GPT-6.3 Astra",
+                family: "openai",
+                effort: "max",
+                scores: { coding: 95.0, general: 95.0, autonomy: 95.0, writing: 92.0 },
+                speed_tok_s: 65.0,
+                input_per_1m: 8.0,
+                output_per_1m: 40.0,
+                cache_read_per_1m: 0.4,
+                effective_cost_per_1m: 9.92,
+                context_length: 1050000,
+                created_epoch_s: nowS - 86400 * 10,
+                supported_efforts: ["high", "max"],
+                sources: ["openrouter"],
+              },
+              {
+                canonical_key: "gemini-4-neon",
+                display_name: "Gemini 4 Neon",
+                family: "google",
+                effort: "high",
+                scores: { coding: 93.0, general: 93.0, autonomy: 92.0, writing: 90.0 },
+                speed_tok_s: 120.0,
+                input_per_1m: 3.0,
+                output_per_1m: 15.0,
+                cache_read_per_1m: 0.15,
+                effective_cost_per_1m: 2.445,
+                context_length: 1048576,
+                created_epoch_s: nowS - 86400 * 10,
+                supported_efforts: ["high"],
+                sources: ["openrouter"],
+              },
+              {
+                canonical_key: "gemini-helium",
+                display_name: "Gemini Helium",
+                family: "google",
+                effort: "xhigh",
+                scores: { coding: 85.0, general: 85.0, autonomy: 84.0, writing: 84.0 },
+                speed_tok_s: 218.0,
+                input_per_1m: 1.5,
+                output_per_1m: 7.5,
+                cache_read_per_1m: 0.075,
+                effective_cost_per_1m: 1.523,
+                context_length: 1048576,
+                created_epoch_s: nowS - 86400 * 10,
+                supported_efforts: ["high", "xhigh"],
+                sources: ["openrouter"],
+              },
+              {
+                canonical_key: "gemini-3-8-flash",
+                display_name: "Gemini 3.8 Flash",
+                family: "google",
+                effort: "low",
+                scores: { coding: 72.0, general: 72.0, autonomy: 72.0, writing: 72.0 },
+                speed_tok_s: 340.0,
+                input_per_1m: 0.25,
+                output_per_1m: 1.5,
+                cache_read_per_1m: 0.025,
+                effective_cost_per_1m: 0.165,
+                context_length: 1048576,
+                created_epoch_s: nowS - 86400 * 10,
+                supported_efforts: ["low"],
+                sources: ["openrouter"],
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+      );
+
+      const envVars = {
+        ...process.env,
+        FIRECLICK_HOME: fcHome,
+        FIRECLICK_NO_BG_WORKERS: "1",
+      };
+
+      const seenArgvs: Array<readonly string[]> = [];
+      const liveStarter: RoamMachineProcessStarter<undefined> = {
+        start: async (env, options) => {
+          seenArgvs.push(options.argv);
+          const [cmd, ...args] = options.argv;
+          assert.ok(cmd !== undefined);
+          const child = spawn(cmd, args, {
+            cwd: env.cwd,
+            env: { ...envVars, ...options.env },
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          child.stdout.on("data", (chunk: Buffer) => options.onStdout(new Uint8Array(chunk)));
+          child.stderr.on("data", (chunk: Buffer) => options.onStderr?.(new Uint8Array(chunk)));
+          const exited = new Promise<number>((res, rej) => {
+            child.once("error", rej);
+            child.once("close", (code) => res(code ?? -1));
+          });
+          return {
+            write(data) {
+              child.stdin.write(data);
+            },
+            closeStdin() {
+              child.stdin.end();
+            },
+            close() {
+              child.kill("SIGTERM");
+            },
+            exited,
+          };
+        },
+      };
+
+      const availableModels: RoamAvailableModel[] = [
+        {
+          provider: "google-ai-ultra",
+          id: "gemini-4-neon",
+          reasoning: true,
+          cost: { input: 3.0, output: 15.0, cacheRead: 0.15 },
+        },
+        {
+          provider: "openrouter",
+          id: "google/gemini-helium",
+          reasoning: true,
+          cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+        },
+        {
+          provider: "google-ai-ultra",
+          id: "gemini-helium",
+          reasoning: true,
+          cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+        },
+        {
+          provider: "google-ai-ultra",
+          id: "gemini-3-8-flash",
+          reasoning: true,
+          cost: { input: 0.25, output: 1.5, cacheRead: 0.025 },
+        },
+        {
+          provider: "openrouter",
+          id: "openai/gpt-6.3-astra",
+          reasoning: true,
+          cost: { input: 8.0, output: 40.0, cacheRead: 0.4 },
+        },
+        {
+          provider: "openai",
+          id: "gpt-6.3-astra",
+          reasoning: true,
+          cost: { input: 8.0, output: 40.0, cacheRead: 0.4 },
+        },
+      ];
+
+      const env = createMockEnv("local:roam-route", repo, fcBin);
+      const bridge = new FireclickRoamBridge<undefined>({
+        sessionId: "roam-route-live",
+        memoKey: "fireclick.harness.turn-brief",
+        resolveEnv: async () => env,
+        getStarter: () => liveStarter,
+        autoRoute: true,
+      });
+
+      const api: RoamHookApiLike<undefined> = {
+        ...createMockHookApi("task-route-1", "conv-route-1", {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        }),
+        models: {
+          getAvailable: async () => availableModels,
+          getModel: (p, id) => availableModels.find((m) => m.provider === p && m.id === id),
+        },
+      };
+
+      // 1. Bounded worker (`model: null`) -> rewritten to Band-1 `google-ai-ultra/gemini-helium` (xhigh).
+      const execRewrite = await bridge.beforeTool(
+        {
+          id: "spawn-exec",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "fix-auth",
+            task: "Fix retry jitter in token refresh",
+            model: null,
+          },
+        },
+        api,
+        undefined,
+      );
+      assert.deepEqual(execRewrite, {
+        arguments: {
+          name: "fix-auth",
+          task: "Fix retry jitter in token refresh",
+          model: {
+            provider: "google-ai-ultra",
+            model: "gemini-helium",
+            thinking: "xhigh",
+          },
+        },
+      });
+      // Because `PreToolUse` receives the already-routed affordable model, zero Band-0 nag is staged!
+      const execAfter = await bridge.afterTool(
+        {
+          id: "spawn-exec",
+          name: "pi__subagents__tools__spawn",
+          arguments: execRewrite.arguments ?? {},
+        },
+        { output: [{ type: "text", text: "spawned" }] },
+        api,
+        undefined,
+      );
+      assert.equal(execAfter, undefined);
+
+      // 2. Read-only scout (`tools: ["read", "grep"]`, nested inside Code Mode) -> rewritten to Band-2 Flash!
+      const scoutRewrite = await bridge.beforeTool(
+        {
+          id: "spawn-scout",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "find-callers",
+            task: "List all callers of loadConfig",
+            tools: ["read", "grep"],
+          },
+          parent: { taskId: "cm-1", callId: "cm-outer-1" },
+        },
+        api,
+        undefined,
+      );
+      assert.deepEqual(scoutRewrite, {
+        arguments: {
+          name: "find-callers",
+          task: "List all callers of loadConfig",
+          tools: ["read", "grep"],
+          model: {
+            provider: "google-ai-ultra",
+            model: "gemini-3-8-flash",
+            thinking: "low",
+          },
+        },
+      });
+
+      // 3. Cross-family critic -> rewritten to direct `openai/gpt-6.3-astra` (not google, not openrouter).
+      const criticRewrite = await bridge.beforeTool(
+        {
+          id: "spawn-critic",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "review-diff",
+            task: "Security review of auth diff",
+            tools: ["read", "grep"],
+          },
+        },
+        api,
+        undefined,
+      );
+      assert.deepEqual(criticRewrite, {
+        arguments: {
+          name: "review-diff",
+          task: "Security review of auth diff",
+          tools: ["read", "grep"],
+          model: {
+            provider: "openai",
+            model: "gpt-6.3-astra",
+            thinking: "max",
+          },
+        },
+      });
+
+      // 4. Explicit caller model is NEVER overridden (and makes zero `models route` calls).
+      const argvsBeforeExplicit = seenArgvs.length;
+      const explicitRes = await bridge.beforeTool(
+        {
+          id: "spawn-explicit",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "fix-auth-explicit",
+            task: "Fix retry jitter",
+            model: { provider: "google-ai-ultra", model: "gemini-4-neon", thinking: "high" },
+          },
+        },
+        api,
+        undefined,
+      );
+      assert.equal(explicitRes, undefined);
+      assert.equal(
+        seenArgvs.slice(argvsBeforeExplicit).some((a) => a.includes("route")),
+        false,
+        "explicit non-null model must skip models route subprocess",
+      );
+
+      // 5. Architect role inherits Band-0 untouched (zero `models route` calls).
+      const argvsBeforeArch = seenArgvs.length;
+      const archRes = await bridge.beforeTool(
+        {
+          id: "spawn-arch",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "architecture-planner",
+            task: "Design storage layout",
+          },
+        },
+        api,
+        undefined,
+      );
+      assert.equal(archRes, undefined);
+      assert.equal(
+        seenArgvs.slice(argvsBeforeArch).some((a) => a.includes("route")),
+        false,
+      );
+
+      // 6. `autoRoute: false` disables rewriting while still invoking PreToolUse cleanly.
+      const disabledBridge = new FireclickRoamBridge<undefined>({
+        sessionId: "roam-route-disabled",
+        memoKey: "fireclick.harness.turn-brief",
+        resolveEnv: async () => env,
+        getStarter: () => liveStarter,
+        autoRoute: false,
+      });
+      const disabledRes = await disabledBridge.beforeTool(
+        {
+          id: "spawn-disabled",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "fix-auth-disabled",
+            task: "Fix retry jitter",
+            model: null,
+          },
+        },
+        api,
+        undefined,
+      );
+      assert.equal(disabledRes, undefined);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

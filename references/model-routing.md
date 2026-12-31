@@ -26,7 +26,12 @@ fireclick models bands --axis coding
 fireclick models available
 ```
 
-Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`), `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#commands` or `director-fleet#pi-integration`.
+Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`, `agy`), `--cache-only` for guaranteed `<15 ms` zero-network cache reads, `--catalog-pool` to rank all user-allowed cached catalog models for multi-provider harnesses that intersect against their own authenticated models, `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#commands` or `director-fleet#pi-integration`.
+
+## Harness Subagent Auto-Routing & Advisories (`#subagent-routing`)
+
+- **Pi Roam (`plugins/pi-roam`, automatic & KV-cache safe):** Intercepts `pi__subagents__tools__spawn` inside `ToolTask.beforeTool` whenever `model` is omitted or `null`, classifies the role (`scout` -> Band-2, `executor`/`verifier` -> Band-1, `critic` -> cross-family Band-0, `architect`/`director`/`planner` -> inherit), queries `fireclick models route --cache-only --catalog-pool --harness pi-roam --json`, intersects up to 13 Pareto-ranked candidates against live authenticated `api.models.getAvailable()`, clamps thinking via `clampThinkingLevel`, and rewrites `arguments.model` before subagent Turn 1. Explicit caller `model` objects are never overridden; set `FIRECLICK_PI_ROAM_AUTOROUTE=0` to opt out.
+- **Antigravity, Claude Code, Codex, Grok & Pi CLI (`PreToolUse` advisory):** Deterministic `<2 ms` cache-only `PreToolUse` hook inspects subagent spawns (`invoke_subagent`, `subagent`, `agent`, `task`, `pi__subagents__tools__spawn`) for bounded workers, verifiers, scouts, and same-family critics inheriting Band-0, emitting a harness-scoped Pareto recommendation (e.g., `Gemini Helium (XHigh)` / `Gemini Hydrogen (High)` / `flash` on Antigravity) while staying silent when an affordable Band-1/2 tier or valid cross-family critic is already chosen.
 
 ## System-1 Classification & Batch Decisions (`#system1-classify`)
 

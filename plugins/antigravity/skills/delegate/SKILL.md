@@ -30,7 +30,8 @@ Every worker brief must state: (1) outcome & verbatim `Done when` command, (2) s
 
 ## 4. Dynamic Model & Reasoning Selection (`fireclick models route`)
 
-Query `fireclick`'s live 4-hour Pareto-band cache instead of guessing static model tiers:
-- **Executors / Scouts:** `fireclick models route --role executor --task <code|refactor|research> --current-model <current>` (or `--role scout`).
-- **Validators / Critics (cross-family):** `fireclick models route --role critic --task <security|research|code> --current-model <current>` + `fireclick brief --role critic` for external critic CLIs.
-- **Stuck-loop escape (`>= 2` failed attempts):** `fireclick models route --role director --current-model <current> --stuck-attempts 2`.
+**Never default bounded scouts, implementation workers, or verifiers to Band-0 `inherit`.** Query `fireclick`'s live 4-hour Pareto-band cache instead of guessing static model tiers (Pi Roam auto-routes `pi__subagents__tools__spawn` automatically when `model` is omitted or `null`):
+- **Read-only Scouts / Research (`Band 2`):** `fireclick models route --role scout --current-model <current>` — use an explicit Band-2 tier (`flash`/`flash_lite` in Antigravity, `haiku` in Claude Code, `gpt-6-luna` in Codex).
+- **Bounded Workers / Verifiers (`Band 1`):** `fireclick models route --role executor --task <code|refactor|research> --current-model <current>` (or `--role verifier`) — use an explicit Band-1 workhorse (`Gemini Helium (High|XHigh)` / `Gemini Hydrogen (High)` in Antigravity, `sonnet` in Claude Code, `gpt-6.1-sol` in Codex).
+- **Validators / Critics (cross-family `Band 0`):** `fireclick models route --role critic --task <security|research|code> --current-model <current>` + `fireclick brief --role critic` for external critic CLIs.
+- **Architects / Directors / Stuck-loop escapes (`>= 2` failed attempts):** Reserve Band-0 (`inherit` or `--stuck-attempts 2`) for top-level planning, architecture, orchestration, and cross-family stuck-loop escapes (`fireclick models route --role director --current-model <current> --stuck-attempts 2`).

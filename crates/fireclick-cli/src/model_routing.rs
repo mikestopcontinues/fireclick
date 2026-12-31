@@ -24,7 +24,7 @@ const EPOCH_BENCHMARKS_ZIP_URL: &str = "https://epoch.ai/data/benchmark_data.zip
 const ARTIFICIAL_ANALYSIS_FREE_URL: &str =
     "https://artificialanalysis.ai/api/v2/language/models/free";
 const FETCH_TIMEOUT_SECS: u64 = 12;
-const CLI_DISCOVERY_TIMEOUT_MS: u64 = 3_000;
+const CLI_DISCOVERY_TIMEOUT_MS: u64 = 8_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -387,6 +387,7 @@ pub struct RouteContext<'a> {
     pub cache_hit: bool,
     pub stale_fallback: bool,
     pub now_epoch_s: i64,
+    pub catalog_pool: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,7 +440,7 @@ pub fn normalize_provider_cli(raw: &str) -> String {
         "claude" | "claude-code" | "claudecode" | "anthropic" => "claude".to_string(),
         "codex" | "openai" => "codex".to_string(),
         "grok" | "xai" | "x-ai" => "grok".to_string(),
-        "pi" => "pi".to_string(),
+        "pi" | "pi-roam" | "roam" => "pi".to_string(),
         "opencode" => "opencode".to_string(),
         "agy" | "antigravity" => "agy".to_string(),
         other => other.to_string(),
@@ -456,7 +457,7 @@ pub fn normalize_active_harness(raw: &str) -> Option<String> {
         "claude" | "claude-code" | "claudecode" => Some("claude-code".to_string()),
         "codex" => Some("codex".to_string()),
         "grok" => Some("grok".to_string()),
-        "pi" => Some("pi".to_string()),
+        "pi" | "pi-roam" | "roam" => Some("pi".to_string()),
         "generic" => None,
         other => Some(other.to_string()),
     }
@@ -1962,6 +1963,37 @@ pub fn discover_local_clis(cfg: &ModelRoutingConfig, probe_subprocesses: bool) -
     clis
 }
 
+fn preserve_prior_cli_models_on_empty(
+    detected_clis: &mut [DetectedCli],
+    existing_cache: Option<&ModelBandsCache>,
+) {
+    let Some(prior_cache) = existing_cache else {
+        return;
+    };
+    for cli in detected_clis.iter_mut() {
+        if !cli.models.is_empty() {
+            continue;
+        }
+        let is_subprocess_probe =
+            cli.discovery_source == "pi --list-models" || cli.discovery_source == "opencode models";
+        if !is_subprocess_probe {
+            continue;
+        }
+        if let Some(prior) = prior_cache.detected_clis.iter().find(|p| {
+            p.name == cli.name
+                && p.binary_path == cli.binary_path
+                && p.binary_mtime_secs == cli.binary_mtime_secs
+                && !p.models.is_empty()
+        }) {
+            cli.models = prior.models.clone();
+            if !cli.discovery_source.contains("preserved from prior cache") {
+                cli.discovery_source =
+                    format!("{} (preserved from prior cache)", cli.discovery_source);
+            }
+        }
+    }
+}
+
 fn enrich_family_native_clis(clis: &mut [DetectedCli], variants: &[CatalogModelVariant]) {
     let mut by_family: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for v in variants {
@@ -2971,9 +3003,15 @@ fn cfg_allows_antigravity_native_model(
     {
         return false;
     }
-    let native_key = format!("antigravity-{agy_model}");
-    let agy_prefixed = format!("agy/{agy_model}");
-    let native_candidates = [native_key.as_str(), agy_prefixed.as_str(), agy_model];
+    let norm_agy = normalize_model_key(agy_model);
+    let native_key = format!("antigravity-{norm_agy}");
+    let agy_prefixed = format!("agy/{norm_agy}");
+    let native_candidates = [
+        native_key.as_str(),
+        agy_prefixed.as_str(),
+        norm_agy.as_str(),
+        agy_model,
+    ];
     if native_candidates.iter().any(|cand| {
         let norm = cand.trim().to_ascii_lowercase();
         let short = norm.rsplit('/').next().unwrap_or(&norm);
@@ -2984,12 +3022,11 @@ fn cfg_allows_antigravity_native_model(
     }) {
         return false;
     }
-    if !cfg.allowed_models.is_empty()
-        && !native_candidates.iter().any(|cand| cfg.allows_model(cand))
-    {
-        return false;
-    }
-    true
+    let is_exact_named_tier =
+        agy_model.starts_with("Gemini Helium (") || agy_model.starts_with("Gemini Hydrogen (");
+    cfg.allowed_models.is_empty()
+        || native_candidates.iter().any(|cand| cfg.allows_model(cand))
+        || (is_exact_named_tier && canonical_key.is_some_and(|key| cfg.allows_model(key)))
 }
 
 fn cli_priority_for_family(cli: &str, family: &str) -> u8 {
@@ -3502,21 +3539,71 @@ pub fn derive_route_from_signals(
     (axis, target_band, effective_role, signal_alt)
 }
 
+fn antigravity_helium_tier(effort: Option<&str>) -> &'static str {
+    match effort
+        .unwrap_or("high")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "xhigh" | "max" | "ultra" => "Gemini Helium (XHigh)",
+        "medium" => "Gemini Helium (Medium)",
+        "low" | "minimal" | "off" | "none" => "Gemini Helium (Low)",
+        _ => "Gemini Helium (High)",
+    }
+}
+
+fn antigravity_hydrogen_tier(effort: Option<&str>) -> &'static str {
+    match effort
+        .unwrap_or("high")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "xhigh" | "max" | "ultra" => "Gemini Hydrogen (XHigh)",
+        "medium" => "Gemini Hydrogen (Medium)",
+        "low" | "minimal" | "off" | "none" => "Gemini Hydrogen (Low)",
+        _ => "Gemini Hydrogen (High)",
+    }
+}
+
 fn antigravity_subagent_spec(
     role: RoutingRole,
     band: ModelBand,
     require_explicit_google_model: bool,
+    rec_canonical: Option<&str>,
+    rec_effort: Option<&str>,
 ) -> (&'static str, &'static str, &'static str) {
+    let canon = rec_canonical.map_or_default(normalize_model_key);
+    let is_flash_lite = canon.contains("flash-lite") || canon.contains("flashlite");
     let agy_model = match band {
-        ModelBand::Band2Scout | ModelBand::Band3Micro => "flash",
+        ModelBand::Band2Scout | ModelBand::Band3Micro => {
+            if is_flash_lite {
+                "flash_lite"
+            } else {
+                "flash"
+            }
+        }
         ModelBand::Band0Apex => "pro",
         ModelBand::Band1Workhorse | ModelBand::BelowFloor | ModelBand::UnscoredNew => {
             if matches!(role, RoutingRole::Scout) {
+                if is_flash_lite { "flash_lite" } else { "flash" }
+            } else if canon.contains("helium") {
+                antigravity_helium_tier(rec_effort)
+            } else if canon.contains("hydrogen") {
+                antigravity_hydrogen_tier(rec_effort)
+            } else if is_flash_lite {
+                "flash_lite"
+            } else if canon.contains("flash") {
                 "flash"
             } else if require_explicit_google_model {
                 // Never emit `"inherit"` when cross-family independence was requested (e.g.
                 // running Claude inside Antigravity and routing to Google as a cross-family alt).
                 "pro"
+            } else if rec_canonical.is_none()
+                && matches!(role, RoutingRole::Executor | RoutingRole::Verifier)
+            {
+                "Gemini Helium (High)"
             } else {
                 "inherit"
             }
@@ -3598,12 +3685,21 @@ pub fn recommend_route_with_context(
         };
     }
     let is_antigravity = active_harness.as_deref() == Some("antigravity");
+    let use_catalog_pool = ctx.catalog_pool && req.cli_filter.is_none();
     let now_unix = u64::try_from(ctx.now_epoch_s.max(0)).unwrap_or(0);
 
     let agy_allowed = cfg.allows_cli("agy") && cfg.allows_family("google");
     let agy_cooldown = ctx.health.and_then(|h| h.active_cooldown("agy", now_unix));
-    let agy_can_run =
-        is_antigravity && req.cli_filter.is_none() && agy_allowed && agy_cooldown.is_none();
+    let agy_filter_matches = req.cli_filter.is_none()
+        || req
+            .cli_filter
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("agy"));
+    let agy_can_run = is_antigravity
+        && !use_catalog_pool
+        && agy_filter_matches
+        && agy_allowed
+        && agy_cooldown.is_none();
 
     let mut denied_clis: BTreeSet<String> = cache
         .detected_clis
@@ -3611,12 +3707,29 @@ pub fn recommend_route_with_context(
         .filter(|cli| !cli.allowed || !cfg.allows_cli(&cli.name))
         .map(|cli| cli.name.clone())
         .collect();
-    if is_antigravity && req.cli_filter.is_none() && !agy_allowed {
+    if is_antigravity && agy_filter_matches && !agy_allowed {
         denied_clis.insert("agy".to_string());
     }
+    if use_catalog_pool && active_harness.as_deref() == Some("pi") && !cfg.allows_cli("pi") {
+        denied_clis.insert("pi".to_string());
+    }
 
-    let mut candidates =
-        cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true);
+    let mut candidates = if use_catalog_pool
+        && active_harness.as_deref() == Some("pi")
+        && !cfg.allows_cli("pi")
+    {
+        Vec::new()
+    } else if use_catalog_pool {
+        let mut pool =
+            cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, false);
+        // Strictly enforce user `[model_routing]` family and model allowlists/denylists even in
+        // catalog-pool mode (used by multi-provider harnesses like Pi Roam that intersect against
+        // their own authenticated provider registry).
+        pool.retain(|c| c.allowed);
+        pool
+    } else {
+        cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true)
+    };
     if let Some(ref cli_name) = req.cli_filter {
         let target_cli = cli_name.trim().to_ascii_lowercase();
         if !target_cli.is_empty() {
@@ -3653,9 +3766,11 @@ pub fn recommend_route_with_context(
                 }
             });
         }
-        candidates.retain(|c| !c.available_via.is_empty());
+        if !use_catalog_pool {
+            candidates.retain(|c| !c.available_via.is_empty());
+        }
         if is_antigravity
-            && req.cli_filter.is_none()
+            && agy_filter_matches
             && agy_allowed
             && let Some(cd) = agy_cooldown
         {
@@ -3698,7 +3813,9 @@ pub fn recommend_route_with_context(
             c.available_via
                 .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
         }
-        candidates.retain(|c| !c.available_via.is_empty());
+        if !use_catalog_pool {
+            candidates.retain(|c| !c.available_via.is_empty());
+        }
     }
 
     // For external cross-family Critic routing inside Antigravity when current model is Google
@@ -3713,7 +3830,9 @@ pub fn recommend_route_with_context(
             c.available_via
                 .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
         }
-        candidates.retain(|c| !c.available_via.is_empty());
+        if !use_catalog_pool {
+            candidates.retain(|c| !c.available_via.is_empty());
+        }
     }
 
     // Inside Antigravity, any remaining `agy` critic launch option (e.g. via `--cli agy`) will
@@ -3911,7 +4030,7 @@ pub fn recommend_route_with_context(
     };
 
     let mut recommended = ranked.first().cloned();
-    let mut alternatives: Vec<BandedCandidate> = ranked.into_iter().skip(1).take(3).collect();
+    let mut alternatives: Vec<BandedCandidate> = ranked.into_iter().skip(1).take(12).collect();
 
     if matches!(effective_role, RoutingRole::Critic) {
         if let Some(ref mut rec) = recommended {
@@ -3964,11 +4083,18 @@ pub fn recommend_route_with_context(
             // actually Google/Antigravity family, satisfies cross-family independence if requested,
             // AND passes `cfg` allow/deny validation for both canonical model and substituted tier.
             if rec.family.eq_ignore_ascii_case("google") && native_google_satisfies_alt {
-                let (type_name, role_label, agy_model) =
-                    antigravity_subagent_spec(effective_role, target_band, trigger_alt);
+                let (type_name, role_label, agy_model) = antigravity_subagent_spec(
+                    effective_role,
+                    target_band,
+                    trigger_alt,
+                    Some(rec.canonical_key.as_str()),
+                    Some(rec.effort.as_str()),
+                );
                 if cfg_allows_antigravity_native_model(cfg, agy_model, Some(&rec.canonical_key)) {
-                    let agy_effort = if agy_model == "flash" {
+                    let agy_effort = if matches!(agy_model, "flash" | "flash_lite") {
                         "low".to_string()
+                    } else if !rec.effort.is_empty() && rec.effort != "default" {
+                        rec.effort.clone()
                     } else {
                         "high".to_string()
                     };
@@ -4050,7 +4176,7 @@ pub fn recommend_route_with_context(
             && (!hard_need_alt || current_family.is_some())
         {
             let (type_name, role_label, agy_model) =
-                antigravity_subagent_spec(effective_role, target_band, trigger_alt);
+                antigravity_subagent_spec(effective_role, target_band, trigger_alt, None, None);
             if cfg_allows_antigravity_native_model(cfg, agy_model, None) {
                 let agy_cmd = format!(
                     "invoke_subagent(TypeName=\"{type_name}\", Role=\"{role_label}\", Model=\"{agy_model}\", Prompt=\"<task>\")"
@@ -4058,7 +4184,7 @@ pub fn recommend_route_with_context(
                 let agy_opt = CliLaunchOption {
                     cli: "agy".to_string(),
                     model_arg: agy_model.to_string(),
-                    effort: if agy_model == "flash" {
+                    effort: if matches!(agy_model, "flash" | "flash_lite") {
                         "low".to_string()
                     } else {
                         "high".to_string()
@@ -4066,7 +4192,7 @@ pub fn recommend_route_with_context(
                     command_hint: agy_cmd.clone(),
                 };
                 recommended = Some(BandedCandidate {
-                    canonical_key: format!("antigravity-{agy_model}"),
+                    canonical_key: format!("antigravity-{}", normalize_model_key(agy_model)),
                     display_name: format!("Antigravity Native Subagent ({agy_model})"),
                     family: "google".to_string(),
                     effort: agy_opt.effort.clone(),
@@ -4088,7 +4214,7 @@ pub fn recommend_route_with_context(
                 ));
             }
         }
-    } else if is_antigravity && req.cli_filter.is_none() && !is_sys1_rec {
+    } else if is_antigravity && agy_filter_matches && !is_sys1_rec {
         if !agy_allowed {
             reasons.push(
                 "Native Antigravity (`agy` / Google family) subagent is disallowed by `[model_routing]` config; keeping eligible external CLI or returning unavailable."
@@ -4237,6 +4363,7 @@ pub fn recommend_route_with_health(
             cache_hit: true,
             stale_fallback: false,
             now_epoch_s: i64::try_from(now_unix).unwrap_or(i64::MAX),
+            catalog_pool: false,
         },
     )
 }
@@ -4260,6 +4387,7 @@ pub fn recommend_route(
             cache_hit,
             stale_fallback,
             now_epoch_s,
+            catalog_pool: false,
         },
     )
 }
@@ -4275,6 +4403,48 @@ pub fn is_cache_fresh(
         && now_epoch_s >= cached.fetched_at_epoch_s
         && u64::try_from(now_epoch_s - cached.fetched_at_epoch_s).unwrap_or(u64::MAX)
             < cache_ttl_secs
+}
+
+/// Zero-network, zero-subprocess loader reading only the local `model-bands.json` cache.
+/// Returns `(cache, cache_hit, stale_fallback)` immediately, re-applying current CLI allowlists.
+pub fn load_cached_model_bands(
+    config: &ResolvedConfig,
+    home: &FireclickHome,
+) -> (ModelBandsCache, bool, bool) {
+    let cfg = &config.model_routing;
+    let cache_path = model_bands_cache_path(home);
+    let now_s = jiff::Timestamp::now().as_second();
+    if let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Ok(mut cached) = serde_json::from_str::<ModelBandsCache>(&raw)
+        && cached.schema_version == MODEL_BANDS_CACHE_SCHEMA_VERSION
+    {
+        for c in &mut cached.detected_clis {
+            c.allowed = cfg.allows_cli(&c.name);
+        }
+        let fresh = now_s >= cached.fetched_at_epoch_s
+            && u64::try_from(now_s - cached.fetched_at_epoch_s).unwrap_or(u64::MAX)
+                < cfg.cache_ttl_secs;
+        return (cached, fresh, !fresh);
+    }
+
+    let mut sources_status = BTreeMap::new();
+    sources_status.insert(
+        "cache".to_string(),
+        "missing (run `fireclick models sync`)".to_string(),
+    );
+    (
+        ModelBandsCache {
+            schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: 0,
+            cache_ttl_secs: cfg.cache_ttl_secs,
+            config_fingerprint: String::new(),
+            sources_status,
+            detected_clis: Vec::new(),
+            variants: Vec::new(),
+        },
+        false,
+        true,
+    )
 }
 
 pub fn load_or_refresh_model_bands(
@@ -4318,6 +4488,7 @@ pub fn load_or_refresh_model_bands(
 
     // Perform full CLI model discovery + live external data fetch.
     let mut detected_clis = discover_local_clis(cfg, true);
+    preserve_prior_cli_models_on_empty(&mut detected_clis, existing_cache.as_ref());
     let mut merged: BTreeMap<String, MutableModelMerge> = BTreeMap::new();
     let mut sources_status: BTreeMap<String, String> = BTreeMap::new();
     let mut any_network_ok = false;
@@ -4736,7 +4907,7 @@ pub fn format_route_human(rec: &RouteRecommendation) -> String {
     out.push_str(&format!("Cache guidance: {}\n", rec.cache_advice));
     if !rec.alternatives.is_empty() {
         out.push_str("Alternatives:\n");
-        for alt in &rec.alternatives {
+        for alt in rec.alternatives.iter().take(3) {
             let sc = alt
                 .score
                 .map_or_else(|| "-".to_string(), |s| format!("{s:.1}"));
@@ -6040,7 +6211,7 @@ mod tests {
             "must not emit pi -p: {scout_cmd}"
         );
 
-        // 2. Executor on Antigravity -> native invoke_subagent Model="inherit" (Band-1).
+        // 2. Executor on Antigravity -> native invoke_subagent Model="Gemini Helium (XHigh)" (Band-1, never inherit).
         let exec = recommend_route_with_health(
             &cache,
             &cfg,
@@ -6061,7 +6232,14 @@ mod tests {
         );
         let exec_cmd = exec.cli_command.as_deref().unwrap_or("");
         assert!(exec_cmd.contains("invoke_subagent"), "got: {exec_cmd}");
-        assert!(exec_cmd.contains("Model=\"inherit\""), "got: {exec_cmd}");
+        assert!(
+            exec_cmd.contains("Model=\"Gemini Helium (XHigh)\""),
+            "expected explicit Band-1 Helium tier instead of inherit: {exec_cmd}"
+        );
+        assert!(
+            !exec_cmd.contains("Model=\"inherit\""),
+            "Band-1 worker must never silently inherit Band-0: {exec_cmd}"
+        );
         assert!(
             !exec_cmd.contains("pi -p"),
             "must not emit pi -p: {exec_cmd}"
@@ -6345,8 +6523,12 @@ mod tests {
             "expected native Google cross-family invoke_subagent: {alt_claude_cmd}"
         );
         assert!(
-            alt_claude_cmd.contains("Model=\"pro\""),
-            "cross-family Google subagent must use explicit Model=\"pro\", never inherit: {alt_claude_cmd}"
+            alt_claude_cmd.contains("Model=\"Gemini Helium (XHigh)\""),
+            "cross-family Google Band-1 subagent must use explicit Gemini Helium tier, never inherit: {alt_claude_cmd}"
+        );
+        assert!(
+            !alt_claude_cmd.contains("Model=\"inherit\""),
+            "cross-family Google subagent must never emit inherit: {alt_claude_cmd}"
         );
 
         // 3. Denied `agy` CLI MUST NOT emit invoke_subagent (and if all CLIs denied -> unavailable).
@@ -7862,5 +8044,353 @@ mod tests {
         let unfiltered_cmd = codex_unfiltered.cli_command.as_deref().unwrap_or("");
         assert!(unfiltered_cmd.starts_with("pi -p "));
         assert!(!unfiltered_cmd.contains("invoke_subagent"));
+    }
+
+    #[test]
+    fn preserve_prior_cli_models_on_empty_prevents_timeout_cache_poisoning() {
+        let prior_models = vec![CliModelAccess {
+            cli: "pi".to_string(),
+            cli_model_id: "google/gemini-helium".to_string(),
+            canonical_key: "gemini-helium".to_string(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            provider_prefix: Some("google".into()),
+        }];
+        let prior_cache = ModelBandsCache {
+            schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: 1_000,
+            cache_ttl_secs: 14_400,
+            config_fingerprint: "fp".to_string(),
+            sources_status: BTreeMap::new(),
+            detected_clis: vec![DetectedCli {
+                name: "pi".to_string(),
+                binary_path: "/opt/bin/pi".to_string(),
+                binary_mtime_secs: 42,
+                allowed: true,
+                discovery_source: "pi --list-models".to_string(),
+                models: prior_models.clone(),
+            }],
+            variants: Vec::new(),
+        };
+
+        // 1. Same binary path + mtime with transient empty fresh probe -> preserve prior models.
+        let mut fresh_same_bin = vec![DetectedCli {
+            name: "pi".to_string(),
+            binary_path: "/opt/bin/pi".to_string(),
+            binary_mtime_secs: 42,
+            allowed: true,
+            discovery_source: "pi --list-models".to_string(),
+            models: Vec::new(),
+        }];
+        preserve_prior_cli_models_on_empty(&mut fresh_same_bin, Some(&prior_cache));
+        assert_eq!(fresh_same_bin[0].models.len(), 1);
+        assert_eq!(
+            fresh_same_bin[0].models[0].cli_model_id,
+            "google/gemini-helium"
+        );
+        assert!(
+            fresh_same_bin[0]
+                .discovery_source
+                .contains("preserved from prior cache")
+        );
+
+        // 2. Changed binary mtime -> do NOT preserve stale model list across binary upgrade.
+        let mut fresh_new_bin = vec![DetectedCli {
+            name: "pi".to_string(),
+            binary_path: "/opt/bin/pi".to_string(),
+            binary_mtime_secs: 99,
+            allowed: true,
+            discovery_source: "pi --list-models".to_string(),
+            models: Vec::new(),
+        }];
+        preserve_prior_cli_models_on_empty(&mut fresh_new_bin, Some(&prior_cache));
+        assert!(fresh_new_bin[0].models.is_empty());
+    }
+
+    #[test]
+    fn antigravity_band1_hydrogen_and_flash_lite_tiers_and_allowlists() {
+        let mut cache = sample_cache();
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "gemini-4-hydrogen".to_string(),
+            display_name: "Gemini 4 Hydrogen".to_string(),
+            family: "google".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(62.5),
+                general: Some(68.5),
+                autonomy: Some(68.0),
+                writing: Some(78.0),
+            },
+            speed_tok_s: Some(210.0),
+            input_per_1m: Some(1.2),
+            output_per_1m: Some(6.0),
+            cache_read_per_1m: Some(0.06),
+            effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
+                Some(1.2),
+                Some(6.0),
+                Some(0.06),
+                "high",
+            ),
+            context_length: Some(1_048_576),
+            created_epoch_s: None,
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            sources: vec!["artificial-analysis".into(), "openrouter".into()],
+        });
+        cache.detected_clis.push(DetectedCli {
+            name: "agy".to_string(),
+            binary_path: "antigravity-builtin".to_string(),
+            binary_mtime_secs: 0,
+            allowed: true,
+            discovery_source: "catalog-family:google".to_string(),
+            models: vec![
+                CliModelAccess {
+                    cli: "agy".to_string(),
+                    cli_model_id: "gemini-helium".to_string(),
+                    canonical_key: "gemini-helium".to_string(),
+                    supported_efforts: vec!["high".into(), "xhigh".into()],
+                    provider_prefix: Some("google".into()),
+                },
+                CliModelAccess {
+                    cli: "agy".to_string(),
+                    cli_model_id: "gemini-4-hydrogen".to_string(),
+                    canonical_key: "gemini-4-hydrogen".to_string(),
+                    supported_efforts: vec!["high".into(), "xhigh".into()],
+                    provider_prefix: Some("google".into()),
+                },
+            ],
+        });
+
+        // Explicit `allowed_models = ["gemini-4-hydrogen"]` + `--cli agy` emits exact Hydrogen tier.
+        let mut allow_hydrogen = ModelRoutingConfig::default();
+        allow_hydrogen
+            .allowed_models
+            .push("gemini-4-hydrogen".to_string());
+        let rec = recommend_route_with_health(
+            &cache,
+            &allow_hydrogen,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: Some("agy".to_string()),
+                prompt_signals: None,
+            },
+            None,
+            Some("antigravity"),
+            1_500,
+        );
+        let cmd = rec.cli_command.as_deref().unwrap_or("");
+        assert!(
+            cmd.contains("Model=\"Gemini Hydrogen (High)\""),
+            "expected explicit Hydrogen tier under --cli agy: {cmd}"
+        );
+        assert_eq!(
+            rec.recommended
+                .as_ref()
+                .and_then(|r| r.available_via.first())
+                .map(|o| o.model_arg.as_str()),
+            Some("Gemini Hydrogen (High)")
+        );
+
+        // Denying `*helium*` blocks `Gemini Helium (XHigh)` native substitution.
+        let mut deny_helium = ModelRoutingConfig::default();
+        deny_helium.denied_models.push("*helium*".to_string());
+        assert!(!cfg_allows_antigravity_native_model(
+            &deny_helium,
+            "Gemini Helium (XHigh)",
+            Some("gemini-helium")
+        ));
+
+        // Flash-lite spec emits `flash_lite`.
+        let (_, _, flash_lite) = antigravity_subagent_spec(
+            RoutingRole::Scout,
+            ModelBand::Band2Scout,
+            false,
+            Some("gemini-3-8-flash-lite"),
+            Some("low"),
+        );
+        assert_eq!(flash_lite, "flash_lite");
+    }
+
+    #[test]
+    fn alternatives_pool_exposes_up_to_twelve_and_pi_roam_normalizes_to_pi() {
+        assert_eq!(normalize_provider_cli("pi-roam"), "pi");
+        assert_eq!(normalize_provider_cli("roam"), "pi");
+        assert_eq!(normalize_active_harness("pi-roam").as_deref(), Some("pi"));
+        assert_eq!(normalize_active_harness("roam").as_deref(), Some("pi"));
+
+        let mut cache = sample_cache();
+        for i in 0..10 {
+            let key = format!("gemini-worker-{i}");
+            cache.variants.push(CatalogModelVariant {
+                canonical_key: key.clone(),
+                display_name: format!("Gemini Worker {i}"),
+                family: "google".to_string(),
+                effort: "high".to_string(),
+                scores: AxisScores {
+                    coding: Some(61.0 + f64::from(i) * 0.1),
+                    general: Some(65.0),
+                    autonomy: Some(65.0),
+                    writing: Some(70.0),
+                },
+                speed_tok_s: Some(150.0 + f64::from(i) * 5.0),
+                input_per_1m: Some(1.0 + f64::from(i) * 0.05),
+                output_per_1m: Some(5.0 + f64::from(i) * 0.2),
+                cache_read_per_1m: Some(0.1),
+                effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
+                    Some(1.0 + f64::from(i) * 0.05),
+                    Some(5.0 + f64::from(i) * 0.2),
+                    Some(0.1),
+                    "high",
+                ),
+                context_length: Some(200_000),
+                created_epoch_s: None,
+                supported_efforts: vec!["high".into()],
+                sources: vec!["openrouter".into()],
+            });
+            if let Some(pi_cli) = cache.detected_clis.iter_mut().find(|c| c.name == "pi") {
+                pi_cli.models.push(CliModelAccess {
+                    cli: "pi".to_string(),
+                    cli_model_id: format!("google/{key}"),
+                    canonical_key: key,
+                    supported_efforts: vec!["high".into()],
+                    provider_prefix: Some("google".into()),
+                });
+            }
+        }
+        let cfg = ModelRoutingConfig::default();
+        let rec = recommend_route(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: Some("pi".to_string()),
+                prompt_signals: None,
+            },
+            true,
+            false,
+            1_500,
+        );
+        assert!(
+            rec.alternatives.len() > 3 && rec.alternatives.len() <= 12,
+            "expected 4..=12 alternatives for Pi Roam intersection, got {}",
+            rec.alternatives.len()
+        );
+        let human = format_route_human(&rec);
+        let alt_bullet_count = human
+            .lines()
+            .filter(|line| line.starts_with("  - "))
+            .count();
+        assert_eq!(
+            alt_bullet_count, 3,
+            "human output should remain concise at 3 alternatives"
+        );
+    }
+
+    #[test]
+    fn catalog_pool_routes_without_local_clis_while_enforcing_allowlists() {
+        let mut cache = sample_cache();
+        cache.detected_clis.clear();
+        let mut cfg = ModelRoutingConfig::default();
+
+        // 1. Even with zero detected local CLIs, catalog_pool routes allowed Band-1 Google workhorse.
+        let rec = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            RouteContext {
+                health: None,
+                active_harness: Some("pi-roam"),
+                cache_hit: true,
+                stale_fallback: false,
+                now_epoch_s: 1_500,
+                catalog_pool: true,
+            },
+        );
+        assert_eq!(
+            rec.recommended.as_ref().map(|r| r.canonical_key.as_str()),
+            Some("gemini-helium")
+        );
+
+        // 2. Denied model in `[model_routing]` is strictly excluded in catalog_pool mode.
+        cfg.denied_models.push("*helium*".to_string());
+        let after_deny = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            RouteContext {
+                health: None,
+                active_harness: Some("pi-roam"),
+                cache_hit: true,
+                stale_fallback: false,
+                now_epoch_s: 1_500,
+                catalog_pool: true,
+            },
+        );
+        assert_ne!(
+            after_deny
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("gemini-helium")
+        );
+
+        // 3. Denied `pi` CLI blocks `pi-roam` catalog_pool routing cleanly.
+        let mut deny_pi = ModelRoutingConfig::default();
+        deny_pi.denied_clis.push("pi".to_string());
+        let denied = recommend_route_with_context(
+            &cache,
+            &deny_pi,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                task: Some(RoutingTask::Bugfix),
+                current_model: Some("google/gemini-4-neon".to_string()),
+                stuck_attempts: 0,
+                need_alt: false,
+                same_family: false,
+                cli_filter: None,
+                prompt_signals: None,
+            },
+            RouteContext {
+                health: None,
+                active_harness: Some("pi-roam"),
+                cache_hit: true,
+                stale_fallback: false,
+                now_epoch_s: 1_500,
+                catalog_pool: true,
+            },
+        );
+        assert!(denied.recommended.is_none());
+        assert_eq!(denied.cli.as_deref(), Some("unavailable"));
     }
 }

@@ -26,8 +26,9 @@ use fireclick_cli::mcp::run_mcp_stdio_with_overrides;
 use fireclick_cli::model_routing::{
     RouteContext, RouteRequest, RoutingAxis, RoutingRole, RoutingTask, available_summary_json,
     clear_provider_failure, cluster_variants_into_bands, format_available_human,
-    format_bands_table, format_route_human, load_or_refresh_model_bands, load_provider_health,
-    provider_health_status_json, recommend_route_with_context, record_provider_failure,
+    format_bands_table, format_route_human, load_cached_model_bands, load_or_refresh_model_bands,
+    load_provider_health, provider_health_status_json, recommend_route_with_context,
+    record_provider_failure,
 };
 use fireclick_cli::ops::{CallerOrigin, SkillOp, SkillOut};
 use fireclick_cli::runtime::{
@@ -899,6 +900,12 @@ enum ModelsCommand {
         /// Force refreshing the 4-hour model-bands cache from live upstream sources.
         #[arg(long)]
         refresh: bool,
+        /// Read only the local `model-bands.json` cache (zero network, zero subprocess discovery).
+        #[arg(long, conflicts_with = "refresh")]
+        cache_only: bool,
+        /// Route over all user-allowed cached catalog models without requiring a matching local CLI binary (for multi-provider harnesses like Pi Roam that intersect against their own authenticated models).
+        #[arg(long)]
+        catalog_pool: bool,
     },
     /// Show dynamically clustered Pareto model bands (`band0-apex`, `band1-workhorse`, `band2-scout`, `band3-micro`).
     Bands {
@@ -2617,6 +2624,8 @@ fn run_models_command(
             same_family,
             harness,
             refresh,
+            cache_only,
+            catalog_pool,
         } => {
             if need_alt && same_family {
                 return Err(CliError::Usage(
@@ -2676,8 +2685,11 @@ fn run_models_command(
                 }
                 None => None,
             };
-            let (cache, cache_hit, stale_fallback) =
-                load_or_refresh_model_bands(&config, &home, refresh)?;
+            let (cache, cache_hit, stale_fallback) = if cache_only {
+                load_cached_model_bands(&config, &home)
+            } else {
+                load_or_refresh_model_bands(&config, &home, refresh)?
+            };
             let now_s = jiff::Timestamp::now().as_second();
             let provider_health = load_provider_health(&home);
             let detected_harness = fireclick_cli::runtime::detect_active_harness_id();
@@ -2706,6 +2718,7 @@ fn run_models_command(
                     cache_hit,
                     stale_fallback,
                     now_epoch_s: now_s,
+                    catalog_pool,
                 },
             );
             if as_json {

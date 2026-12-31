@@ -7,9 +7,11 @@ import { type Context, contribute, defineFacet, withCancel } from "@earendil-wor
 import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   CompactionTask,
+  clampThinkingLevel,
   defineExtension,
   GenerationTask,
   hook,
+  type JsonObject,
   ToolTask,
   WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
@@ -36,6 +38,8 @@ export default defineFacet((host) => {
       sessionId,
       memoKey: TURN_BRIEF_MEMO,
       withCancel,
+      clampThinkingLevel: (model, level) =>
+        clampThinkingLevel(model as Parameters<typeof clampThinkingLevel>[0], level),
       resolveEnv: async (conversationId, context) => {
         const open = harnesses.value;
         if (open === undefined || open.closing) return undefined;
@@ -67,7 +71,11 @@ export default defineFacet((host) => {
             },
           }),
           hook(ToolTask, {
-            beforeTool: async (call, api, context) => bridge.beforeTool(call, api, context),
+            beforeTool: async (call, api, context) => {
+              const res = await bridge.beforeTool(call, api, context);
+              if (res === undefined) return undefined;
+              return res as { readonly arguments?: JsonObject; readonly block?: string };
+            },
             afterTool: async (call, result, api, context) => {
               const updated = await bridge.afterTool(
                 call,

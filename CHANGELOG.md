@@ -2,6 +2,20 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.11.0]
+
+### Added
+- **Native Pi Roam Automatic Subagent Model Routing (`plugins/pi-roam/{core,worker}.ts`, `model_routing.rs`, `main.rs`):**
+  - Intercepts `pi__subagents__tools__spawn` in `ToolTask.beforeTool` (including nested Code Mode calls) whenever `model` is omitted or `null` and populates `{ provider, model, thinking }` before subagent Turn 1 (100% KV-cache safe, zero extra turns, preserving explicit non-null `model` overrides and `FIRECLICK_PI_ROAM_AUTOROUTE=0` opt-out).
+  - Added `--cache-only` (zero-network, zero-subprocess `<15 ms` lookup) and `--catalog-pool` (routes across user-allowed cached catalog models for multi-provider harnesses that intersect against their own authenticated models) to `fireclick models route`, expanded JSON `alternatives` from `3` to `12` (keeping human output concise at `3`), and normalized `pi-roam`/`roam` aliases.
+  - Intersects Fireclick's Pareto-ranked candidates directly against Pi Roam's live `api.models.getAvailable()` and `api.models.getModel(provider, id)`, prefers parent/direct providers over aggregators, enforces cross-family separation for `critic` roles, avoids accidental cost upgrades on bounded roles, and clamps reasoning levels via `clampThinkingLevel`.
+- **Harness-Aware Worker & Verifier Subagent Routing (`crates/fireclick-cli/src/{hooks,model_routing}.rs`, `skills/delegate/SKILL.md`, `plugins/antigravity/rules/AGENTS.md`, `references/model-routing.md`):**
+  - Extended `PreToolUse` `advise_subagent_model_route` to bounded `worker`/`executor`/`implementer`/generic subagents and Pi Roam's `pi__subagents__tools__spawn`, scoping in-family roles (`scout`, `verifier`, `executor`) to the active harness CLI with automatic provider-health cooldown failover, keeping cross-family separation for `critic`, and skipping already-affordable Band-1/2 models and legitimate Band-0 `architect`/`director` roles.
+  - Upgraded `antigravity_subagent_spec` so Band-1 Google workhorses emit explicit affordable Antigravity `Model` tiers (`Gemini Helium (High|XHigh|Medium|Low)`, `Gemini Hydrogen (...)`, `flash`, `flash_lite`) instead of silently falling back to Band-0 `inherit`, while strictly respecting `[model_routing]` allow/deny lists.
+
+### Fixed
+- **Pi & OpenCode Subprocess Discovery Cache Poisoning (`crates/fireclick-cli/src/model_routing.rs`):** Raised `CLI_DISCOVERY_TIMEOUT_MS` from `3_000 ms` to `8_000 ms` and preserved prior cached subprocess model lists (`pi --list-models`, `opencode models`) whenever a fresh probe transiently returns empty for an unchanged binary path and mtime, preventing 4-hour zero-model cache poisoning.
+
 ## [0.10.0]
 
 ### Added
