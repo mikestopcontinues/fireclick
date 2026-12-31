@@ -2670,6 +2670,17 @@ fn run_models_command(
             } else {
                 free_text_task_prompt
             };
+            if cache_only
+                && prompt_text
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return Err(CliError::Usage(
+                    "`--cache-only` guarantees zero network/subprocess execution and cannot be combined with `--prompt`, `--prompt-file`, or free-text `--task`; pass explicit `--role` and `--task` values."
+                        .to_string(),
+                ));
+            }
             let home = FireclickHome::resolve()?;
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
             let prompt_signals = match prompt_text

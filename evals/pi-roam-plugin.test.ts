@@ -1912,6 +1912,28 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       }),
       "executor",
     );
+    // Token-boundary regressions: incidental substrings MUST NOT misclassify workers.
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "preview-worker",
+        task: "Render preview pane",
+      }),
+      "executor",
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "implement-critical-fix",
+        task: "Fix critical timeout",
+      }),
+      "executor",
+    );
+    assert.equal(
+      classifyRoamSubagentRole({
+        name: "leaderboard-ui",
+        task: "Build leaderboard table",
+      }),
+      "executor",
+    );
 
     // 2. Normalization & family inference helpers.
     assert.equal(normalizeRoamModelKey("google/gemini-4-hydrogen:free"), "gemini-4-hydrogen");
@@ -2086,6 +2108,186 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       provider: "openrouter",
       model: "google/gemini-helium",
       thinking: "high",
+    });
+
+    // 8. Concrete policy enforcement rejects `*preview*` concrete models even if normalized key
+    //    matches base `gemini-helium`, AND rejects provider-qualified `openrouter/*` denials!
+    const previewOnlyPool: RoamAvailableModel[] = [
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-4-neon",
+        reasoning: true,
+        cost: { input: 3.0, output: 15.0, cacheRead: 0.15 },
+      },
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-helium-preview",
+        reasoning: true,
+        cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+      },
+    ];
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+          policy: { denied_models: ["*preview*"], allowed_models: [], allowed_families: [] },
+        },
+        "executor",
+        previewOnlyPool,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "policy denied_models=*preview* must reject concrete gemini-helium-preview",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        previewOnlyPool,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "even without policy, unverified -preview concrete model must not match base canonical_key",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+          policy: { denied_models: ["openrouter/*"], allowed_models: [], allowed_families: [] },
+        },
+        "executor",
+        [
+          {
+            provider: "openrouter",
+            id: "google/gemini-helium",
+            reasoning: true,
+            cost: { input: 1.5, output: 7.5, cacheRead: 0.075 },
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "provider-qualified denial openrouter/* must reject openrouter/google/gemini-helium",
+    );
+
+    // 9. Critic fails closed when parent model metadata is missing or family is unknown!
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gpt-6-3-astra",
+            family: "openai",
+            effort: "max",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        available,
+        undefined,
+      ),
+      null,
+      "critic must fail closed when parent model is undefined",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gpt-6-3-astra",
+            family: "openai",
+            effort: "max",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        available,
+        { provider: "custom", modelId: "mystery-model" },
+      ),
+      null,
+      "critic must fail closed when parent family is unknown",
+    );
+
+    // 10. Zero-cost subscription parent NEVER switches to a paid metered OpenRouter provider,
+    //     while a zero-cost candidate on the subscription provider IS eligible!
+    const zeroSubParentAndPaidOpenRouter: RoamAvailableModel[] = [
+      {
+        provider: "google-ai-ultra",
+        id: "gemini-4-neon",
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0 },
+      },
+      {
+        provider: "openrouter",
+        id: "google/gemini-helium",
+        reasoning: true,
+        cost: { input: 15.0, output: 60.0, cacheRead: 1.5 },
+      },
+    ];
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          recommended: {
+            canonical_key: "gemini-helium",
+            family: "google",
+            effort: "xhigh",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "executor",
+        zeroSubParentAndPaidOpenRouter,
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "zero-cost subscription parent must never auto-switch to paid metered provider",
+    );
+    const zeroSubWithZeroHelium = selectRoamModelChoiceFromRoute(
+      {
+        recommended: {
+          canonical_key: "gemini-helium",
+          family: "google",
+          effort: "xhigh",
+          sources: ["openrouter"],
+        },
+        alternatives: [],
+      },
+      "executor",
+      [
+        ...zeroSubParentAndPaidOpenRouter,
+        {
+          provider: "google-ai-ultra",
+          id: "gemini-helium",
+          reasoning: true,
+          cost: { input: 0, output: 0, cacheRead: 0 },
+        },
+      ],
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+    );
+    assert.deepEqual(zeroSubWithZeroHelium, {
+      provider: "google-ai-ultra",
+      model: "gemini-helium",
+      thinking: "xhigh",
     });
   });
 
@@ -2437,6 +2639,164 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         undefined,
       );
       assert.equal(disabledRes, undefined);
+
+      // 7. Missing parent metadata fails closed for critic (no rewrite, zero `models route` call).
+      const argvsBeforeMissingParent = seenArgvs.length;
+      const missingParentApi: RoamHookApiLike<undefined> = {
+        ...createMockHookApi("task-missing-parent", "conv-missing-parent"),
+        agent: async () => ({ model: undefined }),
+        models: {
+          getAvailable: async () => availableModels,
+          getModel: (p, id) => availableModels.find((m) => m.provider === p && m.id === id),
+        },
+      };
+      const missingParentCritic = await bridge.beforeTool(
+        {
+          id: "spawn-critic-no-parent",
+          name: "pi__subagents__tools__spawn",
+          arguments: {
+            name: "review-diff",
+            task: "Security review of diff",
+            model: null,
+          },
+        },
+        missingParentApi,
+        undefined,
+      );
+      assert.equal(missingParentCritic, undefined);
+      assert.equal(
+        seenArgvs.slice(argvsBeforeMissingParent).some((a) => a.includes("route")),
+        false,
+        "critic with missing parent model must fail closed before invoking models route",
+      );
+
+      // 8. Stalled `getAvailable` respects `autoRouteMs` deadline AND throwing `getModel` is
+      //    isolated so `PreToolUse` still executes cleanly!
+      let hookRanAfterThrow = false;
+      const guardStarter: RoamMachineProcessStarter<undefined> = {
+        start: async (_env, options) => {
+          let resolveExit!: (code: number) => void;
+          const exited = new Promise<number>((res) => {
+            resolveExit = res;
+          });
+          return {
+            write(_data) {},
+            closeStdin() {
+              if (options.argv.includes("hook")) {
+                hookRanAfterThrow = true;
+                options.onStdout(
+                  new TextEncoder().encode(
+                    JSON.stringify({
+                      hookSpecificOutput: {
+                        permissionDecision: "deny",
+                        permissionDecisionReason: "blocked by policy after registry failure",
+                      },
+                    }),
+                  ),
+                );
+              } else {
+                options.onStdout(
+                  new TextEncoder().encode(
+                    JSON.stringify({
+                      recommended: {
+                        canonical_key: "gemini-helium",
+                        family: "google",
+                        effort: "high",
+                        sources: ["openrouter"],
+                      },
+                      alternatives: [],
+                    }),
+                  ),
+                );
+              }
+              resolveExit(0);
+            },
+            close() {
+              resolveExit(-1);
+            },
+            exited,
+          };
+        },
+      };
+      const boundedBridge = new FireclickRoamBridge<undefined>({
+        sessionId: "roam-bounded",
+        memoKey: "fireclick.harness.turn-brief",
+        resolveEnv: async () => env,
+        getStarter: () => guardStarter,
+        timeouts: { autoRouteMs: 40, beforeToolMs: 500 },
+        autoRoute: true,
+      });
+      const stalledRegistryApi: RoamHookApiLike<undefined> = {
+        ...createMockHookApi("task-stall", "conv-stall", {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        }),
+        models: {
+          getAvailable: () => new Promise<readonly RoamAvailableModel[]>(() => {}),
+        },
+      };
+      const t0 = Date.now();
+      const stallRes = await boundedBridge.beforeTool(
+        {
+          id: "spawn-stalled-reg",
+          name: "pi__subagents__tools__spawn",
+          arguments: { name: "fix-auth", task: "Fix bug", model: null },
+        },
+        stalledRegistryApi,
+        undefined,
+      );
+      const stallElapsedMs = Date.now() - t0;
+      assert.ok(
+        stallElapsedMs < 400,
+        `stalled getAvailable must respect autoRouteMs deadline, took ${String(stallElapsedMs)}ms`,
+      );
+      assert.deepEqual(stallRes, { block: "blocked by policy after registry failure" });
+      assert.equal(hookRanAfterThrow, true);
+
+      hookRanAfterThrow = false;
+      const throwingGetModelApi: RoamHookApiLike<undefined> = {
+        ...createMockHookApi("task-throw", "conv-throw", {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        }),
+        models: {
+          getAvailable: async () => availableModels,
+          getModel: () => {
+            throw new Error("registry boom");
+          },
+        },
+      };
+      const throwRes = await boundedBridge.beforeTool(
+        {
+          id: "spawn-throw-reg",
+          name: "pi__subagents__tools__spawn",
+          arguments: { name: "fix-auth", task: "Fix bug", model: null },
+        },
+        throwingGetModelApi,
+        undefined,
+      );
+      assert.deepEqual(throwRes, { block: "blocked by policy after registry failure" });
+      assert.equal(hookRanAfterThrow, true);
+
+      // 9. Real compiled CLI `--cache-only --prompt` fails cleanly (forbids online classification),
+      //    and `--cache-only` under empty PATH marks `cache_hit: false` and drops missing CLIs.
+      const cacheOnlyPrompt = spawnSync(
+        fcBin,
+        ["--cwd", repo, "models", "route", "--cache-only", "--prompt", "debug race", "--json"],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.notEqual(cacheOnlyPrompt.status, 0, "--cache-only --prompt must be rejected");
+      assert.match(cacheOnlyPrompt.stderr, /--cache-only/);
+
+      const cacheOnlyEmptyPath = spawnSync(
+        fcBin,
+        ["--cwd", repo, "models", "route", "--role", "executor", "--cache-only", "--json"],
+        { cwd: repo, env: { ...envVars, PATH: "" }, encoding: "utf8" },
+      );
+      assert.equal(cacheOnlyEmptyPath.status, 0, cacheOnlyEmptyPath.stderr);
+      const emptyPathJson = JSON.parse(cacheOnlyEmptyPath.stdout) as Record<string, unknown>;
+      assert.equal(emptyPathJson["cache_hit"], false);
+      assert.equal(emptyPathJson["stale_fallback"], true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

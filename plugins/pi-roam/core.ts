@@ -473,116 +473,295 @@ function isReadOnlyRoamToolsAllowlist(rawTools: unknown): boolean {
   );
 }
 
+export interface RoamRoutePolicy {
+  readonly allowed_models?: readonly string[] | undefined;
+  readonly denied_models?: readonly string[] | undefined;
+  readonly allowed_families?: readonly string[] | undefined;
+}
+
+export function globMatchesCaseInsensitive(pattern: string, text: string): boolean {
+  const pat = Array.from(pattern.trim().toLowerCase());
+  const txt = Array.from(text.trim().toLowerCase());
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < txt.length) {
+    if (pi < pat.length && (pat[pi] === "?" || pat[pi] === txt[ti])) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pat.length && pat[pi] === "*") {
+      starIdx = pi;
+      matchIdx = ti;
+      pi += 1;
+    } else if (starIdx >= 0) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === "*") {
+    pi += 1;
+  }
+  return pi === pat.length;
+}
+
+function parseRoutePolicy(raw: unknown): RoamRoutePolicy | undefined {
+  if (!isRecord(raw)) return undefined;
+  const toStringList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  return {
+    allowed_models: toStringList(raw["allowed_models"]),
+    denied_models: toStringList(raw["denied_models"]),
+    allowed_families: toStringList(raw["allowed_families"]),
+  };
+}
+
+function isConcreteRoamModelAllowedByPolicy(
+  model: RoamAvailableModel,
+  policy: RoamRoutePolicy | undefined,
+): boolean {
+  if (policy === undefined) return true;
+  const fullId = `${model.provider}/${model.id}`.trim().toLowerCase();
+  const rawId = model.id.trim().toLowerCase();
+  const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
+  const normKey = normalizeRoamModelKey(model.id);
+  const candidates = [fullId, rawId, shortId, normKey].filter((c) => c.length > 0);
+
+  const deniedModels = policy.denied_models ?? [];
+  if (
+    deniedModels.some((pat) => candidates.some((cand) => globMatchesCaseInsensitive(pat, cand)))
+  ) {
+    return false;
+  }
+
+  const allowedModels = policy.allowed_models ?? [];
+  if (
+    allowedModels.length > 0 &&
+    !allowedModels.some((pat) =>
+      [fullId, rawId, shortId].some((cand) => globMatchesCaseInsensitive(pat, cand)),
+    )
+  ) {
+    return false;
+  }
+
+  const allowedFamilies = policy.allowed_families ?? [];
+  if (allowedFamilies.length > 0) {
+    const fam = inferRoamModelFamily(model.provider, model.id);
+    if (!allowedFamilies.some((pat) => globMatchesCaseInsensitive(pat, fam))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function splitAlnumTokens(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length > 0);
+}
+
+function hasAnyToken(tokens: readonly string[], targets: ReadonlySet<string>): boolean {
+  return tokens.some((tok) => targets.has(tok));
+}
+
+function hasAdjacentTokens(tokens: readonly string[], first: string, second: string): boolean {
+  for (let i = 0; i + 1 < tokens.length; i += 1) {
+    if (tokens[i] === first && tokens[i + 1] === second) return true;
+  }
+  return false;
+}
+
+const CRITIC_ROLE_TOKENS = new Set<string>([
+  "critic",
+  "critics",
+  "validator",
+  "validators",
+  "auditor",
+  "auditors",
+  "reviewer",
+  "reviewers",
+  "review",
+  "reviews",
+  "audit",
+  "audits",
+  "security",
+  "skeptic",
+  "skeptics",
+]);
+
+const APEX_ROLE_TOKENS = new Set<string>([
+  "architect",
+  "architects",
+  "architecture",
+  "planner",
+  "planners",
+  "director",
+  "directors",
+  "lead",
+  "leads",
+]);
+
+const VERIFIER_ROLE_TOKENS = new Set<string>([
+  "verifier",
+  "verifiers",
+  "verify",
+  "verification",
+  "tester",
+  "testers",
+  "test",
+  "tests",
+  "testing",
+  "qa",
+  "probe",
+  "probes",
+]);
+
+const SCOUT_ROLE_TOKENS = new Set<string>([
+  "research",
+  "researcher",
+  "researchers",
+  "scout",
+  "scouts",
+  "explore",
+  "explorer",
+  "explorers",
+  "search",
+  "survey",
+  "readonly",
+]);
+
+const EXECUTOR_ROLE_TOKENS = new Set<string>([
+  "worker",
+  "workers",
+  "executor",
+  "executors",
+  "implement",
+  "implementer",
+  "implementers",
+  "editor",
+  "editors",
+  "builder",
+  "builders",
+  "fixer",
+  "fixers",
+  "engineer",
+  "engineers",
+]);
+
 /**
- * Classifies a `pi__subagents__tools__spawn` invocation into a Pareto routing role.
- * Returns `null` for top-level architectural/director roles that should inherit Band-0.
+ * Classifies a `pi__subagents__tools__spawn` invocation into a Pareto routing role using
+ * token-boundary matching (preventing incidental substrings like `preview`, `critical`, or
+ * `leaderboard` from misclassifying workers). Returns `null` for top-level architectural/director
+ * roles that should inherit Band-0.
  */
 export function classifyRoamSubagentRole(
   args: Readonly<Record<string, unknown>>,
 ): RoamSubagentRole | null {
-  const nameRaw = typeof args["name"] === "string" ? args["name"].trim().toLowerCase() : "";
-  const taskRaw = typeof args["task"] === "string" ? args["task"].trim().toLowerCase() : "";
+  const nameTokens = typeof args["name"] === "string" ? splitAlnumTokens(args["name"]) : [];
+  const taskTokens = typeof args["task"] === "string" ? splitAlnumTokens(args["task"]) : [];
 
-  if (
-    nameRaw.includes("critic") ||
-    nameRaw.includes("validator") ||
-    nameRaw.includes("auditor") ||
-    nameRaw.includes("reviewer") ||
-    nameRaw.includes("review") ||
-    nameRaw.includes("audit") ||
-    nameRaw.includes("security") ||
-    nameRaw.includes("skeptic")
-  ) {
+  if (hasAnyToken(nameTokens, CRITIC_ROLE_TOKENS)) {
     return "critic";
   }
-  if (
-    nameRaw.includes("architect") ||
-    nameRaw.includes("planner") ||
-    nameRaw.includes("director") ||
-    nameRaw.includes("lead")
-  ) {
+  if (hasAnyToken(nameTokens, APEX_ROLE_TOKENS)) {
     return null;
   }
-  if (
-    nameRaw.includes("verif") ||
-    nameRaw.includes("test") ||
-    nameRaw.includes("qa") ||
-    nameRaw.includes("probe")
-  ) {
+  if (hasAnyToken(nameTokens, VERIFIER_ROLE_TOKENS)) {
     return "verifier";
   }
-  if (
-    nameRaw.includes("research") ||
-    nameRaw.includes("scout") ||
-    nameRaw.includes("explore") ||
-    nameRaw.includes("search") ||
-    nameRaw.includes("survey") ||
-    nameRaw.includes("read-only") ||
-    nameRaw.includes("read only")
-  ) {
+  if (hasAnyToken(nameTokens, SCOUT_ROLE_TOKENS) || hasAdjacentTokens(nameTokens, "read", "only")) {
     return "scout";
   }
-  if (
-    nameRaw.includes("worker") ||
-    nameRaw.includes("executor") ||
-    nameRaw.includes("implementer") ||
-    nameRaw.includes("editor") ||
-    nameRaw.includes("builder") ||
-    nameRaw.includes("fixer") ||
-    nameRaw.includes("engineer")
-  ) {
+  if (hasAnyToken(nameTokens, EXECUTOR_ROLE_TOKENS)) {
     return "executor";
   }
 
-  if (
-    taskRaw.includes("critic") ||
-    taskRaw.includes("security") ||
-    taskRaw.includes("review") ||
-    taskRaw.includes("audit") ||
-    taskRaw.includes("validator") ||
-    taskRaw.includes("skeptic")
-  ) {
+  if (hasAnyToken(taskTokens, CRITIC_ROLE_TOKENS)) {
     return "critic";
   }
   if (isReadOnlyRoamToolsAllowlist(args["tools"])) {
     return "scout";
   }
-  if (taskRaw.includes("verif") || taskRaw.includes("test")) {
+  if (hasAnyToken(taskTokens, VERIFIER_ROLE_TOKENS)) {
     return "verifier";
   }
-  if (
-    taskRaw.includes("research") ||
-    taskRaw.includes("scout") ||
-    taskRaw.includes("explore") ||
-    taskRaw.includes("search") ||
-    taskRaw.includes("survey") ||
-    taskRaw.includes("read-only") ||
-    taskRaw.includes("read only")
-  ) {
+  if (hasAnyToken(taskTokens, SCOUT_ROLE_TOKENS) || hasAdjacentTokens(taskTokens, "read", "only")) {
     return "scout";
   }
   return "executor";
 }
 
-function computeRoamEffectiveCost(model: RoamAvailableModel | undefined): number | undefined {
+type RoamCostState =
+  | { readonly kind: "zero" }
+  | { readonly kind: "paid"; readonly effPer1m: number }
+  | { readonly kind: "unknown" };
+
+function classifyRoamEffectiveCost(model: RoamAvailableModel | undefined): RoamCostState {
   const cost = model?.cost;
-  if (cost === undefined) return undefined;
-  const input = typeof cost.input === "number" && Number.isFinite(cost.input) ? cost.input : undefined;
-  if (input === undefined || input <= 0) return undefined;
+  if (cost === undefined) return { kind: "unknown" };
+  const input =
+    typeof cost.input === "number" && Number.isFinite(cost.input) && cost.input >= 0
+      ? cost.input
+      : undefined;
+  if (input === undefined) return { kind: "unknown" };
   const output =
-    typeof cost.output === "number" && Number.isFinite(cost.output) ? cost.output : input * 4;
+    typeof cost.output === "number" && Number.isFinite(cost.output) && cost.output >= 0
+      ? cost.output
+      : input * 4;
   const cacheRead =
-    typeof cost.cacheRead === "number" && Number.isFinite(cost.cacheRead)
+    typeof cost.cacheRead === "number" && Number.isFinite(cost.cacheRead) && cost.cacheRead >= 0
       ? cost.cacheRead
       : input * 0.1;
   const eff = 0.8 * cacheRead + 0.1 * input + 0.1 * output;
-  return Number.isFinite(eff) && eff > 0 ? eff : undefined;
+  if (!Number.isFinite(eff) || eff < 0) return { kind: "unknown" };
+  return eff === 0 ? { kind: "zero" } : { kind: "paid", effPer1m: eff };
+}
+
+function isCostEligibleForBoundedRole(
+  parentCost: RoamCostState,
+  candidateCost: RoamCostState,
+  sameProvider: boolean,
+): boolean {
+  if (parentCost.kind === "zero") {
+    // Never automatically migrate a zero-cost/subscription parent to a metered or unknown-cost provider.
+    return candidateCost.kind === "zero";
+  }
+  if (parentCost.kind === "paid") {
+    if (candidateCost.kind === "zero") return true;
+    if (candidateCost.kind === "paid") {
+      return candidateCost.effPer1m <= parentCost.effPer1m * 1.05;
+    }
+    return sameProvider;
+  }
+  // Parent cost is unknown: only allow known zero-cost or staying on the same billing provider.
+  return candidateCost.kind === "zero" || sameProvider;
+}
+
+function isStrictNonPreviewMatch(rawModelId: string, canonicalKey: string): boolean {
+  let s = rawModelId.trim().toLowerCase().replace(/^~+/, "");
+  const slashIdx = s.lastIndexOf("/");
+  if (slashIdx >= 0) s = s.slice(slashIdx + 1);
+  const colonIdx = s.indexOf(":");
+  if (colonIdx >= 0) s = s.slice(0, colonIdx);
+  for (const suffix of EFFORT_SUFFIXES) {
+    if (s.endsWith(suffix)) {
+      s = s.slice(0, s.length - suffix.length);
+      break;
+    }
+  }
+  const strictNorm = s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return strictNorm === canonicalKey;
 }
 
 /**
  * Intersects Fireclick's Pareto-ranked `[recommended, ...alternatives]` against Pi Roam's live
- * authenticated `availableModels`, preferring parent/direct providers, enforcing cross-family
- * isolation for critics, avoiding accidental cost upgrades on bounded roles, and clamping thinking.
+ * authenticated `availableModels`, enforcing concrete policy allow/deny rules, failing closed on
+ * critic independence when parent metadata is missing/unknown, protecting zero-cost/subscription
+ * parents from metered billing switches, and clamping thinking.
  */
 export function selectRoamModelChoiceFromRoute(
   route: unknown,
@@ -598,6 +777,18 @@ export function selectRoamModelChoiceFromRoute(
 ): RoamModelChoice | null {
   if (!isRecord(route) || availableModels.length === 0) return null;
 
+  const currentFamily =
+    currentModel !== undefined
+      ? inferRoamModelFamily(currentModel.provider, currentModel.modelId)
+      : "other";
+  // Fail closed for critics: require positive identification of parent family before auto-routing.
+  if (role === "critic" && (currentModel === undefined || currentFamily === "other")) {
+    return null;
+  }
+  const requireCrossFamily = role === "critic";
+
+  const policy = parseRoutePolicy(route["policy"]);
+
   const candidates: Record<string, unknown>[] = [];
   if (isRecord(route["recommended"])) {
     candidates.push(route["recommended"]);
@@ -611,16 +802,20 @@ export function selectRoamModelChoiceFromRoute(
   }
   if (candidates.length === 0) return null;
 
-  const currentFamily =
-    currentModel !== undefined
-      ? inferRoamModelFamily(currentModel.provider, currentModel.modelId)
-      : "other";
-  const requireCrossFamily = role === "critic" && currentFamily !== "other";
+  const safeGetModel = (provider: string, id: string): RoamAvailableModel | undefined => {
+    if (options?.getModel === undefined) return undefined;
+    try {
+      return options.getModel(provider, id);
+    } catch {
+      return undefined;
+    }
+  };
 
   const verifiedPool = availableModels.filter((m) => {
     if (m.provider.trim().length === 0 || m.id.trim().length === 0) return false;
+    if (!isConcreteRoamModelAllowedByPolicy(m, policy)) return false;
     if (options?.getModel !== undefined) {
-      return options.getModel(m.provider, m.id) !== undefined;
+      return safeGetModel(m.provider, m.id) !== undefined;
     }
     return true;
   });
@@ -628,14 +823,14 @@ export function selectRoamModelChoiceFromRoute(
 
   const parentModelObj =
     currentModel !== undefined
-      ? (options?.getModel?.(currentModel.provider, currentModel.modelId) ??
-        verifiedPool.find(
+      ? (safeGetModel(currentModel.provider, currentModel.modelId) ??
+        availableModels.find(
           (m) =>
             m.provider.toLowerCase() === currentModel.provider.toLowerCase() &&
             m.id.toLowerCase() === currentModel.modelId.toLowerCase(),
         ))
       : undefined;
-  const parentEffCost = computeRoamEffectiveCost(parentModelObj);
+  const parentCost = classifyRoamEffectiveCost(parentModelObj);
 
   const byKey = new Map<string, RoamAvailableModel[]>();
   const byExact = new Map<string, RoamAvailableModel>();
@@ -674,22 +869,37 @@ export function selectRoamModelChoiceFromRoute(
     const canonicalKey = normalizeRoamModelKey(canonicalRaw);
     if (canonicalKey.length === 0) continue;
 
-    const candFamilyRaw = typeof cand["family"] === "string" ? cand["family"].trim().toLowerCase() : "";
+    const candFamilyRaw =
+      typeof cand["family"] === "string" ? cand["family"].trim().toLowerCase() : "";
     const candFamily =
       candFamilyRaw.length > 0 ? candFamilyRaw : inferRoamModelFamily("", canonicalKey);
-    if (requireCrossFamily && candFamily !== "other" && candFamily === currentFamily) {
+    if (requireCrossFamily && (candFamily === "other" || candFamily === currentFamily)) {
       continue;
     }
 
     const matches: RoamAvailableModel[] = [];
     const seenExact = new Set<string>();
-    const addMatch = (m: RoamAvailableModel | undefined): void => {
+    const authorizedExplicitExact = new Set<string>();
+    const addMatch = (m: RoamAvailableModel | undefined, fromExplicitLaunch: boolean): void => {
       if (m === undefined) return;
       const exactKey = `${m.provider.toLowerCase()}/${m.id.toLowerCase()}`;
+      if (fromExplicitLaunch) {
+        authorizedExplicitExact.add(exactKey);
+      }
       if (seenExact.has(exactKey)) return;
       if (requireCrossFamily) {
         const fam = inferRoamModelFamily(m.provider, m.id);
         if (fam === "other" || fam === currentFamily) return;
+      }
+      // Without explicit launch authorization, never let a `-preview` concrete model satisfy a
+      // non-preview base canonical key when policy is absent (and policy already enforces globs).
+      if (
+        !fromExplicitLaunch &&
+        policy === undefined &&
+        !isStrictNonPreviewMatch(m.id, canonicalKey) &&
+        m.id.toLowerCase().includes("preview")
+      ) {
+        return;
       }
       seenExact.add(exactKey);
       matches.push(m);
@@ -700,21 +910,35 @@ export function selectRoamModelChoiceFromRoute(
       if (!isRecord(opt) || typeof opt["model_arg"] !== "string") continue;
       const arg = opt["model_arg"].trim().toLowerCase();
       if (arg.includes("/")) {
-        addMatch(byExact.get(arg));
+        addMatch(byExact.get(arg), true);
       }
     }
     for (const m of byKey.get(canonicalKey) ?? []) {
-      addMatch(m);
+      addMatch(m, false);
     }
     if (matches.length === 0) continue;
 
-    matches.sort((a, b) => providerRank(a.provider) - providerRank(b.provider));
+    matches.sort((a, b) => {
+      const strictA = isStrictNonPreviewMatch(a.id, canonicalKey) ? 0 : 1;
+      const strictB = isStrictNonPreviewMatch(b.id, canonicalKey) ? 0 : 1;
+      if (strictA !== strictB) return strictA - strictB;
+      const authA = authorizedExplicitExact.has(`${a.provider.toLowerCase()}/${a.id.toLowerCase()}`)
+        ? 0
+        : 1;
+      const authB = authorizedExplicitExact.has(`${b.provider.toLowerCase()}/${b.id.toLowerCase()}`)
+        ? 0
+        : 1;
+      if (authA !== authB) return authA - authB;
+      return providerRank(a.provider) - providerRank(b.provider);
+    });
 
     const desiredThinking = normalizeRoamThinkingLevel(effortRaw);
     for (const matched of matches) {
-      if (role !== "critic" && parentEffCost !== undefined) {
-        const matchedEffCost = computeRoamEffectiveCost(matched);
-        if (matchedEffCost !== undefined && matchedEffCost > parentEffCost * 1.05) {
+      if (role !== "critic" && currentModel !== undefined) {
+        const sameProvider =
+          matched.provider.toLowerCase() === currentModel.provider.toLowerCase();
+        const candCost = classifyRoamEffectiveCost(matched);
+        if (!isCostEligibleForBoundedRole(parentCost, candCost, sameProvider)) {
           continue;
         }
       }
@@ -1776,6 +2000,143 @@ export class FireclickRoamBridge<TContext = unknown> {
     return changed ? { messages: nextMessages } : undefined;
   }
 
+  async #resolveRoamSubagentModel(
+    call: RoamToolCall,
+    api: RoamHookApiLike<TContext>,
+    context: TContext,
+  ): Promise<{
+    readonly currentModel: { readonly provider: string; readonly modelId: string } | undefined;
+    readonly rewrittenArgs: Record<string, unknown> | undefined;
+  }> {
+    if (api.models === undefined) {
+      return { currentModel: undefined, rewrittenArgs: undefined };
+    }
+    const role = classifyRoamSubagentRole(call.arguments);
+    if (role === null) {
+      return { currentModel: undefined, rewrittenArgs: undefined };
+    }
+
+    const totalTimeoutMs = this.#runtime.timeouts?.autoRouteMs ?? 2_500;
+    if (totalTimeoutMs <= 0) {
+      return { currentModel: undefined, rewrittenArgs: undefined };
+    }
+
+    const deadlineAt = this.#now() + totalTimeoutMs;
+    const cancelHandle = this.#runtime.withCancel?.(context);
+    const opCtx = cancelHandle !== undefined ? cancelHandle.context : context;
+
+    let resolveDeadline!: (sentinel: typeof TIMEOUT_SENTINEL) => void;
+    const deadlinePromise = new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
+      resolveDeadline = resolve;
+    });
+    const timer = setTimeout(() => {
+      cancelHandle?.cancel(
+        new Error(`fireclick subagent autoroute timed out after ${String(totalTimeoutMs)}ms`),
+      );
+      resolveDeadline(TIMEOUT_SENTINEL);
+    }, totalTimeoutMs);
+
+    let currentModel: { readonly provider: string; readonly modelId: string } | undefined;
+    try {
+      try {
+        const agentOrTimeout = await raceWithDeadline(api.agent(opCtx), deadlinePromise);
+        if (agentOrTimeout === TIMEOUT_SENTINEL) {
+          return { currentModel: undefined, rewrittenArgs: undefined };
+        }
+        if (agentOrTimeout.model !== undefined) {
+          currentModel = agentOrTimeout.model;
+        }
+      } catch {
+        // Parent model metadata is advisory for non-critics; critics fail closed below.
+      }
+
+      // Fail closed for critics: never auto-route a critic without positive parent family proof.
+      if (
+        role === "critic" &&
+        (currentModel === undefined ||
+          inferRoamModelFamily(currentModel.provider, currentModel.modelId) === "other")
+      ) {
+        return { currentModel, rewrittenArgs: undefined };
+      }
+
+      let availableModels: readonly RoamAvailableModel[] = [];
+      try {
+        const availOrTimeout = await raceWithDeadline(api.models.getAvailable(), deadlinePromise);
+        if (availOrTimeout === TIMEOUT_SENTINEL) {
+          return { currentModel, rewrittenArgs: undefined };
+        }
+        availableModels = availOrTimeout;
+      } catch {
+        return { currentModel, rewrittenArgs: undefined };
+      }
+      if (availableModels.length === 0) {
+        return { currentModel, rewrittenArgs: undefined };
+      }
+
+      const remainingMs = Math.max(0, deadlineAt - this.#now());
+      if (remainingMs <= 0) {
+        return { currentModel, rewrittenArgs: undefined };
+      }
+
+      const routeArgs = [
+        "models",
+        "route",
+        "--role",
+        role,
+        "--cache-only",
+        "--catalog-pool",
+        "--harness",
+        "pi-roam",
+        "--json",
+      ];
+      if (currentModel !== undefined) {
+        routeArgs.push("--current-model", `${currentModel.provider}/${currentModel.modelId}`);
+      }
+      if (role === "critic") {
+        routeArgs.push("--need-alt");
+      }
+
+      const routeRes = await this.#runFireclickJson(
+        api.conversationId,
+        (binaryPath, cwd) => [binaryPath, "--cwd", cwd, ...routeArgs],
+        null,
+        remainingMs,
+        opCtx,
+      );
+      if (!routeRes.ok || routeRes.output === null) {
+        return { currentModel, rewrittenArgs: undefined };
+      }
+
+      const chosen = selectRoamModelChoiceFromRoute(
+        routeRes.output,
+        role,
+        availableModels,
+        currentModel,
+        {
+          getModel:
+            api.models.getModel !== undefined
+              ? (provider, id) => api.models?.getModel?.(provider, id)
+              : undefined,
+          clampThinkingLevel: this.#runtime.clampThinkingLevel,
+        },
+      );
+      if (chosen === null) {
+        return { currentModel, rewrittenArgs: undefined };
+      }
+      return {
+        currentModel,
+        rewrittenArgs: {
+          ...call.arguments,
+          model: chosen,
+        },
+      };
+    } catch {
+      return { currentModel, rewrittenArgs: undefined };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async beforeTool(
     call: RoamToolCall,
     api: RoamHookApiLike<TContext>,
@@ -1808,70 +2169,11 @@ export class FireclickRoamBridge<TContext = unknown> {
       (call.arguments["model"] === undefined || call.arguments["model"] === null) &&
       api.models !== undefined
     ) {
-      const role = classifyRoamSubagentRole(call.arguments);
-      if (role !== null) {
-        try {
-          const agent = await api.agent(context);
-          if (agent.model !== undefined) {
-            currentModel = agent.model;
-          }
-        } catch {
-          // Model metadata is advisory; proceed fail-open.
-        }
-        let availableModels: readonly RoamAvailableModel[] = [];
-        try {
-          availableModels = await api.models.getAvailable();
-        } catch {
-          availableModels = [];
-        }
-        if (availableModels.length > 0) {
-          const routeArgs = [
-            "models",
-            "route",
-            "--role",
-            role,
-            "--cache-only",
-            "--catalog-pool",
-            "--harness",
-            "pi-roam",
-            "--json",
-          ];
-          if (currentModel !== undefined) {
-            routeArgs.push("--current-model", `${currentModel.provider}/${currentModel.modelId}`);
-            if (role === "critic") {
-              routeArgs.push("--need-alt");
-            }
-          }
-          const routeRes = await this.#runFireclickJson(
-            api.conversationId,
-            (binaryPath, cwd) => [binaryPath, "--cwd", cwd, ...routeArgs],
-            null,
-            this.#runtime.timeouts?.autoRouteMs ?? 2_500,
-            context,
-          );
-          if (routeRes.ok && routeRes.output !== null) {
-            const chosen = selectRoamModelChoiceFromRoute(
-              routeRes.output,
-              role,
-              availableModels,
-              currentModel,
-              {
-                getModel:
-                  api.models.getModel !== undefined
-                    ? (provider, id) => api.models?.getModel?.(provider, id)
-                    : undefined,
-                clampThinkingLevel: this.#runtime.clampThinkingLevel,
-              },
-            );
-            if (chosen !== null) {
-              rewrittenArgs = {
-                ...call.arguments,
-                model: chosen,
-              };
-              effectiveArgs = rewrittenArgs;
-            }
-          }
-        }
+      const routed = await this.#resolveRoamSubagentModel(call, api, context);
+      currentModel = routed.currentModel;
+      if (routed.rewrittenArgs !== undefined) {
+        rewrittenArgs = routed.rewrittenArgs;
+        effectiveArgs = rewrittenArgs;
       }
     }
 

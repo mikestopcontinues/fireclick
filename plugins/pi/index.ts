@@ -2003,6 +2003,56 @@ export function createFireclickPiExtension(
         .replace(/^-+|-+$/g, "");
     };
 
+    const globMatchesCi = (pattern: string, text: string): boolean => {
+      const pat = Array.from(pattern.trim().toLowerCase());
+      const txt = Array.from(text.trim().toLowerCase());
+      let piIdx = 0;
+      let ti = 0;
+      let starIdx = -1;
+      let matchIdx = 0;
+      while (ti < txt.length) {
+        if (piIdx < pat.length && (pat[piIdx] === "?" || pat[piIdx] === txt[ti])) {
+          piIdx += 1;
+          ti += 1;
+        } else if (piIdx < pat.length && pat[piIdx] === "*") {
+          starIdx = piIdx;
+          matchIdx = ti;
+          piIdx += 1;
+        } else if (starIdx >= 0) {
+          piIdx = starIdx + 1;
+          matchIdx += 1;
+          ti = matchIdx;
+        } else {
+          return false;
+        }
+      }
+      while (piIdx < pat.length && pat[piIdx] === "*") piIdx += 1;
+      return piIdx === pat.length;
+    };
+
+    const isConcretePiModelAllowed = (m: PiModelLike, rec: Record<string, unknown>): boolean => {
+      const policy = isRecord(rec["policy"]) ? rec["policy"] : null;
+      if (policy === null) return true;
+      const denied = Array.isArray(policy["denied_models"])
+        ? policy["denied_models"].filter((x): x is string => typeof x === "string")
+        : [];
+      const allowed = Array.isArray(policy["allowed_models"])
+        ? policy["allowed_models"].filter((x): x is string => typeof x === "string")
+        : [];
+      const rawId = m.id.trim().toLowerCase();
+      const shortId = rawId.includes("/") ? rawId.slice(rawId.lastIndexOf("/") + 1) : rawId;
+      const fullId = m.provider !== undefined ? `${m.provider.toLowerCase()}/${rawId}` : rawId;
+      const candidates = [fullId, rawId, shortId, normalizeKey(rawId)].filter((c) => c.length > 0);
+      if (denied.some((p) => candidates.some((c) => globMatchesCi(p, c)))) return false;
+      if (
+        allowed.length > 0 &&
+        !allowed.some((p) => [fullId, rawId, shortId].some((c) => globMatchesCi(p, c)))
+      ) {
+        return false;
+      }
+      return true;
+    };
+
     const resolvePiModelFromRoute = (
       ctx: PiExtensionContext,
       rec: Record<string, unknown>,
@@ -2028,8 +2078,9 @@ export function createFireclickPiExtension(
         Array.isArray(ctx.scopedModels) && ctx.scopedModels.length > 0
           ? ctx.scopedModels.map((s) => s.model)
           : undefined;
-      const pool: readonly PiModelLike[] =
+      const rawPool: readonly PiModelLike[] =
         scoped ?? ctx.modelRegistry?.getAvailable?.() ?? ctx.modelRegistry?.getAll?.() ?? [];
+      const pool = rawPool.filter((m) => isConcretePiModelAllowed(m, rec));
 
       const matchInPool = (candidateArg: string): PiModelLike | undefined => {
         const slashIdx = candidateArg.indexOf("/");
@@ -2038,7 +2089,7 @@ export function createFireclickPiExtension(
           const id = candidateArg.slice(slashIdx + 1);
           if (scoped === undefined) {
             const direct = ctx.modelRegistry?.find?.(prov, id);
-            if (direct !== undefined) return direct;
+            if (direct !== undefined && isConcretePiModelAllowed(direct, rec)) return direct;
           }
           const exact = pool.find(
             (m) =>

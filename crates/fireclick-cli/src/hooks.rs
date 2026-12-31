@@ -14252,7 +14252,94 @@ fn is_read_only_tools_allowlist(tool_args: &Value) -> bool {
     })
 }
 
+fn split_alnum_tokens(raw: &str) -> Vec<&str> {
+    raw.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn has_any_token(tokens: &[&str], targets: &[&str]) -> bool {
+    tokens.iter().any(|tok| targets.contains(tok))
+}
+
+fn has_adjacent_tokens(tokens: &[&str], first: &str, second: &str) -> bool {
+    tokens.windows(2).any(|w| w[0] == first && w[1] == second)
+}
+
 fn classify_subagent_routing_role(tool_args: &Value) -> Option<crate::model_routing::RoutingRole> {
+    const CRITIC_TOKENS: &[&str] = &[
+        "critic",
+        "critics",
+        "validator",
+        "validators",
+        "auditor",
+        "auditors",
+        "reviewer",
+        "reviewers",
+        "review",
+        "reviews",
+        "audit",
+        "audits",
+        "security",
+        "skeptic",
+        "skeptics",
+    ];
+    const APEX_ROLE_TOKENS: &[&str] = &[
+        "architect",
+        "architects",
+        "architecture",
+        "planner",
+        "planners",
+        "director",
+        "directors",
+        "lead",
+        "leads",
+    ];
+    const VERIFIER_TOKENS: &[&str] = &[
+        "verifier",
+        "verifiers",
+        "verify",
+        "verification",
+        "tester",
+        "testers",
+        "test",
+        "tests",
+        "testing",
+        "qa",
+        "probe",
+        "probes",
+    ];
+    const SCOUT_TOKENS: &[&str] = &[
+        "research",
+        "researcher",
+        "researchers",
+        "scout",
+        "scouts",
+        "explore",
+        "explorer",
+        "explorers",
+        "search",
+        "survey",
+        "readonly",
+    ];
+    const EXECUTOR_TOKENS: &[&str] = &[
+        "worker",
+        "workers",
+        "executor",
+        "executors",
+        "implement",
+        "implementer",
+        "implementers",
+        "editor",
+        "editors",
+        "builder",
+        "builders",
+        "fixer",
+        "fixers",
+        "engineer",
+        "engineers",
+    ];
+
     let type_name_raw = tool_args
         .get("TypeName")
         .or_else(|| tool_args.get("subagent_type"))
@@ -14282,74 +14369,38 @@ fn classify_subagent_routing_role(tool_args: &Value) -> Option<crate::model_rout
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    // Strong role-label matches take precedence so incidental prompt words (e.g. "check security
-    // edge cases" inside an implementation worker prompt) never misclassify the role.
-    if role_raw.contains("critic")
-        || role_raw.contains("validator")
-        || role_raw.contains("auditor")
-        || role_raw.contains("reviewer")
-        || role_raw.contains("review")
-        || role_raw.contains("audit")
-        || role_raw.contains("security")
-        || role_raw.contains("skeptic")
-    {
+    let role_tokens = split_alnum_tokens(&role_raw);
+    let prompt_tokens = split_alnum_tokens(&prompt_raw);
+
+    // Strong token-boundary role matches take precedence so incidental prompt words (e.g.
+    // "preview-worker", "implement-critical-fix", "leaderboard") never misclassify the role.
+    if has_any_token(&role_tokens, CRITIC_TOKENS) {
         return Some(crate::model_routing::RoutingRole::Critic);
     }
-    if role_raw.contains("architect")
-        || role_raw.contains("planner")
-        || role_raw.contains("director")
-        || role_raw.contains("lead")
-    {
+    if has_any_token(&role_tokens, APEX_ROLE_TOKENS) {
         return None;
     }
-    if role_raw.contains("verif")
-        || role_raw.contains("test")
-        || role_raw.contains("qa")
-        || role_raw.contains("probe")
-    {
+    if has_any_token(&role_tokens, VERIFIER_TOKENS) {
         return Some(crate::model_routing::RoutingRole::Verifier);
     }
-    if role_raw.contains("research")
-        || role_raw.contains("scout")
-        || role_raw.contains("explore")
-        || role_raw.contains("search")
-        || role_raw.contains("survey")
-        || role_raw.contains("read-only")
-        || role_raw.contains("read only")
+    if has_any_token(&role_tokens, SCOUT_TOKENS)
+        || has_adjacent_tokens(&role_tokens, "read", "only")
     {
         return Some(crate::model_routing::RoutingRole::Scout);
     }
-    if role_raw.contains("worker")
-        || role_raw.contains("executor")
-        || role_raw.contains("implementer")
-        || role_raw.contains("editor")
-        || role_raw.contains("builder")
-        || role_raw.contains("fixer")
-        || role_raw.contains("engineer")
-    {
+    if has_any_token(&role_tokens, EXECUTOR_TOKENS) {
         return Some(crate::model_routing::RoutingRole::Executor);
     }
 
     // Fall back to prompt classification for generic roles (e.g. TypeName="self" or generic Task).
-    if prompt_raw.contains("critic")
-        || prompt_raw.contains("security")
-        || prompt_raw.contains("review")
-        || prompt_raw.contains("audit")
-        || prompt_raw.contains("validator")
-        || prompt_raw.contains("skeptic")
-    {
+    if has_any_token(&prompt_tokens, CRITIC_TOKENS) {
         Some(crate::model_routing::RoutingRole::Critic)
     } else if is_read_only_tools_allowlist(tool_args) {
         Some(crate::model_routing::RoutingRole::Scout)
-    } else if prompt_raw.contains("verif") || prompt_raw.contains("test") {
+    } else if has_any_token(&prompt_tokens, VERIFIER_TOKENS) {
         Some(crate::model_routing::RoutingRole::Verifier)
-    } else if prompt_raw.contains("research")
-        || prompt_raw.contains("scout")
-        || prompt_raw.contains("explore")
-        || prompt_raw.contains("search")
-        || prompt_raw.contains("survey")
-        || prompt_raw.contains("read-only")
-        || prompt_raw.contains("read only")
+    } else if has_any_token(&prompt_tokens, SCOUT_TOKENS)
+        || has_adjacent_tokens(&prompt_tokens, "read", "only")
     {
         Some(crate::model_routing::RoutingRole::Scout)
     } else {
@@ -14399,32 +14450,33 @@ fn advise_subagent_model_route(
         Some(_) => String::new(),
     };
 
-    let is_already_affordable = [
-        "flash",
-        "flash_lite",
-        "haiku",
-        "luna",
-        "helium",
-        "hydrogen",
-        "sonnet",
-        "sol",
-        "mini",
-    ]
-    .iter()
-    .any(|tok| requested_model.contains(tok));
+    // Use token boundaries so e.g. `mini` never matches inside `gemini` and `sol` never matches
+    // inside unrelated model names.
+    let req_tokens = split_alnum_tokens(&requested_model);
+    let is_already_affordable = has_any_token(
+        &req_tokens,
+        &[
+            "flash",
+            "flashlite",
+            "haiku",
+            "luna",
+            "helium",
+            "hydrogen",
+            "sonnet",
+            "sol",
+            "mini",
+        ],
+    );
     if is_already_affordable {
         return None;
     }
 
-    let is_heavy_or_inherit = requested_model.is_empty()
-        || requested_model == "inherit"
-        || requested_model.contains("neon")
-        || requested_model.contains("opus")
-        || requested_model.contains("fable")
-        || requested_model.contains("carbon")
-        || requested_model == "pro"
-        || requested_model.contains("astra")
-        || requested_model.contains("mythos");
+    let is_heavy_or_inherit = req_tokens.is_empty()
+        || req_tokens == ["inherit"]
+        || has_any_token(
+            &req_tokens,
+            &["neon", "opus", "fable", "carbon", "astra", "mythos", "pro"],
+        );
     if !is_heavy_or_inherit {
         return None;
     }
@@ -19349,6 +19401,54 @@ Unindented continuation detail that must not be dropped.
             )
             .is_none()
         );
+
+        // 6. Token-boundary regressions: `mini` inside `gemini` MUST NOT suppress advisories for
+        //    Gemini Neon, and `preview`/`critical`/`leaderboard` MUST NOT misclassify as critic/lead.
+        for neon_model in ["Gemini Neon (XHigh)", "google/gemini-4-neon"] {
+            let neon_hint = advise_subagent_model_route(
+                &rt,
+                HookTarget::Antigravity,
+                "invoke_subagent",
+                &json!({
+                    "TypeName": "self",
+                    "Role": "Implementation Worker",
+                    "Model": neon_model,
+                    "Prompt": "Implement helper"
+                }),
+                &json!({ "model": "google/gemini-4-neon" }),
+            )
+            .expect(
+                "Gemini Neon must trigger Band-1 advisory (never suppressed by `mini` substring)",
+            );
+            assert!(neon_hint.contains("`executor`"), "got: {neon_hint}");
+            assert!(
+                neon_hint.contains("Gemini Helium (XHigh)"),
+                "got: {neon_hint}"
+            );
+        }
+        for (role_name, prompt) in [
+            ("preview-worker", "Render live preview pane"),
+            ("implement-critical-fix", "Fix critical timeout bug"),
+            ("leaderboard-builder", "Build leaderboard table"),
+        ] {
+            let hint = advise_subagent_model_route(
+                &rt,
+                HookTarget::Antigravity,
+                "invoke_subagent",
+                &json!({
+                    "TypeName": "self",
+                    "Role": role_name,
+                    "Model": "inherit",
+                    "Prompt": prompt
+                }),
+                &json!({ "model": "google/gemini-4-neon" }),
+            )
+            .expect("incidental substrings must classify as executor, not critic/exempt lead");
+            assert!(
+                hint.contains("`executor`"),
+                "role={role_name} expected executor, got: {hint}"
+            );
+        }
     }
 
     #[test]
