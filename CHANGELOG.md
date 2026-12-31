@@ -2,6 +2,28 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.13.0]
+
+### Added
+- **Default Open-Frontier Cheap Model Routing, Two-Camp Harness Strategy & Multi-Family Critic Ensembles (`crates/fc-core/src/config.rs`, `crates/fireclick-cli/src/{model_routing,main,hooks}.rs`, `plugins/pi/index.ts`, `plugins/pi-roam/core.ts`, `references/model-routing.md`, `skills/{review,delegate,research}/SKILL.md`):**
+  - Defaulted bounded roles (`scout`, `verifier`, `executor`, `band3-micro`) to **`open-frontier`** Pareto selection across all allowed installed models — no opt-in required for available cheap open models — while keeping warm top-level threads (`director`, `architect`, `writer`) in-family by default and `--same-family` as a strict fail-closed opt-in override.
+  - Added **`harness_camp`** (`"third-party"` for `pi`/`opencode`, `"first-party"` for `antigravity`/`claude-code`/`codex`/`grok`) and Camp-2 external shell-out prioritization favoring **lean `pi -p`** (`--no-session --no-extensions --no-mcp --no-skills --no-context-files`, cutting startup overhead ~2.2× to ~430 ms and base prompt tokens 6.8×; adding `--tools read,grep,find,ls` for critics) over standalone external vendor CLIs when crossing outside the active first-party harness.
+  - Added **`critic_panel`** on `RouteRecommendation` (`Critic Ensemble Panel:` in human output) for `--role critic` and `--task security`, pairing the Band-0/1 cross-family `primary` lead with up to 2 distinct-family ultra-cheap `cheap-fast-screen` open critics (`<= auto_cheap_cap_per_1m`) for parallel high-coverage adversarial review.
+  - Added user-only `[model_routing].auto_cheap_cap_per_1m` (default `$0.25/1M`, propagated on `route.policy` to Pi and Pi Roam; set `0.0` for strict zero-cost-only mode) so Pi Roam and Pi automatically allow authenticated ultra-cheap models (with an `8×` per-dimension ceiling against billing traps) even under `$0`-marginal subscription parents while still failing closed on expensive metered Band-0/1 models and unpriced candidates.
+  - Added `--require-tools` on `fireclick models route` (wired by Pi `/autoroute` and Pi Roam subagent spawning) so tool-enabled coding sessions never switch onto chat-only models.
+  - Upgraded `AxisScores::get(Coding)` to blend published agentic `autonomy` + `general` scores when `coding` is absent, added a 10× ultra-cheap Band-1 Pareto tier cushion, and eliminated Band-2-vs-Band-1 Pareto dominance inversions for cost-minimizing bounded roles.
+
+### Fixed
+- **Cross-Surface Routing & Policy Hardening (`crates/fireclick-cli/src/{model_routing,fleet}.rs`, `plugins/pi/index.ts`, `plugins/pi-roam/core.ts`):**
+  - Prevented `--any-family` from silently disabling mandatory cross-family independence on `--role critic`, `--task security`, or `--stuck-attempts >= 2`, and made explicit `--same-family` strictly fail-closed when no matching-family candidate is eligible (including blocking native Google fallback and `preferred_family` fallback, and failing closed in `fireclick fleet spawn` before creating a worktree).
+  - Enforced `auto_cheap_cap_per_1m` (including `cache_write` pricing and the `8×` max-dimension ceiling) consistently across Rust open-frontier routing, `critic_panel`, Pi `/autoroute`, and Pi Roam subagent auto-routing — failing closed on unknown candidate/parent pricing, expensive metered Band-0/1 switches, and omitted wire cap fields.
+  - Emitted structured `cooled_providers` on `RouteRecommendation` and filtered cooled providers (with `x-ai`/`xai` canonicalization) prior to canonical-key fallback in both Pi and Pi Roam; parsed `--provider` ahead of `--model` in failure detection and isolated `openrouter` auth failures under `<cli>:openrouter`.
+  - Ranked Camp-2 external launches with direct-provider `pi` (`1`) ahead of standalone direct vendor CLIs (`2`), enterprise-cloud `pi` (`3`), and metered OpenRouter `pi` (`4`), and discovered Pi models via `pi --no-extensions --list-models` so broken user extensions cannot wipe routing discovery.
+  - Bound `openrouter_id`, `supports_tools` (`Some(true) > Some(false) > None`), pricing, context length, and reasoning metadata atomically to one winning OpenRouter record per canonical key in `fetch_openrouter_models`, and cleared `openrouter_id` when pruning `supports_tools == Some(false)` OpenRouter launches.
+  - Fixed `collapse_mistral_zero_minor` across Rust, Pi, and Pi Roam to preserve patch versions (`mistral-5.0.1` no longer collides with `mistral-5.1`).
+  - Guarded Antigravity `--catalog-pool` Critic candidate pruning against wiping catalog-only OpenRouter candidates, normalized documented `--provider` aliases (`agy`, `antigravity`, `google-ai-ultra`, `openai-codex`, `x-ai`), and guarded strict `in-family` routes in Pi and Pi Roam against silently crossing families via `openrouter_alternatives`.
+  - Scoped `pi` / `opencode` provider failures (`openrouter` vs `pi:<provider>`, including Meta `billing_not_configured` / `error (402)`) and enforced provider-scoped cooldowns without cooling unrelated direct providers on the same multi-provider CLI.
+
 ## [0.12.0]
 
 ### Added

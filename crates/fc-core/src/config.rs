@@ -991,7 +991,7 @@ pub fn paths_overlap_dir(path: &str, dir: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRoutingConfig {
     /// Allowed harness CLIs (empty = allow all detected CLIs).
     #[serde(default)]
@@ -1014,10 +1014,22 @@ pub struct ModelRoutingConfig {
     /// Model-band data cache TTL in seconds (defaults to 4 hours = 14,400s).
     #[serde(default = "default_model_routing_cache_ttl_secs")]
     pub cache_ttl_secs: u64,
+    /// Maximum effective cost (USD per 1M tokens) for ultra-cheap open/cross-family models that
+    /// may be auto-selected for bounded subagents and fast-screen critics without explicit opt-in,
+    /// even under zero-marginal-cost subscription parents (defaults to `$0.25/1M`; set `0.0` to
+    /// restrict automatic switches under zero-cost parents strictly to proven zero-cost models).
+    #[serde(default = "default_model_routing_auto_cheap_cap_per_1m")]
+    pub auto_cheap_cap_per_1m: f64,
 }
 
 const fn default_model_routing_cache_ttl_secs() -> u64 {
     14_400
+}
+
+pub const DEFAULT_AUTO_CHEAP_CAP_PER_1M: f64 = 0.25;
+
+const fn default_model_routing_auto_cheap_cap_per_1m() -> f64 {
+    DEFAULT_AUTO_CHEAP_CAP_PER_1M
 }
 
 impl Default for ModelRoutingConfig {
@@ -1030,6 +1042,7 @@ impl Default for ModelRoutingConfig {
             allowed_families: Vec::new(),
             preferred_family: None,
             cache_ttl_secs: default_model_routing_cache_ttl_secs(),
+            auto_cheap_cap_per_1m: default_model_routing_auto_cheap_cap_per_1m(),
         }
     }
 }
@@ -1320,6 +1333,7 @@ struct PartialModelRoutingConfig {
     allowed_families: Option<Vec<String>>,
     preferred_family: Option<String>,
     cache_ttl_secs: Option<u64>,
+    auto_cheap_cap_per_1m: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1581,6 +1595,11 @@ impl ResolvedConfig {
                 }
                 if let Some(v) = mr.cache_ttl_secs {
                     model_routing.cache_ttl_secs = v.clamp(60, 86_400 * 7);
+                }
+                if let Some(v) = mr.auto_cheap_cap_per_1m
+                    && v.is_finite()
+                {
+                    model_routing.auto_cheap_cap_per_1m = v.clamp(0.0, 100.0);
                 }
             }
             // Security boundary: portfolio remote endpoints are user-controlled only.

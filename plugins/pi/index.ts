@@ -58,7 +58,9 @@ function collapsePiMistralZeroMinor(norm: string): string {
     const cur = segs[i] ?? "";
     out.push(cur);
     const isSingleDigit = cur.length === 1 && cur >= "0" && cur <= "9";
-    if (isSingleDigit && segs[i + 1] === "0") {
+    const nextSeg = segs[i + 2];
+    const followedByNumericPatch = nextSeg !== undefined && /^[0-9]+$/.test(nextSeg);
+    if (isSingleDigit && segs[i + 1] === "0" && !followedByNumericPatch) {
       i += 2;
     } else {
       i += 1;
@@ -517,6 +519,14 @@ export interface PiSessionManagerLike {
 export interface PiModelLike {
   readonly id: string;
   readonly provider?: string | undefined;
+  readonly cost?:
+    | {
+        readonly input?: number | undefined;
+        readonly output?: number | undefined;
+        readonly cacheRead?: number | undefined;
+        readonly cacheWrite?: number | undefined;
+      }
+    | undefined;
 }
 
 export interface PiModelRegistryLike {
@@ -2530,6 +2540,7 @@ export function createFireclickPiExtension(
       readonly allowedModels: readonly string[];
       readonly deniedModels: readonly string[];
       readonly allowedFamilies: readonly string[];
+      readonly autoCheapCapPer1m: number;
     } | null => {
       const policy = isRecord(rec["policy"]) ? rec["policy"] : null;
       if (policy === null) return null;
@@ -2539,7 +2550,17 @@ export function createFireclickPiExtension(
       if (allowedModels === null || deniedModels === null || allowedFamilies === null) {
         return null;
       }
-      return { allowedModels, deniedModels, allowedFamilies };
+      // Fail closed to 0 when an older/incomplete route omits `auto_cheap_cap_per_1m` (Rust always
+      // emits it explicitly on `route.policy`).
+      let autoCheapCapPer1m = 0;
+      if (policy["auto_cheap_cap_per_1m"] !== undefined) {
+        const rawCap = policy["auto_cheap_cap_per_1m"];
+        if (typeof rawCap !== "number" || !Number.isFinite(rawCap) || rawCap < 0) {
+          return null;
+        }
+        autoCheapCapPer1m = Math.min(rawCap, 100);
+      }
+      return { allowedModels, deniedModels, allowedFamilies, autoCheapCapPer1m };
     };
 
     const matchesPiPolicyPattern = (pattern: string, candidates: readonly string[]): boolean => {
@@ -2611,22 +2632,6 @@ export function createFireclickPiExtension(
       const policy = parseValidatedPiRoutePolicy(rec);
       if (policy === null) return null;
 
-      const candidates: Record<string, unknown>[] = [];
-      if (isRecord(rec["recommended"])) {
-        candidates.push(rec["recommended"]);
-      }
-      if (Array.isArray(rec["alternatives"])) {
-        for (const alt of rec["alternatives"]) {
-          if (isRecord(alt)) candidates.push(alt);
-        }
-      }
-      if (Array.isArray(rec["openrouter_alternatives"])) {
-        for (const alt of rec["openrouter_alternatives"]) {
-          if (isRecord(alt)) candidates.push(alt);
-        }
-      }
-      if (candidates.length === 0) return null;
-
       const requireCrossFamily =
         rec["family_mode"] === "cross-family-alt" || rec["role"] === "critic";
       const parentFamily =
@@ -2634,9 +2639,83 @@ export function createFireclickPiExtension(
       if (requireCrossFamily && (ctx.model === undefined || parentFamily === "other")) {
         return null;
       }
+      const requireSameFamily =
+        !requireCrossFamily && rec["family_mode"] === "in-family" && parentFamily !== "other";
 
-      const roleRequiresTools =
-        rec["role"] !== "writer" && rec["task"] !== "writing" && rec["task"] !== "extraction";
+      const candidates: Array<{
+        readonly cand: Record<string, unknown>;
+        readonly isFallback: boolean;
+      }> = [];
+      if (isRecord(rec["recommended"])) {
+        candidates.push({ cand: rec["recommended"], isFallback: false });
+      }
+      if (Array.isArray(rec["alternatives"])) {
+        for (const alt of rec["alternatives"]) {
+          if (isRecord(alt)) candidates.push({ cand: alt, isFallback: true });
+        }
+      }
+      if (!requireSameFamily && Array.isArray(rec["openrouter_alternatives"])) {
+        for (const alt of rec["openrouter_alternatives"]) {
+          if (isRecord(alt)) candidates.push({ cand: alt, isFallback: true });
+        }
+      }
+      if (candidates.length === 0) return null;
+
+      // Pi coding sessions always register editing/shell tools, so never route onto chat-only
+      // models marked `supports_tools === false`.
+      const roleRequiresTools = true;
+
+      const classifyPiEffectiveCost = (
+        model: PiModelLike | undefined,
+      ):
+        | { readonly kind: "zero" }
+        | { readonly kind: "paid"; readonly effPer1m: number; readonly maxDimPer1m: number }
+        | { readonly kind: "unknown" } => {
+        const c = model?.cost;
+        if (c === undefined) return { kind: "unknown" };
+        const inp =
+          typeof c.input === "number" && Number.isFinite(c.input) && c.input >= 0 ? c.input : null;
+        const out =
+          typeof c.output === "number" && Number.isFinite(c.output) && c.output >= 0
+            ? c.output
+            : null;
+        if (inp === null || out === null) return { kind: "unknown" };
+        const cr =
+          c.cacheRead === undefined
+            ? null
+            : typeof c.cacheRead === "number" && Number.isFinite(c.cacheRead) && c.cacheRead >= 0
+              ? c.cacheRead
+              : -1;
+        const cw =
+          c.cacheWrite === undefined
+            ? null
+            : typeof c.cacheWrite === "number" && Number.isFinite(c.cacheWrite) && c.cacheWrite >= 0
+              ? c.cacheWrite
+              : -1;
+        if (cr === -1 || cw === -1) return { kind: "unknown" };
+        if (cr === 0 && cw === 0 && inp === 0 && out === 0) return { kind: "zero" };
+        if (inp === 0 && out === 0 && (cr === null || cr === 0) && (cw === null || cw === 0)) {
+          return { kind: "unknown" };
+        }
+        const effCr = cr ?? inp * 0.1;
+        const effCw = cw ?? 0;
+        const eff = 0.8 * effCr + 0.1 * inp + 0.1 * out + 0.05 * effCw;
+        return Number.isFinite(eff) && eff > 0
+          ? { kind: "paid", effPer1m: eff, maxDimPer1m: Math.max(inp, out, effCr, effCw) }
+          : { kind: "unknown" };
+      };
+      const canonicalizePiCooldownProvider = (provider: string | undefined): string => {
+        const low = (provider ?? "").trim().toLowerCase();
+        return low === "x-ai" ? "xai" : low;
+      };
+      const cooledProviders = new Set<string>();
+      if (Array.isArray(rec["cooled_providers"])) {
+        for (const item of rec["cooled_providers"]) {
+          if (typeof item !== "string") continue;
+          const norm = canonicalizePiCooldownProvider(item);
+          if (norm.length > 0) cooledProviders.add(norm);
+        }
+      }
 
       const defaultBand =
         typeof rec["target_band"] === "string" ? rec["target_band"] : "band1-workhorse";
@@ -2651,10 +2730,25 @@ export function createFireclickPiExtension(
       const hasAuthenticatedPool = scoped !== undefined || available !== undefined;
       const rawPool: readonly PiModelLike[] =
         scoped ?? available ?? ctx.modelRegistry?.getAll?.() ?? [];
-      const pool = rawPool.filter((m) => isConcretePiModelAllowed(m, policy));
-      if (pool.length === 0 && hasAuthenticatedPool) return null;
-
       const parentProvider = (ctx.model?.provider ?? "").trim().toLowerCase();
+      const parentModelId = (ctx.model?.id ?? "").trim().toLowerCase();
+      const parentModelForCost =
+        ctx.model?.cost !== undefined
+          ? ctx.model
+          : ctx.model !== undefined
+            ? (rawPool.find(
+                (m) =>
+                  m.id.trim().toLowerCase() === parentModelId &&
+                  (m.provider ?? "").trim().toLowerCase() === parentProvider,
+              ) ?? ctx.model)
+            : undefined;
+      const parentCost = classifyPiEffectiveCost(parentModelForCost);
+      const pool = rawPool.filter(
+        (m) =>
+          !cooledProviders.has(canonicalizePiCooldownProvider(m.provider)) &&
+          isConcretePiModelAllowed(m, policy),
+      );
+      if (pool.length === 0 && hasAuthenticatedPool) return null;
       const piProviderRank = (provider: string | undefined): number => {
         const p = (provider ?? "").trim().toLowerCase();
         if (!requireCrossFamily && parentProvider.length > 0 && p === parentProvider) return 0;
@@ -2664,16 +2758,59 @@ export function createFireclickPiExtension(
         return 4;
       };
 
-      const isCrossFamilyEligible = (m: PiModelLike): boolean => {
-        if (!requireCrossFamily) return true;
-        const fam = inferPiModelFamily(m.provider, m.id);
-        return fam !== "other" && fam !== parentFamily;
+      const isFamilyEligible = (m: PiModelLike): boolean => {
+        if (requireCrossFamily) {
+          const fam = inferPiModelFamily(m.provider, m.id);
+          return fam !== "other" && fam !== parentFamily;
+        }
+        if (requireSameFamily) {
+          const fam = inferPiModelFamily(m.provider, m.id);
+          return fam === parentFamily;
+        }
+        return true;
       };
 
-      const matchCandidate = (cand: Record<string, unknown>): PiModelLike | undefined => {
+      const isSameAsActiveModel = (m: PiModelLike): boolean =>
+        parentModelId.length > 0 &&
+        m.id.trim().toLowerCase() === parentModelId &&
+        (m.provider ?? "").trim().toLowerCase() === parentProvider;
+
+      // Mirror Pi Roam's fail-closed billing guard across ALL non-critic candidates (including
+      // `recommended`), exempting only staying on the already-active model.
+      const isCostEligibleForAutoRoute = (m: PiModelLike): boolean => {
+        if (requireCrossFamily || isSameAsActiveModel(m)) return true;
+        const candCost = classifyPiEffectiveCost(m);
+        if (candCost.kind === "unknown") return false;
+        if (candCost.kind === "zero") return true;
+        if (parentCost.kind === "unknown") return false;
+        if (
+          policy.autoCheapCapPer1m > 0 &&
+          candCost.effPer1m <= policy.autoCheapCapPer1m &&
+          candCost.maxDimPer1m <= policy.autoCheapCapPer1m * 8
+        ) {
+          return true;
+        }
+        if (parentCost.kind === "paid") {
+          return candCost.effPer1m <= parentCost.effPer1m * 1.05;
+        }
+        return false;
+      };
+
+      const matchCandidate = (
+        cand: Record<string, unknown>,
+        isFallback: boolean,
+      ): PiModelLike | undefined => {
         const sources = Array.isArray(cand["sources"]) ? cand["sources"] : [];
         const effortRaw = typeof cand["effort"] === "string" ? cand["effort"] : "medium";
         if (sources.includes("system1-decisions") || effortRaw === "0-tok") {
+          return undefined;
+        }
+        const candBand = typeof cand["band"] === "string" ? cand["band"] : defaultBand;
+        if (
+          isFallback &&
+          defaultBand === "band0-apex" &&
+          (candBand === "band3-micro" || candBand === "below-floor")
+        ) {
           return undefined;
         }
         const openrouterNoTools = roleRequiresTools && cand["supports_tools"] === false;
@@ -2697,8 +2834,10 @@ export function createFireclickPiExtension(
         const add = (m: PiModelLike | undefined, fromExplicitLaunch: boolean): void => {
           if (
             m === undefined ||
+            cooledProviders.has(canonicalizePiCooldownProvider(m.provider)) ||
             !isConcretePiModelAllowed(m, policy) ||
-            !isCrossFamilyEligible(m)
+            !isFamilyEligible(m) ||
+            !isCostEligibleForAutoRoute(m)
           ) {
             return;
           }
@@ -2772,8 +2911,8 @@ export function createFireclickPiExtension(
         return matches[0];
       };
 
-      for (const cand of candidates) {
-        const matched = matchCandidate(cand);
+      for (const { cand, isFallback } of candidates) {
+        const matched = matchCandidate(cand, isFallback);
         if (matched === undefined) continue;
         const effort = typeof cand["effort"] === "string" ? cand["effort"] : "medium";
         const thinking = normalizePiThinking(effort);
@@ -2793,7 +2932,16 @@ export function createFireclickPiExtension(
       if (typeof pi.setModel !== "function") return;
       if (prompt.trim().length === 0) return;
       const meta = extractSessionMeta(ctx, fallbackSessionId);
-      const args = ["models", "route", "--prompt", prompt, "--cli", "pi", "--json"];
+      const args = [
+        "models",
+        "route",
+        "--prompt",
+        prompt,
+        "--cli",
+        "pi",
+        "--require-tools",
+        "--json",
+      ];
       if (meta.model !== undefined) {
         args.push("--current-model", meta.model);
       }

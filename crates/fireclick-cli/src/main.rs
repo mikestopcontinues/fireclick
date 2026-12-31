@@ -912,6 +912,9 @@ enum ModelsCommand {
         /// Route over all user-allowed cached catalog models without requiring a matching local CLI binary (for multi-provider harnesses like Pi Roam that intersect against their own authenticated models).
         #[arg(long)]
         catalog_pool: bool,
+        /// Require tool-calling support regardless of inferred role/task (used by tool-enabled coding harnesses such as Pi `/autoroute`).
+        #[arg(long)]
+        require_tools: bool,
     },
     /// Show dynamically clustered Pareto model bands (`band0-apex`, `band1-workhorse`, `band2-scout`, `band3-micro`).
     Bands {
@@ -2637,6 +2640,7 @@ fn run_models_command(
             refresh,
             cache_only,
             catalog_pool,
+            require_tools,
         } => {
             if need_alt && same_family {
                 return Err(CliError::Usage(
@@ -2752,6 +2756,7 @@ fn run_models_command(
                     stale_fallback,
                     now_epoch_s: now_s,
                     catalog_pool,
+                    require_tools,
                 },
             );
             if as_json {

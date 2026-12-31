@@ -358,7 +358,9 @@ function collapseMistralZeroMinor(norm: string): string {
     const cur = segs[i] ?? "";
     out.push(cur);
     const isSingleDigit = cur.length === 1 && cur >= "0" && cur <= "9";
-    if (isSingleDigit && segs[i + 1] === "0") {
+    const nextSeg = segs[i + 2];
+    const followedByNumericPatch = nextSeg !== undefined && /^[0-9]+$/.test(nextSeg);
+    if (isSingleDigit && segs[i + 1] === "0" && !followedByNumericPatch) {
       i += 2;
     } else {
       i += 1;
@@ -833,10 +835,13 @@ function isReadOnlyRoamToolsAllowlist(rawTools: unknown): boolean {
   );
 }
 
+export const DEFAULT_ROAM_AUTO_CHEAP_CAP_PER_1M = 0.25;
+
 export interface RoamRoutePolicy {
   readonly allowed_models: readonly string[];
   readonly denied_models: readonly string[];
   readonly allowed_families: readonly string[];
+  readonly auto_cheap_cap_per_1m: number;
 }
 
 export function globMatchesCaseInsensitive(pattern: string, text: string): boolean {
@@ -890,10 +895,19 @@ export function parseValidatedRoutePolicy(raw: unknown): RoamRoutePolicy | null 
   if (allowedModels === null || deniedModels === null || allowedFamilies === null) {
     return null;
   }
+  // Fail closed to 0 when an older/incomplete route omits `auto_cheap_cap_per_1m` (Rust always
+  // emits it explicitly on `route.policy`).
+  let autoCheapCap = 0;
+  if (raw["auto_cheap_cap_per_1m"] !== undefined) {
+    const capVal = readNonNegativeRate(raw["auto_cheap_cap_per_1m"]);
+    if (capVal === null) return null;
+    autoCheapCap = Math.min(capVal, 100);
+  }
   return {
     allowed_models: allowedModels,
     denied_models: deniedModels,
     allowed_families: allowedFamilies,
+    auto_cheap_cap_per_1m: autoCheapCap,
   };
 }
 
@@ -1098,7 +1112,7 @@ export function classifyRoamSubagentRole(
 
 type RoamCostState =
   | { readonly kind: "zero" }
-  | { readonly kind: "paid"; readonly effPer1m: number }
+  | { readonly kind: "paid"; readonly effPer1m: number; readonly maxDimPer1m: number }
   | { readonly kind: "unknown" };
 
 function readNonNegativeRate(raw: unknown): number | null {
@@ -1149,27 +1163,60 @@ function classifyRoamEffectiveCost(model: RoamAvailableModel | undefined): RoamC
   const effectiveCacheWrite = cacheWrite ?? 0;
   const eff = 0.8 * effectiveCacheRead + 0.1 * input + 0.1 * output + 0.05 * effectiveCacheWrite;
   if (!Number.isFinite(eff) || eff <= 0) return { kind: "unknown" };
-  return { kind: "paid", effPer1m: eff };
+  const maxDimPer1m = Math.max(input, output, effectiveCacheRead, effectiveCacheWrite);
+  return { kind: "paid", effPer1m: eff, maxDimPer1m };
 }
 
 function isCostEligibleForBoundedRole(
   parentCost: RoamCostState,
   candidateCost: RoamCostState,
+  autoCheapCapPer1m: number,
 ): boolean {
-  if (parentCost.kind === "zero") {
-    // Never automatically migrate a zero-cost/subscription parent to a metered or unknown-cost model.
-    return candidateCost.kind === "zero";
-  }
-  if (parentCost.kind === "paid") {
-    if (candidateCost.kind === "zero") return true;
-    if (candidateCost.kind === "paid") {
-      return candidateCost.effPer1m <= parentCost.effPer1m * 1.05;
-    }
+  // Always fail closed on missing or invalid candidate pricing.
+  if (candidateCost.kind === "unknown") {
     return false;
   }
-  // Parent cost is unknown (missing parent metadata or incomplete/unproven pricing):
-  // fail closed — ONLY proven-zero automatic switches are permitted!
-  return candidateCost.kind === "zero";
+  if (candidateCost.kind === "zero") {
+    return true;
+  }
+  // Absent or unpriced parent metadata stays strictly fail-closed: permit ONLY proven all-4-zero
+  // candidates so missing pricing metadata can never authorize metered spending.
+  if (parentCost.kind === "unknown") {
+    return false;
+  }
+  // Candidate is paid with proven effective pricing and parent pricing state is known:
+  // Allow authenticated ultra-cheap models (eff <= autoCheapCapPer1m AND no single billing
+  // dimension exceeding 8x the cap, blocking e.g. $5/1M cacheWrite traps) automatically without
+  // opt-in, even under $0-marginal subscription parents, while continuing to block unexpected
+  // jumps onto expensive metered Band-0/1 models.
+  if (
+    autoCheapCapPer1m > 0 &&
+    candidateCost.effPer1m <= autoCheapCapPer1m &&
+    candidateCost.maxDimPer1m <= autoCheapCapPer1m * 8
+  ) {
+    return true;
+  }
+  if (parentCost.kind === "paid") {
+    return candidateCost.effPer1m <= parentCost.effPer1m * 1.05;
+  }
+  return false;
+}
+
+function canonicalizeRoamCooldownProvider(provider: string): string {
+  const low = provider.trim().toLowerCase();
+  return low === "x-ai" ? "xai" : low;
+}
+
+function parseRoamCooledProviders(route: Record<string, unknown>): ReadonlySet<string> {
+  const out = new Set<string>();
+  const raw = route["cooled_providers"];
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const norm = canonicalizeRoamCooldownProvider(item);
+    if (norm.length > 0) out.add(norm);
+  }
+  return out;
 }
 
 function isStrictNonPreviewMatch(rawModelId: string, canonicalKey: string): boolean {
@@ -1211,6 +1258,8 @@ export function selectRoamModelChoiceFromRoute(
     return null;
   }
   const requireCrossFamily = role === "critic";
+  const requireSameFamily =
+    !requireCrossFamily && route["family_mode"] === "in-family" && currentFamily !== "other";
 
   const candidates: Record<string, unknown>[] = [];
   if (isRecord(route["recommended"])) {
@@ -1223,7 +1272,7 @@ export function selectRoamModelChoiceFromRoute(
       }
     }
   }
-  if (Array.isArray(route["openrouter_alternatives"])) {
+  if (!requireSameFamily && Array.isArray(route["openrouter_alternatives"])) {
     for (const alt of route["openrouter_alternatives"]) {
       if (isRecord(alt)) {
         candidates.push(alt);
@@ -1241,10 +1290,12 @@ export function selectRoamModelChoiceFromRoute(
     }
   };
 
+  const cooledProviders = parseRoamCooledProviders(route);
   const verifiedPool: RoamAvailableModel[] = [];
   for (const m of availableModels) {
     if (options?.isExpired?.() === true) return null;
     if (m.provider.trim().length === 0 || m.id.trim().length === 0) continue;
+    if (cooledProviders.has(canonicalizeRoamCooldownProvider(m.provider))) continue;
     if (!isConcreteRoamModelAllowedByPolicy(m, policy)) continue;
     if (options?.getModel !== undefined && safeGetModel(m.provider, m.id) === undefined) continue;
     verifiedPool.push(m);
@@ -1315,6 +1366,9 @@ export function selectRoamModelChoiceFromRoute(
     if (requireCrossFamily && (candFamily === "other" || candFamily === currentFamily)) {
       continue;
     }
+    if (requireSameFamily && candFamily !== currentFamily) {
+      continue;
+    }
 
     const matches: RoamAvailableModel[] = [];
     const seenExact = new Set<string>();
@@ -1330,6 +1384,10 @@ export function selectRoamModelChoiceFromRoute(
       if (requireCrossFamily) {
         const fam = inferRoamModelFamily(m.provider, m.id);
         if (fam === "other" || fam === currentFamily) return;
+      }
+      if (requireSameFamily) {
+        const fam = inferRoamModelFamily(m.provider, m.id);
+        if (fam !== currentFamily) return;
       }
       seenExact.add(exactKey);
       matches.push(m);
@@ -1373,10 +1431,11 @@ export function selectRoamModelChoiceFromRoute(
     for (const matched of matches) {
       if (options?.isExpired?.() === true) return null;
       if (role !== "critic") {
-        // Always apply the strict billing guard for bounded roles, even when parent metadata is
-        // absent or unpriced (unknown parent permits only proven all-4-zero automatic switches).
+        // Apply the smart billing guard for bounded roles: proven-zero and authenticated
+        // ultra-cheap models (<= auto_cheap_cap_per_1m) are eligible without opt-in, while
+        // expensive metered models and unpriced/unknown-cost candidates still fail closed.
         const candCost = classifyRoamEffectiveCost(matched);
-        if (!isCostEligibleForBoundedRole(parentCost, candCost)) {
+        if (!isCostEligibleForBoundedRole(parentCost, candCost, policy.auto_cheap_cap_per_1m)) {
           continue;
         }
       }
@@ -2524,6 +2583,7 @@ export class FireclickRoamBridge<TContext = unknown> {
         role,
         "--cache-only",
         "--catalog-pool",
+        "--require-tools",
         "--harness",
         "pi-roam",
         "--json",

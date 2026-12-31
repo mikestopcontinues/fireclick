@@ -190,7 +190,15 @@ pub struct AxisScores {
 impl AxisScores {
     pub fn get(&self, axis: RoutingAxis) -> Option<f64> {
         match axis {
-            RoutingAxis::Coding => self.coding.or(self.general),
+            // When direct coding benchmarks are not yet published for a new agentic model
+            // (e.g. DeepSeek V4.1 Flash 1214), blend its published agentic autonomy score with
+            // general capability (symmetric 50/50 blend so both strong and weak autonomy count).
+            RoutingAxis::Coding => self.coding.or(match (self.general, self.autonomy) {
+                (Some(g), Some(a)) => Some(g * 0.5 + a * 0.5),
+                (Some(g), None) => Some(g),
+                (None, Some(a)) => Some(a * 0.85),
+                (None, None) => None,
+            }),
             RoutingAxis::General => self.general.or(self.coding),
             RoutingAxis::Autonomy => self.autonomy.or(self.coding).or(self.general),
             RoutingAxis::Writing => self.writing.or(self.general),
@@ -244,6 +252,8 @@ pub struct CatalogModelVariant {
     pub output_per_1m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_1m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_cost_per_1m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,6 +305,8 @@ pub struct BandedCandidate {
     pub score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_cost_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dimension_cost_per_1m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_tok_s: Option<f64>,
     pub band: ModelBand,
@@ -402,12 +414,129 @@ impl Default for ProviderHealthState {
     }
 }
 
+fn canonicalize_cooldown_provider(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "x-ai" {
+        "xai".to_string()
+    } else {
+        low
+    }
+}
+
+fn canonicalize_cooldown_key(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if let Some((cli_part, prov_part)) = low.split_once(':') {
+        let cli_norm = normalize_provider_cli(cli_part);
+        let prov_norm = canonicalize_cooldown_provider(prov_part);
+        if cli_norm.is_empty() || prov_norm.is_empty() {
+            String::new()
+        } else {
+            format!("{cli_norm}:{prov_norm}")
+        }
+    } else {
+        normalize_provider_cli(&low)
+    }
+}
+
 impl ProviderHealthState {
     pub fn active_cooldown(&self, cli: &str, now_unix: u64) -> Option<&ProviderCooldown> {
-        let key = normalize_provider_cli(cli);
+        let key = canonicalize_cooldown_key(cli);
         self.cooldowns
             .get(&key)
             .filter(|cd| cd.expires_at_unix > now_unix)
+    }
+
+    pub fn active_launch_cooldown(
+        &self,
+        cli: &str,
+        provider: Option<&str>,
+        now_unix: u64,
+    ) -> Option<&ProviderCooldown> {
+        if let Some(cd) = self.active_cooldown(cli, now_unix) {
+            return Some(cd);
+        }
+        let prov = canonicalize_cooldown_provider(provider?);
+        if prov.is_empty() {
+            return None;
+        }
+        let cli_norm = normalize_provider_cli(cli);
+        for candidate_prov in [prov.as_str(), if prov == "xai" { "x-ai" } else { "" }] {
+            if candidate_prov.is_empty() {
+                continue;
+            }
+            let scoped_key = format!("{cli_norm}:{candidate_prov}");
+            if let Some(cd) = self
+                .cooldowns
+                .get(&scoped_key)
+                .filter(|cd| cd.expires_at_unix > now_unix)
+            {
+                return Some(cd);
+            }
+        }
+        // Unscoped provider cooldowns (e.g. `openrouter`, `meta`, `google`, `google-ai-ultra`,
+        // `openai-codex`) apply consistently across Rust launch pruning and `cooled_providers`
+        // without mapping standalone CLI keys (`claude`, `codex`, `grok`, `pi`, `opencode`, `agy`)
+        // onto unrelated providers.
+        if !matches!(
+            prov.as_str(),
+            "claude" | "codex" | "grok" | "pi" | "opencode" | "agy"
+        ) {
+            for candidate_prov in [prov.as_str(), if prov == "xai" { "x-ai" } else { "" }] {
+                if candidate_prov.is_empty() {
+                    continue;
+                }
+                if let Some(cd) = self
+                    .cooldowns
+                    .get(candidate_prov)
+                    .filter(|cd| cd.expires_at_unix > now_unix)
+                {
+                    return Some(cd);
+                }
+            }
+        }
+        None
+    }
+
+    /// Collects machine-readable cooled provider keys relevant to the target multi-provider
+    /// harness (`pi` / `pi-roam` / `opencode`) so downstream plugins exclude cooled providers
+    /// before canonical-key matching.
+    pub fn collect_cooled_providers_for_harness(
+        &self,
+        active_harness: Option<&str>,
+        cli_filter: Option<&str>,
+        now_unix: u64,
+    ) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        let target_cli = cli_filter
+            .map(normalize_provider_cli)
+            .filter(|s| !s.is_empty())
+            .or_else(|| active_harness.map(normalize_provider_cli));
+        for (key, cd) in &self.cooldowns {
+            if cd.expires_at_unix <= now_unix {
+                continue;
+            }
+            let low = key.trim().to_ascii_lowercase();
+            if let Some((scope_cli, scope_prov)) = low.split_once(':') {
+                if target_cli
+                    .as_deref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case(scope_cli))
+                {
+                    let prov = canonicalize_cooldown_provider(scope_prov);
+                    if !prov.is_empty() {
+                        out.insert(prov);
+                    }
+                }
+            } else if !matches!(
+                low.as_str(),
+                "claude" | "codex" | "grok" | "pi" | "opencode" | "agy"
+            ) {
+                let prov = canonicalize_cooldown_provider(&low);
+                if !prov.is_empty() {
+                    out.insert(prov);
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 }
 
@@ -419,9 +548,14 @@ pub struct RouteContext<'a> {
     pub stale_fallback: bool,
     pub now_epoch_s: i64,
     pub catalog_pool: bool,
+    pub require_tools: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+fn default_route_policy_auto_cheap_cap_per_1m() -> f64 {
+    fc_core::config::DEFAULT_AUTO_CHEAP_CAP_PER_1M
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoutePolicy {
     #[serde(default)]
     pub allowed_models: Vec<String>,
@@ -433,6 +567,21 @@ pub struct RoutePolicy {
     pub allowed_clis: Vec<String>,
     #[serde(default)]
     pub denied_clis: Vec<String>,
+    #[serde(default = "default_route_policy_auto_cheap_cap_per_1m")]
+    pub auto_cheap_cap_per_1m: f64,
+}
+
+impl Default for RoutePolicy {
+    fn default() -> Self {
+        Self {
+            allowed_models: Vec::new(),
+            denied_models: Vec::new(),
+            allowed_families: Vec::new(),
+            allowed_clis: Vec::new(),
+            denied_clis: Vec::new(),
+            auto_cheap_cap_per_1m: default_route_policy_auto_cheap_cap_per_1m(),
+        }
+    }
 }
 
 impl RoutePolicy {
@@ -443,8 +592,20 @@ impl RoutePolicy {
             allowed_families: cfg.allowed_families.clone(),
             allowed_clis: cfg.allowed_clis.clone(),
             denied_clis: cfg.denied_clis.clone(),
+            auto_cheap_cap_per_1m: cfg.auto_cheap_cap_per_1m,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticPanelMember {
+    /// `"primary"` (Band-0/1 cross-family lead) or `"cheap-fast-screen"` (ultra-cheap cross-family companion).
+    pub panel_role: String,
+    pub candidate: BandedCandidate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +626,8 @@ pub struct RouteRecommendation {
     pub alternatives: Vec<BandedCandidate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub openrouter_alternatives: Vec<BandedCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critic_panel: Vec<CriticPanelMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -477,10 +640,14 @@ pub struct RouteRecommendation {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_unhealthy: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cooled_providers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_camp: Option<String>,
     pub cache_advice: String,
     pub cache_hit: bool,
     pub stale_fallback: bool,
@@ -659,7 +826,7 @@ pub fn record_provider_failure(
     retry_after_secs: Option<u64>,
     detail: Option<&str>,
 ) -> Result<Value, CliError> {
-    let norm_cli = normalize_provider_cli(cli);
+    let norm_cli = canonicalize_cooldown_key(cli);
     if norm_cli.is_empty() {
         return Err(CliError::Usage(
             "provider CLI name must not be empty".to_string(),
@@ -731,14 +898,18 @@ pub fn clear_provider_failure(home: &FireclickHome, cli: &str) -> Result<Value, 
             state.cooldowns.clear();
             count > 0
         } else {
-            let norm_cli = normalize_provider_cli(&raw_trimmed);
-            state.cooldowns.remove(&norm_cli).is_some()
+            let norm_cli = canonicalize_cooldown_key(&raw_trimmed);
+            let before = state.cooldowns.len();
+            state
+                .cooldowns
+                .retain(|k, _| canonicalize_cooldown_key(k) != norm_cli && k != &raw_trimmed);
+            state.cooldowns.len() < before
         };
         let path = write_provider_health_atomic(home, &state)?;
         Ok(json!({
             "ok": true,
             "action": "cleared",
-            "cli": if raw_trimmed == "all" { "all".to_string() } else { normalize_provider_cli(&raw_trimmed) },
+            "cli": if raw_trimmed == "all" { "all".to_string() } else { canonicalize_cooldown_key(&raw_trimmed) },
             "removed": removed,
             "path": path.display().to_string(),
             "previous_parse_error": previous_parse_error,
@@ -1405,10 +1576,55 @@ fn match_unescaped_provider_phrase(
         .any(|&phrase| filtered_output.contains(phrase) && !echo_guard.contains_phrase(phrase))
 }
 
+fn extract_cli_provider_flag(segment: &[String]) -> Option<String> {
+    let mut i = 1usize;
+    while i < segment.len() {
+        let arg = segment[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--provider" {
+            return segment.get(i + 1).cloned();
+        }
+        if let Some(rest) = arg.strip_prefix("--provider=")
+            && !rest.is_empty()
+        {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_cli_model_flag(segment: &[String]) -> Option<String> {
+    let mut i = 1usize;
+    while i < segment.len() {
+        let arg = segment[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--model" | "-m") {
+            return segment.get(i + 1).cloned();
+        }
+        if let Some(rest) = arg
+            .strip_prefix("--model=")
+            .or_else(|| arg.strip_prefix("-m="))
+            && !rest.is_empty()
+        {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Detects provider subscription, billing, auth, quota, or rate-limit failures from CLI output.
 /// Only triggers when `cmd` itself actually invokes a known provider CLI executable so ordinary
 /// commands (`cat`, `git diff`, `rg`, `echo`) printing error text can never trip a cooldown.
-/// Returns `Some((cli, reason, optional_retry_after_secs))` when a provider cooldown should trigger.
+/// For multi-provider CLIs (`pi`, `opencode`) invoking `--provider <p>` or `--model <provider>/<id>`,
+/// scopes cooldowns to `"openrouter"` (or `"<cli>:openrouter"` for auth errors) / `"<cli>:<provider>"`
+/// so a failing single provider never cools unrelated providers on the same CLI.
+/// Returns `Some((cooldown_key, reason, optional_retry_after_secs))` when a cooldown should trigger.
 pub fn detect_provider_failure_from_output(
     cmd: &str,
     output: &str,
@@ -1417,6 +1633,38 @@ pub fn detect_provider_failure_from_output(
         return None;
     }
     let (cli, segment) = infer_provider_cli_and_segment(cmd)?;
+    let explicit_multi_provider = if matches!(cli.as_str(), "pi" | "opencode") {
+        extract_cli_provider_flag(&segment)
+            .map(|p| canonicalize_cooldown_provider(&p))
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                extract_cli_model_flag(&segment).and_then(|model_arg| {
+                    let trimmed = model_arg.trim().to_ascii_lowercase();
+                    trimmed
+                        .split_once('/')
+                        .map(|(p, _)| canonicalize_cooldown_provider(p))
+                        .filter(|p| !p.is_empty())
+                })
+            })
+    } else {
+        None
+    };
+    let cooldown_key_for_reason = |reason: &str| -> String {
+        match explicit_multi_provider.as_deref() {
+            Some("openrouter") => {
+                // Scope auth errors to the specific CLI (`pi:openrouter` / `opencode:openrouter`)
+                // so a bad key in one CLI never cools another CLI's valid key; billing/quota/429
+                // apply to the shared OpenRouter account.
+                if reason == "auth" {
+                    format!("{cli}:openrouter")
+                } else {
+                    "openrouter".to_string()
+                }
+            }
+            Some(prov) => format!("{cli}:{prov}"),
+            None => cli.clone(),
+        }
+    };
     // Defense-in-depth: ignore pure shell launcher path/exec diagnostic lines and CLI usage/flag
     // parse errors so unrelated diagnostics or echoed CLI arguments mentioning a failure keyword
     // cannot trip a provider cooldown.
@@ -1449,7 +1697,11 @@ pub fn detect_provider_failure_from_output(
                 || lower.contains("inactive")
                 || lower.contains("unable")));
     if is_subscription {
-        return Some((cli, "subscription".to_string(), retry_after));
+        return Some((
+            cooldown_key_for_reason("subscription"),
+            "subscription".to_string(),
+            retry_after,
+        ));
     }
 
     let is_billing = match_unescaped_provider_phrase(
@@ -1458,6 +1710,8 @@ pub fn detect_provider_failure_from_output(
         &[
             "payment is past due",
             "billing issue",
+            "billing_not_configured",
+            "billing_error",
             "insufficient credits",
             "credit balance is too low",
             "payment required",
@@ -1465,11 +1719,16 @@ pub fn detect_provider_failure_from_output(
             "status 402",
             "status code 402",
             "error 402",
+            "error (402)",
             "402 payment",
         ],
     );
     if is_billing {
-        return Some((cli, "billing".to_string(), retry_after));
+        return Some((
+            cooldown_key_for_reason("billing"),
+            "billing".to_string(),
+            retry_after,
+        ));
     }
 
     let is_auth = match_unescaped_provider_phrase(
@@ -1485,7 +1744,11 @@ pub fn detect_provider_failure_from_output(
         ],
     );
     if is_auth {
-        return Some((cli, "auth".to_string(), retry_after));
+        return Some((
+            cooldown_key_for_reason("auth"),
+            "auth".to_string(),
+            retry_after,
+        ));
     }
 
     let is_quota = match_unescaped_provider_phrase(
@@ -1506,7 +1769,11 @@ pub fn detect_provider_failure_from_output(
             || lower.contains("quota")
             || lower.contains("reset")));
     if is_quota {
-        return Some((cli, "quota".to_string(), retry_after));
+        return Some((
+            cooldown_key_for_reason("quota"),
+            "quota".to_string(),
+            retry_after,
+        ));
     }
 
     let is_rate_limit = match_unescaped_provider_phrase(
@@ -1524,7 +1791,11 @@ pub fn detect_provider_failure_from_output(
         ],
     );
     if is_rate_limit {
-        return Some((cli, "rate_limit".to_string(), retry_after));
+        return Some((
+            cooldown_key_for_reason("rate_limit"),
+            "rate_limit".to_string(),
+            retry_after,
+        ));
     }
 
     None
@@ -1540,7 +1811,16 @@ fn collapse_mistral_zero_minor(norm: &str) -> String {
     while i < segs.len() {
         out.push(segs[i]);
         let cur_is_single_digit = segs[i].len() == 1 && segs[i].as_bytes()[0].is_ascii_digit();
-        if cur_is_single_digit && i + 1 < segs.len() && segs[i + 1] == "0" {
+        // Only strip `.0` when zero is the final numeric version component (e.g. `5-0-flash` or
+        // `large-4-0`), never when another numeric patch segment follows (`5-0-1` != `5-1`).
+        let followed_by_numeric_patch = segs
+            .get(i + 2)
+            .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()));
+        if cur_is_single_digit
+            && i + 1 < segs.len()
+            && segs[i + 1] == "0"
+            && !followed_by_numeric_patch
+        {
             i += 2;
         } else {
             i += 1;
@@ -2069,6 +2349,64 @@ pub fn compute_effective_agentic_cost_per_1m(
     Some((blended * 1000.0).round() / 1000.0)
 }
 
+fn compute_effective_agentic_cost_per_1m_with_cache_write(
+    input_per_1m: Option<f64>,
+    output_per_1m: Option<f64>,
+    cache_read_per_1m: Option<f64>,
+    cache_write_per_1m: Option<f64>,
+    effort: &str,
+) -> Option<f64> {
+    let base = compute_effective_agentic_cost_per_1m(
+        input_per_1m,
+        output_per_1m,
+        cache_read_per_1m,
+        effort,
+    )?;
+    let cw = cache_write_per_1m
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    Some(((base + 0.05 * cw) * 1000.0).round() / 1000.0)
+}
+
+fn compute_max_dimension_cost_per_1m(
+    input_per_1m: Option<f64>,
+    output_per_1m: Option<f64>,
+    cache_read_per_1m: Option<f64>,
+    cache_write_per_1m: Option<f64>,
+) -> Option<f64> {
+    // Require explicit finite non-negative input AND output pricing (matching Pi & Pi Roam's
+    // fail-closed cost classifiers) so unknown output pricing never passes `auto_cheap_cap_per_1m`.
+    let inp = input_per_1m.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let out = output_per_1m.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let mut max_dim = inp.max(out);
+    for v in [cache_read_per_1m, cache_write_per_1m]
+        .into_iter()
+        .flatten()
+    {
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        max_dim = max_dim.max(v);
+    }
+    Some(max_dim)
+}
+
+fn candidate_within_auto_cheap_cap(c: &BandedCandidate, cap: f64) -> bool {
+    let (Some(eff), Some(max_dim)) = (c.effective_cost_per_1m, c.max_dimension_cost_per_1m) else {
+        return false;
+    };
+    if !eff.is_finite() || eff < 0.0 || !max_dim.is_finite() || max_dim < 0.0 {
+        return false;
+    }
+    if eff == 0.0 {
+        return max_dim == 0.0;
+    }
+    if cap <= 0.0 || !cap.is_finite() || eff > cap {
+        return false;
+    }
+    max_dim <= cap * 8.0
+}
+
 fn provider_secret_source_sig(
     config: &ResolvedConfig,
     home: &FireclickHome,
@@ -2206,7 +2544,13 @@ struct CliProbeOutcome {
 }
 
 fn discover_pi_models(bin: &Path) -> CliProbeOutcome {
-    let Some(stdout) = run_bounded_stdout(bin, &["--list-models"], CLI_DISCOVERY_TIMEOUT_MS) else {
+    // Probe with `--no-extensions` so discovered models match the exact provider registry
+    // available to lean `pi -p --no-extensions` external subagent commands.
+    let Some(stdout) = run_bounded_stdout(
+        bin,
+        &["--no-extensions", "--list-models"],
+        CLI_DISCOVERY_TIMEOUT_MS,
+    ) else {
         return CliProbeOutcome {
             models: Vec::new(),
             succeeded: false,
@@ -2562,6 +2906,7 @@ struct MutableModelMerge {
     input_per_1m: Option<f64>,
     output_per_1m: Option<f64>,
     cache_read_per_1m: Option<f64>,
+    cache_write_per_1m: Option<f64>,
     context_length: Option<u64>,
     created_epoch_s: Option<i64>,
     supported_efforts: Vec<String>,
@@ -2598,10 +2943,48 @@ fn merge_blended_score(slot: &mut Option<f64>, val: f64) {
     }
 }
 
+fn openrouter_item_precedence(
+    raw_id: &str,
+    has_tools: Option<bool>,
+    has_pricing: bool,
+) -> (
+    u8,
+    u8,
+    u8,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<String>,
+) {
+    let lower = raw_id.trim().to_ascii_lowercase();
+    let (strict_pre, _) = normalize_strict_pre_alias_model_key_and_effort(&lower);
+    let is_stable_ga =
+        u8::from(!strict_pre.ends_with("-preview") && !strict_pre.ends_with("-latest"));
+    // Rank explicit `Some(true)` highest, then explicit `Some(false)`, and `None` lowest so an
+    // unannotated duplicate never overrides an explicit `Some(false)` to evade tool gating.
+    let tools_rank = match has_tools {
+        Some(true) => 2,
+        Some(false) => 1,
+        None => 0,
+    };
+    (
+        tools_rank,
+        is_stable_ga,
+        u8::from(has_pricing),
+        std::cmp::Reverse(lower.len()),
+        std::cmp::Reverse(lower),
+    )
+}
+
 fn fetch_openrouter_models(
     client: &reqwest::Client,
     merged: &mut BTreeMap<String, MutableModelMerge>,
 ) -> Result<usize, String> {
+    type OpenRouterItemRank = (
+        u8,
+        u8,
+        u8,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<String>,
+    );
     let req = client.get(OPENROUTER_MODELS_URL);
     let body: String = fc_ai::block_on_io(async move {
         let resp = req
@@ -2615,6 +2998,7 @@ fn fetch_openrouter_models(
     let Some(arr) = val.get("data").and_then(Value::as_array) else {
         return Err("openrouter payload missing data array".to_string());
     };
+    let mut best_rank_by_key: BTreeMap<String, OpenRouterItemRank> = BTreeMap::new();
     let mut count = 0usize;
     for item in arr {
         let Some(raw_id) = item.get("id").and_then(Value::as_str) else {
@@ -2643,22 +3027,35 @@ fn fetch_openrouter_models(
         {
             continue;
         }
+        let item_has_tools = item
+            .get("supported_parameters")
+            .and_then(Value::as_array)
+            .map(|params| {
+                params
+                    .iter()
+                    .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tools")))
+            });
+        let parse_pricing = |pricing_val: &Value, k: &str| -> Option<f64> {
+            pricing_val
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1_000_000.0 * 1000.0).round() / 1000.0)
+        };
+        let (inp_p, out_p, cr_p, cw_p) =
+            item.get("pricing").map_or((None, None, None, None), |p| {
+                (
+                    parse_pricing(p, "prompt"),
+                    parse_pricing(p, "completion"),
+                    parse_pricing(p, "input_cache_read"),
+                    parse_pricing(p, "input_cache_write"),
+                )
+            });
+        let has_pricing = inp_p.is_some() && out_p.is_some();
+        let rank = openrouter_item_precedence(raw_id, item_has_tools, has_pricing);
         let entry = merged.entry(key.clone()).or_default();
-        if entry
-            .openrouter_id
-            .as_ref()
-            .is_none_or(|prev| raw_id.len() < prev.len())
-        {
-            entry.openrouter_id = Some(raw_id.to_string());
-        }
-        if let Some(params) = item.get("supported_parameters").and_then(Value::as_array) {
-            let has_tools = params
-                .iter()
-                .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tools")));
-            if has_tools || entry.supports_tools.is_none() {
-                entry.supports_tools = Some(has_tools);
-            }
-        }
+        entry.sources.insert("openrouter".to_string());
         if entry.display_name.is_empty() {
             entry.display_name = item.get("name").and_then(Value::as_str).map_or_else(
                 || key.clone(),
@@ -2668,46 +3065,39 @@ fn fetch_openrouter_models(
         if entry.family.is_empty() || entry.family == "other" {
             entry.family = infer_model_family(raw_id);
         }
-        if let Some(p) = item.get("pricing") {
-            let parse_per_m = |k: &str| -> Option<f64> {
-                p.get(k)
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| *v >= 0.0)
-                    .map(|v| (v * 1_000_000.0 * 1000.0).round() / 1000.0)
-            };
-            if let Some(inp) = parse_per_m("prompt") {
-                entry.input_per_1m = Some(inp);
-            }
-            if let Some(out) = parse_per_m("completion") {
-                entry.output_per_1m = Some(out);
-            }
-            if let Some(cr) = parse_per_m("input_cache_read") {
-                entry.cache_read_per_1m = Some(cr);
-            }
-        }
-        if let Some(ctx) = item.get("context_length").and_then(Value::as_u64) {
-            entry.context_length = Some(ctx);
-        }
-        if let Some(created) = item.get("created").and_then(Value::as_i64) {
-            entry.created_epoch_s = Some(created);
-        }
-        if let Some(r) = item.get("reasoning") {
-            if let Some(effs) = r.get("supported_efforts").and_then(Value::as_array) {
-                let parsed: Vec<String> = effs
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_ascii_lowercase)
-                    .collect();
-                if !parsed.is_empty() {
-                    entry.supported_efforts = parsed;
+
+        // Bind `openrouter_id`, `supports_tools`, pricing (all 4 dimensions), context length,
+        // created timestamp, and reasoning metadata atomically to one representative OpenRouter
+        // record per canonical key so tool support and pricing always describe the launched ID.
+        let is_winner = best_rank_by_key.get(&key).is_none_or(|prev| rank > *prev);
+        if is_winner {
+            best_rank_by_key.insert(key.clone(), rank);
+            entry.openrouter_id = Some(raw_id.to_string());
+            entry.supports_tools = item_has_tools;
+            entry.input_per_1m = inp_p;
+            entry.output_per_1m = out_p;
+            entry.cache_read_per_1m = cr_p;
+            entry.cache_write_per_1m = cw_p;
+            entry.context_length = item.get("context_length").and_then(Value::as_u64);
+            entry.created_epoch_s = item.get("created").and_then(Value::as_i64);
+            entry.supported_efforts.clear();
+            entry.default_effort.clear();
+            if let Some(r) = item.get("reasoning") {
+                if let Some(effs) = r.get("supported_efforts").and_then(Value::as_array) {
+                    let parsed: Vec<String> = effs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_ascii_lowercase)
+                        .collect();
+                    if !parsed.is_empty() {
+                        entry.supported_efforts = parsed;
+                    }
+                }
+                if let Some(def) = r.get("default_effort").and_then(Value::as_str) {
+                    entry.default_effort = def.to_ascii_lowercase();
                 }
             }
-            if let Some(def) = r.get("default_effort").and_then(Value::as_str) {
-                entry.default_effort = def.to_ascii_lowercase();
-            }
         }
-        entry.sources.insert("openrouter".to_string());
         count += 1;
     }
     Ok(count)
@@ -3306,10 +3696,11 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
         };
 
         if m.effort_scores.is_empty() {
-            let eff_cost = compute_effective_agentic_cost_per_1m(
+            let eff_cost = compute_effective_agentic_cost_per_1m_with_cache_write(
                 m.input_per_1m,
                 m.output_per_1m,
                 m.cache_read_per_1m,
+                m.cache_write_per_1m,
                 &default_eff,
             );
             variants.push(CatalogModelVariant {
@@ -3322,6 +3713,7 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                 input_per_1m: m.input_per_1m,
                 output_per_1m: m.output_per_1m,
                 cache_read_per_1m: m.cache_read_per_1m,
+                cache_write_per_1m: m.cache_write_per_1m,
                 effective_cost_per_1m: eff_cost,
                 context_length: m.context_length,
                 created_epoch_s: m.created_epoch_s,
@@ -3360,10 +3752,11 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                         merge_blended_score(&mut es.writing, v);
                     }
                 }
-                let eff_cost = compute_effective_agentic_cost_per_1m(
+                let eff_cost = compute_effective_agentic_cost_per_1m_with_cache_write(
                     m.input_per_1m,
                     m.output_per_1m,
                     m.cache_read_per_1m,
+                    m.cache_write_per_1m,
                     &eff,
                 );
                 let eff_speed = m.effort_speeds.get(&eff).copied().or(m.speed_tok_s);
@@ -3377,6 +3770,7 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                     input_per_1m: m.input_per_1m,
                     output_per_1m: m.output_per_1m,
                     cache_read_per_1m: m.cache_read_per_1m,
+                    cache_write_per_1m: m.cache_write_per_1m,
                     effective_cost_per_1m: eff_cost,
                     context_length: m.context_length,
                     created_epoch_s: m.created_epoch_s,
@@ -3400,7 +3794,9 @@ pub fn build_cli_command(cli: &str, model_arg: &str, effort: &str) -> String {
         "grok" => format!("grok -m {model_arg} --effort {effort} \"<task>\""),
         "pi" => {
             let pi_eff = normalize_pi_thinking_level(effort);
-            format!("pi -p --model {model_arg} --thinking {pi_eff} \"<task>\"")
+            format!(
+                "pi -p --no-session --no-extensions --no-mcp --no-skills --no-context-files --model {model_arg} --thinking {pi_eff} \"<task>\""
+            )
         }
         "opencode" => format!("opencode run -m {model_arg} \"<task>\""),
         "agy" => format!("Antigravity model: {model_arg} (effort: {effort})"),
@@ -3427,7 +3823,9 @@ pub fn build_critic_cli_command_for_harness(
         "grok" => format!("grok -m {model_arg} --effort {effort} \"<task>\""),
         "pi" => {
             let pi_eff = normalize_pi_thinking_level(effort);
-            format!("pi -p --model {model_arg} --thinking {pi_eff} \"<task>\"")
+            format!(
+                "pi -p --no-session --no-extensions --no-mcp --no-skills --no-context-files --tools read,grep,find,ls --model {model_arg} --thinking {pi_eff} \"<task>\""
+            )
         }
         "agy" => {
             if active_harness == Some("antigravity") {
@@ -3534,12 +3932,102 @@ fn cfg_allows_antigravity_native_model(
         || exact_canonical_authorized
 }
 
+pub fn harness_camp_for_active(active_harness: Option<&str>) -> Option<&'static str> {
+    match active_harness {
+        Some("pi" | "opencode") => Some("third-party"),
+        Some("antigravity" | "claude-code" | "codex" | "grok") => Some("first-party"),
+        _ => None,
+    }
+}
+
+fn active_harness_native_cli(active_harness: Option<&str>) -> Option<&'static str> {
+    match active_harness {
+        Some("antigravity") => Some("agy"),
+        Some("claude-code") => Some("claude"),
+        Some("codex") => Some("codex"),
+        Some("grok") => Some("grok"),
+        Some("pi") => Some("pi"),
+        Some("opencode") => Some("opencode"),
+        _ => None,
+    }
+}
+
 fn cli_priority_for_family(cli: &str, family: &str) -> u8 {
     match (cli, family) {
         ("claude", "anthropic") | ("codex", "openai") | ("grok", "xai") | ("agy", "google") => 0,
         ("pi", _) => 1,
         ("opencode", _) => 2,
         _ => 3,
+    }
+}
+
+fn cli_priority_for_harness(
+    cli: &str,
+    family: &str,
+    provider_prio: u8,
+    active_harness: Option<&str>,
+) -> u8 {
+    match active_harness {
+        Some("antigravity" | "claude-code" | "codex" | "grok") => {
+            if active_harness_native_cli(active_harness) == Some(cli) {
+                return 0;
+            }
+            // Camp-2 first-party harnesses prefer direct-provider lean `pi-cli` (~430 ms overhead)
+            // first, then direct standalone vendor CLIs (`codex`/`claude`/`grok` subscriptions)
+            // BEFORE metered enterprise-cloud or OpenRouter `pi` launches so we never prefer
+            // metered OpenRouter over an installed vendor subscription CLI. OpenRouter-only cheap
+            // open models have no standalone vendor CLI, so they naturally resolve to lean `pi`.
+            match cli {
+                "pi" if provider_prio == 0 => 1,
+                "claude" | "codex" | "grok" | "agy" => 2,
+                "pi" if provider_prio == 1 => 3,
+                "pi" => 4,
+                "opencode" if provider_prio == 0 => 5,
+                "opencode" => 6,
+                _ => 7,
+            }
+        }
+        Some("pi") => match cli {
+            "pi" if provider_prio == 0 => 0,
+            "claude" | "codex" | "grok" => 1,
+            "pi" => 2,
+            "opencode" => 3,
+            _ => 4,
+        },
+        Some("opencode") => match cli {
+            "opencode" if provider_prio == 0 => 0,
+            "pi" if provider_prio == 0 => 1,
+            "claude" | "codex" | "grok" => 2,
+            "opencode" => 3,
+            "pi" => 4,
+            _ => 5,
+        },
+        _ => cli_priority_for_family(cli, family),
+    }
+}
+
+fn reprioritize_launch_options_for_harness(
+    candidates: &mut [BandedCandidate],
+    active_harness: Option<&str>,
+) {
+    if active_harness.is_none() {
+        return;
+    }
+    for c in candidates {
+        c.available_via.sort_by(|a, b| {
+            let pa = provider_priority_for_launch(a.provider.as_deref(), &a.model_arg);
+            let pb = provider_priority_for_launch(b.provider.as_deref(), &b.model_arg);
+            cli_priority_for_harness(&a.cli, &c.family, pa, active_harness)
+                .cmp(&cli_priority_for_harness(
+                    &b.cli,
+                    &c.family,
+                    pb,
+                    active_harness,
+                ))
+                .then_with(|| pa.cmp(&pb))
+                .then_with(|| a.cli.cmp(&b.cli))
+                .then_with(|| a.model_arg.cmp(&b.model_arg))
+        });
     }
 }
 
@@ -3570,18 +4058,47 @@ fn role_requires_tools(
     role: RoutingRole,
     task: Option<RoutingTask>,
     prompt_signals: Option<&PromptRoutingSignals>,
+    force_require_tools: bool,
 ) -> bool {
+    if force_require_tools {
+        return true;
+    }
+    // Never exempt non-Writer agentic roles (Director, Executor, Verifier, Critic, Architect,
+    // Autonomous) merely because a task label is Writing/Extraction, and never exempt Writer when
+    // paired with a Security/Bugfix/Refactor/Concurrency task. Allow pure Band-3 Extraction on
+    // Scout/Writer so 0-token System-1 classifiers (`gemini-decision-2`) remain eligible.
     if matches!(role, RoutingRole::Writer)
-        || matches!(task, Some(RoutingTask::Writing | RoutingTask::Extraction))
+        && !matches!(
+            task,
+            Some(
+                RoutingTask::Security
+                    | RoutingTask::Bugfix
+                    | RoutingTask::Refactor
+                    | RoutingTask::Concurrency
+            )
+        )
+    {
+        return false;
+    }
+    if matches!(task, Some(RoutingTask::Extraction))
+        && matches!(role, RoutingRole::Scout | RoutingRole::Writer)
     {
         return false;
     }
     if prompt_signals
         .is_some_and(|s| s.is_pure_classification && s.complexity <= 1 && s.blast_radius == 0)
+        && !matches!(role, RoutingRole::Critic)
     {
         return false;
     }
     true
+}
+
+fn role_defaults_to_open_frontier(role: RoutingRole, target_band: ModelBand) -> bool {
+    matches!(
+        role,
+        RoutingRole::Scout | RoutingRole::Verifier | RoutingRole::Executor
+    ) || target_band == ModelBand::Band3Micro
 }
 
 fn launch_option_provider_qualified_id(
@@ -3772,6 +4289,27 @@ fn cfg_allows_catalog_variant(
         .is_some_and(|oid| cfg_allows_openrouter_catalog_id(cfg, &v.canonical_key, &v.family, oid))
 }
 
+fn provider_filter_matches_launch(target_prov: &str, opt: &CliLaunchOption) -> bool {
+    let Some(opt_prov) = opt.provider.as_deref() else {
+        return false;
+    };
+    if opt_prov.eq_ignore_ascii_case(target_prov) {
+        return true;
+    }
+    // Documented provider aliases across first-party CLIs and multi-provider harnesses:
+    match target_prov {
+        "agy" | "antigravity" | "google-ai-ultra" => {
+            opt.cli.eq_ignore_ascii_case("agy") && opt_prov.eq_ignore_ascii_case("google")
+        }
+        "openai-codex" => {
+            opt.cli.eq_ignore_ascii_case("codex") && opt_prov.eq_ignore_ascii_case("openai")
+        }
+        "xai" => opt_prov.eq_ignore_ascii_case("x-ai"),
+        "x-ai" => opt_prov.eq_ignore_ascii_case("xai"),
+        _ => false,
+    }
+}
+
 pub fn filter_banded_candidates_by_provider(
     mut candidates: Vec<BandedCandidate>,
     provider_filter: Option<&str>,
@@ -3785,11 +4323,8 @@ pub fn filter_banded_candidates_by_provider(
     let target_prov = raw_prov.to_ascii_lowercase();
     let is_openrouter = target_prov == "openrouter";
     for c in &mut candidates {
-        c.available_via.retain(|opt| {
-            opt.provider
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(&target_prov))
-        });
+        c.available_via
+            .retain(|opt| provider_filter_matches_launch(&target_prov, opt));
         if is_openrouter
             && let Some(ref oid) = c.openrouter_id
             && !cfg_allows_openrouter_catalog_id(cfg, &c.canonical_key, &c.family, oid)
@@ -3888,6 +4423,12 @@ pub fn cluster_variants_into_bands(
             continue;
         }
 
+        let max_dim_cost = compute_max_dimension_cost_per_1m(
+            v.input_per_1m,
+            v.output_per_1m,
+            v.cache_read_per_1m,
+            v.cache_write_per_1m,
+        );
         raw_candidates.push(BandedCandidate {
             canonical_key: v.canonical_key.clone(),
             display_name: v.display_name.clone(),
@@ -3896,6 +4437,7 @@ pub fn cluster_variants_into_bands(
             axis,
             score,
             effective_cost_per_1m: v.effective_cost_per_1m,
+            max_dimension_cost_per_1m: max_dim_cost,
             speed_tok_s: v.speed_tok_s,
             band: ModelBand::UnscoredNew,
             pareto_optimal: true,
@@ -3940,10 +4482,17 @@ pub fn cluster_variants_into_bands(
                     (Some(cost), Some(b0)) if b0 > 0.0 => cost <= b0 * 0.45,
                     _ => false,
                 };
+                let ultra_cheap_advantage = match (c.effective_cost_per_1m, band0_median_cost) {
+                    (Some(cost), Some(b0)) if b0 > 0.0 => cost <= b0 * 0.10,
+                    _ => false,
+                };
                 let is_micro_priced = c.effective_cost_per_1m.is_some_and(|cost| cost <= 0.35);
                 if gap <= 5.0 {
                     c.band = ModelBand::Band0Apex;
-                } else if gap <= 14.0 || (gap <= 18.0 && deep_cost_advantage) {
+                } else if gap <= 14.0
+                    || (gap <= 18.0 && deep_cost_advantage)
+                    || (gap <= 20.0 && ultra_cheap_advantage)
+                {
                     c.band = ModelBand::Band1Workhorse;
                 } else if s >= 70.0 {
                     c.band = ModelBand::Band2Scout;
@@ -4440,6 +4989,7 @@ pub fn recommend_route_with_context(
         (ax, band, req.role, false)
     };
     let active_harness = ctx.active_harness.and_then(normalize_active_harness);
+    let harness_camp = harness_camp_for_active(active_harness.as_deref()).map(str::to_string);
     let constraint_conflict = if req.need_alt && req.same_family {
         Some(
             "Conflicting routing constraints: --need-alt and --same-family are mutually exclusive.",
@@ -4483,14 +5033,17 @@ pub fn recommend_route_with_context(
             recommended: None,
             alternatives: Vec::new(),
             openrouter_alternatives: Vec::new(),
+            critic_panel: Vec::new(),
             cli: Some("unavailable".to_string()),
             cli_command: None,
             policy: RoutePolicy::from_config(cfg),
             prompt_signals: req.prompt_signals.clone(),
             reasons,
             skipped_unhealthy: Vec::new(),
+            cooled_providers: Vec::new(),
             health_warning,
             active_harness,
+            harness_camp,
             cache_advice: "Pass at most one of `--need-alt`, `--same-family`, or `--any-family`."
                 .to_string(),
             cache_hit: ctx.cache_hit,
@@ -4510,7 +5063,7 @@ pub fn recommend_route_with_context(
         .map(str::to_ascii_lowercase);
     let provider_allows_agy = normalized_provider_filter
         .as_deref()
-        .is_none_or(|p| p == "google" || p == "agy");
+        .is_none_or(|p| matches!(p, "google" | "agy" | "antigravity" | "google-ai-ultra"));
 
     let agy_allowed = cfg.allows_cli("agy") && cfg.allows_family("google");
     let agy_cooldown = ctx.health.and_then(|h| h.active_cooldown("agy", now_unix));
@@ -4561,14 +5114,21 @@ pub fn recommend_route_with_context(
     } else {
         cluster_variants_into_bands(&cache.variants, &cache.detected_clis, cfg, axis, true)
     };
+    reprioritize_launch_options_for_harness(&mut candidates, active_harness.as_deref());
+    // Mandatory cross-family independence (Critic, Security, stuck-loop escape, explicit
+    // --need-alt, or System-1 independence signal) is NEVER silently disabled by --any-family.
     let trigger_alt = !req.same_family
-        && !req.any_family
         && (req.need_alt
             || signal_alt
             || matches!(effective_role, RoutingRole::Critic)
             || matches!(req.task, Some(RoutingTask::Security))
             || req.stuck_attempts >= 2);
-    let requires_tools = role_requires_tools(effective_role, req.task, req.prompt_signals.as_ref());
+    let requires_tools = role_requires_tools(
+        effective_role,
+        req.task,
+        req.prompt_signals.as_ref(),
+        ctx.require_tools,
+    );
     let allow_system1_classifiers = target_band == ModelBand::Band3Micro
         && !requires_tools
         && !matches!(effective_role, RoutingRole::Critic)
@@ -4612,6 +5172,9 @@ pub fn recommend_route_with_context(
                         .as_deref()
                         .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
                 });
+                // Clear openrouter_id so downstream multi-provider plugins cannot reconstruct an
+                // openrouter/<id> launch for an endpoint that lacks tool-calling support.
+                c.openrouter_id = None;
             }
         }
         candidates.retain(|c| {
@@ -4637,19 +5200,59 @@ pub fn recommend_route_with_context(
         reasons.push(format!("WARNING: {warn}"));
     }
     let mut skipped_unhealthy: Vec<String> = Vec::new();
+    let cooled_providers: Vec<String> = ctx.health.map_or_default(|h| {
+        h.collect_cooled_providers_for_harness(
+            active_harness.as_deref(),
+            req.cli_filter.as_deref(),
+            now_unix,
+        )
+    });
     if let Some(health) = ctx.health {
         let mut pruned_clis: BTreeMap<String, &ProviderCooldown> = BTreeMap::new();
+        let active_cli_for_or = req
+            .cli_filter
+            .as_deref()
+            .map(normalize_provider_cli)
+            .filter(|s| !s.is_empty())
+            .or_else(|| active_harness.as_deref().map(normalize_provider_cli));
+        let global_openrouter_cd = health.active_cooldown("openrouter", now_unix);
+        let scoped_openrouter_cd = active_cli_for_or
+            .as_deref()
+            .and_then(|c| health.active_launch_cooldown(c, Some("openrouter"), now_unix));
+        // Clear catalog `openrouter_id` when OpenRouter is globally cooled OR when scoped to the
+        // explicitly filtered CLI / catalog-pool harness (`pi-roam`), without dropping healthy
+        // sibling CLIs (e.g. `opencode`) that still have working OpenRouter credentials.
+        let clear_catalog_openrouter_id = global_openrouter_cd.is_some()
+            || (scoped_openrouter_cd.is_some() && (req.cli_filter.is_some() || use_catalog_pool));
         for c in &mut candidates {
             c.available_via.retain(|opt| {
-                if let Some(cd) = health.active_cooldown(&opt.cli, now_unix) {
+                if let Some(cd) =
+                    health.active_launch_cooldown(&opt.cli, opt.provider.as_deref(), now_unix)
+                {
                     pruned_clis.insert(cd.cli.clone(), cd);
                     false
                 } else {
                     true
                 }
             });
+            if clear_catalog_openrouter_id && c.openrouter_id.is_some() {
+                c.openrouter_id = None;
+                if let Some(cd) = global_openrouter_cd.or(scoped_openrouter_cd) {
+                    pruned_clis.entry(cd.cli.clone()).or_insert(cd);
+                }
+            }
         }
-        if !use_catalog_pool {
+        if clear_catalog_openrouter_id {
+            candidates.retain(|c| {
+                if !c.available_via.is_empty() {
+                    return true;
+                }
+                if normalized_provider_filter.as_deref() == Some("openrouter") {
+                    return false;
+                }
+                use_catalog_pool && !c.sources.iter().all(|s| s == "openrouter")
+            });
+        } else if !use_catalog_pool {
             candidates.retain(|c| !c.available_via.is_empty());
         }
         if is_antigravity
@@ -4685,10 +5288,10 @@ pub fn recommend_route_with_context(
         .map(infer_model_family)
         .filter(|f| f != "other")
         .or_else(|| {
-            if trigger_alt && current_model_supplied {
-                // Only suppress `preferred_family` fallback on cross-family alt routes when an
-                // explicit `--current-model` was supplied with an unknown or contradictory family,
-                // so non-alt in-family routes continue honoring `preferred_family`.
+            if (trigger_alt || req.same_family) && current_model_supplied {
+                // Suppress `preferred_family` fallback whenever an explicit `--current-model`
+                // failed to resolve under cross-family alt or strict `--same-family`, so neither
+                // constraint can silently route against an unrelated preferred family.
                 None
             } else {
                 cfg.preferred_family
@@ -4750,19 +5353,23 @@ pub fn recommend_route_with_context(
                 cfg_allows_antigravity_native_model(cfg, agy_model, Some(&key))
             });
         }
-        candidates.retain(|c| !c.available_via.is_empty());
+        if !use_catalog_pool {
+            candidates.retain(|c| !c.available_via.is_empty());
+        }
     }
 
+    let role_open_frontier = role_defaults_to_open_frontier(effective_role, target_band);
     let open_family_frontier = !req.same_family
         && !trigger_alt
         && (req.any_family
+            || role_open_frontier
             || normalized_provider_filter
                 .as_deref()
                 .is_some_and(|p| p == "openrouter"));
 
     if matches!(effective_role, RoutingRole::Verifier) && target_band == ModelBand::Band1Workhorse {
         reasons.push(
-            "Verifier role targets Band-1 Workhorse in-family for fast deterministic test/surface checks (use --role critic for Band-0 Apex cross-family review)."
+            "Verifier role targets Band-1 Workhorse across the open Pareto frontier for fast deterministic test/surface checks (pass --same-family to pin to the parent family; use --role critic for Band-0 Apex cross-family review)."
                 .to_string(),
         );
     }
@@ -4782,6 +5389,12 @@ pub fn recommend_route_with_context(
         ));
     }
     if trigger_alt {
+        if req.any_family {
+            reasons.push(
+                "Note: enforcing mandatory cross-family independence despite --any-family (critic, security, and stuck-loop escapes require an independent family; pass --same-family only if you intentionally want same-family fallback)."
+                    .to_string(),
+            );
+        }
         if req.stuck_attempts >= 2 {
             reasons.push(format!(
                 "Stuck-loop escape triggered ({} failed attempts): requesting a cross-family alt model in a fresh context to break correlated priors.",
@@ -4803,23 +5416,46 @@ pub fn recommend_route_with_context(
             reasons.push(format!(
                 "Ranking the full cross-family Pareto frontier on provider `{prov}` (pass `--same-family` to stay within the current family)."
             ));
-        } else {
+        } else if req.any_family {
             reasons.push(
                 "Ranking the full cross-family Pareto frontier (`--any-family`) across all allowed providers and families."
                     .to_string(),
             );
+        } else {
+            reasons.push(format!(
+                "Ranking the open Pareto frontier across all available allowed models (including fast/cheap open models) for bounded role `{}` — no opt-in required (pass `--same-family` to restrict to the parent family).",
+                effective_role.as_str()
+            ));
         }
     } else {
         reasons.push(
-            "Staying in-family (or highest Pareto workhorse) for trajectory coherence, dialect consistency, and fast plan->edit execution."
+            "Staying in-family (or highest Pareto workhorse) for warm top-level trajectory coherence and KV-cache locality."
                 .to_string(),
         );
     }
 
-    let hard_need_alt = req.need_alt && !req.same_family && !req.any_family;
+    let hard_need_alt = req.need_alt && !req.same_family;
     let unresolvable_alt_parent = trigger_alt && current_model_supplied && current_family.is_none();
+    let unresolvable_same_family = req.same_family && current_family.is_none();
+    // Implicit `role_open_frontier` (without explicit `--any-family`, explicit `--provider <p>`,
+    // or an explicit single-vendor `--cli` like `claude`/`codex`/`grok`/`agy`) enforces
+    // `auto_cheap_cap_per_1m` (plus its 8x per-dimension ceiling) on all cross-family candidates
+    // and when the parent family is unknown, failing closed if nothing qualifies so
+    // `auto_cheap_cap_per_1m = 0.0` never silently leaks into expensive cross-family models.
+    // (In Pi / Pi Roam plugins, already-paid parents may still fall back to models <= 1.05x
+    // parent cost, whereas $0-marginal subscription and unknown parents strictly obey the cap.)
+    let explicit_single_vendor_cli = req.cli_filter.as_deref().is_some_and(|c| {
+        matches!(
+            normalize_provider_cli(c).as_str(),
+            "claude" | "codex" | "grok" | "agy"
+        )
+    });
+    let cap_gated_role_open_frontier = open_family_frontier
+        && !req.any_family
+        && normalized_provider_filter.is_none()
+        && !explicit_single_vendor_cli;
     let matches_family = |c: &BandedCandidate| -> bool {
-        if unresolvable_alt_parent {
+        if unresolvable_alt_parent || unresolvable_same_family {
             return false;
         }
         if hard_need_alt {
@@ -4830,7 +5466,17 @@ pub fn recommend_route_with_context(
                 None => false, // Fail CLOSED: cannot prove cross-family without a known current family!
             }
         } else if open_family_frontier {
-            true
+            if cap_gated_role_open_frontier {
+                match current_family.as_deref() {
+                    Some(cf) => {
+                        c.family.eq_ignore_ascii_case(cf)
+                            || candidate_within_auto_cheap_cap(c, cfg.auto_cheap_cap_per_1m)
+                    }
+                    None => candidate_within_auto_cheap_cap(c, cfg.auto_cheap_cap_per_1m),
+                }
+            } else {
+                true
+            }
         } else {
             match (&current_family, trigger_alt) {
                 (Some(cf), true) => {
@@ -4853,22 +5499,38 @@ pub fn recommend_route_with_context(
         }
         p.sort_by(|a, b| {
             // Prioritize exact target band, then adjacent bands, then Pareto optimality, then role-appropriate score/cost-speed.
-            let band_dist = |band: ModelBand| -> i32 {
-                let ord = |x: ModelBand| -> i32 {
-                    match x {
-                        ModelBand::Band0Apex => 0,
-                        ModelBand::Band1Workhorse => 1,
-                        ModelBand::Band2Scout => 2,
-                        ModelBand::Band3Micro => 3,
-                        ModelBand::UnscoredNew => 4,
-                        ModelBand::BelowFloor => 5,
-                    }
-                };
-                (ord(band) - ord(target_band)).abs()
+            let ord = |x: ModelBand| -> i32 {
+                match x {
+                    ModelBand::Band0Apex => 0,
+                    ModelBand::Band1Workhorse => 1,
+                    ModelBand::Band2Scout => 2,
+                    ModelBand::Band3Micro => 3,
+                    ModelBand::UnscoredNew => 4,
+                    ModelBand::BelowFloor => 5,
+                }
             };
+            let band_dist = |band: ModelBand| -> i32 { (ord(band) - ord(target_band)).abs() };
             let is_sys1 = |c: &BandedCandidate| c.sources.iter().any(|s| s == "system1-decisions");
-            band_dist(a.band)
-                .cmp(&band_dist(b.band))
+            let cost_first_role = matches!(
+                target_band,
+                ModelBand::Band2Scout | ModelBand::Band1Workhorse
+            ) && matches!(
+                effective_role,
+                RoutingRole::Executor | RoutingRole::Scout | RoutingRole::Verifier
+            );
+            // For cost-minimizing bounded roles (`Scout`, `Verifier`, `Executor`), any model AT OR
+            // ABOVE the target competence band satisfies the quality floor (distance 0), so a
+            // higher-scoring model that is ALSO cheaper & faster (e.g. a Band-1 ultra-cheap open
+            // model on a Band-2 Scout route) is never penalized for exceeding the band floor.
+            let rank_band_dist = |band: ModelBand| -> i32 {
+                if cost_first_role {
+                    (ord(band) - ord(target_band)).max(0)
+                } else {
+                    band_dist(band)
+                }
+            };
+            rank_band_dist(a.band)
+                .cmp(&rank_band_dist(b.band))
                 .then_with(|| b.pareto_optimal.cmp(&a.pareto_optimal))
                 .then_with(|| match target_band {
                     ModelBand::Band3Micro => is_sys1(b)
@@ -4884,7 +5546,8 @@ pub fn recommend_route_with_context(
                             RoutingRole::Executor | RoutingRole::Scout | RoutingRole::Verifier
                         ) =>
                     {
-                        // For executors, verifiers, and scouts inside their competence band, optimize speed-adjusted cost first.
+                        // For executors, verifiers, and scouts meeting the competence floor,
+                        // optimize speed-adjusted cost first.
                         cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
                             .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
                             .then_with(|| {
@@ -4916,9 +5579,21 @@ pub fn recommend_route_with_context(
     let ranked = if filtered.is_empty() {
         if unresolvable_alt_parent {
             reasons.push(format!(
-                "Refusing fail-open cross-family selection: supplied --current-model '{}' could not be positively resolved (unknown or contradictory model family), so cross-family independence cannot be verified. Pass a canonical --current-model (e.g. anthropic/claude-opus-5-6 or google/gemini-4-neon), or pass --any-family to intentionally disable independence enforcement.",
+                "Refusing fail-open cross-family selection: supplied --current-model '{}' could not be positively resolved (unknown or contradictory model family), so cross-family independence cannot be verified. Pass a canonical --current-model (e.g. anthropic/claude-opus-5-6 or google/gemini-4-neon).",
                 current_model_trimmed.unwrap_or("")
             ));
+            Vec::new()
+        } else if req.same_family {
+            if let Some(cf) = current_family.as_deref() {
+                reasons.push(format!(
+                    "Hard --same-family constraint: refusing cross-family fallback because no eligible model in family `{cf}` is available under current --cli/--provider/allowlist/health constraints."
+                ));
+            } else {
+                reasons.push(
+                    "Hard --same-family constraint: current model family could not be positively resolved; refusing fail-open cross-family selection. Pass a canonical --current-model or configure preferred_family."
+                        .to_string(),
+                );
+            }
             Vec::new()
         } else if hard_need_alt {
             if let Some(cf) = current_family.as_deref() {
@@ -4938,6 +5613,19 @@ pub fn recommend_route_with_context(
                 );
             }
             Vec::new()
+        } else if cap_gated_role_open_frontier {
+            if let Some(cf) = current_family.as_deref() {
+                reasons.push(format!(
+                    "Cap-gated open-frontier routing: no in-family `{cf}` model or cross-family model within `auto_cheap_cap_per_1m` (${:.3}/1M) is available under current constraints; pass `--any-family` or raise `[model_routing].auto_cheap_cap_per_1m` to allow costlier cross-family models.",
+                    cfg.auto_cheap_cap_per_1m
+                ));
+            } else {
+                reasons.push(format!(
+                    "Cap-gated open-frontier routing: no model within `auto_cheap_cap_per_1m` (${:.3}/1M) is available and current family is unknown; pass `--current-model`, `--any-family`, or raise `[model_routing].auto_cheap_cap_per_1m`.",
+                    cfg.auto_cheap_cap_per_1m
+                ));
+            }
+            Vec::new()
         } else {
             if trigger_alt && !candidates.is_empty() {
                 reasons.push(
@@ -4955,10 +5643,24 @@ pub fn recommend_route_with_context(
     let mut alternatives: Vec<BandedCandidate> = ranked.into_iter().skip(1).take(12).collect();
 
     // Compute up to 3 distinct top OpenRouter Pareto alternatives in the target band (when not
-    // already filtered to `--provider openrouter` or `--same-family`), respecting tool capability,
-    // `[model_routing]` policies, cooldowns, and cross-family independence when `trigger_alt` holds.
+    // already filtered to `--provider openrouter` or `--same-family`, and when OpenRouter models
+    // are not already surfaced in `recommended` or top displayed `alternatives` under open-frontier
+    // routing), respecting tool capability, `[model_routing]` policies, cooldowns, and cross-family
+    // independence when `trigger_alt` holds.
+    let primary_already_has_openrouter = open_family_frontier
+        && recommended
+            .iter()
+            .chain(alternatives.iter().take(3))
+            .any(|c| {
+                c.available_via.iter().any(|o| {
+                    o.provider
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
+                })
+            });
     let mut openrouter_alternatives: Vec<BandedCandidate> = if !req.same_family
         && normalized_provider_filter.is_none()
+        && !primary_already_has_openrouter
         && (!trigger_alt || current_family.is_some())
     {
         let mut excluded_keys: BTreeSet<String> = BTreeSet::new();
@@ -4968,8 +5670,18 @@ pub fn recommend_route_with_context(
         for alt in &alternatives {
             excluded_keys.insert(alt.canonical_key.clone());
         }
+        let band_ord = |x: ModelBand| -> i32 {
+            match x {
+                ModelBand::Band0Apex => 0,
+                ModelBand::Band1Workhorse => 1,
+                ModelBand::Band2Scout => 2,
+                ModelBand::Band3Micro => 3,
+                ModelBand::UnscoredNew => 4,
+                ModelBand::BelowFloor => 5,
+            }
+        };
         let or_pool: Vec<BandedCandidate> = filter_banded_candidates_by_provider(
-            candidates,
+            candidates.clone(),
             Some("openrouter"),
             use_catalog_pool,
             true,
@@ -4977,11 +5689,23 @@ pub fn recommend_route_with_context(
         )
         .into_iter()
         .filter(|c| {
-            c.band == target_band
+            let band_ok = if matches!(
+                effective_role,
+                RoutingRole::Scout | RoutingRole::Verifier | RoutingRole::Executor
+            ) && matches!(
+                target_band,
+                ModelBand::Band1Workhorse | ModelBand::Band2Scout
+            ) {
+                band_ord(c.band) <= band_ord(target_band)
+            } else {
+                c.band == target_band
+            };
+            band_ok
                 && c.pareto_optimal
                 && (!requires_tools || c.supports_tools != Some(false))
                 && !c.sources.iter().any(|s| s == "system1-decisions")
                 && !excluded_keys.contains(&c.canonical_key)
+                && (!cap_gated_role_open_frontier || matches_family(c))
                 && (!trigger_alt
                     || current_family.as_deref().is_some_and(|cf| {
                         !c.family.eq_ignore_ascii_case("other")
@@ -5053,7 +5777,8 @@ pub fn recommend_route_with_context(
         );
     }
 
-    let native_google_satisfies_alt = !trigger_alt || !current_is_google;
+    let native_google_satisfies_alt =
+        (!trigger_alt || !current_is_google) && (!req.same_family || current_is_google);
     if agy_can_run && !is_sys1_rec {
         if let Some(ref mut rec) = recommended {
             // Only rewrite to native Antigravity `invoke_subagent` when the winning candidate is
@@ -5111,6 +5836,7 @@ pub fn recommend_route_with_context(
                 }
             }
         } else if matches!(effective_role, RoutingRole::Critic)
+            && !req.same_family
             && !unresolvable_alt_parent
             && (!hard_need_alt || (current_family.is_some() && !current_is_google))
             && cfg_allows_antigravity_native_model(cfg, "pro", None)
@@ -5139,6 +5865,7 @@ pub fn recommend_route_with_context(
                 axis,
                 score: None,
                 effective_cost_per_1m: None,
+                max_dimension_cost_per_1m: None,
                 speed_tok_s: None,
                 band: antigravity_native_model_band("pro", target_band),
                 pareto_optimal: true,
@@ -5186,6 +5913,7 @@ pub fn recommend_route_with_context(
                 axis,
                 score: None,
                 effective_cost_per_1m: None,
+                max_dimension_cost_per_1m: None,
                 speed_tok_s: None,
                 band: effective_band,
                 pareto_optimal: true,
@@ -5241,42 +5969,154 @@ pub fn recommend_route_with_context(
     } else if open_family_frontier {
         let mode = if normalized_provider_filter.is_some() {
             "provider-frontier".to_string()
-        } else {
+        } else if req.any_family {
             "any-family".to_string()
-        };
-        if req.any_family && matches!(effective_role, RoutingRole::Critic) {
-            match (&current_family, &recommended) {
-                (Some(cf), Some(rec))
-                    if !rec.family.eq_ignore_ascii_case(cf)
-                        && !rec.family.eq_ignore_ascii_case("other") =>
-                {
-                    reasons.push(
-                        "WARNING: --any-family explicitly disabled cross-family independence enforcement for critic role (alternatives may include same-family models); omit --any-family for guaranteed independent review."
-                            .to_string(),
-                    );
-                    (mode, Some(true))
-                }
-                (Some(cf), Some(rec)) => {
-                    reasons.push(format!(
-                        "WARNING: --any-family explicitly disabled cross-family independence for critic role — selected {} ({}) is not proven cross-family relative to current_model ({}); omit --any-family for independent review.",
-                        rec.display_name, rec.family, cf
-                    ));
-                    (mode, Some(false))
-                }
-                _ => {
-                    reasons.push(
-                        "WARNING: --any-family explicitly disabled cross-family independence enforcement for critic role and parent family is unverified; omit --any-family and pass --current-model for independent review."
-                            .to_string(),
-                    );
-                    (mode, Some(false))
-                }
-            }
+        } else if cap_gated_role_open_frontier && recommended.is_none() {
+            "open-frontier-unavailable".to_string()
         } else {
-            (mode, None)
-        }
+            "open-frontier".to_string()
+        };
+        (mode, None)
+    } else if req.same_family && recommended.is_none() {
+        ("same-family-unavailable".to_string(), None)
     } else {
         ("in-family".to_string(), None)
     };
+
+    // Build a ready-to-run multi-family critic ensemble panel (Band-0/1 cross-family primary lead
+    // + up to 2 distinct-family ultra-cheap open fast-screen critics within `auto_cheap_cap_per_1m`
+    // and its 8x per-dimension ceiling) ONLY when a verified cross-family primary exists and the
+    // parent family is known. Always format primary panel commands as read-only critic commands
+    // (including when invoked via `--task security`).
+    let mut critic_panel: Vec<CriticPanelMember> = Vec::new();
+    if (matches!(effective_role, RoutingRole::Critic)
+        || matches!(req.task, Some(RoutingTask::Security)))
+        && !req.same_family
+        && !unresolvable_alt_parent
+        && current_family.is_some()
+        && achieved_cross_family == Some(true)
+        && let Some(ref rec) = recommended
+        && (!rec.available_via.is_empty() || use_catalog_pool)
+    {
+        let mut used_families: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref cf) = current_family {
+            used_families.insert(cf.to_ascii_lowercase());
+        }
+        let mut used_keys: BTreeSet<String> = BTreeSet::new();
+        used_families.insert(rec.family.to_ascii_lowercase());
+        used_keys.insert(rec.canonical_key.clone());
+        let mut primary_cand = rec.clone();
+        primary_cand.available_via.retain(|opt| {
+            if opt.cli.eq_ignore_ascii_case("agy")
+                && active_harness.as_deref() == Some("antigravity")
+            {
+                let agy_tier = if matches!(opt.effort.as_str(), "low" | "minimal" | "none") {
+                    "flash"
+                } else {
+                    "pro"
+                };
+                cfg_allows_antigravity_native_model(
+                    cfg,
+                    agy_tier,
+                    Some(&primary_cand.canonical_key),
+                )
+            } else {
+                true
+            }
+        });
+        if !primary_cand.available_via.is_empty() || use_catalog_pool {
+            for opt in &mut primary_cand.available_via {
+                opt.command_hint = build_critic_cli_command_for_harness(
+                    &opt.cli,
+                    &opt.model_arg,
+                    &opt.effort,
+                    active_harness.as_deref(),
+                );
+            }
+            let primary_cli = primary_cand.available_via.first().map(|o| o.cli.clone());
+            let primary_cmd = primary_cand
+                .available_via
+                .first()
+                .map(|o| o.command_hint.clone());
+            critic_panel.push(CriticPanelMember {
+                panel_role: "primary".to_string(),
+                candidate: primary_cand,
+                cli: primary_cli,
+                cli_command: primary_cmd,
+            });
+
+            let cheap_cap = cfg.auto_cheap_cap_per_1m.max(0.0);
+            let mut cheap_pool: Vec<BandedCandidate> = candidates
+                .iter()
+                .filter_map(|c| {
+                    if !(matches!(
+                        c.band,
+                        ModelBand::Band0Apex | ModelBand::Band1Workhorse | ModelBand::Band2Scout
+                    ) && c.pareto_optimal
+                        && !c.sources.iter().any(|s| s == "system1-decisions")
+                        && (!requires_tools || c.supports_tools != Some(false))
+                        && !c.family.eq_ignore_ascii_case("other")
+                        && !used_families.contains(&c.family.to_ascii_lowercase())
+                        && !used_keys.contains(&c.canonical_key)
+                        && candidate_within_auto_cheap_cap(c, cheap_cap))
+                    {
+                        return None;
+                    }
+                    // Exclude `agy` launches from cheap fast-screen panel members so high-effort
+                    // cheap models can never silently escalate to Band-0 Antigravity `Model="pro"`
+                    // or bypass `denied_models` for `agy/pro`.
+                    let mut cloned = c.clone();
+                    cloned
+                        .available_via
+                        .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
+                    if cloned.available_via.is_empty() {
+                        return None;
+                    }
+                    Some(cloned)
+                })
+                .collect();
+            // Within the already-enforced `auto_cheap_cap_per_1m` ceiling, rank cheap-fast-screen
+            // critics by quality score descending first (tie-breaking on cost/speed) so adversarial
+            // review picks the highest-capability ultra-cheap companion per family (e.g. Band-1
+            // DeepSeek V4.1 Flash at 80.3 / $0.094 ahead of a weaker 71.3 / $0.079 variant).
+            cheap_pool.sort_by(|a, b| {
+                b.score
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.score.unwrap_or(-1.0))
+                    .then_with(|| {
+                        cost_speed_rank(a.effective_cost_per_1m, a.speed_tok_s)
+                            .total_cmp(&cost_speed_rank(b.effective_cost_per_1m, b.speed_tok_s))
+                    })
+            });
+            let mut cheap_added = 0usize;
+            for mut c in cheap_pool {
+                if cheap_added >= 2 {
+                    break;
+                }
+                let fam_low = c.family.to_ascii_lowercase();
+                if !used_families.insert(fam_low) || !used_keys.insert(c.canonical_key.clone()) {
+                    continue;
+                }
+                for opt in &mut c.available_via {
+                    opt.command_hint = build_critic_cli_command_for_harness(
+                        &opt.cli,
+                        &opt.model_arg,
+                        &opt.effort,
+                        active_harness.as_deref(),
+                    );
+                }
+                let member_cli = c.available_via.first().map(|o| o.cli.clone());
+                let member_cmd = c.available_via.first().map(|o| o.command_hint.clone());
+                critic_panel.push(CriticPanelMember {
+                    panel_role: "cheap-fast-screen".to_string(),
+                    candidate: c,
+                    cli: member_cli,
+                    cli_command: member_cmd,
+                });
+                cheap_added += 1;
+            }
+        }
+    }
 
     let cli = if let Some(ref rec) = recommended {
         let score_txt = rec.score.map_or_else(
@@ -5357,14 +6197,17 @@ pub fn recommend_route_with_context(
         recommended,
         alternatives,
         openrouter_alternatives,
+        critic_panel,
         cli,
         cli_command,
         policy: RoutePolicy::from_config(cfg),
         prompt_signals: req.prompt_signals.clone(),
         reasons,
         skipped_unhealthy,
+        cooled_providers,
         health_warning,
         active_harness,
+        harness_camp,
         cache_advice,
         cache_hit: ctx.cache_hit,
         stale_fallback: ctx.stale_fallback,
@@ -5393,6 +6236,7 @@ pub fn recommend_route_with_health(
             stale_fallback: false,
             now_epoch_s: i64::try_from(now_unix).unwrap_or(i64::MAX),
             catalog_pool: false,
+            require_tools: false,
         },
     )
 }
@@ -5417,6 +6261,7 @@ pub fn recommend_route(
             stale_fallback,
             now_epoch_s,
             catalog_pool: false,
+            require_tools: false,
         },
     )
 }
@@ -5678,6 +6523,7 @@ fn inject_system1_decision_engines(
             input_per_1m: Some(0.05),
             output_per_1m: Some(0.0),
             cache_read_per_1m: Some(0.01),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(0.05),
             context_length: Some(262_144),
             created_epoch_s: None,
@@ -5706,6 +6552,7 @@ fn inject_system1_decision_engines(
             input_per_1m: Some(0.05),
             output_per_1m: Some(0.0),
             cache_read_per_1m: Some(0.01),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(0.05),
             context_length: Some(128_000),
             created_epoch_s: None,
@@ -5734,6 +6581,7 @@ fn inject_system1_decision_engines(
             input_per_1m: Some(0.0),
             output_per_1m: Some(0.0),
             cache_read_per_1m: Some(0.0),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(0.0),
             context_length: Some(4_096),
             created_epoch_s: None,
@@ -5945,10 +6793,12 @@ pub fn format_bands_table(
 
 pub fn format_route_human(rec: &RouteRecommendation) -> String {
     let mut out = String::new();
-    let harness_suffix = rec
-        .active_harness
-        .as_deref()
-        .map_or_else(String::new, |h| format!(" harness={h}"));
+    let harness_suffix = rec.active_harness.as_deref().map_or_else(String::new, |h| {
+        match rec.harness_camp.as_deref() {
+            Some(camp) => format!(" harness={h} ({camp})"),
+            None => format!(" harness={h}"),
+        }
+    });
     let cross_family_suffix = match rec.achieved_cross_family {
         Some(true) => " cross_family=true",
         Some(false) => " cross_family=false",
@@ -6025,6 +6875,33 @@ pub fn format_route_human(rec: &RouteRecommendation) -> String {
                 sc,
                 cost,
                 cmd
+            ));
+        }
+    }
+    if !rec.critic_panel.is_empty() {
+        out.push_str("Critic Ensemble Panel (run in parallel; verify findings against code):\n");
+        for member in &rec.critic_panel {
+            let m = &member.candidate;
+            let cost = m
+                .effective_cost_per_1m
+                .map_or_else(|| "-".to_string(), |c| format!("${c:.3}"));
+            let spd = m
+                .speed_tok_s
+                .map_or_else(String::new, |s| format!(", {s:.0} tok/s"));
+            let cmd = member.cli_command.as_deref().unwrap_or("");
+            let cmd_suffix = if cmd.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {cmd}")
+            };
+            out.push_str(&format!(
+                "  - [{}] {} ({}, effort={}, {}, eff={}{spd}){cmd_suffix}\n",
+                member.panel_role,
+                m.display_name,
+                m.family,
+                m.effort,
+                m.band.as_str(),
+                cost,
             ));
         }
     }
@@ -6215,6 +7092,7 @@ mod tests {
                 input_per_1m: Some(8.0),
                 output_per_1m: Some(40.0),
                 cache_read_per_1m: Some(0.4),
+                cache_write_per_1m: None,
                 effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                     Some(8.0),
                     Some(40.0),
@@ -6248,6 +7126,7 @@ mod tests {
                 input_per_1m: Some(3.0),
                 output_per_1m: Some(15.0),
                 cache_read_per_1m: Some(0.15),
+                cache_write_per_1m: None,
                 effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                     Some(3.0),
                     Some(15.0),
@@ -6276,6 +7155,7 @@ mod tests {
                 input_per_1m: Some(4.0),
                 output_per_1m: Some(20.0),
                 cache_read_per_1m: Some(0.20),
+                cache_write_per_1m: None,
                 effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                     Some(4.0),
                     Some(20.0),
@@ -6304,6 +7184,7 @@ mod tests {
                 input_per_1m: Some(1.5),
                 output_per_1m: Some(7.5),
                 cache_read_per_1m: Some(0.075),
+                cache_write_per_1m: None,
                 effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                     Some(1.5),
                     Some(7.5),
@@ -6337,6 +7218,7 @@ mod tests {
                 input_per_1m: Some(0.10),
                 output_per_1m: Some(0.50),
                 cache_read_per_1m: Some(0.01),
+                cache_write_per_1m: None,
                 effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                     Some(0.10),
                     Some(0.50),
@@ -6483,7 +7365,7 @@ mod tests {
             false,
             1_100,
         );
-        assert_eq!(exec_rec.family_mode, "in-family");
+        assert_eq!(exec_rec.family_mode, "open-frontier");
         assert_eq!(
             exec_rec
                 .recommended
@@ -6809,6 +7691,7 @@ mod tests {
             input_per_1m: Some(0.1),
             output_per_1m: Some(0.5),
             cache_read_per_1m: Some(0.01),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(0.128),
             context_length: Some(128_000),
             created_epoch_s: None,
@@ -6832,6 +7715,7 @@ mod tests {
             input_per_1m: Some(0.05),
             output_per_1m: Some(0.1),
             cache_read_per_1m: Some(0.01),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(0.02),
             context_length: Some(32_000),
             created_epoch_s: None,
@@ -6850,6 +7734,7 @@ mod tests {
             input_per_1m: Some(0.05),
             output_per_1m: Some(0.0),
             cache_read_per_1m: Some(0.01),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(0.05),
             context_length: Some(262_144),
             created_epoch_s: None,
@@ -7139,7 +8024,7 @@ mod tests {
         let pi_critic = build_critic_cli_command("pi", "google/gemini-helium", "xhigh");
         assert_eq!(
             pi_critic,
-            "pi -p --model google/gemini-helium --thinking xhigh \"<task>\""
+            "pi -p --no-session --no-extensions --no-mcp --no-skills --no-context-files --tools read,grep,find,ls --model google/gemini-helium --thinking xhigh \"<task>\""
         );
     }
 
@@ -7280,6 +8165,7 @@ mod tests {
             input_per_1m: Some(5.0),
             output_per_1m: Some(25.0),
             cache_read_per_1m: Some(0.5),
+            cache_write_per_1m: None,
             effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                 Some(5.0),
                 Some(25.0),
@@ -7636,6 +8522,7 @@ mod tests {
             input_per_1m: Some(5.0),
             output_per_1m: Some(25.0),
             cache_read_per_1m: Some(0.5),
+            cache_write_per_1m: None,
             effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                 Some(5.0),
                 Some(25.0),
@@ -8052,7 +8939,7 @@ mod tests {
             1_100,
         );
         assert_eq!(verifier.target_band, ModelBand::Band1Workhorse);
-        assert_eq!(verifier.family_mode, "in-family");
+        assert_eq!(verifier.family_mode, "open-frontier");
         assert_eq!(verifier.achieved_cross_family, None);
         assert!(
             verifier
@@ -8621,6 +9508,7 @@ mod tests {
             input_per_1m: Some(2.5),
             output_per_1m: Some(12.0),
             cache_read_per_1m: Some(0.15),
+            cache_write_per_1m: None,
             effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                 Some(2.5),
                 Some(12.0),
@@ -8863,6 +9751,7 @@ mod tests {
             input_per_1m: Some(2.5),
             output_per_1m: Some(12.0),
             cache_read_per_1m: Some(0.15),
+            cache_write_per_1m: None,
             effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                 Some(2.5),
                 Some(12.0),
@@ -9439,6 +10328,7 @@ mod tests {
             input_per_1m: Some(1.2),
             output_per_1m: Some(6.0),
             cache_read_per_1m: Some(0.06),
+            cache_write_per_1m: None,
             effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                 Some(1.2),
                 Some(6.0),
@@ -9594,6 +10484,7 @@ mod tests {
                 input_per_1m: Some(1.0 + f64::from(i) * 0.05),
                 output_per_1m: Some(5.0 + f64::from(i) * 0.2),
                 cache_read_per_1m: Some(0.1),
+                cache_write_per_1m: None,
                 effective_cost_per_1m: compute_effective_agentic_cost_per_1m(
                     Some(1.0 + f64::from(i) * 0.05),
                     Some(5.0 + f64::from(i) * 0.2),
@@ -9684,6 +10575,7 @@ mod tests {
                 stale_fallback: false,
                 now_epoch_s: 1_500,
                 catalog_pool: true,
+                require_tools: false,
             },
         );
         assert_eq!(
@@ -9716,6 +10608,7 @@ mod tests {
                 stale_fallback: false,
                 now_epoch_s: 1_500,
                 catalog_pool: true,
+                require_tools: false,
             },
         );
         assert_ne!(
@@ -9752,6 +10645,7 @@ mod tests {
                 stale_fallback: false,
                 now_epoch_s: 1_500,
                 catalog_pool: true,
+                require_tools: false,
             },
         );
         assert!(denied.recommended.is_none());
@@ -9793,6 +10687,7 @@ mod tests {
                 stale_fallback: false,
                 now_epoch_s: 1_500,
                 catalog_pool: true,
+                require_tools: false,
             },
         );
         assert!(cooling_rec.recommended.is_none());
@@ -9840,6 +10735,7 @@ mod tests {
             input_per_1m: Some(5.0),
             output_per_1m: Some(25.0),
             cache_read_per_1m: Some(0.5),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(8.5),
             context_length: Some(200_000),
             created_epoch_s: None,
@@ -9871,6 +10767,7 @@ mod tests {
                 stale_fallback: false,
                 now_epoch_s: 1_500,
                 catalog_pool: true,
+                require_tools: false,
             },
         );
         assert_eq!(rec.current_family.as_deref(), Some("anthropic"));
@@ -9976,6 +10873,7 @@ mod tests {
                     stale_fallback: false,
                     now_epoch_s: 1_500,
                     catalog_pool: false,
+                    require_tools: false,
                 },
             );
             let chosen = rec
@@ -10231,6 +11129,7 @@ mod tests {
                     input_per_1m: Some(3.0),
                     output_per_1m: Some(15.0),
                     cache_read_per_1m: Some(0.15),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(3.0),
                     context_length: Some(1_000_000),
                     created_epoch_s: None,
@@ -10254,6 +11153,7 @@ mod tests {
                     input_per_1m: Some(2.0),
                     output_per_1m: Some(10.0),
                     cache_read_per_1m: Some(0.2),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(2.0),
                     context_length: Some(500_000),
                     created_epoch_s: None,
@@ -10277,6 +11177,7 @@ mod tests {
                     input_per_1m: Some(0.25),
                     output_per_1m: Some(1.5),
                     cache_read_per_1m: Some(0.025),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.56),
                     context_length: Some(1_000_000),
                     created_epoch_s: None,
@@ -10300,6 +11201,7 @@ mod tests {
                     input_per_1m: Some(0.1),
                     output_per_1m: Some(0.4),
                     cache_read_per_1m: Some(0.01),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.057),
                     context_length: Some(1_000_000),
                     created_epoch_s: None,
@@ -10323,6 +11225,7 @@ mod tests {
                     input_per_1m: Some(0.08),
                     output_per_1m: Some(0.24),
                     cache_read_per_1m: Some(0.01),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.049),
                     context_length: Some(1_000_000),
                     created_epoch_s: None,
@@ -10346,6 +11249,7 @@ mod tests {
                     input_per_1m: Some(0.01),
                     output_per_1m: Some(0.02),
                     cache_read_per_1m: Some(0.001),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.005),
                     context_length: Some(128_000),
                     created_epoch_s: None,
@@ -10375,9 +11279,10 @@ mod tests {
             "direct xai/grok-4.7 must sort ahead of openrouter/x-ai/grok-4.7"
         );
 
-        // 4. Default in-family scout route on Antigravity keeps Google recommended AND surfaces
-        //    top OpenRouter Pareto leaders (`deepseek-v4-1-flash`, `mistral-5-flash`) while
-        //    filtering out `no-tools-scout` (`supports_tools: Some(false)`).
+        // 4. Default open-frontier scout route requires NO opt-in for available cheap open
+        //    models (picks fastest/cheapest Pareto leader `mistral-5-flash` or `deepseek-v4-1-flash`
+        //    via lean `pi -p`), while explicit `--same-family` pins to Google native `gemini-3-8-flash`
+        //    and agentic scouts always exclude `no-tools-scout` (`supports_tools: Some(false)`).
         let scout_rec = recommend_route_with_context(
             &cache,
             &cfg,
@@ -10394,20 +11299,26 @@ mod tests {
                 ..RouteContext::default()
             },
         );
-        assert_eq!(
-            scout_rec
-                .recommended
-                .as_ref()
-                .map(|r| r.canonical_key.as_str()),
-            Some("gemini-3-8-flash")
+        assert_eq!(scout_rec.family_mode, "open-frontier");
+        assert_eq!(scout_rec.harness_camp.as_deref(), Some("first-party"));
+        assert!(
+            matches!(
+                scout_rec
+                    .recommended
+                    .as_ref()
+                    .map(|r| r.canonical_key.as_str()),
+                Some("mistral-5-flash" | "deepseek-v4-1-flash")
+            ),
+            "default scout must select cheap open Pareto winner without opt-in: {:?}",
+            scout_rec.recommended
         );
         assert!(
             scout_rec
-                .openrouter_alternatives
-                .iter()
-                .any(|a| a.canonical_key == "deepseek-v4-1-flash"),
-            "openrouter_alternatives must surface top band2 OpenRouter leaders: {:?}",
-            scout_rec.openrouter_alternatives
+                .cli_command
+                .as_deref()
+                .is_some_and(|c| c.starts_with("pi -p --no-session --no-extensions")),
+            "Camp-2 external shell-out must emit lean pi-cli command: {:?}",
+            scout_rec.cli_command
         );
         assert!(
             !scout_rec
@@ -10416,7 +11327,32 @@ mod tests {
                 .any(|a| a.canonical_key == "no-tools-scout"),
             "agentic scout must exclude supports_tools=false OpenRouter models"
         );
-        assert!(format_route_human(&scout_rec).contains("Top OpenRouter suggestions:"));
+
+        let same_fam_scout = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                current_model: Some("google-ai-ultra/gemini-4-neon".into()),
+                same_family: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(same_fam_scout.family_mode, "in-family");
+        assert_eq!(
+            same_fam_scout
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("gemini-3-8-flash")
+        );
 
         // 5. `--provider openrouter` routes directly over OpenRouter models (NOT hijacked by
         //    Antigravity native `invoke_subagent`) and respects `supports_tools=false` gating.
@@ -10708,6 +11644,7 @@ mod tests {
                     input_per_1m: Some(0.05),
                     output_per_1m: Some(0.0),
                     cache_read_per_1m: Some(0.01),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.05),
                     context_length: Some(128_000),
                     created_epoch_s: None,
@@ -10731,6 +11668,7 @@ mod tests {
                     input_per_1m: Some(5.0),
                     output_per_1m: Some(25.0),
                     cache_read_per_1m: Some(0.5),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(3.5),
                     context_length: Some(1_000_000),
                     created_epoch_s: None,
@@ -10754,6 +11692,7 @@ mod tests {
                     input_per_1m: Some(3.0),
                     output_per_1m: Some(15.0),
                     cache_read_per_1m: Some(0.15),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(2.0),
                     context_length: Some(1_000_000),
                     created_epoch_s: None,
@@ -10777,6 +11716,7 @@ mod tests {
                     input_per_1m: Some(0.1),
                     output_per_1m: Some(0.4),
                     cache_read_per_1m: Some(0.01),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.06),
                     context_length: Some(500_000),
                     created_epoch_s: None,
@@ -10800,6 +11740,7 @@ mod tests {
                     input_per_1m: Some(2.0),
                     output_per_1m: Some(10.0),
                     cache_read_per_1m: Some(0.2),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(1.8),
                     context_length: Some(500_000),
                     created_epoch_s: None,
@@ -10823,6 +11764,7 @@ mod tests {
                     input_per_1m: Some(0.1),
                     output_per_1m: Some(0.4),
                     cache_read_per_1m: Some(0.01),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.06),
                     context_length: Some(500_000),
                     created_epoch_s: None,
@@ -11031,7 +11973,7 @@ mod tests {
             "L1: allowed Google row must remain allowed=true"
         );
 
-        // L2: `--any-family --role critic` emits an explicit independence warning and truthful status.
+        // L2: `--any-family --role critic` MUST NEVER disable mandatory cross-family independence!
         let any_fam_critic = recommend_route_with_context(
             &cache,
             &open_cfg,
@@ -11048,14 +11990,21 @@ mod tests {
                 ..RouteContext::default()
             },
         );
-        assert_eq!(any_fam_critic.family_mode, "any-family");
-        assert_eq!(any_fam_critic.achieved_cross_family, Some(false));
+        assert_eq!(any_fam_critic.family_mode, "cross-family-alt");
+        assert_eq!(any_fam_critic.achieved_cross_family, Some(true));
+        assert_ne!(
+            any_fam_critic
+                .recommended
+                .as_ref()
+                .map(|r| r.family.as_str()),
+            Some("google")
+        );
         assert!(
             any_fam_critic
                 .reasons
                 .iter()
-                .any(|r| r.contains("WARNING:") && r.contains("--any-family")),
-            "L2: --any-family --role critic must emit independence warning: {:?}",
+                .any(|r| r.contains("mandatory cross-family independence despite --any-family")),
+            "L2: --any-family --role critic must note mandatory independence precedence: {:?}",
             any_fam_critic.reasons
         );
 
@@ -11140,8 +12089,8 @@ mod tests {
             "L4: available_summary_json must count openrouter/* models as allowed: {pi_row}"
         );
 
-        // N1: Non-alt in-family route with unknown current model still honors `preferred_family`,
-        // while cross-family `--role critic` with contradictory parent still fails closed!
+        // N1: Non-alt in-family route (`Director`) with unknown current model still honors
+        // `preferred_family`, while cross-family `--role critic` with contradictory parent still fails closed!
         let pref_anthro_cfg = ModelRoutingConfig {
             preferred_family: Some("anthropic".into()),
             ..ModelRoutingConfig::default()
@@ -11150,7 +12099,7 @@ mod tests {
             &cache,
             &pref_anthro_cfg,
             &RouteRequest {
-                role: RoutingRole::Executor,
+                role: RoutingRole::Director,
                 explicit_role: true,
                 current_model: Some("openrouter/amazon/ergo-1.0".into()),
                 ..RouteRequest::default()
@@ -11284,6 +12233,7 @@ mod tests {
             input_per_1m: Some(2.0),
             output_per_1m: Some(10.0),
             cache_read_per_1m: Some(0.2),
+            cache_write_per_1m: None,
             effective_cost_per_1m: Some(1.5),
             context_length: Some(1_000_000),
             created_epoch_s: None,
@@ -11355,6 +12305,830 @@ mod tests {
         assert_eq!(
             normalize_model_key("moonshotai.kimi-k3-2-flash-v1:0"),
             "kimi-k3-2-flash"
+        );
+    }
+
+    #[test]
+    fn v013_open_frontier_two_camp_critic_panel_and_bugfixes() {
+        // 1. `collapse_mistral_zero_minor` preserves patch versions (`5.0.1` != `5.1`) while
+        //    collapsing trailing `.0` (`5.0-flash` -> `5-flash`, `large-4.0` -> `large-4`).
+        assert_eq!(
+            normalize_model_key("mistralai/mistral-5.0.1"),
+            "mistral-5-0-1"
+        );
+        assert_eq!(normalize_model_key("mistralai/mistral-5.1"), "mistral-5-1");
+        assert_eq!(
+            normalize_model_key("mistralai/mistral-5.0-flash"),
+            "mistral-5-flash"
+        );
+        assert_eq!(
+            normalize_model_key("mistralai/mistral-large-4.0"),
+            "mistral-large-4"
+        );
+
+        // 2. `AxisScores::get(Coding)` blends `autonomy` + `general` when `coding` is absent so
+        //    agentic open models (like DeepSeek V4.1 Flash 1214) are not trapped in Band 3.
+        let ds_1214_scores = AxisScores {
+            coding: None,
+            general: Some(65.46),
+            autonomy: Some(87.9),
+            writing: None,
+        };
+        let blended = ds_1214_scores
+            .get(RoutingAxis::Coding)
+            .expect("blended coding");
+        assert!(
+            (blended - 76.68).abs() < 0.05,
+            "expected ~76.68 blended coding score, got {blended}"
+        );
+        // Existing published coding scores remain untouched.
+        let published = AxisScores {
+            coding: Some(80.29),
+            general: Some(70.0),
+            autonomy: Some(95.0),
+            writing: None,
+        };
+        assert_eq!(published.get(RoutingAxis::Coding), Some(80.29));
+
+        // 3. `openrouter_item_precedence` ranks tool-capable GA priced IDs ahead of explicit no-tool,
+        //    and ranks explicit `Some(false)` ahead of unknown `None` so unannotated duplicates never
+        //    evade tool gating.
+        assert!(
+            openrouter_item_precedence("vendor/model-long", Some(true), true)
+                > openrouter_item_precedence("vendor/m", Some(false), true)
+        );
+        assert!(
+            openrouter_item_precedence("vendor/m", Some(false), true)
+                > openrouter_item_precedence("vendor/m-unannotated", None, true)
+        );
+        assert!(
+            openrouter_item_precedence("vendor/model", Some(true), true)
+                > openrouter_item_precedence("vendor/model-preview", Some(true), true)
+        );
+        assert!(
+            openrouter_item_precedence("vendor/model-priced", Some(true), true)
+                > openrouter_item_precedence("vendor/m", Some(true), false)
+        );
+        // Symmetric 50/50 coding fallback reflects low autonomy too (no `.max(g)` inflation).
+        let low_auto = AxisScores {
+            coding: None,
+            general: Some(90.0),
+            autonomy: Some(10.0),
+            writing: None,
+        };
+        assert_eq!(low_auto.get(RoutingAxis::Coding), Some(50.0));
+
+        // 4. Provider-scoped failure detection & cooldowns:
+        //    - `pi -p --model openrouter/...` 402 cools `openrouter` (not all of `pi`).
+        //    - `pi -p --provider openrouter --model deepseek/...` 402 cools `openrouter` (not `pi:deepseek`).
+        //    - `pi -p --model openrouter/...` auth error cools `pi:openrouter` (isolated per CLI).
+        //    - `pi -p --model meta/muse-ember-1.1` 402 cools `pi:meta` (keeping `openrouter/meta/...` healthy!).
+        //    - `pi -p --model x-ai/grok-4` 429 canonicalizes to `pi:xai`.
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "pi -p --no-session --model openrouter/deepseek/deepseek-v4.1-flash \"audit\"",
+                "HTTP 402 Payment Required: insufficient credits"
+            ),
+            Some(("openrouter".to_string(), "billing".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "pi -p --provider openrouter --model deepseek/deepseek-v4.1-flash \"audit\"",
+                "HTTP 402 Payment Required"
+            ),
+            Some(("openrouter".to_string(), "billing".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "pi -p --model openrouter/deepseek/deepseek-v4.1-flash \"audit\"",
+                "invalid_api_key: check OPENROUTER_API_KEY"
+            ),
+            Some(("pi:openrouter".to_string(), "auth".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "pi -p --no-session --model meta/muse-ember-1.1 \"audit\"",
+                "meta API error (402): billing_not_configured"
+            ),
+            Some(("pi:meta".to_string(), "billing".to_string(), None))
+        );
+        assert_eq!(
+            detect_provider_failure_from_output(
+                "pi -p --model x-ai/grok-4 \"audit\"",
+                "HTTP 429 Too Many Requests"
+            ),
+            Some(("pi:xai".to_string(), "rate_limit".to_string(), None))
+        );
+
+        // Build rich multi-family cache with Band-0 enterprise (score ~96) + ultra-cheap open champions + `pi` & `codex`.
+        let mut cache = sample_cache();
+        for v in &mut cache.variants {
+            if v.canonical_key == "gpt-6-3-astra" {
+                v.scores.coding = Some(96.0);
+                v.scores.general = Some(96.0);
+                v.scores.autonomy = Some(96.0);
+            } else if v.canonical_key == "gemini-4-neon" {
+                v.scores.coding = Some(95.0);
+                v.scores.general = Some(95.0);
+                v.scores.autonomy = Some(95.0);
+            }
+        }
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "muse-ember".to_string(),
+            display_name: "Muse Ember".to_string(),
+            family: "meta".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: None,
+                general: Some(72.0),
+                autonomy: Some(80.0),
+                writing: Some(72.0),
+            },
+            speed_tok_s: Some(477.0),
+            input_per_1m: Some(0.20),
+            output_per_1m: Some(0.50),
+            cache_read_per_1m: Some(0.02),
+            cache_write_per_1m: None,
+            effective_cost_per_1m: Some(0.123),
+            context_length: Some(1_000_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["high".into()],
+            sources: vec!["openrouter".into()],
+            openrouter_id: Some("meta/muse-ember".into()),
+            supports_tools: Some(true),
+        });
+        cache.variants.push(CatalogModelVariant {
+            canonical_key: "deepseek-v4-1-flash-1214".to_string(),
+            display_name: "DeepSeek V4.1 Flash 1214".to_string(),
+            family: "deepseek".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: None,
+                general: Some(65.46),
+                autonomy: Some(87.9),
+                writing: None,
+            },
+            speed_tok_s: Some(221.0),
+            input_per_1m: Some(0.15),
+            output_per_1m: Some(0.40),
+            cache_read_per_1m: Some(0.015),
+            cache_write_per_1m: None,
+            effective_cost_per_1m: Some(0.098),
+            context_length: Some(1_000_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["high".into()],
+            sources: vec!["openrouter".into()],
+            openrouter_id: Some("deepseek/deepseek-v4.1-flash-1214".into()),
+            supports_tools: Some(true),
+        });
+        if let Some(pi_cli) = cache.detected_clis.iter_mut().find(|c| c.name == "pi") {
+            pi_cli.models.push(CliModelAccess {
+                cli: "pi".to_string(),
+                cli_model_id: "openai-codex/gpt-6.3-astra".to_string(),
+                canonical_key: "gpt-6-3-astra".to_string(),
+                supported_efforts: vec!["high".into(), "max".into()],
+                provider_prefix: Some("openai-codex".into()),
+            });
+            pi_cli.models.push(CliModelAccess {
+                cli: "pi".to_string(),
+                cli_model_id: "meta/muse-ember".to_string(),
+                canonical_key: "muse-ember".to_string(),
+                supported_efforts: vec!["high".into()],
+                provider_prefix: Some("meta".into()),
+            });
+            pi_cli.models.push(CliModelAccess {
+                cli: "pi".to_string(),
+                cli_model_id: "openrouter/meta/muse-ember".to_string(),
+                canonical_key: "muse-ember".to_string(),
+                supported_efforts: vec!["high".into()],
+                provider_prefix: Some("openrouter".into()),
+            });
+            pi_cli.models.push(CliModelAccess {
+                cli: "pi".to_string(),
+                cli_model_id: "openrouter/deepseek/deepseek-v4.1-flash-1214".to_string(),
+                canonical_key: "deepseek-v4-1-flash-1214".to_string(),
+                supported_efforts: vec!["high".into()],
+                provider_prefix: Some("openrouter".into()),
+            });
+        }
+
+        let cfg = ModelRoutingConfig::default();
+
+        // 5. Camp-2 (`antigravity`) external Critic shell-out defaults to lean `pi-cli` over `codex`,
+        //    AND populates `critic_panel` with primary Band-0 lead + 2 distinct-family ultra-cheap
+        //    open critics (`meta/muse-ember` + `deepseek/deepseek-v4.1-flash-1214`).
+        let agy_critic = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(agy_critic.harness_camp.as_deref(), Some("first-party"));
+        assert_eq!(agy_critic.cli.as_deref(), Some("pi"));
+        assert!(
+            agy_critic.cli_command.as_deref().is_some_and(
+                |c| c.contains("--no-session") && c.contains("--tools read,grep,find,ls")
+            ),
+            "Camp-2 critic must emit lean read-only pi-cli command: {:?}",
+            agy_critic.cli_command
+        );
+        assert_eq!(
+            agy_critic.critic_panel.len(),
+            3,
+            "expected primary + 2 distinct-family cheap fast-screen critics: {:?}",
+            agy_critic
+                .critic_panel
+                .iter()
+                .map(|m| (
+                    &m.panel_role,
+                    &m.candidate.canonical_key,
+                    &m.candidate.family
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(agy_critic.critic_panel[0].panel_role, "primary");
+        assert_eq!(agy_critic.critic_panel[1].panel_role, "cheap-fast-screen");
+        assert_eq!(agy_critic.critic_panel[2].panel_role, "cheap-fast-screen");
+        let panel_families: BTreeSet<&str> = agy_critic
+            .critic_panel
+            .iter()
+            .map(|m| m.candidate.family.as_str())
+            .collect();
+        assert_eq!(
+            panel_families.len(),
+            3,
+            "critic panel must span 3 distinct families"
+        );
+        assert!(!panel_families.contains("google"));
+        assert!(format_route_human(&agy_critic).contains("Critic Ensemble Panel"));
+
+        // 6. `pi:meta` cooldown skips direct `meta/muse-ember` and cleanly falls back to `openrouter/meta/muse-ember`!
+        let mut meta_cooling = ProviderHealthState::default();
+        meta_cooling.cooldowns.insert(
+            "pi:meta".to_string(),
+            ProviderCooldown {
+                cli: "pi:meta".to_string(),
+                reason: "billing".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 5_000,
+                detail: None,
+            },
+        );
+        let meta_only_cfg = ModelRoutingConfig {
+            allowed_families: vec!["meta".into()],
+            ..ModelRoutingConfig::default()
+        };
+        let muse_fallback = recommend_route_with_context(
+            &cache,
+            &meta_only_cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                health: Some(&meta_cooling),
+                active_harness: Some("pi"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(muse_fallback.harness_camp.as_deref(), Some("third-party"));
+        assert!(
+            muse_fallback.cooled_providers.contains(&"meta".to_string()),
+            "pi:meta cooldown must surface structured cooled_providers=[\"meta\"] for plugins: {:?}",
+            muse_fallback.cooled_providers
+        );
+        assert!(
+            muse_fallback
+                .cli_command
+                .as_deref()
+                .is_some_and(|c| c.contains("openrouter/meta/muse-ember")),
+            "pi:meta cooldown must fall back to openrouter/meta/muse-ember: {:?}",
+            muse_fallback.cli_command
+        );
+
+        // 6b. Round-1 H1: `auto_cheap_cap_per_1m = 0.0` blocks paid cross-family auto-switching
+        //     on bounded `Scout` (stays in-family Google), and over-cap `$0.90/1M` cross-family
+        //     models are rejected under default `$0.25/1M` cap.
+        let zero_cap_cfg = ModelRoutingConfig {
+            auto_cheap_cap_per_1m: 0.0,
+            ..ModelRoutingConfig::default()
+        };
+        let zero_cap_scout = recommend_route_with_context(
+            &cache,
+            &zero_cap_cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            zero_cap_scout
+                .recommended
+                .as_ref()
+                .map(|r| r.family.as_str()),
+            Some("google"),
+            "auto_cheap_cap_per_1m=0.0 must keep bounded scout in-family instead of picking paid cross-family models"
+        );
+
+        // 6c. Round-1 H4: Camp-2 first-party harnesses prefer a direct vendor subscription CLI
+        //     (`codex`) ahead of a metered OpenRouter `pi` launch for the same canonical model.
+        let mut or_only_pi_cache = sample_cache();
+        for v in &mut or_only_pi_cache.variants {
+            if v.canonical_key == "gpt-6-3-astra" {
+                v.scores.coding = Some(96.0);
+                v.scores.general = Some(96.0);
+                v.scores.autonomy = Some(96.0);
+            }
+        }
+        if let Some(pi_cli) = or_only_pi_cache
+            .detected_clis
+            .iter_mut()
+            .find(|c| c.name == "pi")
+        {
+            pi_cli.models.push(CliModelAccess {
+                cli: "pi".to_string(),
+                cli_model_id: "openrouter/openai/gpt-6.3-astra".to_string(),
+                canonical_key: "gpt-6-3-astra".to_string(),
+                supported_efforts: vec!["max".into()],
+                provider_prefix: Some("openrouter".into()),
+            });
+        }
+        let agy_critic_sub_vs_or = recommend_route_with_context(
+            &or_only_pi_cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            agy_critic_sub_vs_or.cli.as_deref(),
+            Some("codex"),
+            "Camp-2 must prefer direct codex subscription CLI over metered pi/openrouter launch: {:?}",
+            agy_critic_sub_vs_or.cli_command
+        );
+
+        // 6d. Round-1 M2, M5, L1, DS-M3:
+        //     - `--same-family` with unresolvable `--current-model` + `preferred_family` fails closed.
+        //     - `--task security` (default director role) emits read-only critic command on primary panel member.
+        //     - Omitted `--current-model` critic produces empty `critic_panel` (never unverified panel).
+        //     - `$5/1M` cache_write trap model is excluded from `critic_panel` via 8x max-dim guard.
+        let pref_cfg = ModelRoutingConfig {
+            preferred_family: Some("anthropic".into()),
+            ..ModelRoutingConfig::default()
+        };
+        let same_fam_unknown_parent = recommend_route_with_context(
+            &cache,
+            &pref_cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                current_model: Some("openrouter/amazon/ergo-1.0".into()),
+                same_family: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            same_fam_unknown_parent.recommended.is_none(),
+            "M2: --same-family with unresolvable --current-model must NOT fall back to preferred_family"
+        );
+
+        let sec_task_rec = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Director,
+                explicit_role: false,
+                task: Some(RoutingTask::Security),
+                current_model: Some("google/gemini-4-neon".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            sec_task_rec
+                .critic_panel
+                .first()
+                .and_then(|m| m.cli_command.as_deref())
+                .is_some_and(|c| c.contains("--tools read,grep,find,ls")),
+            "M5: --task security panel primary must use read-only critic command: {:?}",
+            sec_task_rec.critic_panel.first().map(|m| &m.cli_command)
+        );
+
+        let unverified_critic = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            unverified_critic.critic_panel.is_empty(),
+            "L1: critic panel must stay empty when parent family is unknown"
+        );
+
+        let cw_trap_candidate = BandedCandidate {
+            canonical_key: "cw-trap".to_string(),
+            display_name: "CacheWrite Trap".to_string(),
+            family: "mistral".to_string(),
+            effort: "high".to_string(),
+            axis: RoutingAxis::Coding,
+            score: Some(80.0),
+            effective_cost_per_1m: Some(0.24),
+            max_dimension_cost_per_1m: Some(5.0),
+            speed_tok_s: Some(300.0),
+            band: ModelBand::Band2Scout,
+            pareto_optimal: true,
+            dominated_by: None,
+            allowed: true,
+            available_via: Vec::new(),
+            created_epoch_s: None,
+            sources: vec!["openrouter".to_string()],
+            openrouter_id: Some("mistralai/cw-trap".to_string()),
+            supports_tools: Some(true),
+        };
+        assert!(
+            !candidate_within_auto_cheap_cap(&cw_trap_candidate, 0.25),
+            "DS-M3: $5/1M cache_write trap must fail 8x max-dimension guard"
+        );
+
+        // 7. Strict `--same-family` fails closed instead of silently crossing families!
+        let strict_same = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                same_family: true,
+                provider_filter: Some("openai-codex".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            strict_same.recommended.is_none(),
+            "strict --same-family must fail closed when filtered pool has no matching family: {:?}",
+            strict_same.recommended
+        );
+        assert_eq!(strict_same.family_mode, "same-family-unavailable");
+
+        // 8. Antigravity `--catalog-pool` Critic preserves catalog-only OpenRouter candidates.
+        let mut catalog_only = sample_cache();
+        catalog_only.detected_clis.clear();
+        catalog_only.variants.push(CatalogModelVariant {
+            canonical_key: "deepseek-v4-1-flash".to_string(),
+            display_name: "DeepSeek V4.1 Flash".to_string(),
+            family: "deepseek".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(82.0),
+                general: Some(82.0),
+                autonomy: Some(82.0),
+                writing: Some(80.0),
+            },
+            speed_tok_s: Some(213.0),
+            input_per_1m: Some(0.15),
+            output_per_1m: Some(0.40),
+            cache_read_per_1m: Some(0.015),
+            cache_write_per_1m: None,
+            effective_cost_per_1m: Some(0.094),
+            context_length: Some(1_000_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["high".into()],
+            sources: vec!["openrouter".into()],
+            openrouter_id: Some("deepseek/deepseek-v4.1-flash".into()),
+            supports_tools: Some(true),
+        });
+        let agy_cat_critic = recommend_route_with_context(
+            &catalog_only,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                catalog_pool: true,
+                require_tools: true,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            agy_cat_critic
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("deepseek-v4-1-flash"),
+            "Antigravity --catalog-pool critic must not wipe catalog-only OpenRouter candidates"
+        );
+
+        // 9. Round-2 regression guards (H1, M1, M2, M3, L1, L2, L3, L4):
+        //    - R2-H1: When in-family CLI is in cooldown and all cross-family candidates exceed
+        //      `auto_cheap_cap_per_1m` (both 0.0 and 0.25), fail closed instead of falling back
+        //      to unfiltered expensive cross-family models!
+        let mut r2_cooldown_health = ProviderHealthState::default();
+        r2_cooldown_health.cooldowns.insert(
+            "claude".to_string(),
+            ProviderCooldown {
+                cli: "claude".to_string(),
+                reason: "quota".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 5_000,
+                detail: None,
+            },
+        );
+        let mut expensive_only_cache = sample_cache();
+        expensive_only_cache
+            .variants
+            .retain(|v| v.effective_cost_per_1m.unwrap_or(99.0) > 1.0);
+        expensive_only_cache
+            .detected_clis
+            .retain(|c| c.name == "claude" || c.name == "codex");
+        for cap_val in [0.0, 0.25] {
+            let cap_cfg = ModelRoutingConfig {
+                auto_cheap_cap_per_1m: cap_val,
+                ..ModelRoutingConfig::default()
+            };
+            let fail_closed_rec = recommend_route_with_context(
+                &expensive_only_cache,
+                &cap_cfg,
+                &RouteRequest {
+                    role: RoutingRole::Executor,
+                    explicit_role: true,
+                    current_model: Some("anthropic/claude-opus-5-6".into()),
+                    ..RouteRequest::default()
+                },
+                RouteContext {
+                    health: Some(&r2_cooldown_health),
+                    active_harness: Some("claude-code"),
+                    cache_hit: true,
+                    now_epoch_s: 1_500,
+                    ..RouteContext::default()
+                },
+            );
+            assert!(
+                fail_closed_rec.recommended.is_none(),
+                "R2-H1: cap={cap_val} must fail closed when in-family CLI is cooled and only over-cap cross-family models remain: {:?}",
+                fail_closed_rec.recommended
+            );
+            assert_eq!(fail_closed_rec.family_mode, "open-frontier-unavailable");
+            assert!(
+                fail_closed_rec.openrouter_alternatives.is_empty(),
+                "R2-M2: cap-gated open-frontier must not leak over-cap openrouter_alternatives"
+            );
+        }
+
+        //    - R2-M1: Unknown/omitted parent in default cap-gated bounded role enforces cap (0.0
+        //      never admits paid models).
+        let unknown_parent_zero_cap = recommend_route_with_context(
+            &expensive_only_cache,
+            &zero_cap_cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            unknown_parent_zero_cap.recommended.is_none(),
+            "R2-M1: cap=0.0 with unknown parent must fail closed instead of admitting paid models: {:?}",
+            unknown_parent_zero_cap.recommended
+        );
+
+        //    - R2-M2: `openrouter_alternatives` respects `auto_cheap_cap_per_1m` on cap-gated routes.
+        assert!(
+            zero_cap_scout.openrouter_alternatives.is_empty(),
+            "R2-M2: cap=0.0 scout must not emit paid cross-family openrouter_alternatives: {:?}",
+            zero_cap_scout.openrouter_alternatives
+        );
+
+        //    - R2-M3: Cheap `critic_panel` member strips `agy` launches so it can never emit
+        //      Antigravity `Model="pro"`.
+        let mut agy_cheap_cache = sample_cache();
+        agy_cheap_cache.variants.push(CatalogModelVariant {
+            canonical_key: "gemini-flash-lite".to_string(),
+            display_name: "Gemini Flash Lite".to_string(),
+            family: "google".to_string(),
+            effort: "high".to_string(),
+            scores: AxisScores {
+                coding: Some(74.0),
+                general: Some(74.0),
+                autonomy: Some(74.0),
+                writing: Some(72.0),
+            },
+            speed_tok_s: Some(350.0),
+            input_per_1m: Some(0.05),
+            output_per_1m: Some(0.20),
+            cache_read_per_1m: Some(0.005),
+            cache_write_per_1m: None,
+            effective_cost_per_1m: Some(0.04),
+            context_length: Some(1_000_000),
+            created_epoch_s: None,
+            supported_efforts: vec!["high".into()],
+            sources: vec!["openrouter".into()],
+            openrouter_id: None,
+            supports_tools: Some(true),
+        });
+        agy_cheap_cache.detected_clis.push(DetectedCli {
+            name: "agy".to_string(),
+            binary_path: "/usr/local/bin/agy".to_string(),
+            binary_mtime_secs: 1_000,
+            allowed: true,
+            discovery_source: "test".to_string(),
+            models: vec![CliModelAccess {
+                cli: "agy".to_string(),
+                cli_model_id: "gemini-flash-lite".to_string(),
+                canonical_key: "gemini-flash-lite".to_string(),
+                supported_efforts: vec!["high".into()],
+                provider_prefix: Some("google".into()),
+            }],
+        });
+        let r2_m3_panel = recommend_route_with_context(
+            &agy_cheap_cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("anthropic/claude-opus-5-6".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert!(
+            r2_m3_panel
+                .critic_panel
+                .iter()
+                .filter(|m| m.panel_role == "cheap-fast-screen")
+                .all(|m| m.cli.as_deref() != Some("agy")
+                    && !m
+                        .cli_command
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Model=\"pro\"")),
+            "R2-M3: cheap critic_panel members must never launch Antigravity Model=\"pro\": {:?}",
+            r2_m3_panel.critic_panel
+        );
+
+        //    - R2-L1 & R2-L3: Unscoped `google` cooldown applies in `active_launch_cooldown` AND
+        //      scoped `pi:x-ai` canonicalizes to `pi:xai` on both record and clear.
+        let mut r2_prov_health = ProviderHealthState::default();
+        r2_prov_health.cooldowns.insert(
+            "google".to_string(),
+            ProviderCooldown {
+                cli: "google".to_string(),
+                reason: "quota".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 5_000,
+                detail: None,
+            },
+        );
+        assert!(
+            r2_prov_health
+                .active_launch_cooldown("pi", Some("google"), 1_500)
+                .is_some(),
+            "R2-L1: unscoped google cooldown must block pi google launches just like cooled_providers"
+        );
+        assert_eq!(canonicalize_cooldown_key("pi:x-ai"), "pi:xai");
+        assert_eq!(
+            canonicalize_cooldown_key("claude-code:openrouter"),
+            "claude:openrouter"
+        );
+
+        //    - R2-L2: Scoped `pi:openrouter` auth cooldown must NOT wipe healthy `opencode`
+        //      OpenRouter launches under `--provider openrouter`.
+        let mut r2_or_iso_cache = sample_cache();
+        r2_or_iso_cache.detected_clis.push(DetectedCli {
+            name: "opencode".to_string(),
+            binary_path: "/usr/local/bin/opencode".to_string(),
+            binary_mtime_secs: 1_000,
+            allowed: true,
+            discovery_source: "test".to_string(),
+            models: vec![CliModelAccess {
+                cli: "opencode".to_string(),
+                cli_model_id: "openrouter/openai/gpt-6.3-astra".to_string(),
+                canonical_key: "gpt-6-3-astra".to_string(),
+                supported_efforts: vec!["max".into()],
+                provider_prefix: Some("openrouter".into()),
+            }],
+        });
+        let mut pi_or_only_cd = ProviderHealthState::default();
+        pi_or_only_cd.cooldowns.insert(
+            "pi:openrouter".to_string(),
+            ProviderCooldown {
+                cli: "pi:openrouter".to_string(),
+                reason: "auth".to_string(),
+                recorded_at_unix: 1_000,
+                expires_at_unix: 5_000,
+                detail: None,
+            },
+        );
+        let r2_l2_rec = recommend_route_with_context(
+            &r2_or_iso_cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Critic,
+                explicit_role: true,
+                current_model: Some("google/gemini-4-neon".into()),
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                health: Some(&pi_or_only_cd),
+                active_harness: Some("pi"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            r2_l2_rec.cli.as_deref(),
+            Some("opencode"),
+            "R2-L2: scoped pi:openrouter cooldown must preserve healthy opencode OpenRouter launch: {:?}",
+            r2_l2_rec.cli_command
+        );
+
+        //    - R2-L4: Missing `output_per_1m` fails closed (`None`) in `compute_max_dimension_cost_per_1m`
+        //      and `candidate_within_auto_cheap_cap`.
+        assert_eq!(
+            compute_max_dimension_cost_per_1m(Some(0.10), None, Some(0.01), None),
+            None,
+            "R2-L4: missing output pricing must return None (fail-closed)"
+        );
+        let missing_max_dim = BandedCandidate {
+            max_dimension_cost_per_1m: None,
+            ..cw_trap_candidate
+        };
+        assert!(
+            !candidate_within_auto_cheap_cap(&missing_max_dim, 0.25),
+            "R2-L4: missing max_dimension_cost_per_1m must fail closed"
         );
     }
 }

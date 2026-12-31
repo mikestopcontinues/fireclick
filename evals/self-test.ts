@@ -20,6 +20,7 @@ import { describe, it } from "node:test";
 
 import {
   createFireclickPiExtension,
+  normalizePiModelKey,
   type PiExtensionAPI,
   type PiToolDefinition,
 } from "../plugins/pi/index.ts";
@@ -609,22 +610,26 @@ printf '%s\\n' '{"ok":true}'
       );
 
       // 1. Auto-route on Turn 0 -> skips Turn 1 -> re-routes after session_compact -> respects manual pin
+      const zeroSubCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      const ultraCheapCost = { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0 };
+      const paidWorkhorseCost = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0.2 };
+      const paidApexCost = { input: 5.0, output: 25.0, cacheRead: 0.5, cacheWrite: 1.0 };
       const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
       const switchedModels: string[] = [];
       const switchedThinking: string[] = [];
-      let activeModel = { provider: "google", id: "gemini-4-neon" };
+      let activeModel = { provider: "google", id: "gemini-4-neon", cost: zeroSubCost };
       let activeThinking = "high";
       const registry = {
         find(provider: string, id: string) {
           if (provider === "google" && id === "gemini-helium") {
-            return { provider: "google", id: "gemini-helium" };
+            return { provider: "google", id: "gemini-helium", cost: zeroSubCost };
           }
           return undefined;
         },
         getAvailable() {
           return [
-            { provider: "google", id: "gemini-4-neon" },
-            { provider: "google", id: "gemini-helium" },
+            { provider: "google", id: "gemini-4-neon", cost: zeroSubCost },
+            { provider: "google", id: "gemini-helium", cost: zeroSubCost },
           ];
         },
       };
@@ -638,7 +643,7 @@ printf '%s\\n' '{"ok":true}'
           handlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
         },
         async setModel(m) {
-          activeModel = { provider: m.provider ?? "google", id: m.id };
+          activeModel = { provider: m.provider ?? "google", id: m.id, cost: zeroSubCost };
           switchedModels.push(`${activeModel.provider}/${activeModel.id}`);
           return true;
         },
@@ -666,7 +671,7 @@ printf '%s\\n' '{"ok":true}'
       assert.deepEqual(switchedThinking, ["xhigh"]);
 
       // Turn 1 skips auto-route (preserves KV cache!)
-      activeModel = { provider: "google", id: "gemini-4-neon" };
+      activeModel = { provider: "google", id: "gemini-4-neon", cost: zeroSubCost };
       await handlers.get("before_agent_start")!(
         { type: "before_agent_start", prompt: "Follow-up edit", systemPrompt: "sys" },
         mkCtx(),
@@ -753,7 +758,7 @@ printf '%s\\n' '{"ok":true}'
         { type: "model_select", model: { provider: "google", id: "gemini-4-neon" }, source: "set" },
         mkCtx(),
       );
-      activeModel = { provider: "google", id: "gemini-4-neon" };
+      activeModel = { provider: "google", id: "gemini-4-neon", cost: zeroSubCost };
       await handlers.get("before_agent_start")!(
         { type: "before_agent_start", prompt: "User pinned turn", systemPrompt: "sys" },
         mkCtx(),
@@ -771,7 +776,7 @@ if [ "$1" = "hook" ]; then
   exit 0
 fi
 if [ "$1" = "models" ] && [ "$2" = "route" ]; then
-  printf '%s\\n' '{"role":"scout","target_band":"band2-scout","family_mode":"in-family","policy":{"allowed_models":[],"denied_models":["*preview*"],"allowed_families":[]},"recommended":{"canonical_key":"gemini-3-8-flash","display_name":"Gemini 3.8 Flash","effort":"low","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/google/gemini-3.8-flash"}]},"alternatives":[],"openrouter_alternatives":[{"canonical_key":"deepseek-v4-1-flash","openrouter_id":"deepseek/deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","effort":"high","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/deepseek/deepseek-v4.1-flash"}]}]}'
+  printf '%s\\n' '{"role":"scout","target_band":"band2-scout","family_mode":"open-frontier","policy":{"allowed_models":[],"denied_models":["*preview*"],"allowed_families":[],"auto_cheap_cap_per_1m":0.25},"recommended":{"canonical_key":"gemini-3-8-flash","display_name":"Gemini 3.8 Flash","effort":"low","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/google/gemini-3.8-flash"}]},"alternatives":[],"openrouter_alternatives":[{"canonical_key":"deepseek-v4-1-flash","openrouter_id":"deepseek/deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","effort":"high","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/deepseek/deepseek-v4.1-flash"}]}]}'
   exit 0
 fi
 printf '%s\\n' '{"ok":true}'
@@ -804,16 +809,86 @@ printf '%s\\n' '{"ok":true}'
         { type: "before_agent_start", prompt: "Search repo callers", systemPrompt: "sys" },
         {
           cwd: sandbox,
-          model: { provider: "google-ai-ultra", id: "gemini-4-neon" },
+          model: { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
           scopedModels: [
-            { model: { provider: "google-ai-ultra", id: "gemini-4-neon" } },
-            { model: { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash" } },
+            { model: { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost } },
+            {
+              model: {
+                provider: "openrouter",
+                id: "deepseek/deepseek-v4.1-flash",
+                cost: ultraCheapCost,
+              },
+            },
           ],
           thinkingLevel: "high",
         },
       );
       assert.deepEqual(orSwitched, ["openrouter/deepseek/deepseek-v4.1-flash"]);
       assert.equal(orThinking, "high");
+
+      // 1b2. Strict `family_mode: "in-family"` MUST NOT silently cross families onto `openrouter_alternatives`!
+      const strictInFamilyLauncher = join(sandbox, "mock-strict-infamily-launcher.sh");
+      writeFileSync(
+        strictInFamilyLauncher,
+        `#!/bin/sh
+if [ "$1" = "hook" ]; then
+  printf '%s\\n' '{}'
+  exit 0
+fi
+if [ "$1" = "models" ] && [ "$2" = "route" ]; then
+  printf '%s\\n' '{"role":"director","target_band":"band1-workhorse","family_mode":"in-family","policy":{"allowed_models":[],"denied_models":[],"allowed_families":[],"auto_cheap_cap_per_1m":0.25},"recommended":{"canonical_key":"gemini-3-8-flash","display_name":"Gemini 3.8 Flash","effort":"low","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/google/gemini-3.8-flash"}]},"alternatives":[],"openrouter_alternatives":[{"canonical_key":"deepseek-v4-1-flash","openrouter_id":"deepseek/deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","effort":"high","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/deepseek/deepseek-v4.1-flash"}]}]}'
+  exit 0
+fi
+printf '%s\\n' '{"ok":true}'
+`,
+        { mode: 0o755 },
+      );
+      const strictHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const strictSwitched: string[] = [];
+      createFireclickPiExtension({
+        launcherPath: strictInFamilyLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          strictHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+        },
+        async setModel(m) {
+          strictSwitched.push(`${m.provider ?? ""}/${m.id}`);
+          return true;
+        },
+        setThinkingLevel() {},
+        getThinkingLevel() {
+          return "high";
+        },
+      });
+      await strictHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Continue warm thread", systemPrompt: "sys" },
+        {
+          cwd: sandbox,
+          model: { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+          scopedModels: [
+            { model: { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost } },
+            {
+              model: {
+                provider: "openrouter",
+                id: "deepseek/deepseek-v4.1-flash",
+                cost: ultraCheapCost,
+              },
+            },
+          ],
+          thinkingLevel: "high",
+        },
+      );
+      assert.deepEqual(
+        strictSwitched,
+        [],
+        "strict in-family route must never silently fall back to cross-family openrouter_alternatives",
+      );
+
+      // Mistral patch version preservation parity (`5.0.1` != `5.1`).
+      assert.equal(normalizePiModelKey("mistralai/mistral-5.0.1"), "mistral-5-0-1");
+      assert.equal(normalizePiModelKey("mistralai/mistral-5.1"), "mistral-5-1");
 
       // 1c. H1 + M1 + M4 + L3 Pi CLI regression guards:
       //     - Auth-blind `modelRegistry.find()` MUST NOT bypass `getAvailable()` when a Copilot-only
@@ -863,16 +938,16 @@ printf '%s\\n' '{"ok":true}'
         { type: "before_agent_start", prompt: "Fix parser bug", systemPrompt: "sys" },
         {
           cwd: sandbox,
-          model: { provider: "github-copilot", id: "claude-opus-5.6" },
+          model: { provider: "github-copilot", id: "claude-opus-5.6", cost: zeroSubCost },
           modelRegistry: {
             find(provider: string, id: string) {
               // Auth-blind catalog lookup returns openrouter even when unauthenticated!
-              return { provider, id };
+              return { provider, id, cost: paidWorkhorseCost };
             },
             getAvailable() {
               return [
-                { provider: "github-copilot", id: "claude-opus-5.6" },
-                { provider: "github-copilot", id: "claude-sonnet-5.6" },
+                { provider: "github-copilot", id: "claude-opus-5.6", cost: zeroSubCost },
+                { provider: "github-copilot", id: "claude-sonnet-5.6", cost: zeroSubCost },
               ];
             },
           },
@@ -909,16 +984,20 @@ printf '%s\\n' '{"ok":true}'
         { type: "before_agent_start", prompt: "Fix parser bug", systemPrompt: "sys" },
         {
           cwd: sandbox,
-          model: { provider: "github-copilot", id: "claude-opus-5.6" },
+          model: { provider: "github-copilot", id: "claude-opus-5.6", cost: zeroSubCost },
           modelRegistry: {
             find(provider: string, id: string) {
-              return { provider, id };
+              return { provider, id, cost: paidWorkhorseCost };
             },
             getAvailable() {
               return [
-                { provider: "github-copilot", id: "claude-opus-5.6" },
-                { provider: "github-copilot", id: "claude-sonnet-5.6" },
-                { provider: "openrouter", id: "anthropic/claude-sonnet-5.6" },
+                { provider: "github-copilot", id: "claude-opus-5.6", cost: zeroSubCost },
+                { provider: "github-copilot", id: "claude-sonnet-5.6", cost: zeroSubCost },
+                {
+                  provider: "openrouter",
+                  id: "anthropic/claude-sonnet-5.6",
+                  cost: paidWorkhorseCost,
+                },
               ];
             },
           },
@@ -955,10 +1034,10 @@ printf '%s\\n' '{"ok":true}'
         { type: "before_agent_start", prompt: "Summarize docs", systemPrompt: "sys" },
         {
           cwd: sandbox,
-          model: { provider: "google", id: "gemini-4-neon" },
+          model: { provider: "google", id: "gemini-4-neon", cost: paidApexCost },
           modelRegistry: {
             getAvailable() {
-              return [{ provider: "openrouter", id: "amazon/ergo-1.0" }];
+              return [{ provider: "openrouter", id: "amazon/ergo-1.0", cost: ultraCheapCost }];
             },
           },
           thinkingLevel: "high",
@@ -996,14 +1075,34 @@ printf '%s\\n' '{"ok":true}'
         { type: "before_agent_start", prompt: "Fix parser bug", systemPrompt: "sys" },
         {
           cwd: sandbox,
-          model: { provider: "amazon-bedrock", id: "global.anthropic.claude-opus-5-6" },
+          model: {
+            provider: "amazon-bedrock",
+            id: "global.anthropic.claude-opus-5-6",
+            cost: paidApexCost,
+          },
           modelRegistry: {
             getAvailable() {
               return [
-                { provider: "amazon-bedrock", id: "global.anthropic.claude-opus-5-6" },
-                { provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-5-6-20260115-v1:0" },
-                { provider: "openrouter", id: "anthropic/claude-sonnet-5.6" },
-                { provider: "openrouter", id: "anthropic/claude-sonnet-5.6:batch" },
+                {
+                  provider: "amazon-bedrock",
+                  id: "global.anthropic.claude-opus-5-6",
+                  cost: paidApexCost,
+                },
+                {
+                  provider: "amazon-bedrock",
+                  id: "us.anthropic.claude-sonnet-5-6-20260115-v1:0",
+                  cost: paidWorkhorseCost,
+                },
+                {
+                  provider: "openrouter",
+                  id: "anthropic/claude-sonnet-5.6",
+                  cost: paidWorkhorseCost,
+                },
+                {
+                  provider: "openrouter",
+                  id: "anthropic/claude-sonnet-5.6:batch",
+                  cost: paidWorkhorseCost,
+                },
               ];
             },
           },
@@ -1014,6 +1113,121 @@ printf '%s\\n' '{"ok":true}'
         bedrockSwitched,
         ["amazon-bedrock/us.anthropic.claude-sonnet-5-6-20260115-v1:0"],
         "N2: Bedrock session must match real Bedrock ID and stay on Bedrock ahead of OpenRouter",
+      );
+
+      // 1d. v0.13.0 Round-1 fail-closed billing & cooled_providers guards in Pi CLI:
+      //     - Expensive metered `recommended` under $0 subscription parent is rejected.
+      //     - Unknown candidate or unknown parent cost fails closed.
+      //     - Omitted `auto_cheap_cap_per_1m` defaults to 0 (refuses paid candidate under $0 parent).
+      //     - `cooled_providers: ["meta"]` blocks `meta/muse-ember` even via canonical-key fallback
+      //       and falls back cleanly to `openrouter/meta/muse-ember`.
+      const guardLauncher = join(sandbox, "mock-guard-launcher.sh");
+      writeFileSync(
+        guardLauncher,
+        `#!/bin/sh
+if [ "$1" = "hook" ]; then
+  printf '%s\\n' '{}'
+  exit 0
+fi
+if [ "$1" = "models" ] && [ "$2" = "route" ]; then
+  case "$*" in
+    *OMIT_CAP*)
+      printf '%s\\n' '{"role":"scout","target_band":"band2-scout","family_mode":"open-frontier","policy":{"allowed_models":[],"denied_models":[],"allowed_families":[]},"recommended":{"canonical_key":"deepseek-v4-1-flash","openrouter_id":"deepseek/deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","effort":"high","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/deepseek/deepseek-v4.1-flash"}]}}'
+      ;;
+    *COOLED_META*)
+      printf '%s\\n' '{"role":"scout","target_band":"band2-scout","family_mode":"open-frontier","cooled_providers":["meta"],"policy":{"allowed_models":[],"denied_models":[],"allowed_families":[],"auto_cheap_cap_per_1m":0.25},"recommended":{"canonical_key":"muse-ember","openrouter_id":"meta/muse-ember","display_name":"Muse Ember","effort":"max","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/meta/muse-ember"}]}}'
+      ;;
+    *)
+      printf '%s\\n' '{"role":"executor","target_band":"band1-workhorse","family_mode":"open-frontier","policy":{"allowed_models":[],"denied_models":[],"allowed_families":[],"auto_cheap_cap_per_1m":0.25},"recommended":{"canonical_key":"claude-sonnet-5-6","openrouter_id":"anthropic/claude-sonnet-5.6","display_name":"Claude Sonnet 5.6","effort":"high","band":"band1-workhorse","available_via":[{"cli":"pi","model_arg":"openrouter/anthropic/claude-sonnet-5.6"}]}}'
+      ;;
+  esac
+  exit 0
+fi
+printf '%s\\n' '{"ok":true}'
+`,
+        { mode: 0o755 },
+      );
+
+      const runGuardProbe = async (
+        prompt: string,
+        parent: { provider: string; id: string; cost?: typeof zeroSubCost },
+        poolModels: Array<{ provider: string; id: string; cost?: typeof zeroSubCost }>,
+      ): Promise<string[]> => {
+        const gHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+        const gSwitched: string[] = [];
+        createFireclickPiExtension({
+          launcherPath: guardLauncher,
+          autoRoute: true,
+          env: { FIRECLICK_SUBPROCESS: "0" },
+        })({
+          on(event: string, handler: (e: never, ctx: never) => unknown) {
+            gHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+          },
+          async setModel(m) {
+            gSwitched.push(`${m.provider ?? ""}/${m.id}`);
+            return true;
+          },
+          setThinkingLevel() {},
+          getThinkingLevel() {
+            return "high";
+          },
+        });
+        await gHandlers.get("before_agent_start")!(
+          { type: "before_agent_start", prompt, systemPrompt: "sys" },
+          {
+            cwd: sandbox,
+            model: parent,
+            modelRegistry: { getAvailable: () => poolModels },
+            thinkingLevel: "high",
+          },
+        );
+        return gSwitched;
+      };
+
+      assert.deepEqual(
+        await runGuardProbe(
+          "EXPENSIVE_RECOMMENDED",
+          { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+          [
+            { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+            { provider: "openrouter", id: "anthropic/claude-sonnet-5.6", cost: paidWorkhorseCost },
+          ],
+        ),
+        [],
+        "Pi /autoroute must reject expensive metered recommended model under $0 subscription parent",
+      );
+      assert.deepEqual(
+        await runGuardProbe("UNKNOWN_COST", { provider: "google-ai-ultra", id: "gemini-4-neon" }, [
+          { provider: "google-ai-ultra", id: "gemini-4-neon" },
+          { provider: "openrouter", id: "anthropic/claude-sonnet-5.6", cost: ultraCheapCost },
+        ]),
+        [],
+        "Pi /autoroute must fail closed when parent pricing metadata is unknown",
+      );
+      assert.deepEqual(
+        await runGuardProbe(
+          "OMIT_CAP",
+          { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+          [
+            { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+            { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", cost: ultraCheapCost },
+          ],
+        ),
+        [],
+        "Pi /autoroute must treat omitted policy.auto_cheap_cap_per_1m as 0 (strict fail-closed)",
+      );
+      assert.deepEqual(
+        await runGuardProbe(
+          "COOLED_META",
+          { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+          [
+            { provider: "google-ai-ultra", id: "gemini-4-neon", cost: zeroSubCost },
+            { provider: "meta", id: "muse-ember", cost: ultraCheapCost },
+            { provider: "openrouter", id: "meta/muse-ember", cost: ultraCheapCost },
+          ],
+        ),
+        ["openrouter/meta/muse-ember"],
+        "Pi /autoroute must exclude cooled_providers=['meta'] before canonical fallback and pick openrouter/meta/muse-ember",
       );
 
       // 2. Director mode registers 5 fc_fleet_* tools, injects Director prompt block, and wakes via sendMessage

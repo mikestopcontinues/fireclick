@@ -2600,13 +2600,75 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       },
       "paid parent falls back to openrouter_alternatives when in-family scout is absent",
     );
+    // Under explicit `auto_cheap_cap_per_1m: 0.25`, a $0-marginal subscription parent
+    // automatically allows authenticated ultra-cheap openrouter_alternatives (`deepseek-v4.1-flash`),
+    // while still refusing expensive metered models (> $0.25/1M) AND refusing all paid models when
+    // `auto_cheap_cap_per_1m` is 0 or omitted!
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          ...routeWithOrAlts,
+          policy: { ...openPolicy, auto_cheap_cap_per_1m: 0.25 },
+        },
+        "scout",
+        [zeroSubParent, deepseekOr],
+        {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        },
+      ),
+      {
+        provider: "openrouter",
+        model: "deepseek/deepseek-v4.1-flash",
+        thinking: "high",
+      },
+      "zero-cost subscription parent auto-allows authenticated ultra-cheap openrouter_alternatives without opt-in",
+    );
     assert.equal(
       selectRoamModelChoiceFromRoute(routeWithOrAlts, "scout", [zeroSubParent, deepseekOr], {
         provider: "google-ai-ultra",
         modelId: "gemini-4-neon",
       }),
       null,
-      "zero-cost subscription parent must still refuse paid openrouter_alternatives",
+      "omitted auto_cheap_cap_per_1m must default to 0 (strict fail-closed under $0 parent)",
+    );
+    const expensiveOrAlt: RoamAvailableModel = {
+      provider: "openrouter",
+      id: "deepseek/deepseek-v4.1-flash",
+      reasoning: true,
+      cost: { input: 2.0, output: 10.0, cacheRead: 0.2, cacheWrite: 0.5 },
+    };
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          ...routeWithOrAlts,
+          policy: { ...openPolicy, auto_cheap_cap_per_1m: 0.25 },
+        },
+        "scout",
+        [zeroSubParent, expensiveOrAlt],
+        {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        },
+      ),
+      null,
+      "zero-cost subscription parent must still refuse expensive metered openrouter_alternatives (> cap)",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          ...routeWithOrAlts,
+          policy: { ...openPolicy, auto_cheap_cap_per_1m: 0 },
+        },
+        "scout",
+        [zeroSubParent, deepseekOr],
+        {
+          provider: "google-ai-ultra",
+          modelId: "gemini-4-neon",
+        },
+      ),
+      null,
+      "auto_cheap_cap_per_1m=0 must refuse even ultra-cheap paid openrouter_alternatives under zero-cost parent",
     );
 
     // 12. Round 1 validator regression guards (H1, M1, M4, L3, L4):
@@ -3069,6 +3131,235 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "claude-sonnet-5-5",
     );
     assert.equal(normalizeRoamModelKey("moonshotai.kimi-k3-2-flash-v1:0"), "kimi-k3-2-flash");
+    assert.equal(normalizeRoamModelKey("mistralai/mistral-5.0.1"), "mistral-5-0-1");
+    assert.equal(normalizeRoamModelKey("mistralai/mistral-5.1"), "mistral-5-1");
+
+    // v0.13.0: Ultra-cheap authenticated open models (<= $0.25/1M eff AND <= $2/1M max dimension)
+    // auto-route WITHOUT opt-in even under a $0-marginal subscription parent, while setting
+    // `auto_cheap_cap_per_1m: 0` restores strict zero-only mode and strict `family_mode: "in-family"`
+    // never crosses families onto `openrouter_alternatives`!
+    const ultraCheapDs: RoamAvailableModel = {
+      provider: "openrouter",
+      id: "deepseek/deepseek-v4.1-flash-1214",
+      reasoning: true,
+      cost: { input: 0.15, output: 0.4, cacheRead: 0.015, cacheWrite: 0 },
+    };
+    const subParent: RoamAvailableModel = {
+      provider: "google-ai-ultra",
+      id: "gemini-4-neon",
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const autoCheapPick = selectRoamModelChoiceFromRoute(
+      {
+        family_mode: "open-frontier",
+        policy: {
+          allowed_models: [],
+          denied_models: [],
+          allowed_families: [],
+          auto_cheap_cap_per_1m: 0.25,
+        },
+        recommended: {
+          canonical_key: "deepseek-v4-1-flash-1214",
+          openrouter_id: "deepseek/deepseek-v4.1-flash-1214",
+          family: "deepseek",
+          effort: "high",
+          sources: ["openrouter"],
+        },
+        alternatives: [],
+      },
+      "scout",
+      [subParent, ultraCheapDs],
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+    );
+    assert.deepEqual(
+      autoCheapPick,
+      { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1214", thinking: "high" },
+      "v0.13.0: authenticated ultra-cheap open model must auto-route under $0 subscription parent without opt-in",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          family_mode: "open-frontier",
+          policy: {
+            allowed_models: [],
+            denied_models: [],
+            allowed_families: [],
+            auto_cheap_cap_per_1m: 0,
+          },
+          recommended: {
+            canonical_key: "deepseek-v4-1-flash-1214",
+            openrouter_id: "deepseek/deepseek-v4.1-flash-1214",
+            family: "deepseek",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "scout",
+        [subParent, ultraCheapDs],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "v0.13.0: auto_cheap_cap_per_1m=0 must strictly disable paid switches under $0 parent",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          family_mode: "in-family",
+          policy: {
+            allowed_models: [],
+            denied_models: [],
+            allowed_families: [],
+            auto_cheap_cap_per_1m: 0.25,
+          },
+          recommended: {
+            canonical_key: "gemini-3-8-flash",
+            family: "google",
+            effort: "low",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+          openrouter_alternatives: [
+            {
+              canonical_key: "deepseek-v4-1-flash-1214",
+              openrouter_id: "deepseek/deepseek-v4.1-flash-1214",
+              family: "deepseek",
+              effort: "high",
+              sources: ["openrouter"],
+            },
+          ],
+        },
+        "scout",
+        [subParent, ultraCheapDs],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "v0.13.0: strict in-family route must never cross families onto openrouter_alternatives",
+    );
+
+    // Round-1 hardening guards:
+    // - Unknown/absent parent metadata must reject even an ultra-cheap paid candidate under cap=0.25.
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          family_mode: "open-frontier",
+          policy: {
+            allowed_models: [],
+            denied_models: [],
+            allowed_families: [],
+            auto_cheap_cap_per_1m: 0.25,
+          },
+          recommended: {
+            canonical_key: "deepseek-v4-1-flash-1214",
+            openrouter_id: "deepseek/deepseek-v4.1-flash-1214",
+            family: "deepseek",
+            effort: "high",
+            sources: ["openrouter"],
+          },
+          alternatives: [],
+        },
+        "scout",
+        [ultraCheapDs],
+        undefined,
+      ),
+      null,
+      "v0.13.0 R1: absent parent metadata must fail closed even for ultra-cheap paid models",
+    );
+    // - `cooled_providers: ["openrouter"]` blocks canonical-key fallback to openrouter/...
+    //   while still permitting direct `deepseek` provider, and `x-ai` canonicalizes to `xai`.
+    const directDs: RoamAvailableModel = {
+      provider: "deepseek",
+      id: "deepseek-v4.1-flash-1214",
+      reasoning: true,
+      cost: { input: 0.15, output: 0.4, cacheRead: 0.015, cacheWrite: 0 },
+    };
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        {
+          family_mode: "open-frontier",
+          cooled_providers: ["openrouter"],
+          policy: {
+            allowed_models: [],
+            denied_models: [],
+            allowed_families: [],
+            auto_cheap_cap_per_1m: 0.25,
+          },
+          recommended: {
+            canonical_key: "deepseek-v4-1-flash-1214",
+            family: "deepseek",
+            effort: "high",
+            sources: ["openrouter", "artificial-analysis"],
+          },
+          alternatives: [],
+        },
+        "scout",
+        [subParent, ultraCheapDs, directDs],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      { provider: "deepseek", model: "deepseek-v4.1-flash-1214", thinking: "high" },
+      "v0.13.0 R1: cooled_providers=['openrouter'] must block canonical openrouter fallback and keep direct deepseek",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          family_mode: "open-frontier",
+          cooled_providers: ["openrouter"],
+          policy: {
+            allowed_models: [],
+            denied_models: [],
+            allowed_families: [],
+            auto_cheap_cap_per_1m: 0.25,
+          },
+          recommended: {
+            canonical_key: "deepseek-v4-1-flash-1214",
+            family: "deepseek",
+            effort: "high",
+            sources: ["openrouter", "artificial-analysis"],
+          },
+          alternatives: [],
+        },
+        "scout",
+        [subParent, ultraCheapDs],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "v0.13.0 R1: cooled_providers=['openrouter'] must block canonical openrouter match when no direct provider exists",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(
+        {
+          family_mode: "open-frontier",
+          cooled_providers: ["x-ai"],
+          policy: {
+            allowed_models: [],
+            denied_models: [],
+            allowed_families: [],
+            auto_cheap_cap_per_1m: 0.25,
+          },
+          recommended: {
+            canonical_key: "grok-4-20",
+            family: "xai",
+            effort: "high",
+            sources: ["artificial-analysis"],
+          },
+          alternatives: [],
+        },
+        "critic",
+        [
+          subParent,
+          {
+            provider: "xai",
+            id: "grok-4.20",
+            reasoning: true,
+            cost: { input: 2.0, output: 10.0, cacheRead: 0.2, cacheWrite: 0 },
+          },
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      null,
+      "v0.13.0 R1: cooled_providers=['x-ai'] must canonicalize and block xai provider",
+    );
   });
 
   it("auto-routes pi__subagents__tools__spawn end-to-end via REAL compiled fireclick binary without local CLIs", async () => {

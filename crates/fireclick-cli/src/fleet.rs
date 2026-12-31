@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model_routing::{
-    RouteRequest, RoutingRole, classify_prompt_for_routing, load_or_refresh_model_bands,
-    normalize_pi_thinking_level, recommend_route,
+    RouteContext, RouteRequest, RoutingRole, classify_prompt_for_routing,
+    load_or_refresh_model_bands, load_provider_health, normalize_pi_thinking_level,
+    recommend_route_with_context,
 };
 use crate::runtime::{CliError, resolve_decision_engine_from_config};
 
@@ -676,6 +677,50 @@ fn ensure_peer_worktree(cwd: &Path, peer_id: &str) -> Result<PathBuf, CliError> 
     Ok(wt_dir)
 }
 
+fn apply_fleet_route_recommendation(
+    rec: &crate::model_routing::RouteRecommendation,
+    desired_harness: &str,
+    input: &SpawnPeerInput,
+    chosen_model: &mut String,
+    chosen_effort: &mut String,
+) -> Result<(), CliError> {
+    if let Some(ref cand) = rec.recommended {
+        if let Some(opt) = cand
+            .available_via
+            .iter()
+            .find(|o| o.cli.eq_ignore_ascii_case(desired_harness))
+            .or_else(|| cand.available_via.first())
+        {
+            chosen_model.clone_from(&opt.model_arg);
+        } else {
+            chosen_model.clone_from(&cand.canonical_key);
+        }
+        if chosen_effort.trim().is_empty() {
+            chosen_effort.clone_from(&cand.effort);
+        }
+        return Ok(());
+    }
+    if input.same_family || input.need_alt || rec.family_mode == "open-frontier-unavailable" {
+        let constraint = if input.same_family {
+            "--same-family"
+        } else if input.need_alt {
+            "--need-alt"
+        } else {
+            "auto_cheap_cap_per_1m"
+        };
+        let detail = rec
+            .reasons
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "no eligible model available".to_string());
+        return Err(CliError::Usage(format!(
+            "fleet spawn refused to fail open under {constraint} ({}): {detail} (pass --model, --current-model, or adjust [model_routing].auto_cheap_cap_per_1m)",
+            rec.family_mode
+        )));
+    }
+    Ok(())
+}
+
 pub fn spawn_peer(
     home: &FireclickHome,
     config: &ResolvedConfig,
@@ -717,7 +762,8 @@ pub fn spawn_peer(
         {
             let explicit_role = !input.role.trim().is_empty() && input.role != "orchestrator";
             let parsed_role = RoutingRole::parse(&input.role).unwrap_or(RoutingRole::Director);
-            let rec = recommend_route(
+            let provider_health = load_provider_health(home);
+            let rec = recommend_route_with_context(
                 &cache,
                 &config.model_routing,
                 &RouteRequest {
@@ -733,27 +779,25 @@ pub fn spawn_peer(
                     provider_filter: None,
                     prompt_signals,
                 },
-                cache_hit,
-                stale_fallback,
-                jiff::Timestamp::now().as_second(),
+                RouteContext {
+                    health: Some(&provider_health),
+                    active_harness: Some(desired_harness.as_str()),
+                    cache_hit,
+                    stale_fallback,
+                    now_epoch_s: jiff::Timestamp::now().as_second(),
+                    catalog_pool: false,
+                    require_tools: true,
+                },
             );
             routed_band = Some(rec.target_band.as_str().to_string());
             routed_family_mode = Some(rec.family_mode.clone());
-            if let Some(ref cand) = rec.recommended {
-                if let Some(opt) = cand
-                    .available_via
-                    .iter()
-                    .find(|o| o.cli.eq_ignore_ascii_case(&desired_harness))
-                    .or_else(|| cand.available_via.first())
-                {
-                    chosen_model.clone_from(&opt.model_arg);
-                } else {
-                    chosen_model.clone_from(&cand.canonical_key);
-                }
-                if chosen_effort.trim().is_empty() {
-                    chosen_effort.clone_from(&cand.effort);
-                }
-            }
+            apply_fleet_route_recommendation(
+                &rec,
+                &desired_harness,
+                input,
+                &mut chosen_model,
+                &mut chosen_effort,
+            )?;
         }
     }
 
@@ -1184,5 +1228,112 @@ mod tests {
                 "Audit OAuth"
             ]
         );
+    }
+
+    #[test]
+    fn spawn_peer_fails_closed_when_open_frontier_cap_rejects_all_candidates() {
+        let now_s = jiff::Timestamp::now().as_second();
+        let cfg = fc_core::config::ModelRoutingConfig {
+            auto_cheap_cap_per_1m: 0.0,
+            ..fc_core::config::ModelRoutingConfig::default()
+        };
+        let cache = crate::model_routing::ModelBandsCache {
+            schema_version: crate::model_routing::MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: now_s,
+            cache_ttl_secs: 14_400,
+            config_fingerprint: "test".to_string(),
+            sources_status: std::collections::BTreeMap::new(),
+            detected_clis: vec![crate::model_routing::DetectedCli {
+                name: "pi".to_string(),
+                binary_path: "/usr/local/bin/pi".to_string(),
+                binary_mtime_secs: 1_000,
+                allowed: true,
+                discovery_source: "test".to_string(),
+                models: vec![crate::model_routing::CliModelAccess {
+                    cli: "pi".to_string(),
+                    cli_model_id: "openrouter/anthropic/claude-sonnet-5.6".to_string(),
+                    canonical_key: "claude-sonnet-5-6".to_string(),
+                    supported_efforts: vec!["high".to_string()],
+                    provider_prefix: Some("openrouter".to_string()),
+                }],
+            }],
+            variants: vec![crate::model_routing::CatalogModelVariant {
+                canonical_key: "claude-sonnet-5-6".to_string(),
+                display_name: "Claude Sonnet 5.6".to_string(),
+                family: "anthropic".to_string(),
+                effort: "high".to_string(),
+                scores: crate::model_routing::AxisScores {
+                    coding: Some(88.0),
+                    general: Some(88.0),
+                    autonomy: Some(86.0),
+                    writing: Some(86.0),
+                },
+                speed_tok_s: Some(120.0),
+                input_per_1m: Some(3.0),
+                output_per_1m: Some(15.0),
+                cache_read_per_1m: Some(0.3),
+                cache_write_per_1m: None,
+                effective_cost_per_1m: Some(2.5),
+                context_length: Some(200_000),
+                created_epoch_s: Some(now_s - 86_400),
+                supported_efforts: vec!["high".to_string()],
+                sources: vec!["openrouter".to_string()],
+                openrouter_id: Some("anthropic/claude-sonnet-5.6".to_string()),
+                supports_tools: Some(true),
+            }],
+        };
+        let rec = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                explicit_role: true,
+                cli_filter: Some("pi".to_string()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("pi"),
+                cache_hit: true,
+                now_epoch_s: now_s,
+                require_tools: true,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(rec.family_mode, "open-frontier-unavailable");
+        assert!(rec.recommended.is_none());
+
+        let input = SpawnPeerInput {
+            name: "paid-leak-check".to_string(),
+            prompt: "Implement parser".to_string(),
+            role: "executor".to_string(),
+            harness: "pi".to_string(),
+            model: None,
+            effort: None,
+            cwd: PathBuf::from("/tmp/repo"),
+            worktree: false,
+            split: None,
+            focus: false,
+            director_id: "director".to_string(),
+            current_model: None,
+            need_alt: false,
+            same_family: false,
+            dry_run: true,
+            no_rex: true,
+        };
+        let mut chosen_model = String::new();
+        let mut chosen_effort = String::new();
+        let err = apply_fleet_route_recommendation(
+            &rec,
+            "pi",
+            &input,
+            &mut chosen_model,
+            &mut chosen_effort,
+        )
+        .expect_err("R3-M1: fleet spawn must fail closed on open-frontier-unavailable");
+        assert!(
+            err.to_string().contains("open-frontier-unavailable"),
+            "unexpected error: {err}"
+        );
+        assert!(chosen_model.is_empty());
     }
 }

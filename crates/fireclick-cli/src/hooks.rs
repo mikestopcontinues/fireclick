@@ -14544,19 +14544,20 @@ fn advise_subagent_model_route_with_live_clis(
             } else {
                 Some(active_cli.to_string())
             };
-        let build_req = |cli_filter: Option<String>| crate::model_routing::RouteRequest {
-            role: routing_role,
-            explicit_role: true,
-            task: None,
-            current_model: current_model.clone(),
-            cli_filter,
-            provider_filter: None,
-            need_alt: matches!(routing_role, crate::model_routing::RoutingRole::Critic),
-            same_family: false,
-            any_family: false,
-            stuck_attempts: 0,
-            prompt_signals: None,
-        };
+        let build_req =
+            |cli_filter: Option<String>, any_family: bool| crate::model_routing::RouteRequest {
+                role: routing_role,
+                explicit_role: true,
+                task: None,
+                current_model: current_model.clone(),
+                cli_filter,
+                provider_filter: None,
+                need_alt: matches!(routing_role, crate::model_routing::RoutingRole::Critic),
+                same_family: false,
+                any_family,
+                stuck_attempts: 0,
+                prompt_signals: None,
+            };
         let route_ctx = crate::model_routing::RouteContext {
             health: Some(&provider_health),
             active_harness: Some(target.harness_id()),
@@ -14564,20 +14565,39 @@ fn advise_subagent_model_route_with_live_clis(
             stale_fallback,
             now_epoch_s: now_s,
             catalog_pool: false,
+            require_tools: true,
         };
         let mut rec = crate::model_routing::recommend_route_with_context(
             &cached,
             &runtime.config.model_routing,
-            &build_req(initial_cli_filter.clone()),
+            &build_req(initial_cli_filter.clone(), false),
             route_ctx,
         );
         if rec.recommended.is_none() && initial_cli_filter.is_some() {
+            // First try cap-gated cross-CLI open-frontier routing (respects `auto_cheap_cap_per_1m`).
             rec = crate::model_routing::recommend_route_with_context(
                 &cached,
                 &runtime.config.model_routing,
-                &build_req(None),
+                &build_req(None, false),
                 route_ctx,
             );
+            // If the active harness CLI itself is in active cooldown AND paid failover is not
+            // disabled (`auto_cheap_cap_per_1m > 0.0`), allow an advisory cross-CLI failover hint
+            // to a healthy installed CLI (e.g. `claude` in cooldown -> healthy `codex`).
+            let now_u64 = u64::try_from(now_s.max(0)).unwrap_or(0);
+            if rec.recommended.is_none()
+                && runtime.config.model_routing.auto_cheap_cap_per_1m > 0.0
+                && provider_health
+                    .active_cooldown(active_cli, now_u64)
+                    .is_some()
+            {
+                rec = crate::model_routing::recommend_route_with_context(
+                    &cached,
+                    &runtime.config.model_routing,
+                    &build_req(None, true),
+                    route_ctx,
+                );
+            }
         }
         if let Some(best) = rec.recommended {
             let launch_detail = best.available_via.first().map_or_else(
@@ -19010,6 +19030,7 @@ Unindented continuation detail that must not be dropped.
                     input_per_1m: Some(3.0),
                     output_per_1m: Some(15.0),
                     cache_read_per_1m: Some(0.3),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(3.0),
                     context_length: Some(200_000),
                     created_epoch_s: Some(now_s - 86_400 * 30),
@@ -19033,6 +19054,7 @@ Unindented continuation detail that must not be dropped.
                     input_per_1m: Some(2.0),
                     output_per_1m: Some(10.0),
                     cache_read_per_1m: Some(0.2),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(2.5),
                     context_length: Some(200_000),
                     created_epoch_s: Some(now_s - 86_400 * 30),
@@ -19192,6 +19214,7 @@ Unindented continuation detail that must not be dropped.
                     input_per_1m: Some(3.0),
                     output_per_1m: Some(15.0),
                     cache_read_per_1m: Some(0.15),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(2.6),
                     context_length: Some(1_048_576),
                     created_epoch_s: Some(now_s - 86_400 * 30),
@@ -19215,6 +19238,7 @@ Unindented continuation detail that must not be dropped.
                     input_per_1m: Some(1.5),
                     output_per_1m: Some(7.5),
                     cache_read_per_1m: Some(0.075),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(1.523),
                     context_length: Some(1_048_576),
                     created_epoch_s: Some(now_s - 86_400 * 30),
@@ -19238,6 +19262,7 @@ Unindented continuation detail that must not be dropped.
                     input_per_1m: Some(0.25),
                     output_per_1m: Some(1.5),
                     cache_read_per_1m: Some(0.025),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.165),
                     context_length: Some(1_048_576),
                     created_epoch_s: Some(now_s - 86_400 * 30),
@@ -19261,6 +19286,7 @@ Unindented continuation detail that must not be dropped.
                     input_per_1m: Some(0.8),
                     output_per_1m: Some(4.0),
                     cache_read_per_1m: Some(0.04),
+                    cache_write_per_1m: None,
                     effective_cost_per_1m: Some(0.65),
                     context_length: Some(256_000),
                     created_epoch_s: Some(now_s - 86_400 * 30),
