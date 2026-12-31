@@ -14550,8 +14550,10 @@ fn advise_subagent_model_route_with_live_clis(
             task: None,
             current_model: current_model.clone(),
             cli_filter,
+            provider_filter: None,
             need_alt: matches!(routing_role, crate::model_routing::RoutingRole::Critic),
             same_family: false,
+            any_family: false,
             stuck_attempts: 0,
             prompt_signals: None,
         };
@@ -18957,7 +18959,7 @@ Unindented continuation detail that must not be dropped.
         // Seed cached model bands with a Claude candidate and a Codex candidate.
         let now_s = jiff::Timestamp::now().as_second();
         let cache = crate::model_routing::ModelBandsCache {
-            schema_version: 2,
+            schema_version: crate::model_routing::MODEL_BANDS_CACHE_SCHEMA_VERSION,
             fetched_at_epoch_s: now_s,
             cache_ttl_secs: 14_400,
             config_fingerprint: "test-fp".to_string(),
@@ -19013,6 +19015,8 @@ Unindented continuation detail that must not be dropped.
                     created_epoch_s: Some(now_s - 86_400 * 30),
                     supported_efforts: vec!["medium".to_string()],
                     sources: vec!["aa".to_string()],
+                    openrouter_id: None,
+                    supports_tools: None,
                 },
                 crate::model_routing::CatalogModelVariant {
                     canonical_key: "gpt-5.3-codex".to_string(),
@@ -19034,6 +19038,8 @@ Unindented continuation detail that must not be dropped.
                     created_epoch_s: Some(now_s - 86_400 * 30),
                     supported_efforts: vec!["medium".to_string()],
                     sources: vec!["aa".to_string()],
+                    openrouter_id: None,
+                    supports_tools: None,
                 },
             ],
         };
@@ -19089,7 +19095,7 @@ Unindented continuation detail that must not be dropped.
 
         let now_s = jiff::Timestamp::now().as_second();
         let cache = crate::model_routing::ModelBandsCache {
-            schema_version: 2,
+            schema_version: crate::model_routing::MODEL_BANDS_CACHE_SCHEMA_VERSION,
             fetched_at_epoch_s: now_s,
             cache_ttl_secs: 14_400,
             config_fingerprint: "test-fp-workers".to_string(),
@@ -19191,6 +19197,8 @@ Unindented continuation detail that must not be dropped.
                     created_epoch_s: Some(now_s - 86_400 * 30),
                     supported_efforts: vec!["high".to_string()],
                     sources: vec!["openrouter".to_string()],
+                    openrouter_id: Some("google/gemini-4-neon".to_string()),
+                    supports_tools: Some(true),
                 },
                 crate::model_routing::CatalogModelVariant {
                     canonical_key: "gemini-helium".to_string(),
@@ -19212,6 +19220,8 @@ Unindented continuation detail that must not be dropped.
                     created_epoch_s: Some(now_s - 86_400 * 30),
                     supported_efforts: vec!["high".to_string(), "xhigh".to_string()],
                     sources: vec!["openrouter".to_string()],
+                    openrouter_id: Some("google/gemini-helium".to_string()),
+                    supports_tools: Some(true),
                 },
                 crate::model_routing::CatalogModelVariant {
                     canonical_key: "gemini-3-8-flash".to_string(),
@@ -19233,6 +19243,8 @@ Unindented continuation detail that must not be dropped.
                     created_epoch_s: Some(now_s - 86_400 * 30),
                     supported_efforts: vec!["low".to_string()],
                     sources: vec!["openrouter".to_string()],
+                    openrouter_id: Some("google/gemini-3.8-flash".to_string()),
+                    supports_tools: Some(true),
                 },
                 crate::model_routing::CatalogModelVariant {
                     canonical_key: "gpt-6-1-sol".to_string(),
@@ -19254,6 +19266,8 @@ Unindented continuation detail that must not be dropped.
                     created_epoch_s: Some(now_s - 86_400 * 30),
                     supported_efforts: vec!["high".to_string()],
                     sources: vec!["openrouter".to_string()],
+                    openrouter_id: Some("openai/gpt-6.1-sol".to_string()),
+                    supports_tools: Some(true),
                 },
             ],
         };

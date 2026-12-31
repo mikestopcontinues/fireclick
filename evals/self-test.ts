@@ -760,6 +760,61 @@ printf '%s\\n' '{"ok":true}'
       );
       assert.equal(switchedModels.length, 2);
 
+      // 1b. Scoped enabledModels walks `alternatives` -> `openrouter_alternatives` when primary
+      //     in-family recommendation isn't enabled, honoring concrete policy and cross-family rules!
+      const orLauncher = join(sandbox, "mock-openrouter-launcher.sh");
+      writeFileSync(
+        orLauncher,
+        `#!/bin/sh
+if [ "$1" = "hook" ]; then
+  printf '%s\\n' '{}'
+  exit 0
+fi
+if [ "$1" = "models" ] && [ "$2" = "route" ]; then
+  printf '%s\\n' '{"role":"scout","target_band":"band2-scout","family_mode":"in-family","policy":{"allowed_models":[],"denied_models":["*preview*"],"allowed_families":[]},"recommended":{"canonical_key":"gemini-3-8-flash","display_name":"Gemini 3.8 Flash","effort":"low","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/google/gemini-3.8-flash"}]},"alternatives":[],"openrouter_alternatives":[{"canonical_key":"deepseek-v4-1-flash","openrouter_id":"deepseek/deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash","effort":"high","band":"band2-scout","available_via":[{"cli":"pi","model_arg":"openrouter/deepseek/deepseek-v4.1-flash"}]}]}'
+  exit 0
+fi
+printf '%s\\n' '{"ok":true}'
+`,
+        { mode: 0o755 },
+      );
+      const orHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      const orSwitched: string[] = [];
+      let orThinking = "low";
+      createFireclickPiExtension({
+        launcherPath: orLauncher,
+        autoRoute: true,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on(event: string, handler: (e: never, ctx: never) => unknown) {
+          orHandlers.set(event, handler as (e: unknown, ctx: unknown) => unknown);
+        },
+        async setModel(m) {
+          orSwitched.push(`${m.provider ?? ""}/${m.id}`);
+          return true;
+        },
+        setThinkingLevel(level) {
+          orThinking = level;
+        },
+        getThinkingLevel() {
+          return orThinking;
+        },
+      });
+      await orHandlers.get("before_agent_start")!(
+        { type: "before_agent_start", prompt: "Search repo callers", systemPrompt: "sys" },
+        {
+          cwd: sandbox,
+          model: { provider: "google-ai-ultra", id: "gemini-4-neon" },
+          scopedModels: [
+            { model: { provider: "google-ai-ultra", id: "gemini-4-neon" } },
+            { model: { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash" } },
+          ],
+          thinkingLevel: "high",
+        },
+      );
+      assert.deepEqual(orSwitched, ["openrouter/deepseek/deepseek-v4.1-flash"]);
+      assert.equal(orThinking, "high");
+
       // 2. Director mode registers 5 fc_fleet_* tools, injects Director prompt block, and wakes via sendMessage
       const dirTools = new Map<string, PiToolDefinition>();
       const dirHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();

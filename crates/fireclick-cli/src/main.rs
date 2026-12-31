@@ -25,10 +25,10 @@ use fireclick_cli::hooks::{
 use fireclick_cli::mcp::run_mcp_stdio_with_overrides;
 use fireclick_cli::model_routing::{
     RouteContext, RouteRequest, RoutingAxis, RoutingRole, RoutingTask, available_summary_json,
-    clear_provider_failure, cluster_variants_into_bands, format_available_human,
-    format_bands_table, format_route_human, load_cached_model_bands, load_or_refresh_model_bands,
-    load_provider_health, provider_health_status_json, recommend_route_with_context,
-    record_provider_failure,
+    clear_provider_failure, cluster_variants_into_bands, filter_banded_candidates_by_provider,
+    format_available_human, format_bands_table, format_route_human, load_cached_model_bands,
+    load_or_refresh_model_bands, load_provider_health, provider_health_status_json,
+    recommend_route_with_context, record_provider_failure,
 };
 use fireclick_cli::ops::{CallerOrigin, SkillOp, SkillOut};
 use fireclick_cli::runtime::{
@@ -882,6 +882,9 @@ enum ModelsCommand {
         /// Restrict recommendations to a specific installed CLI harness (e.g. `pi`, `claude`, `codex`, `grok`, `agy`).
         #[arg(long)]
         cli: Option<String>,
+        /// Restrict recommendations to a specific upstream provider (e.g. `openrouter`, `google-ai-ultra`, `openai-codex`, `xai`).
+        #[arg(long)]
+        provider: Option<String>,
         /// Current active model ID (used to preserve family continuity or choose a disjoint alt family).
         #[arg(long)]
         current_model: Option<String>,
@@ -889,11 +892,14 @@ enum ModelsCommand {
         #[arg(long, default_value_t = 0)]
         stuck_attempts: u32,
         /// Force a cross-family ("alt") model from a different provider/creator.
-        #[arg(long, conflicts_with = "same_family")]
+        #[arg(long, conflicts_with_all = ["same_family", "any_family"])]
         need_alt: bool,
         /// Force staying within the current model's family.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "any_family")]
         same_family: bool,
+        /// Rank across all allowed model families instead of restricting to the current model's family.
+        #[arg(long, conflicts_with_all = ["same_family", "need_alt"])]
+        any_family: bool,
         /// Optional active harness override (e.g. `antigravity`, `pi`, `claude-code`, `codex`, `grok`; auto-detected when omitted).
         #[arg(long)]
         harness: Option<String>,
@@ -912,6 +918,9 @@ enum ModelsCommand {
         /// Evaluation axis: coding (default), general, autonomy, writing.
         #[arg(long, default_value = "coding")]
         axis: String,
+        /// Filter table to a specific upstream provider (e.g. `openrouter`, `google-ai-ultra`, `openai-codex`).
+        #[arg(long)]
+        provider: Option<String>,
         /// Show all catalog models instead of filtering to locally available & user-allowed CLIs/models.
         #[arg(long)]
         all: bool,
@@ -2618,10 +2627,12 @@ fn run_models_command(
             prompt,
             prompt_file,
             cli,
+            provider,
             current_model,
             stuck_attempts,
             need_alt,
             same_family,
+            any_family,
             harness,
             refresh,
             cache_only,
@@ -2630,6 +2641,18 @@ fn run_models_command(
             if need_alt && same_family {
                 return Err(CliError::Usage(
                     "`--need-alt` and `--same-family` are mutually exclusive; pass at most one."
+                        .to_string(),
+                ));
+            }
+            if any_family && same_family {
+                return Err(CliError::Usage(
+                    "`--any-family` and `--same-family` are mutually exclusive; pass at most one."
+                        .to_string(),
+                ));
+            }
+            if any_family && need_alt {
+                return Err(CliError::Usage(
+                    "`--any-family` and `--need-alt` are mutually exclusive; pass at most one."
                         .to_string(),
                 ));
             }
@@ -2717,7 +2740,9 @@ fn run_models_command(
                     stuck_attempts,
                     need_alt,
                     same_family,
+                    any_family,
                     cli_filter: cli,
+                    provider_filter: provider,
                     prompt_signals,
                 },
                 RouteContext {
@@ -2738,6 +2763,7 @@ fn run_models_command(
         }
         ModelsCommand::Bands {
             axis,
+            provider,
             all,
             limit,
             refresh,
@@ -2751,16 +2777,22 @@ fn run_models_command(
             let config = ResolvedConfig::load_for_home(&cwd, &home, &|k| std::env::var(k).ok())?;
             let (cache, cache_hit, stale_fallback) =
                 load_or_refresh_model_bands(&config, &home, refresh)?;
-            let candidates = cluster_variants_into_bands(
-                &cache.variants,
-                &cache.detected_clis,
+            let candidates = filter_banded_candidates_by_provider(
+                cluster_variants_into_bands(
+                    &cache.variants,
+                    &cache.detected_clis,
+                    &config.model_routing,
+                    parsed_axis,
+                    !all,
+                ),
+                provider.as_deref(),
+                all,
                 &config.model_routing,
-                parsed_axis,
-                !all,
             );
             if as_json {
                 print_json(&json!({
                     "axis": parsed_axis,
+                    "provider": provider,
                     "filtered_to_available_allowed": !all,
                     "cache_hit": cache_hit,
                     "stale_fallback": stale_fallback,

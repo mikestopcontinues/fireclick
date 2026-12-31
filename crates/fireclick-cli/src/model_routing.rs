@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::runtime::CliError;
 
-pub const MODEL_BANDS_CACHE_SCHEMA_VERSION: u32 = 2;
+pub const MODEL_BANDS_CACHE_SCHEMA_VERSION: u32 = 3;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const EPOCH_BENCHMARKS_ZIP_URL: &str = "https://epoch.ai/data/benchmark_data.zip";
 const ARTIFICIAL_ANALYSIS_FREE_URL: &str =
@@ -254,6 +254,10 @@ pub struct CatalogModelVariant {
     pub supported_efforts: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +280,8 @@ pub struct CliLaunchOption {
     pub model_arg: String,
     pub effort: String,
     pub command_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +308,10 @@ pub struct BandedCandidate {
     pub created_epoch_s: Option<i64>,
     #[serde(default)]
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -332,8 +342,28 @@ pub struct RouteRequest {
     pub stuck_attempts: u32,
     pub need_alt: bool,
     pub same_family: bool,
+    pub any_family: bool,
     pub cli_filter: Option<String>,
+    pub provider_filter: Option<String>,
     pub prompt_signals: Option<PromptRoutingSignals>,
+}
+
+impl Default for RouteRequest {
+    fn default() -> Self {
+        Self {
+            role: RoutingRole::Director,
+            explicit_role: false,
+            task: None,
+            current_model: None,
+            stuck_attempts: 0,
+            need_alt: false,
+            same_family: false,
+            any_family: false,
+            cli_filter: None,
+            provider_filter: None,
+            prompt_signals: None,
+        }
+    }
 }
 
 pub const PROVIDER_HEALTH_SCHEMA_VERSION: u32 = 1;
@@ -433,6 +463,8 @@ pub struct RouteRecommendation {
     pub recommended: Option<BandedCandidate>,
     #[serde(default)]
     pub alternatives: Vec<BandedCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openrouter_alternatives: Vec<BandedCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1498,6 +1530,55 @@ pub fn detect_provider_failure_from_output(
     None
 }
 
+fn collapse_mistral_zero_minor(norm: &str) -> String {
+    if !norm.starts_with("mistral-") {
+        return norm.to_string();
+    }
+    let segs: Vec<&str> = norm.split('-').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(segs.len());
+    let mut i = 0;
+    while i < segs.len() {
+        out.push(segs[i]);
+        let cur_is_single_digit = segs[i].len() == 1 && segs[i].as_bytes()[0].is_ascii_digit();
+        if cur_is_single_digit && i + 1 < segs.len() && segs[i + 1] == "0" {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out.join("-")
+}
+
+/// Returns `true` for OpenRouter meta-routers, rolling `~` aliases, or special routing-suffix
+/// variants (`:batch`, `:free`, `:tee`, `:nitro`, `:floor`, `:exacto`, `:extended`, `:online`, `:beta`)
+/// that should be excluded from interactive agent model discovery and catalog suggestions.
+pub fn is_excluded_openrouter_variant(raw_id: &str) -> bool {
+    const EXCLUDED_SUFFIXES: &[&str] = &[
+        ":batch",
+        ":free",
+        ":tee",
+        ":nitro",
+        ":floor",
+        ":exacto",
+        ":extended",
+        ":online",
+        ":beta",
+    ];
+    let lower = raw_id.trim().to_ascii_lowercase();
+    let inner = lower.strip_prefix("openrouter/").unwrap_or(&lower);
+    if inner.is_empty() || inner.starts_with('~') {
+        return true;
+    }
+    if matches!(
+        inner,
+        "auto" | "auto-code" | "bodybuilder" | "free" | "openrouter/auto" | "openrouter/auto-code"
+    ) || inner.starts_with("openrouter/")
+    {
+        return true;
+    }
+    EXCLUDED_SUFFIXES.iter().any(|s| inner.ends_with(s))
+}
+
 /// Canonicalizes vendor/harness/leaderboard model identifiers into `(canonical_key, extracted_effort)`.
 pub fn normalize_model_key_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim().to_ascii_lowercase();
@@ -1556,6 +1637,29 @@ pub fn normalize_model_key_and_effort(raw: &str) -> (String, Option<String>) {
         if let Some(trimmed) = norm.strip_suffix(strip) {
             norm = trimmed.to_string();
         }
+    }
+    // Unify OpenRouter / Epoch AI / Artificial Analysis naming conventions:
+    // - `qwen-3-8-max` / `qwen-4-max` -> `qwen3-8-max` / `qwen4-max`
+    if let Some(rest) = norm.strip_prefix("qwen-") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_digit() && bytes[1] == b'-' {
+            norm = format!("qwen{rest}");
+        }
+    }
+    // - `mistral-5-0-flash` / `mistral-5-0-nano` / `mistral-large-4-0` -> drop redundant `.0`
+    norm = collapse_mistral_zero_minor(&norm);
+    // - `tencent-hy4*` -> `hy4*` (matches OpenRouter `tencent/hy4*`)
+    if let Some(rest) = norm.strip_prefix("tencent-")
+        && rest.starts_with("hy")
+    {
+        norm = rest.to_string();
+    }
+    // - `amazon-ergo` / `amazon-ergo-1-0` / `ergo-1-0` -> `ergo` (matches OpenRouter `amazon/ergo-1.0`)
+    if matches!(
+        norm.as_str(),
+        "amazon-ergo" | "amazon-ergo-1-0" | "ergo-1-0"
+    ) {
+        norm = "ergo".to_string();
     }
     (norm, extracted_effort)
 }
@@ -1917,6 +2021,9 @@ fn discover_pi_models(bin: &Path) -> CliProbeOutcome {
         if provider.is_empty() || model.is_empty() {
             continue;
         }
+        if provider.eq_ignore_ascii_case("openrouter") && is_excluded_openrouter_variant(model) {
+            continue;
+        }
         let full_id = format!("{provider}/{model}");
         if !seen.insert(full_id.clone()) {
             continue;
@@ -2006,6 +2113,9 @@ fn discover_opencode_models(bin: &Path) -> CliProbeOutcome {
             continue;
         }
         let (prov, model) = trimmed.split_once('/').unwrap_or(("", trimmed));
+        if prov.eq_ignore_ascii_case("openrouter") && is_excluded_openrouter_variant(model) {
+            continue;
+        }
         out.push(CliModelAccess {
             cli: "opencode".to_string(),
             cli_model_id: trimmed.to_string(),
@@ -2258,6 +2368,8 @@ struct MutableModelMerge {
     base_scores: AxisScores,
     effort_scores: BTreeMap<String, AxisScores>,
     sources: BTreeSet<String>,
+    openrouter_id: Option<String>,
+    supports_tools: Option<bool>,
 }
 
 fn update_max(slot: &mut Option<f64>, val: f64) {
@@ -2305,7 +2417,7 @@ fn fetch_openrouter_models(
         let Some(raw_id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if raw_id.contains(":batch") || raw_id.contains(":free") || raw_id.starts_with('~') {
+        if is_excluded_openrouter_variant(raw_id) {
             continue;
         }
         // Skip non-text-output modalities (image/audio/video/embedding generators like Lyria/Imagen/Veo).
@@ -2329,6 +2441,21 @@ fn fetch_openrouter_models(
             continue;
         }
         let entry = merged.entry(key.clone()).or_default();
+        if entry
+            .openrouter_id
+            .as_ref()
+            .is_none_or(|prev| raw_id.len() < prev.len())
+        {
+            entry.openrouter_id = Some(raw_id.to_string());
+        }
+        if let Some(params) = item.get("supported_parameters").and_then(Value::as_array) {
+            let has_tools = params
+                .iter()
+                .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case("tools")));
+            if has_tools || entry.supports_tools.is_none() {
+                entry.supports_tools = Some(has_tools);
+            }
+        }
         if entry.display_name.is_empty() {
             entry.display_name = item.get("name").and_then(Value::as_str).map_or_else(
                 || key.clone(),
@@ -2997,6 +3124,8 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                 created_epoch_s: m.created_epoch_s,
                 supported_efforts: m.supported_efforts,
                 sources,
+                openrouter_id: m.openrouter_id,
+                supports_tools: m.supports_tools,
             });
         } else {
             // Inherit unsuffixed `base_scores` ONLY onto a single non-low target effort (never onto
@@ -3015,17 +3144,17 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
 
             for (eff, mut es) in m.effort_scores {
                 if inherit_effort.as_deref() == Some(eff.as_str()) {
-                    if es.general.is_none() {
-                        es.general = m.base_scores.general;
+                    if let Some(v) = m.base_scores.general {
+                        merge_blended_score(&mut es.general, v);
                     }
-                    if es.coding.is_none() {
-                        es.coding = m.base_scores.coding;
+                    if let Some(v) = m.base_scores.coding {
+                        merge_blended_score(&mut es.coding, v);
                     }
-                    if es.autonomy.is_none() {
-                        es.autonomy = m.base_scores.autonomy;
+                    if let Some(v) = m.base_scores.autonomy {
+                        merge_blended_score(&mut es.autonomy, v);
                     }
-                    if es.writing.is_none() {
-                        es.writing = m.base_scores.writing;
+                    if let Some(v) = m.base_scores.writing {
+                        merge_blended_score(&mut es.writing, v);
                     }
                 }
                 let eff_cost = compute_effective_agentic_cost_per_1m(
@@ -3050,6 +3179,8 @@ fn materialize_variants(merged: BTreeMap<String, MutableModelMerge>) -> Vec<Cata
                     created_epoch_s: m.created_epoch_s,
                     supported_efforts: m.supported_efforts.clone(),
                     sources: sources.clone(),
+                    openrouter_id: m.openrouter_id.clone(),
+                    supports_tools: m.supports_tools,
                 });
             }
         }
@@ -3209,6 +3340,59 @@ fn cli_priority_for_family(cli: &str, family: &str) -> u8 {
     }
 }
 
+fn provider_priority_for_launch(provider: Option<&str>, model_arg: &str) -> u8 {
+    let prov = provider
+        .map(|p| p.trim().to_ascii_lowercase())
+        .or_else(|| {
+            model_arg
+                .split_once('/')
+                .map(|(p, _)| p.trim().to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    match prov.as_str() {
+        "openrouter" => 1,
+        "vercel-ai-gateway" | "litellm" | "together" | "fireworks" | "github-copilot" => 2,
+        _ => 0,
+    }
+}
+
+fn role_requires_tools(role: RoutingRole, task: Option<RoutingTask>) -> bool {
+    !matches!(role, RoutingRole::Writer)
+        && !matches!(task, Some(RoutingTask::Writing | RoutingTask::Extraction))
+}
+
+pub fn filter_banded_candidates_by_provider(
+    mut candidates: Vec<BandedCandidate>,
+    provider_filter: Option<&str>,
+    allow_catalog_openrouter: bool,
+    cfg: &ModelRoutingConfig,
+) -> Vec<BandedCandidate> {
+    let Some(raw_prov) = provider_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return candidates;
+    };
+    let target_prov = raw_prov.to_ascii_lowercase();
+    let is_openrouter = target_prov == "openrouter";
+    for c in &mut candidates {
+        c.available_via.retain(|opt| {
+            opt.provider
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&target_prov))
+        });
+    }
+    candidates.retain(|c| {
+        if !c.available_via.is_empty() {
+            return true;
+        }
+        allow_catalog_openrouter
+            && is_openrouter
+            && c.allowed
+            && c.openrouter_id.as_deref().is_some_and(|oid| {
+                cfg.allows_model(&format!("openrouter/{oid}")) && cfg.allows_model(oid)
+            })
+    });
+    candidates
+}
+
 struct ParetoSnapshot {
     family: String,
     label: String,
@@ -3251,6 +3435,11 @@ pub fn cluster_variants_into_bands(
                         model_arg: m.cli_model_id.clone(),
                         effort: v.effort.clone(),
                         command_hint: build_cli_command(&m.cli, &m.cli_model_id, &v.effort),
+                        provider: m.provider_prefix.clone().or_else(|| {
+                            m.cli_model_id
+                                .split_once('/')
+                                .map(|(p, _)| p.to_ascii_lowercase())
+                        }),
                     })
                     .collect()
             });
@@ -3258,6 +3447,11 @@ pub fn cluster_variants_into_bands(
             cli_priority_for_family(&a.cli, &v.family)
                 .cmp(&cli_priority_for_family(&b.cli, &v.family))
                 .then_with(|| a.cli.cmp(&b.cli))
+                .then_with(|| {
+                    provider_priority_for_launch(a.provider.as_deref(), &a.model_arg).cmp(
+                        &provider_priority_for_launch(b.provider.as_deref(), &b.model_arg),
+                    )
+                })
                 .then_with(|| a.model_arg.cmp(&b.model_arg))
         });
 
@@ -3287,6 +3481,8 @@ pub fn cluster_variants_into_bands(
             available_via: cli_options,
             created_epoch_s: v.created_epoch_s,
             sources: v.sources.clone(),
+            openrouter_id: v.openrouter_id.clone(),
+            supports_tools: v.supports_tools,
         });
     }
 
@@ -3821,7 +4017,20 @@ pub fn recommend_route_with_context(
         (ax, band, req.role, false)
     };
     let active_harness = ctx.active_harness.and_then(normalize_active_harness);
-    if req.need_alt && req.same_family {
+    let constraint_conflict = if req.need_alt && req.same_family {
+        Some(
+            "Conflicting routing constraints: --need-alt and --same-family are mutually exclusive.",
+        )
+    } else if req.any_family && req.same_family {
+        Some(
+            "Conflicting routing constraints: --any-family and --same-family are mutually exclusive.",
+        )
+    } else if req.any_family && req.need_alt {
+        Some("Conflicting routing constraints: --any-family and --need-alt are mutually exclusive.")
+    } else {
+        None
+    };
+    if let Some(conflict_msg) = constraint_conflict {
         let current_family = req
             .current_model
             .as_deref()
@@ -3839,10 +4048,7 @@ pub fn recommend_route_with_context(
         if let Some(ref warn) = health_warning {
             reasons.push(format!("WARNING: {warn}"));
         }
-        reasons.push(
-            "Conflicting routing constraints: --need-alt and --same-family are mutually exclusive."
-                .to_string(),
-        );
+        reasons.push(conflict_msg.to_string());
         return RouteRecommendation {
             role: effective_role,
             task: req.task,
@@ -3853,6 +4059,7 @@ pub fn recommend_route_with_context(
             current_family,
             recommended: None,
             alternatives: Vec::new(),
+            openrouter_alternatives: Vec::new(),
             cli: Some("unavailable".to_string()),
             cli_command: None,
             policy: RoutePolicy::from_config(cfg),
@@ -3861,7 +4068,8 @@ pub fn recommend_route_with_context(
             skipped_unhealthy: Vec::new(),
             health_warning,
             active_harness,
-            cache_advice: "Pass at most one of `--need-alt` or `--same-family`.".to_string(),
+            cache_advice: "Pass at most one of `--need-alt`, `--same-family`, or `--any-family`."
+                .to_string(),
             cache_hit: ctx.cache_hit,
             stale_fallback: ctx.stale_fallback,
             cache_age_secs: (ctx.now_epoch_s - cache.fetched_at_epoch_s).max(0),
@@ -3871,14 +4079,24 @@ pub fn recommend_route_with_context(
     let is_antigravity = active_harness.as_deref() == Some("antigravity");
     let use_catalog_pool = ctx.catalog_pool && req.cli_filter.is_none();
     let now_unix = u64::try_from(ctx.now_epoch_s.max(0)).unwrap_or(0);
+    let normalized_provider_filter = req
+        .provider_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let provider_allows_agy = normalized_provider_filter
+        .as_deref()
+        .is_none_or(|p| p == "google" || p == "agy");
 
     let agy_allowed = cfg.allows_cli("agy") && cfg.allows_family("google");
     let agy_cooldown = ctx.health.and_then(|h| h.active_cooldown("agy", now_unix));
-    let agy_filter_matches = req.cli_filter.is_none()
-        || req
-            .cli_filter
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("agy"));
+    let agy_filter_matches = provider_allows_agy
+        && (req.cli_filter.is_none()
+            || req
+                .cli_filter
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("agy")));
     let agy_can_run = is_antigravity
         && !use_catalog_pool
         && agy_filter_matches
@@ -3936,6 +4154,17 @@ pub fn recommend_route_with_context(
                         && c.sources.iter().any(|s| s == "system1-decisions"))
             });
         }
+    }
+    if let Some(ref target_prov) = normalized_provider_filter {
+        candidates = filter_banded_candidates_by_provider(
+            candidates,
+            Some(target_prov),
+            use_catalog_pool,
+            cfg,
+        );
+    }
+    if role_requires_tools(effective_role, req.task) {
+        candidates.retain(|c| c.supports_tools != Some(false));
     }
 
     let mut reasons = Vec::new();
@@ -4050,11 +4279,18 @@ pub fn recommend_route_with_context(
     }
 
     let trigger_alt = !req.same_family
+        && !req.any_family
         && (req.need_alt
             || signal_alt
             || matches!(effective_role, RoutingRole::Critic)
             || matches!(req.task, Some(RoutingTask::Security))
             || req.stuck_attempts >= 2);
+    let open_family_frontier = !req.same_family
+        && !trigger_alt
+        && (req.any_family
+            || normalized_provider_filter
+                .as_deref()
+                .is_some_and(|p| p == "openrouter"));
 
     if matches!(effective_role, RoutingRole::Verifier) && target_band == ModelBand::Band1Workhorse {
         reasons.push(
@@ -4094,6 +4330,17 @@ pub fn recommend_route_with_context(
         } else {
             reasons.push("Cross-family alt model explicitly requested (`--need-alt`).".to_string());
         }
+    } else if open_family_frontier {
+        if let Some(ref prov) = normalized_provider_filter {
+            reasons.push(format!(
+                "Ranking the full cross-family Pareto frontier on provider `{prov}` (pass `--same-family` to stay within the current family)."
+            ));
+        } else {
+            reasons.push(
+                "Ranking the full cross-family Pareto frontier (`--any-family`) across all allowed providers and families."
+                    .to_string(),
+            );
+        }
     } else {
         reasons.push(
             "Staying in-family (or highest Pareto workhorse) for trajectory coherence, dialect consistency, and fast plan->edit execution."
@@ -4101,7 +4348,7 @@ pub fn recommend_route_with_context(
         );
     }
 
-    let hard_need_alt = req.need_alt && !req.same_family;
+    let hard_need_alt = req.need_alt && !req.same_family && !req.any_family;
     let matches_family = |c: &BandedCandidate| -> bool {
         if hard_need_alt {
             match current_family.as_deref() {
@@ -4110,6 +4357,8 @@ pub fn recommend_route_with_context(
                 }
                 None => false, // Fail CLOSED: cannot prove cross-family without a known current family!
             }
+        } else if open_family_frontier {
+            true
         } else {
             match (&current_family, trigger_alt) {
                 (Some(cf), true) => !c.family.eq_ignore_ascii_case(cf),
@@ -4216,7 +4465,7 @@ pub fn recommend_route_with_context(
                         .to_string(),
                 );
             }
-            rank_pool(candidates)
+            rank_pool(candidates.clone())
         }
     } else {
         rank_pool(filtered)
@@ -4224,6 +4473,49 @@ pub fn recommend_route_with_context(
 
     let mut recommended = ranked.first().cloned();
     let mut alternatives: Vec<BandedCandidate> = ranked.into_iter().skip(1).take(12).collect();
+
+    // Compute up to 3 distinct top OpenRouter Pareto alternatives in the target band (when not
+    // already filtered to `--provider openrouter` or `--same-family`), respecting tool capability,
+    // `[model_routing]` policies, cooldowns, and cross-family independence when `trigger_alt` holds.
+    let mut openrouter_alternatives: Vec<BandedCandidate> = if !req.same_family
+        && normalized_provider_filter.is_none()
+        && (!trigger_alt || current_family.is_some())
+    {
+        let mut excluded_keys: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref rec) = recommended {
+            excluded_keys.insert(rec.canonical_key.clone());
+        }
+        for alt in &alternatives {
+            excluded_keys.insert(alt.canonical_key.clone());
+        }
+        let or_pool: Vec<BandedCandidate> = filter_banded_candidates_by_provider(
+            candidates,
+            Some("openrouter"),
+            use_catalog_pool,
+            cfg,
+        )
+        .into_iter()
+        .filter(|c| {
+            c.band == target_band
+                && c.pareto_optimal
+                && !c.sources.iter().any(|s| s == "system1-decisions")
+                && !excluded_keys.contains(&c.canonical_key)
+                && (!trigger_alt
+                    || current_family.as_deref().is_some_and(|cf| {
+                        !c.family.eq_ignore_ascii_case("other")
+                            && !c.family.eq_ignore_ascii_case(cf)
+                    }))
+        })
+        .collect();
+        let mut seen_canon = BTreeSet::new();
+        rank_pool(or_pool)
+            .into_iter()
+            .filter(|c| seen_canon.insert(c.canonical_key.clone()))
+            .take(3)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     if matches!(effective_role, RoutingRole::Critic) {
         if let Some(ref mut rec) = recommended {
@@ -4237,6 +4529,16 @@ pub fn recommend_route_with_context(
             }
         }
         for alt in &mut alternatives {
+            for opt in &mut alt.available_via {
+                opt.command_hint = build_critic_cli_command_for_harness(
+                    &opt.cli,
+                    &opt.model_arg,
+                    &opt.effort,
+                    active_harness.as_deref(),
+                );
+            }
+        }
+        for alt in &mut openrouter_alternatives {
             for opt in &mut alt.available_via {
                 opt.command_hint = build_critic_cli_command_for_harness(
                     &opt.cli,
@@ -4310,6 +4612,7 @@ pub fn recommend_route_with_context(
                         model_arg: agy_model.to_string(),
                         effort: agy_effort,
                         command_hint: agy_cmd.clone(),
+                        provider: Some("google".to_string()),
                     };
                     rec.available_via
                         .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
@@ -4343,6 +4646,7 @@ pub fn recommend_route_with_context(
                 model_arg: "pro".to_string(),
                 effort: "high".to_string(),
                 command_hint: agy_critic_cmd.clone(),
+                provider: Some("google".to_string()),
             };
             recommended = Some(BandedCandidate {
                 canonical_key: "antigravity-pro".to_string(),
@@ -4360,6 +4664,8 @@ pub fn recommend_route_with_context(
                 available_via: vec![agy_opt],
                 created_epoch_s: None,
                 sources: vec!["antigravity-native".to_string()],
+                openrouter_id: None,
+                supports_tools: Some(true),
             });
             cli_command = Some(agy_critic_cmd);
             reasons.push(
@@ -4385,6 +4691,7 @@ pub fn recommend_route_with_context(
                     "high".to_string()
                 },
                 command_hint: agy_cmd.clone(),
+                provider: Some("google".to_string()),
             };
             let effective_band = antigravity_native_model_band(agy_model, target_band);
             recommended = Some(BandedCandidate {
@@ -4403,6 +4710,8 @@ pub fn recommend_route_with_context(
                 available_via: vec![agy_opt],
                 created_epoch_s: None,
                 sources: vec!["antigravity-native".to_string()],
+                openrouter_id: None,
+                supports_tools: Some(true),
             });
             cli_command = Some(agy_cmd);
             reasons.push(format!(
@@ -4445,6 +4754,12 @@ pub fn recommend_route_with_context(
                 ("cross-family-alt".to_string(), None)
             }
         }
+    } else if open_family_frontier {
+        if normalized_provider_filter.is_some() {
+            ("provider-frontier".to_string(), None)
+        } else {
+            ("any-family".to_string(), None)
+        }
     } else {
         ("in-family".to_string(), None)
     };
@@ -4481,6 +4796,9 @@ pub fn recommend_route_with_context(
         }
         if let Some(ref cli_name) = req.cli_filter {
             details.push(format!("--cli filter: {cli_name}"));
+        }
+        if let Some(ref prov_name) = normalized_provider_filter {
+            details.push(format!("--provider filter: {prov_name}"));
         }
         if req.need_alt && current_is_google && is_antigravity {
             details.push(
@@ -4524,6 +4842,7 @@ pub fn recommend_route_with_context(
         current_family,
         recommended,
         alternatives,
+        openrouter_alternatives,
         cli,
         cli_command,
         policy: RoutePolicy::from_config(cfg),
@@ -4850,6 +5169,8 @@ fn inject_system1_decision_engines(
             created_epoch_s: None,
             supported_efforts: vec!["0-tok".to_string()],
             sources: vec!["system1-decisions".to_string()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         sys1_models.push(CliModelAccess {
             cli: "fireclick-decisions".to_string(),
@@ -4876,6 +5197,8 @@ fn inject_system1_decision_engines(
             created_epoch_s: None,
             supported_efforts: vec!["0-tok".to_string()],
             sources: vec!["system1-decisions".to_string()],
+            openrouter_id: Some("typesafe/jev-1.14".to_string()),
+            supports_tools: None,
         });
         sys1_models.push(CliModelAccess {
             cli: "fireclick-decisions".to_string(),
@@ -4902,6 +5225,8 @@ fn inject_system1_decision_engines(
             created_epoch_s: None,
             supported_efforts: vec!["local".to_string()],
             sources: vec!["system1-decisions".to_string()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         sys1_models.push(CliModelAccess {
             cli: "fireclick-decisions".to_string(),
@@ -5016,15 +5341,32 @@ pub fn format_bands_table(
                 .speed_tok_s
                 .map_or_else(|| "    -   ".to_string(), |v| format!("{v:7.1}"));
             let pareto = if c.pareto_optimal { "yes" } else { "dom" };
-            let clis: Vec<&str> = c
-                .available_via
-                .iter()
-                .map(|o| o.cli.as_str())
-                .collect::<BTreeSet<_>>()
+            let mut cli_labels: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+            for o in &c.available_via {
+                let entry = cli_labels.entry(o.cli.as_str()).or_insert((false, false));
+                if o.provider
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
+                {
+                    entry.1 = true;
+                } else {
+                    entry.0 = true;
+                }
+            }
+            let clis: Vec<String> = cli_labels
                 .into_iter()
+                .map(
+                    |(cli_name, (has_direct, has_or))| match (has_direct, has_or) {
+                        (false, true) => format!("{cli_name}(or)"),
+                        (true, true) => format!("{cli_name}+or"),
+                        _ => cli_name.to_string(),
+                    },
+                )
                 .collect();
             let clis_txt = if clis.is_empty() {
-                "-".to_string()
+                c.openrouter_id
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), |oid| format!("openrouter:{oid}"))
             } else {
                 clis.join(",")
             };
@@ -5172,6 +5514,36 @@ pub fn format_route_human(rec: &RouteRecommendation) -> String {
             ));
         }
     }
+    if !rec.openrouter_alternatives.is_empty() {
+        out.push_str("Top OpenRouter suggestions:\n");
+        for alt in &rec.openrouter_alternatives {
+            let sc = alt
+                .score
+                .map_or_else(|| "-".to_string(), |s| format!("{s:.1}"));
+            let cost = alt
+                .effective_cost_per_1m
+                .map_or_else(|| "-".to_string(), |c| format!("${c:.3}"));
+            let spd = alt
+                .speed_tok_s
+                .map_or_else(String::new, |s| format!(", {s:.0} tok/s"));
+            let cmd = alt
+                .available_via
+                .first()
+                .map(|o| o.command_hint.as_str())
+                .or(alt.openrouter_id.as_deref())
+                .unwrap_or("");
+            out.push_str(&format!(
+                "  - {} ({}, effort={}, {}, score={}, eff={}{spd}) -> {}\n",
+                alt.display_name,
+                alt.family,
+                alt.effort,
+                alt.band.as_str(),
+                sc,
+                cost,
+                cmd
+            ));
+        }
+    }
     out
 }
 
@@ -5192,9 +5564,17 @@ pub fn available_summary_json(
                     cli.allowed
                         && cfg.allows_model(&m.cli_model_id)
                         && cfg.allows_model(&m.canonical_key)
-                        && cfg.allows_family(&infer_model_family(&m.canonical_key))
+                        && cfg.allows_family(&infer_model_family(&m.cli_model_id))
                 })
                 .collect();
+            let openrouter_model_count = allowed_models
+                .iter()
+                .filter(|m| {
+                    m.provider_prefix
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
+                })
+                .count();
             json!({
                 "cli": cli.name,
                 "binary_path": cli.binary_path,
@@ -5202,10 +5582,24 @@ pub fn available_summary_json(
                 "discovery_source": cli.discovery_source,
                 "detected_model_count": cli.models.len(),
                 "allowed_model_count": allowed_models.len(),
+                "openrouter_model_count": openrouter_model_count,
                 "sample_models": allowed_models.iter().take(12).map(|m| &m.cli_model_id).collect::<Vec<_>>(),
             })
         })
         .collect();
+    let openrouter_catalog_variants = cache
+        .variants
+        .iter()
+        .filter(|v| v.openrouter_id.is_some())
+        .count();
+    let openrouter_api_configured = cache.detected_clis.iter().any(|cli| {
+        cli.name == "fireclick-decisions"
+            && cli.models.iter().any(|m| {
+                m.provider_prefix
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
+            })
+    });
     json!({
         "cache_hit": cache_hit,
         "stale_fallback": stale_fallback,
@@ -5216,6 +5610,8 @@ pub fn available_summary_json(
         "config": cfg,
         "clis": clis_json,
         "total_catalog_variants": cache.variants.len(),
+        "openrouter_catalog_variants": openrouter_catalog_variants,
+        "openrouter_api_configured": openrouter_api_configured,
     })
 }
 
@@ -5230,6 +5626,12 @@ pub fn format_available_human(val: &Value) -> String {
             out.push_str(&format!("  source[{k}]: {}\n", v.as_str().unwrap_or("")));
         }
     }
+    if val["openrouter_api_configured"].as_bool().unwrap_or(false) {
+        out.push_str(&format!(
+            "  openrouter: API key configured ({} OpenRouter-backed catalog variants)\n",
+            val["openrouter_catalog_variants"].as_u64().unwrap_or(0)
+        ));
+    }
     out.push('\n');
     if let Some(clis) = val["clis"].as_array() {
         for c in clis {
@@ -5238,12 +5640,22 @@ pub fn format_available_human(val: &Value) -> String {
             } else {
                 "blocked-by-config"
             };
+            let allowed_cnt = c["allowed_model_count"].as_u64().unwrap_or(0);
+            let or_cnt = c["openrouter_model_count"].as_u64().unwrap_or(0);
+            let or_suffix = if or_cnt > 0 && c["cli"].as_str() != Some("fireclick-decisions") {
+                format!(
+                    " — {or_cnt} via openrouter, {} direct",
+                    allowed_cnt.saturating_sub(or_cnt)
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "- {} [{}] ({}) — {}/{} models allowed ({})\n",
+                "- {} [{}] ({}) — {}/{} models allowed ({}{or_suffix})\n",
                 c["cli"].as_str().unwrap_or(""),
                 allowed,
                 c["binary_path"].as_str().unwrap_or(""),
-                c["allowed_model_count"],
+                allowed_cnt,
                 c["detected_model_count"],
                 c["discovery_source"].as_str().unwrap_or("")
             ));
@@ -5292,6 +5704,8 @@ mod tests {
                     "max".into(),
                 ],
                 sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+                openrouter_id: None,
+                supports_tools: None,
             },
             CatalogModelVariant {
                 canonical_key: "gemini-4-neon".to_string(),
@@ -5318,6 +5732,8 @@ mod tests {
                 created_epoch_s: None,
                 supported_efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
                 sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+                openrouter_id: None,
+                supports_tools: None,
             },
             CatalogModelVariant {
                 canonical_key: "gemini-4-carbon".to_string(),
@@ -5344,6 +5760,8 @@ mod tests {
                 created_epoch_s: None,
                 supported_efforts: vec!["medium".into(), "high".into()],
                 sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+                openrouter_id: None,
+                supports_tools: None,
             },
             CatalogModelVariant {
                 canonical_key: "gemini-helium".to_string(),
@@ -5375,6 +5793,8 @@ mod tests {
                     "xhigh".into(),
                 ],
                 sources: vec!["artificial-analysis".into(), "openrouter".into()],
+                openrouter_id: None,
+                supports_tools: None,
             },
             CatalogModelVariant {
                 canonical_key: "claude-haiku-5-5".to_string(),
@@ -5401,6 +5821,8 @@ mod tests {
                 created_epoch_s: None,
                 supported_efforts: vec!["low".into(), "medium".into()],
                 sources: vec!["openrouter".into()],
+                openrouter_id: None,
+                supports_tools: None,
             },
         ];
         let detected_clis = vec![
@@ -5526,7 +5948,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             true,
@@ -5554,7 +5978,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             true,
@@ -5862,6 +6288,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["max".into()],
             sources: vec!["artificial-analysis".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.variants.push(CatalogModelVariant {
             canonical_key: "weak-legacy".to_string(),
@@ -5883,6 +6311,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["none".into()],
             sources: vec!["artificial-analysis".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.variants.push(CatalogModelVariant {
             canonical_key: "gemini-decision-2".to_string(),
@@ -5899,6 +6329,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["0-tok".into()],
             sources: vec!["system1-decisions".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         // Scale sample_cache apex score to 100 so absolute band floors (70/55) reflect live normalized scale.
         if let Some(astra) = cache
@@ -5979,7 +6411,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             true,
@@ -6009,7 +6443,9 @@ mod tests {
             stuck_attempts: 0,
             need_alt: false,
             same_family,
+            any_family: false,
             cli_filter: None,
+            provider_filter: None,
             prompt_signals: None,
         };
         let mk_sig = |axis: RoutingAxis,
@@ -6109,7 +6545,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("pi".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             true,
@@ -6326,6 +6764,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["medium".into(), "high".into()],
             sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.detected_clis.push(DetectedCli {
             name: "claude".to_string(),
@@ -6351,7 +6791,9 @@ mod tests {
             stuck_attempts: 0,
             need_alt: false,
             same_family: false,
+            any_family: false,
             cli_filter: None,
+            provider_filter: None,
             prompt_signals: None,
         };
 
@@ -6437,7 +6879,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -6465,7 +6909,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -6499,7 +6945,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -6538,7 +6986,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&all_down),
@@ -6670,6 +7120,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["medium".into(), "high".into()],
             sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.detected_clis.push(DetectedCli {
             name: "claude".to_string(),
@@ -6701,7 +7153,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -6744,7 +7198,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&only_google_for_alt),
@@ -6787,7 +7243,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -6829,7 +7287,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&all_including_agy_down),
@@ -6878,7 +7338,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&ext_down),
@@ -6907,7 +7369,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&ext_down),
@@ -6997,7 +7461,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("codex".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -7026,7 +7492,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -7048,7 +7516,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -7635,6 +8105,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["medium".into(), "high".into()],
             sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.detected_clis.push(DetectedCli {
             name: "agy".to_string(),
@@ -7675,7 +8147,9 @@ mod tests {
                     stuck_attempts: 0,
                     need_alt: true,
                     same_family: false,
+                    any_family: false,
                     cli_filter: Some("agy".to_string()),
+                    provider_filter: None,
                     prompt_signals: None,
                 },
                 None,
@@ -7706,7 +8180,9 @@ mod tests {
                     stuck_attempts: 0,
                     need_alt: true,
                     same_family: false,
+                    any_family: false,
                     cli_filter: None,
+                    provider_filter: None,
                     prompt_signals: None,
                 },
                 None,
@@ -7738,7 +8214,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("agy".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -7781,7 +8259,9 @@ mod tests {
                     stuck_attempts: 0,
                     need_alt: true,
                     same_family: false,
+                    any_family: false,
                     cli_filter: Some("codex".to_string()),
+                    provider_filter: None,
                     prompt_signals: None,
                 },
                 None,
@@ -7815,7 +8295,9 @@ mod tests {
                     stuck_attempts: 0,
                     need_alt: true,
                     same_family: true,
+                    any_family: false,
                     cli_filter: None,
+                    provider_filter: None,
                     prompt_signals: None,
                 },
                 None,
@@ -7865,6 +8347,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["medium".into(), "high".into()],
             sources: vec!["epoch-cursorbench".into(), "openrouter".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.detected_clis.push(DetectedCli {
             name: "agy".to_string(),
@@ -7905,7 +8389,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("agy".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -7937,7 +8423,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("agy".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -7979,7 +8467,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&non_google_down),
@@ -8010,7 +8500,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -8046,7 +8538,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("agy".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -8074,7 +8568,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -8125,7 +8621,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             Some(&loaded),
@@ -8242,7 +8740,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("agy".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -8275,7 +8775,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -8421,6 +8923,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
             sources: vec!["artificial-analysis".into(), "openrouter".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         cache.detected_clis.push(DetectedCli {
             name: "agy".to_string(),
@@ -8462,7 +8966,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("agy".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             None,
@@ -8572,6 +9078,8 @@ mod tests {
                 created_epoch_s: None,
                 supported_efforts: vec!["high".into()],
                 sources: vec!["openrouter".into()],
+                openrouter_id: None,
+                supports_tools: None,
             });
             if let Some(pi_cli) = cache.detected_clis.iter_mut().find(|c| c.name == "pi") {
                 pi_cli.models.push(CliModelAccess {
@@ -8595,7 +9103,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: Some("pi".to_string()),
+                provider_filter: None,
                 prompt_signals: None,
             },
             true,
@@ -8636,7 +9146,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             RouteContext {
@@ -8666,7 +9178,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             RouteContext {
@@ -8700,7 +9214,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             RouteContext {
@@ -8739,7 +9255,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: false,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             RouteContext {
@@ -8801,6 +9319,8 @@ mod tests {
             created_epoch_s: None,
             supported_efforts: vec!["high".into()],
             sources: vec!["openrouter".into()],
+            openrouter_id: None,
+            supports_tools: None,
         });
         let rec = recommend_route_with_context(
             &cache,
@@ -8813,7 +9333,9 @@ mod tests {
                 stuck_attempts: 0,
                 need_alt: true,
                 same_family: false,
+                any_family: false,
                 cli_filter: None,
+                provider_filter: None,
                 prompt_signals: None,
             },
             RouteContext {
@@ -8916,7 +9438,9 @@ mod tests {
                     stuck_attempts: 0,
                     need_alt: true,
                     same_family: false,
+                    any_family: false,
                     cli_filter: None,
+                    provider_filter: None,
                     prompt_signals: None,
                 },
                 RouteContext {
@@ -9019,5 +9543,502 @@ mod tests {
                 "warm-cache return must expire >24h preserved subprocess inventory"
             );
         }
+    }
+
+    #[test]
+    fn openrouter_exclusions_canonicalization_provider_priority_and_tool_gating() {
+        // 1. OpenRouter alias, suffix, and meta-router exclusions.
+        for excluded in [
+            "~anthropic/claude-opus-latest",
+            "openrouter/~google/gemini-helium-latest",
+            "anthropic/claude-opus-5.6:batch",
+            "z-ai/glm-5.3:free",
+            "deepseek/deepseek-v4.1-flash:tee",
+            "google/gemini-3-flash:nitro",
+            "openai/gpt-6:floor",
+            "anthropic/claude-opus-5.6:exacto",
+            "openai/gpt-6:extended",
+            "openrouter/auto",
+            "openrouter/auto-code",
+            "auto",
+            "auto-code",
+            "bodybuilder",
+            "free",
+        ] {
+            assert!(
+                is_excluded_openrouter_variant(excluded),
+                "expected OpenRouter exclusion for {excluded}"
+            );
+        }
+        for kept in [
+            "anthropic/claude-opus-5.6",
+            "deepseek/deepseek-v4.1-flash",
+            "mistralai/mistral-5-flash",
+            "qwen/qwen4-max",
+            "moonshotai/kimi-k3.2-flash",
+            "z-ai/glm-5.3",
+            "amazon/ergo-1.0",
+            "tencent/hy4",
+        ] {
+            assert!(
+                !is_excluded_openrouter_variant(kept),
+                "canonical OpenRouter slug must not be excluded: {kept}"
+            );
+        }
+
+        // 2. Canonicalization unifies OpenRouter, Epoch AI, and Artificial Analysis naming splits.
+        assert_eq!(normalize_model_key("Qwen 3.8 Max"), "qwen3-8-max");
+        assert_eq!(normalize_model_key("qwen/qwen3-8-27b"), "qwen3-8-27b");
+        assert_eq!(normalize_model_key("Qwen 3.8 27B"), "qwen3-8-27b");
+        assert_eq!(normalize_model_key("Qwen 3.6 Plus"), "qwen3-6-plus");
+        assert_eq!(normalize_model_key("Qwen 4 Max"), "qwen4-max");
+        assert_eq!(normalize_model_key("Mistral 5.0 Flash"), "mistral-5-flash");
+        assert_eq!(
+            normalize_model_key("mistralai/mistral-5-flash"),
+            "mistral-5-flash"
+        );
+        assert_eq!(normalize_model_key("Mistral 5.0 Nano"), "mistral-5-nano");
+        assert_eq!(
+            normalize_model_key("mistralai/mistral-large-4.0"),
+            "mistral-large-4"
+        );
+        assert_eq!(
+            normalize_model_key("Mistral Small 3.1"),
+            "mistral-small-3-1"
+        );
+        assert_eq!(normalize_model_key("Tencent Hy4"), "hy4");
+        assert_eq!(normalize_model_key("tencent/hy4-flash"), "hy4-flash");
+        assert_eq!(normalize_model_key("Tencent Hy4 Flash"), "hy4-flash");
+        assert_eq!(normalize_model_key("Amazon Ergo"), "ergo");
+        assert_eq!(normalize_model_key("amazon/ergo-1.0"), "ergo");
+
+        // 3. Direct first-party providers inside `pi` (`xai/grok-4.7`) sort ahead of
+        //    `openrouter/x-ai/grok-4.7` instead of losing alphabetically ('o' < 'x').
+        let cache = ModelBandsCache {
+            schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: 1_000,
+            cache_ttl_secs: 14_400,
+            config_fingerprint: "or-test".to_string(),
+            sources_status: BTreeMap::new(),
+            detected_clis: vec![
+                DetectedCli {
+                    name: "agy".to_string(),
+                    binary_path: "antigravity-builtin".to_string(),
+                    binary_mtime_secs: 0,
+                    allowed: true,
+                    discovery_source: "catalog-family:google".to_string(),
+                    models: vec![
+                        CliModelAccess {
+                            cli: "agy".to_string(),
+                            cli_model_id: "gemini-4-neon".to_string(),
+                            canonical_key: "gemini-4-neon".to_string(),
+                            supported_efforts: vec!["xhigh".into()],
+                            provider_prefix: Some("google".into()),
+                        },
+                        CliModelAccess {
+                            cli: "agy".to_string(),
+                            cli_model_id: "gemini-3-8-flash".to_string(),
+                            canonical_key: "gemini-3-8-flash".to_string(),
+                            supported_efforts: vec!["low".into()],
+                            provider_prefix: Some("google".into()),
+                        },
+                    ],
+                },
+                DetectedCli {
+                    name: "pi".to_string(),
+                    binary_path: "/opt/bin/pi".to_string(),
+                    binary_mtime_secs: 1,
+                    allowed: true,
+                    discovery_source: "pi --list-models".to_string(),
+                    models: vec![
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/x-ai/grok-4.7".to_string(),
+                            canonical_key: "grok-4-7".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "xai/grok-4.7".to_string(),
+                            canonical_key: "grok-4-7".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("xai".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/deepseek/deepseek-v4.1-flash".to_string(),
+                            canonical_key: "deepseek-v4-1-flash".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/mistralai/mistral-5-flash".to_string(),
+                            canonical_key: "mistral-5-flash".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                        CliModelAccess {
+                            cli: "pi".to_string(),
+                            cli_model_id: "openrouter/custom/no-tools-scout".to_string(),
+                            canonical_key: "no-tools-scout".to_string(),
+                            supported_efforts: vec!["high".into()],
+                            provider_prefix: Some("openrouter".into()),
+                        },
+                    ],
+                },
+            ],
+            variants: vec![
+                CatalogModelVariant {
+                    canonical_key: "gemini-4-neon".to_string(),
+                    display_name: "Gemini 4 Neon".to_string(),
+                    family: "google".to_string(),
+                    effort: "xhigh".to_string(),
+                    scores: AxisScores {
+                        coding: Some(100.0),
+                        general: Some(95.0),
+                        autonomy: Some(94.0),
+                        writing: Some(96.0),
+                    },
+                    speed_tok_s: Some(110.0),
+                    input_per_1m: Some(3.0),
+                    output_per_1m: Some(15.0),
+                    cache_read_per_1m: Some(0.15),
+                    effective_cost_per_1m: Some(3.0),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["xhigh".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("google/gemini-4-neon".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "grok-4-7".to_string(),
+                    display_name: "Grok 4.7".to_string(),
+                    family: "xai".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(92.0),
+                        general: Some(92.0),
+                        autonomy: Some(91.0),
+                        writing: Some(89.0),
+                    },
+                    speed_tok_s: Some(95.0),
+                    input_per_1m: Some(2.0),
+                    output_per_1m: Some(10.0),
+                    cache_read_per_1m: Some(0.2),
+                    effective_cost_per_1m: Some(2.0),
+                    context_length: Some(500_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("x-ai/grok-4.7".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "gemini-3-8-flash".to_string(),
+                    display_name: "Gemini 3.8 Flash".to_string(),
+                    family: "google".to_string(),
+                    effort: "low".to_string(),
+                    scores: AxisScores {
+                        coding: Some(75.0),
+                        general: Some(75.0),
+                        autonomy: Some(74.0),
+                        writing: Some(74.0),
+                    },
+                    speed_tok_s: Some(115.0),
+                    input_per_1m: Some(0.25),
+                    output_per_1m: Some(1.5),
+                    cache_read_per_1m: Some(0.025),
+                    effective_cost_per_1m: Some(0.56),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["low".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("google/gemini-3.8-flash".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "deepseek-v4-1-flash".to_string(),
+                    display_name: "DeepSeek V4.1 Flash".to_string(),
+                    family: "deepseek".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(80.3),
+                        general: Some(78.0),
+                        autonomy: Some(78.0),
+                        writing: Some(76.0),
+                    },
+                    speed_tok_s: Some(218.0),
+                    input_per_1m: Some(0.1),
+                    output_per_1m: Some(0.4),
+                    cache_read_per_1m: Some(0.01),
+                    effective_cost_per_1m: Some(0.057),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("deepseek/deepseek-v4.1-flash".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "mistral-5-flash".to_string(),
+                    display_name: "Mistral 5 Flash".to_string(),
+                    family: "mistral".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(74.0),
+                        general: Some(74.0),
+                        autonomy: Some(72.0),
+                        writing: Some(73.0),
+                    },
+                    speed_tok_s: Some(180.0),
+                    input_per_1m: Some(0.08),
+                    output_per_1m: Some(0.24),
+                    cache_read_per_1m: Some(0.01),
+                    effective_cost_per_1m: Some(0.049),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("mistralai/mistral-5-flash".into()),
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "no-tools-scout".to_string(),
+                    display_name: "Chat-Only Ultra Cheap".to_string(),
+                    family: "other".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(81.0),
+                        general: Some(81.0),
+                        autonomy: Some(81.0),
+                        writing: Some(89.5),
+                    },
+                    speed_tok_s: Some(400.0),
+                    input_per_1m: Some(0.01),
+                    output_per_1m: Some(0.02),
+                    cache_read_per_1m: Some(0.001),
+                    effective_cost_per_1m: Some(0.005),
+                    context_length: Some(128_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".into()],
+                    sources: vec!["openrouter".into()],
+                    openrouter_id: Some("custom/no-tools-scout".into()),
+                    supports_tools: Some(false),
+                },
+            ],
+        };
+
+        let cfg = ModelRoutingConfig::default();
+        let bands = cluster_variants_into_bands(
+            &cache.variants,
+            &cache.detected_clis,
+            &cfg,
+            RoutingAxis::Coding,
+            true,
+        );
+        let grok = bands
+            .iter()
+            .find(|c| c.canonical_key == "grok-4-7")
+            .expect("grok present");
+        assert_eq!(
+            grok.available_via.first().map(|o| o.model_arg.as_str()),
+            Some("xai/grok-4.7"),
+            "direct xai/grok-4.7 must sort ahead of openrouter/x-ai/grok-4.7"
+        );
+
+        // 4. Default in-family scout route on Antigravity keeps Google recommended AND surfaces
+        //    top OpenRouter Pareto leaders (`deepseek-v4-1-flash`, `mistral-5-flash`) while
+        //    filtering out `no-tools-scout` (`supports_tools: Some(false)`).
+        let scout_rec = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                current_model: Some("google-ai-ultra/gemini-4-neon".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            scout_rec
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("gemini-3-8-flash")
+        );
+        assert!(
+            scout_rec
+                .openrouter_alternatives
+                .iter()
+                .any(|a| a.canonical_key == "deepseek-v4-1-flash"),
+            "openrouter_alternatives must surface top band2 OpenRouter leaders: {:?}",
+            scout_rec.openrouter_alternatives
+        );
+        assert!(
+            !scout_rec
+                .openrouter_alternatives
+                .iter()
+                .any(|a| a.canonical_key == "no-tools-scout"),
+            "agentic scout must exclude supports_tools=false OpenRouter models"
+        );
+        assert!(format_route_human(&scout_rec).contains("Top OpenRouter suggestions:"));
+
+        // 5. `--provider openrouter` routes directly over OpenRouter models (NOT hijacked by
+        //    Antigravity native `invoke_subagent`) and respects `supports_tools=false` gating.
+        let or_scout = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                current_model: Some("google-ai-ultra/gemini-4-neon".into()),
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(or_scout.family_mode, "provider-frontier");
+        assert_eq!(or_scout.cli.as_deref(), Some("pi"));
+        assert!(
+            or_scout
+                .cli_command
+                .as_deref()
+                .is_some_and(|c| c.contains("openrouter/")),
+            "expected runnable openrouter command, got {:?}",
+            or_scout.cli_command
+        );
+        assert_ne!(
+            or_scout
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("no-tools-scout")
+        );
+        assert!(
+            or_scout.openrouter_alternatives.is_empty(),
+            "already filtered to --provider openrouter; avoid duplicate openrouter_alternatives"
+        );
+
+        // 6. Pure Writer role DOES permit `supports_tools=false` OpenRouter models.
+        let or_writer = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Writer,
+                explicit_role: true,
+                task: Some(RoutingTask::Writing),
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(
+            or_writer
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("no-tools-scout")
+        );
+
+        // 7. `--any-family` ranks cross-family Pareto leaders directly, while conflicting flags
+        //    (`--any-family` + `--same-family` or `--need-alt`) fail closed cleanly.
+        let any_fam = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                current_model: Some("google-ai-ultra/gemini-4-neon".into()),
+                any_family: true,
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(any_fam.family_mode, "any-family");
+        assert!(matches!(
+            any_fam
+                .recommended
+                .as_ref()
+                .map(|r| r.canonical_key.as_str()),
+            Some("deepseek-v4-1-flash" | "mistral-5-flash")
+        ));
+
+        let conflict = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                any_family: true,
+                need_alt: true,
+                ..RouteRequest::default()
+            },
+            RouteContext::default(),
+        );
+        assert_eq!(conflict.family_mode, "invalid-constraints");
+        assert!(conflict.recommended.is_none());
+
+        // 8. `denied_models = ["openrouter/*"]` blocks `--provider openrouter` even in
+        //    `--catalog-pool` mode AND clears `openrouter_alternatives`.
+        let deny_or_cfg = ModelRoutingConfig {
+            denied_models: vec!["openrouter/*".into()],
+            ..ModelRoutingConfig::default()
+        };
+        let denied_or = recommend_route_with_context(
+            &cache,
+            &deny_or_cfg,
+            &RouteRequest {
+                role: RoutingRole::Scout,
+                explicit_role: true,
+                provider_filter: Some("openrouter".into()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("pi-roam"),
+                cache_hit: true,
+                now_epoch_s: 1_500,
+                catalog_pool: true,
+                ..RouteContext::default()
+            },
+        );
+        assert!(denied_or.recommended.is_none());
+        assert!(denied_or.openrouter_alternatives.is_empty());
+
+        // 9. `filter_banded_candidates_by_provider` preserves global bands while filtering to OpenRouter.
+        let or_bands = filter_banded_candidates_by_provider(bands, Some("openrouter"), false, &cfg);
+        assert!(or_bands.iter().all(|c| {
+            !c.available_via.is_empty()
+                && c.available_via
+                    .iter()
+                    .all(|o| o.provider.as_deref() == Some("openrouter"))
+        }));
+        assert!(
+            or_bands
+                .iter()
+                .any(|c| c.canonical_key == "deepseek-v4-1-flash")
+        );
+        assert!(or_bands.iter().any(|c| c.canonical_key == "grok-4-7"));
     }
 }

@@ -34,7 +34,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { inferPiModelFamily } from "../plugins/pi/index.ts";
+import { inferPiModelFamily, normalizePiModelKey } from "../plugins/pi/index.ts";
 import {
   assembleBoundedNotices,
   classifyRoamSubagentRole,
@@ -1936,9 +1936,25 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       "executor",
     );
 
-    // 2. Normalization & family inference helpers.
+    // 2. Normalization & family inference helpers (3-way parity with Rust `normalize_model_key`).
     assert.equal(normalizeRoamModelKey("google/gemini-4-hydrogen:free"), "gemini-4-hydrogen");
     assert.equal(normalizeRoamModelKey("Gemini Helium (XHigh)"), "gemini-helium");
+    for (const [raw, expected] of [
+      ["Qwen 3.8 Max", "qwen3-8-max"],
+      ["qwen/qwen3-8-27b", "qwen3-8-27b"],
+      ["Qwen 3.8 27B", "qwen3-8-27b"],
+      ["Mistral 5.0 Flash", "mistral-5-flash"],
+      ["mistralai/mistral-5-flash", "mistral-5-flash"],
+      ["Mistral 5.0 Nano", "mistral-5-nano"],
+      ["mistralai/mistral-large-4.0", "mistral-large-4"],
+      ["Tencent Hy4", "hy4"],
+      ["tencent/hy4-flash", "hy4-flash"],
+      ["Amazon Ergo", "ergo"],
+      ["amazon/ergo-1.0", "ergo"],
+    ] as const) {
+      assert.equal(normalizeRoamModelKey(raw), expected, `Roam key mismatch for ${raw}`);
+      assert.equal(normalizePiModelKey(raw), expected, `Pi key mismatch for ${raw}`);
+    }
     assert.equal(normalizeRoamThinkingLevel("ultra"), "max");
     assert.equal(normalizeRoamThinkingLevel("none"), "off");
     assert.equal(inferRoamModelFamily("google-ai-ultra", "gemini-4-neon"), "google");
@@ -2533,6 +2549,65 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       model: "gemini-helium",
       thinking: "xhigh",
     });
+
+    // 11. `openrouter_alternatives` fallback: paid parent seamlessly falls back to top OpenRouter
+    //     scout (`openrouter/deepseek/deepseek-v4.1-flash`) when in-family candidates aren't
+    //     authenticated, while zero-cost subscription parent STILL refuses paid OpenRouter switches!
+    const deepseekOr: RoamAvailableModel = {
+      provider: "openrouter",
+      id: "deepseek/deepseek-v4.1-flash",
+      reasoning: true,
+      cost: { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.05 },
+    };
+    const routeWithOrAlts = {
+      policy: openPolicy,
+      recommended: {
+        canonical_key: "gemini-3-8-flash",
+        family: "google",
+        effort: "low",
+        sources: ["openrouter"],
+      },
+      alternatives: [],
+      openrouter_alternatives: [
+        {
+          canonical_key: "deepseek-v4-1-flash",
+          openrouter_id: "deepseek/deepseek-v4.1-flash",
+          family: "deepseek",
+          effort: "high",
+          sources: ["openrouter"],
+        },
+      ],
+    };
+    assert.deepEqual(
+      selectRoamModelChoiceFromRoute(
+        routeWithOrAlts,
+        "scout",
+        [
+          {
+            provider: "google-ai-ultra",
+            id: "gemini-4-neon",
+            reasoning: true,
+            cost: { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0.5 },
+          },
+          deepseekOr,
+        ],
+        { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+      ),
+      {
+        provider: "openrouter",
+        model: "deepseek/deepseek-v4.1-flash",
+        thinking: "high",
+      },
+      "paid parent falls back to openrouter_alternatives when in-family scout is absent",
+    );
+    assert.equal(
+      selectRoamModelChoiceFromRoute(routeWithOrAlts, "scout", [zeroSubParent, deepseekOr], {
+        provider: "google-ai-ultra",
+        modelId: "gemini-4-neon",
+      }),
+      null,
+      "zero-cost subscription parent must still refuse paid openrouter_alternatives",
+    );
   });
 
   it("auto-routes pi__subagents__tools__spawn end-to-end via REAL compiled fireclick binary without local CLIs", async () => {
@@ -2551,7 +2626,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         join(fcHome, "cache", "model-bands.json"),
         JSON.stringify(
           {
-            schema_version: 2,
+            schema_version: 3,
             fetched_at_epoch_s: nowS,
             cache_ttl_secs: 14400,
             config_fingerprint: "roam-autoroute-test",
@@ -2621,6 +2696,26 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
                 created_epoch_s: nowS - 86400 * 10,
                 supported_efforts: ["low"],
                 sources: ["openrouter"],
+                openrouter_id: "google/gemini-3.8-flash",
+                supports_tools: true,
+              },
+              {
+                canonical_key: "deepseek-v4-1-flash",
+                display_name: "DeepSeek V4.1 Flash",
+                family: "deepseek",
+                effort: "high",
+                scores: { coding: 76.0, general: 76.0, autonomy: 76.0, writing: 76.0 },
+                speed_tok_s: 218.0,
+                input_per_1m: 0.1,
+                output_per_1m: 0.4,
+                cache_read_per_1m: 0.01,
+                effective_cost_per_1m: 0.057,
+                context_length: 1048576,
+                created_epoch_s: nowS - 86400 * 10,
+                supported_efforts: ["high"],
+                sources: ["openrouter"],
+                openrouter_id: "deepseek/deepseek-v4.1-flash",
+                supports_tools: true,
               },
             ],
           },
@@ -3214,6 +3309,45 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           `Antigravity pro critic fallback for --task ${taskName} must emit band0-apex`,
         );
       }
+
+      // 12. Live compiled CLI `--provider openrouter` & `--any-family` & `bands --provider openrouter`.
+      const orProviderRoute = spawnSync(
+        fcBin,
+        [
+          "--cwd",
+          repo,
+          "models",
+          "route",
+          "--role",
+          "scout",
+          "--provider",
+          "openrouter",
+          "--cache-only",
+          "--catalog-pool",
+          "--current-model",
+          "google-ai-ultra/gemini-4-neon",
+          "--json",
+        ],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(orProviderRoute.status, 0, orProviderRoute.stderr);
+      const orProviderJson = JSON.parse(orProviderRoute.stdout) as Record<string, unknown>;
+      assert.equal(orProviderJson["family_mode"], "provider-frontier");
+      assert.equal(
+        (orProviderJson["recommended"] as Record<string, unknown> | undefined)?.["openrouter_id"],
+        "deepseek/deepseek-v4.1-flash",
+      );
+
+      const orBandsRes = spawnSync(
+        fcBin,
+        ["--cwd", repo, "models", "bands", "--provider", "openrouter", "--all", "--json"],
+        { cwd: repo, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(orBandsRes.status, 0, orBandsRes.stderr);
+      const orBandsJson = JSON.parse(orBandsRes.stdout) as Record<string, unknown>;
+      assert.equal(orBandsJson["provider"], "openrouter");
+      const orCands = (orBandsJson["candidates"] as Array<Record<string, unknown>>) ?? [];
+      assert.ok(orCands.some((c) => c["openrouter_id"] === "deepseek/deepseek-v4.1-flash"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

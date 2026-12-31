@@ -22,11 +22,20 @@ fireclick models route --role director --task concurrency --current-model <curre
 # Inspect live Pareto bands (Band 0 Apex, Band 1 Workhorse, Band 2 Scout, Band 3 Micro) across allowed CLIs
 fireclick models bands --axis coding
 
+# Inspect top-performing OpenRouter models across all 4 Pareto bands
+fireclick models bands --provider openrouter --axis coding
+
+# Route directly over top OpenRouter models (cross-family frontier unless --same-family or --need-alt is passed)
+fireclick models route --role scout --provider openrouter --json
+
+# Route over the full cross-family Pareto frontier across all allowed providers
+fireclick models route --role scout --any-family --current-model <current>
+
 # Inspect installed CLIs, discovered models, allowlists, and data-source freshness
 fireclick models available
 ```
 
-Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`, `agy`), `--cache-only` for guaranteed `<15 ms` zero-network cache reads, `--catalog-pool` to rank all user-allowed cached catalog models for multi-provider harnesses that intersect against their own authenticated models, `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#commands` or `director-fleet#pi-integration`.
+Pass `--json` for structured output, `--cli <name>` to restrict to one harness (e.g. `pi`, `claude`, `codex`, `agy`), `--provider <name>` to filter to one upstream provider (e.g. `openrouter`, `google-ai-ultra`, `openai-codex`), `--any-family` to rank across all allowed families even when `--current-model` is set, `--cache-only` for guaranteed `<15 ms` zero-network cache reads, `--catalog-pool` to rank all user-allowed cached catalog models for multi-provider harnesses that intersect against their own authenticated models, `--prompt`/`--prompt-file` for System-1 prompt signal extraction, and `--refresh` (or `fireclick models sync`) to bypass the 4-hour cache. Standard `fireclick models route` responses also include up to 3 top Pareto OpenRouter models in the target band (`openrouter_alternatives` in JSON / `Top OpenRouter suggestions` in human output) and automatically exclude OpenRouter models without `"tools"` support for tool-requiring agent roles. For Pi top-level KV-safe auto-routing (`/autoroute`) and Rex multi-orchestrator Director orchestration (`/director`, `fireclick fleet`), pull `director-fleet#commands` or `director-fleet#pi-integration`.
 
 ## Harness Subagent Auto-Routing & Advisories (`#subagent-routing`)
 

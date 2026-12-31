@@ -2,6 +2,22 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.12.0]
+
+### Added
+- **First-Class OpenRouter Model Routing & Pareto Suggestions (`crates/fireclick-cli/src/{model_routing,main}.rs`, `plugins/pi/index.ts`, `plugins/pi-roam/core.ts`, `references/model-routing.md`):**
+  - Added `--provider <name>` filtering to both `fireclick models route` and `fireclick models bands` (e.g. `--provider openrouter` ranks top-performing OpenRouter models across all 4 global Pareto bands without Antigravity native hijacking) plus `--any-family` on `fireclick models route` (mutually exclusive with `--same-family` and `--need-alt`).
+  - Added `openrouter_alternatives` (`Top OpenRouter suggestions:` in human output) on `RouteRecommendation` surfacing up to 3 distinct Pareto-optimal OpenRouter leaders in the target band while preserving Law 4 in-family defaults, `[model_routing]` allow/deny rules, cooldowns, and fail-closed cross-family critic independence.
+  - Captured `openrouter_id` and `supports_tools` from OpenRouter `/api/v1/models` (bumping `MODEL_BANDS_CACHE_SCHEMA_VERSION` to `3`) and gated tool-requiring agentic roles (`director`, `architect`, `executor`, `scout`, `critic`, `verifier`, `researcher`, `autonomous`) away from non-tool-calling OpenRouter models (`supports_tools == Some(false)`), while still allowing them for pure `writer`/`writing`/`extraction` tasks.
+  - Upgraded `plugins/pi/index.ts` (`resolvePiModelFromRoute`) and `plugins/pi-roam/core.ts` (`selectRoamModelChoiceFromRoute`) to walk `[recommended, ...alternatives, ...openrouter_alternatives]` and match exact `openrouter_id` slugs, so enabled OpenRouter models resolve seamlessly while keeping direct-provider preference, mandatory validated policies, and the 4-dimension billing guard intact.
+  - Enhanced `fireclick models available` and `fireclick models bands` to report per-CLI OpenRouter counts, API key readiness, and `pi(or)`/`pi+or` provider tags.
+
+### Fixed
+- **OpenRouter Alias Hygiene, Provider Sort Order & Benchmark Key Unification (`crates/fireclick-cli/src/model_routing.rs`, `plugins/pi/index.ts`, `plugins/pi-roam/core.ts`):**
+  - Filtered OpenRouter meta-routers (`auto`, `auto-code`, `bodybuilder`, `free`), rolling `~` aliases, and special routing-suffix variants (`:batch`, `:free`, `:tee`, `:nitro`, `:floor`, `:exacto`, `:extended`, `:online`, `:beta`) across both OpenRouter catalog ingestion and `pi`/`opencode` subprocess discovery.
+  - Fixed multi-provider CLI launch sorting so direct first-party providers (`xai/grok-*`, `google-ai-ultra/*`, `openai-codex/*`) sort ahead of `openrouter/*` instead of losing alphabetically.
+  - Unified OpenRouter, Epoch AI, and Artificial Analysis canonical keys identically across Rust, Pi Roam, and Pi CLI (`qwen-3-*` -> `qwen3-*`, `mistral-5-0-*` -> `mistral-5-*`, `mistral-large-4-0` -> `mistral-large-4`, `tencent-hy*` -> `hy*`, `amazon-ergo`/`ergo-1-0` -> `ergo`).
+
 ## [0.11.0]
 
 ### Added

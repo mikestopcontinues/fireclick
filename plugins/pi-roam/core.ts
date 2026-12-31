@@ -340,6 +340,23 @@ export function normalizeRoamThinkingLevel(effort: string | undefined): RoamThin
   }
 }
 
+function collapseMistralZeroMinor(norm: string): string {
+  if (!norm.startsWith("mistral-")) return norm;
+  const segs = norm.split("-");
+  const out: string[] = [];
+  for (let i = 0; i < segs.length; ) {
+    const cur = segs[i] ?? "";
+    out.push(cur);
+    const isSingleDigit = cur.length === 1 && cur >= "0" && cur <= "9";
+    if (isSingleDigit && segs[i + 1] === "0") {
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return out.join("-");
+}
+
 export function normalizeRoamModelKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
   const slashIdx = s.lastIndexOf("/");
@@ -361,6 +378,19 @@ export function normalizeRoamModelKey(raw: string): string {
     if (norm.endsWith(strip)) {
       norm = norm.slice(0, norm.length - strip.length);
     }
+  }
+  if (norm.startsWith("qwen-")) {
+    const rest = norm.slice(5);
+    if (rest.length >= 2 && rest[0]! >= "0" && rest[0]! <= "9" && rest[1] === "-") {
+      norm = `qwen${rest}`;
+    }
+  }
+  norm = collapseMistralZeroMinor(norm);
+  if (norm.startsWith("tencent-hy")) {
+    norm = norm.slice("tencent-".length);
+  }
+  if (norm === "amazon-ergo" || norm === "amazon-ergo-1-0" || norm === "ergo-1-0") {
+    norm = "ergo";
   }
   return norm;
 }
@@ -951,6 +981,13 @@ export function selectRoamModelChoiceFromRoute(
       }
     }
   }
+  if (Array.isArray(route["openrouter_alternatives"])) {
+    for (const alt of route["openrouter_alternatives"]) {
+      if (isRecord(alt)) {
+        candidates.push(alt);
+      }
+    }
+  }
   if (candidates.length === 0) return null;
 
   const safeGetModel = (provider: string, id: string): RoamAvailableModel | undefined => {
@@ -1054,6 +1091,12 @@ export function selectRoamModelChoiceFromRoute(
       const arg = opt["model_arg"].trim().toLowerCase();
       if (arg.includes("/")) {
         addMatch(byExact.get(arg), true);
+      }
+    }
+    if (typeof cand["openrouter_id"] === "string") {
+      const orId = cand["openrouter_id"].trim().toLowerCase();
+      if (orId.length > 0) {
+        addMatch(byExact.get(`openrouter/${orId}`), false);
       }
     }
     for (const m of byKey.get(canonicalKey) ?? []) {

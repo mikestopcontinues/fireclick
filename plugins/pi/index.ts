@@ -40,7 +40,24 @@ const PI_EFFORT_SUFFIXES = [
   " (max)",
 ] as const;
 
-function normalizePiLineageKey(raw: string): string {
+function collapsePiMistralZeroMinor(norm: string): string {
+  if (!norm.startsWith("mistral-")) return norm;
+  const segs = norm.split("-");
+  const out: string[] = [];
+  for (let i = 0; i < segs.length;) {
+    const cur = segs[i] ?? "";
+    out.push(cur);
+    const isSingleDigit = cur.length === 1 && cur >= "0" && cur <= "9";
+    if (isSingleDigit && segs[i + 1] === "0") {
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return out.join("-");
+}
+
+export function normalizePiModelKey(raw: string): string {
   let s = raw.trim().toLowerCase().replace(/^~+/, "");
   const slashIdx = s.lastIndexOf("/");
   if (slashIdx >= 0) s = s.slice(slashIdx + 1);
@@ -56,7 +73,24 @@ function normalizePiLineageKey(raw: string): string {
   for (const strip of ["-latest", "-preview"]) {
     if (s.endsWith(strip)) s = s.slice(0, s.length - strip.length);
   }
+  if (s.startsWith("qwen-")) {
+    const rest = s.slice(5);
+    if (rest.length >= 2 && rest[0]! >= "0" && rest[0]! <= "9" && rest[1] === "-") {
+      s = `qwen${rest}`;
+    }
+  }
+  s = collapsePiMistralZeroMinor(s);
+  if (s.startsWith("tencent-hy")) {
+    s = s.slice("tencent-".length);
+  }
+  if (s === "amazon-ergo" || s === "amazon-ergo-1-0" || s === "ergo-1-0") {
+    s = "ergo";
+  }
   return s;
+}
+
+function normalizePiLineageKey(raw: string): string {
+  return normalizePiModelKey(raw);
 }
 
 function startsWithPiAliasToken(key: string, prefix: string): boolean {
@@ -2219,14 +2253,7 @@ export function createFireclickPiExtension(
       }
     };
 
-    const normalizeKey = (raw: string): string => {
-      const tail = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
-      return tail
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "");
-    };
+    const normalizeKey = (raw: string): string => normalizePiModelKey(raw);
 
     const globMatchesCi = (pattern: string, text: string): boolean => {
       const pat = Array.from(pattern.trim().toLowerCase());
@@ -2319,23 +2346,33 @@ export function createFireclickPiExtension(
     ): { model: PiModelLike; thinking: string; label: string; band: string } | null => {
       const policy = parseValidatedPiRoutePolicy(rec);
       if (policy === null) return null;
-      const recommended = isRecord(rec["recommended"]) ? rec["recommended"] : null;
-      if (recommended === null) return null;
-      const band = typeof rec["target_band"] === "string" ? rec["target_band"] : "band1-workhorse";
-      const effort = typeof recommended["effort"] === "string" ? recommended["effort"] : "medium";
-      const thinking = normalizePiThinking(effort);
-      const displayName =
-        typeof recommended["display_name"] === "string"
-          ? recommended["display_name"]
-          : "routed-model";
-      const canonical =
-        typeof recommended["canonical_key"] === "string" ? recommended["canonical_key"] : "";
-      const avail = Array.isArray(recommended["available_via"]) ? recommended["available_via"] : [];
-      const piOpt = avail.find((o) => isRecord(o) && o["cli"] === "pi");
-      const targetModelArg =
-        isRecord(piOpt) && typeof piOpt["model_arg"] === "string" ? piOpt["model_arg"] : canonical;
-      if (targetModelArg.length === 0) return null;
 
+      const candidates: Record<string, unknown>[] = [];
+      if (isRecord(rec["recommended"])) {
+        candidates.push(rec["recommended"]);
+      }
+      if (Array.isArray(rec["alternatives"])) {
+        for (const alt of rec["alternatives"]) {
+          if (isRecord(alt)) candidates.push(alt);
+        }
+      }
+      if (Array.isArray(rec["openrouter_alternatives"])) {
+        for (const alt of rec["openrouter_alternatives"]) {
+          if (isRecord(alt)) candidates.push(alt);
+        }
+      }
+      if (candidates.length === 0) return null;
+
+      const requireCrossFamily =
+        rec["family_mode"] === "cross-family-alt" || rec["role"] === "critic";
+      const parentFamily =
+        ctx.model !== undefined ? inferPiModelFamily(ctx.model.provider, ctx.model.id) : "other";
+      if (requireCrossFamily && (ctx.model === undefined || parentFamily === "other")) {
+        return null;
+      }
+
+      const defaultBand =
+        typeof rec["target_band"] === "string" ? rec["target_band"] : "band1-workhorse";
       const scoped =
         Array.isArray(ctx.scopedModels) && ctx.scopedModels.length > 0
           ? ctx.scopedModels.map((s) => s.model)
@@ -2343,31 +2380,108 @@ export function createFireclickPiExtension(
       const rawPool: readonly PiModelLike[] =
         scoped ?? ctx.modelRegistry?.getAvailable?.() ?? ctx.modelRegistry?.getAll?.() ?? [];
       const pool = rawPool.filter((m) => isConcretePiModelAllowed(m, policy));
+      if (pool.length === 0 && scoped !== undefined) return null;
 
-      const matchInPool = (candidateArg: string): PiModelLike | undefined => {
-        const slashIdx = candidateArg.indexOf("/");
-        if (slashIdx > 0) {
-          const prov = candidateArg.slice(0, slashIdx);
-          const id = candidateArg.slice(slashIdx + 1);
-          if (scoped === undefined) {
-            const direct = ctx.modelRegistry?.find?.(prov, id);
-            if (direct !== undefined && isConcretePiModelAllowed(direct, policy)) return direct;
-          }
-          const exact = pool.find(
-            (m) =>
-              m.id.toLowerCase() === id.toLowerCase() &&
-              (m.provider === undefined || m.provider.toLowerCase() === prov.toLowerCase()),
-          );
-          if (exact !== undefined) return exact;
-        }
-        const targetNorm = normalizeKey(candidateArg);
-        return pool.find((m) => normalizeKey(m.id) === targetNorm);
+      const piProviderRank = (provider: string | undefined): number => {
+        const p = (provider ?? "").trim().toLowerCase();
+        if (p === "openrouter") return 1;
+        if (PI_MULTI_VENDOR_PROVIDERS.has(p)) return 2;
+        return 0;
       };
 
-      const matched =
-        matchInPool(targetModelArg) ?? (canonical.length > 0 ? matchInPool(canonical) : undefined);
-      if (matched === undefined) return null;
-      return { model: matched, thinking, label: `${displayName} (${thinking})`, band };
+      const isCrossFamilyEligible = (m: PiModelLike): boolean => {
+        if (!requireCrossFamily) return true;
+        const fam = inferPiModelFamily(m.provider, m.id);
+        return fam !== "other" && fam !== parentFamily;
+      };
+
+      const matchCandidate = (cand: Record<string, unknown>): PiModelLike | undefined => {
+        const sources = Array.isArray(cand["sources"]) ? cand["sources"] : [];
+        const effortRaw = typeof cand["effort"] === "string" ? cand["effort"] : "medium";
+        if (sources.includes("system1-decisions") || effortRaw === "0-tok") {
+          return undefined;
+        }
+        const canonical =
+          typeof cand["canonical_key"] === "string" ? normalizeKey(cand["canonical_key"]) : "";
+        const avail = Array.isArray(cand["available_via"]) ? cand["available_via"] : [];
+        const openrouterId =
+          typeof cand["openrouter_id"] === "string" ? cand["openrouter_id"].trim() : "";
+
+        const explicitArgs: string[] = [];
+        for (const o of avail) {
+          if (isRecord(o) && o["cli"] === "pi" && typeof o["model_arg"] === "string") {
+            const arg = o["model_arg"].trim();
+            if (arg.length > 0) explicitArgs.push(arg);
+          }
+        }
+        if (openrouterId.length > 0) {
+          explicitArgs.push(`openrouter/${openrouterId}`);
+        }
+
+        const matches: PiModelLike[] = [];
+        const seen = new Set<string>();
+        const add = (m: PiModelLike | undefined): void => {
+          if (
+            m === undefined ||
+            !isConcretePiModelAllowed(m, policy) ||
+            !isCrossFamilyEligible(m)
+          ) {
+            return;
+          }
+          const k = `${(m.provider ?? "").toLowerCase()}/${m.id.toLowerCase()}`;
+          if (seen.has(k)) return;
+          seen.add(k);
+          matches.push(m);
+        };
+
+        for (const arg of explicitArgs) {
+          const slashIdx = arg.indexOf("/");
+          if (slashIdx > 0) {
+            const prov = arg.slice(0, slashIdx);
+            const id = arg.slice(slashIdx + 1);
+            if (scoped === undefined) {
+              add(ctx.modelRegistry?.find?.(prov, id));
+            }
+            for (const m of pool) {
+              if (
+                m.id.toLowerCase() === id.toLowerCase() &&
+                (m.provider === undefined || m.provider.toLowerCase() === prov.toLowerCase())
+              ) {
+                add(m);
+              }
+            }
+          }
+        }
+
+        if (canonical.length > 0) {
+          for (const m of pool) {
+            if (normalizeKey(m.id) === canonical) {
+              add(m);
+            }
+          }
+        }
+        if (matches.length === 0) return undefined;
+
+        matches.sort((a, b) => {
+          const strictA = a.id.toLowerCase().includes("preview") ? 1 : 0;
+          const strictB = b.id.toLowerCase().includes("preview") ? 1 : 0;
+          if (strictA !== strictB) return strictA - strictB;
+          return piProviderRank(a.provider) - piProviderRank(b.provider);
+        });
+        return matches[0];
+      };
+
+      for (const cand of candidates) {
+        const matched = matchCandidate(cand);
+        if (matched === undefined) continue;
+        const effort = typeof cand["effort"] === "string" ? cand["effort"] : "medium";
+        const thinking = normalizePiThinking(effort);
+        const displayName =
+          typeof cand["display_name"] === "string" ? cand["display_name"] : matched.id;
+        const band = typeof cand["band"] === "string" ? cand["band"] : defaultBand;
+        return { model: matched, thinking, label: `${displayName} (${thinking})`, band };
+      }
+      return null;
     };
 
     const runAutoRoute = async (
