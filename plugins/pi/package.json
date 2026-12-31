@@ -1,6 +1,6 @@
 {
   "name": "fireclick-pi",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "license": "MIT",
   "type": "module",
   "description": "Zero-dependency Pi extension and skills bundle for fireclick: L0/L1/L2 memory, dependency-gated task graph, and workflow orchestration.",
