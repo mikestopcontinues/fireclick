@@ -1,6 +1,6 @@
 {
   "name": "fireclick-pi-roam",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "description": "Layered L0/L1/L2 knowledge, dependency-gated tasks, skill auto-injection, and edit guardrails for Pi Roam.",
   "license": "MIT",
   "type": "module",
