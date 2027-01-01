@@ -1,3 +1,4 @@
+use crate::db::OptionalRowExt as _;
 use super::{
     Anchor, Authority, BTreeSet, CoreResult, Entry, EntryKind, EntryStatus, GuardrailMutationOp,
     KnowledgeStore, RuleEffect, next_timestamp_rfc3339, normalized_anchor_path_set, params,
@@ -40,6 +41,115 @@ impl KnowledgeStore {
             |r| r.get(0),
         )?;
         Ok(exists != 0)
+    }
+
+    /// Resolves the uniquely active `session_id` that received a hook-authenticated user prompt
+    /// within the last `window_secs` seconds. Used by shared long-lived stdio MCP servers (such as
+    /// Antigravity's `fireclick mcp`) whose process environment lacks per-conversation session IDs.
+    /// Fails closed (`Ok(None)`) whenever `0` or `>= 2` distinct sessions were active in the window
+    /// so stale prompts from older sessions or concurrent sibling sessions can never bleed across.
+    pub fn resolve_unambiguous_recent_prompt_session(
+        &self,
+        window_secs: i64,
+    ) -> CoreResult<Option<String>> {
+        let window_secs = window_secs.max(1);
+        let now_s = jiff::Timestamp::now().as_second();
+        let cutoff_s = now_s.saturating_sub(window_secs);
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, created_at FROM prompt_log
+             WHERE session_id IS NOT NULL AND trim(session_id) != ''
+             ORDER BY id DESC
+             LIMIT 64",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut active: BTreeSet<String> = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let sid: String = row.get(0)?;
+            let created_at: String = row.get(1)?;
+            let Ok(ts) = created_at.trim().parse::<jiff::Timestamp>() else {
+                continue;
+            };
+            let ts_s = ts.as_second();
+            // Reject stale prompts older than `window_secs` and future-skewed timestamps (>60s ahead).
+            if ts_s < cutoff_s || ts_s > now_s.saturating_add(60) {
+                continue;
+            }
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() {
+                active.insert(trimmed.to_string());
+                if active.len() > 1 {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(active.into_iter().next())
+    }
+
+    /// Returns `true` iff `session_id` has recorded at least one hook-authenticated user prompt
+    /// within the last `window_secs` seconds (preventing stale cross-session ID replay).
+    pub fn is_session_recently_active(
+        &self,
+        session_id: &str,
+        window_secs: i64,
+    ) -> CoreResult<bool> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(false);
+        }
+        let window_secs = window_secs.max(1);
+        let now_s = jiff::Timestamp::now().as_second();
+        let cutoff_s = now_s.saturating_sub(window_secs);
+        let latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT created_at FROM prompt_log
+                 WHERE session_id = ?1
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(created_at) = latest else {
+            return Ok(false);
+        };
+        let Ok(ts) = created_at.trim().parse::<jiff::Timestamp>() else {
+            return Ok(false);
+        };
+        let ts_s = ts.as_second();
+        Ok(ts_s >= cutoff_s && ts_s <= now_s.saturating_add(60))
+    }
+
+    /// Returns up to `limit` most-recent hook-authenticated user prompts for `session_id`
+    /// (newest first), with fenced code blocks stripped so quoted code/file excerpts cannot
+    /// masquerade as direct human commands.
+    pub fn fetch_recent_authenticated_prompts_for_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<String>> {
+        let sid = session_id.trim();
+        if sid.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = i64::try_from(limit.min(8)).unwrap_or(8);
+        let raw = self.fetch_recent_authenticated_prompts(Some(sid), capped)?;
+        Ok(raw
+            .into_iter()
+            .map(|p| normalize_smart_apostrophes(&strip_fenced_code_blocks(&p)))
+            .filter(|p| !p.trim().is_empty())
+            .collect())
+    }
+
+    /// Returns `true` when the latest authenticated user prompt in `session_id` contains an
+    /// explicit retraction/hold-back cue (e.g., "actually wait", "never mind", "keep it").
+    pub fn latest_prompt_has_retraction_for_session(&self, session_id: &str) -> CoreResult<bool> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(false);
+        }
+        let recent = self.fetch_recent_authenticated_prompts(Some(sid), 1)?;
+        Ok(newer_prompts_have_retraction_with_scope(&recent, true))
     }
 
     pub fn verify_authenticated_prompt_quote(&self, quote: &str) -> CoreResult<bool> {

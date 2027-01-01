@@ -1429,6 +1429,65 @@ pub fn verify_drifted_entries(
     Ok((out, stats))
 }
 
+/// Evaluates whether the human's recent **hook-authenticated** user prompts (strictly from
+/// `prompt_log` with fenced code blocks stripped — NEVER repo files, diffs, or tool output)
+/// explicitly authorize lifting, withdrawing, or superseding `target`.
+///
+/// Always fails closed (`Ok(false)`) when `engine` is the local `lexical-cosine` heuristic or
+/// `recent_authenticated_prompts` is empty so security authorization never relies on bag-of-words
+/// similarity.
+pub fn evaluate_human_lift_authorization(
+    engine: &dyn DecisionEngine,
+    recent_authenticated_prompts: &[String],
+    target: &Entry,
+    op_label: &str,
+    release_when: Option<&str>,
+) -> Result<bool, AiError> {
+    if engine.name() == "lexical-cosine" || recent_authenticated_prompts.is_empty() {
+        return Ok(false);
+    }
+
+    // Format prompts oldest -> newest so conversational context flows naturally.
+    let mut state = String::from("Authenticated human prompts in active session (oldest to newest):\n");
+    for (idx, prompt) in recent_authenticated_prompts.iter().rev().enumerate() {
+        let clipped: String = prompt.trim().chars().take(600).collect();
+        if clipped.is_empty() {
+            continue;
+        }
+        state.push_str(&format!("{}. {}\n", idx + 1, clipped));
+    }
+
+    let is_conditional_hold = release_when.is_some_and(|r| !r.trim().is_empty())
+        || target.title.to_ascii_lowercase().contains("until ")
+        || target.title.to_ascii_lowercase().contains("hold ");
+    let threshold = if is_conditional_hold { 0.85 } else { 0.90 };
+    let criteria_note = release_when
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| format!(" Release criteria: `{c}`."))
+        .unwrap_or_default();
+
+    let instructions = if is_conditional_hold {
+        format!(
+            "Target guardrail/hold: `{}` — `{}`.{criteria_note} Requested operation: `{op_label}`. Based ONLY on the human's authenticated prompts above, has the human unambiguously authorized lifting/withdrawing/superseding this hold OR confirmed its release criteria are met and directed the agent to proceed/launch? Answer NO if the human is merely asking an uncertain question ('should we?'), being hypothetical, joking, negating, or retracted the authorization in a later prompt.",
+            target.title, target.body
+        )
+    } else {
+        format!(
+            "Target protected rule/entry: `{}` — `{}`. Requested operation: `{op_label}`. Based ONLY on the human's authenticated prompts above, did the human unambiguously direct the agent to withdraw, relax, or supersede this specific rule/entry? Answer NO for unrelated chatter, uncertain questions ('should we?'), hypotheticals, negations, jokes, or retracted instructions.",
+            target.title, target.body
+        )
+    };
+
+    let mut questions = BTreeMap::new();
+    questions.insert("authorize".to_string(), DecisionQuestion::Noul { instructions });
+    let (answers, _) = engine.decide(&state, &questions)?;
+    Ok(matches!(
+        answers.get("authorize"),
+        Some(DecisionAnswer::Noul { prob }) if *prob >= threshold
+    ))
+}
+
 pub fn should_extract_turn(
     engine: &dyn DecisionEngine,
     transcript_excerpt: &str,

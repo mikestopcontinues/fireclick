@@ -37,13 +37,22 @@ pub fn is_serve_process_active() -> bool {
     SERVE_PROCESS_ACTIVE.load(Ordering::SeqCst)
 }
 
-#[derive(Debug, Clone, Copy)]
+const RECENT_MCP_PROMPT_SESSION_WINDOW_SECS: i64 = 600;
+
+#[derive(Debug, Clone)]
 pub struct ExecutionContext {
     pub caller: CallerOrigin,
     pub enforce_layer_gates: bool,
     pub single_workspace_only: bool,
     pub allow_host_admin: bool,
     pub restrict_consumer_ops: bool,
+    /// When `true` (shared long-lived stdio MCP servers such as Antigravity's `fireclick mcp`),
+    /// fall back to the uniquely active recent `prompt_log` session when ambient session env vars
+    /// are absent. Fails closed whenever `0` or `>= 2` distinct sessions were active recently.
+    pub resolve_recent_prompt_session: bool,
+    /// Optional explicit session ID supplied by the caller (e.g. `fc_batch({ session_id })`),
+    /// validated against recently active `prompt_log` sessions before trusting for provenance.
+    pub explicit_session_id: Option<String>,
 }
 
 impl ExecutionContext {
@@ -54,6 +63,8 @@ impl ExecutionContext {
             single_workspace_only: false,
             allow_host_admin: true,
             restrict_consumer_ops: false,
+            resolve_recent_prompt_session: false,
+            explicit_session_id: None,
         }
     }
 
@@ -64,6 +75,8 @@ impl ExecutionContext {
             single_workspace_only: true,
             allow_host_admin: false,
             restrict_consumer_ops: true,
+            resolve_recent_prompt_session: false,
+            explicit_session_id: None,
         }
     }
 
@@ -82,6 +95,8 @@ impl ExecutionContext {
             single_workspace_only: true,
             allow_host_admin: false,
             restrict_consumer_ops: false,
+            resolve_recent_prompt_session: false,
+            explicit_session_id: None,
         }
     }
 
@@ -92,6 +107,8 @@ impl ExecutionContext {
             single_workspace_only: false,
             allow_host_admin: true,
             restrict_consumer_ops: false,
+            resolve_recent_prompt_session: true,
+            explicit_session_id: None,
         }
     }
 
@@ -102,6 +119,8 @@ impl ExecutionContext {
             single_workspace_only: false,
             allow_host_admin: true,
             restrict_consumer_ops: false,
+            resolve_recent_prompt_session: false,
+            explicit_session_id: None,
         }
     }
 
@@ -112,8 +131,100 @@ impl ExecutionContext {
             single_workspace_only: false,
             allow_host_admin: true,
             restrict_consumer_ops: false,
+            resolve_recent_prompt_session: false,
+            explicit_session_id: None,
         }
     }
+
+    pub fn with_session_id(&self, session_id: Option<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.explicit_session_id = session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cloned
+    }
+}
+
+/// Resolves the active session identifier for live human provenance checks.
+///
+/// Order:
+/// 1. Harness-injected ambient session env vars (or test override).
+/// 2. Explicit `session_id` argument / `ctx.explicit_session_id`, **strictly validated** against
+///    hook-written `prompt_log` recency (`<= 10 min`) so stale sessions can never be replayed.
+/// 3. For shared stdio MCP servers (`ctx.resolve_recent_prompt_session == true`), the uniquely
+///    active recent `prompt_log` session (`<= 10 min`), failing closed on `0` or `>= 2` sessions.
+fn resolve_authenticated_session_id(
+    runtime: &AppRuntime,
+    ctx: &ExecutionContext,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(sid) = crate::runtime::resolve_ambient_session_id(None) {
+        return Some(sid);
+    }
+    if crate::runtime::ambient_session_id_override_is_explicit_none() {
+        return None;
+    }
+    let explicit_candidate = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ctx.explicit_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(sid) = explicit_candidate {
+        if runtime
+            .store
+            .is_session_recently_active(sid, RECENT_MCP_PROMPT_SESSION_WINDOW_SECS)
+            .unwrap_or(false)
+        {
+            return Some(sid.to_string());
+        }
+        return None;
+    }
+    if ctx.resolve_recent_prompt_session {
+        return runtime
+            .store
+            .resolve_unambiguous_recent_prompt_session(RECENT_MCP_PROMPT_SESSION_WINDOW_SECS)
+            .ok()
+            .flatten();
+    }
+    None
+}
+
+/// Secondary live-session authorization verifier using the configured System-1 LLM `DecisionEngine`
+/// strictly over **hook-authenticated, fence-stripped `prompt_log` rows** (never repo files or
+/// tool output). Automatically fails closed (`false`) if the latest prompt contains a retraction
+/// or if only `lexical-cosine` is configured.
+fn verify_semantic_live_human_lift(
+    runtime: &AppRuntime,
+    session_id: &str,
+    target: &Entry,
+    op_label: &str,
+) -> bool {
+    if runtime
+        .store
+        .latest_prompt_has_retraction_for_session(session_id)
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let Ok(prompts) = runtime
+        .store
+        .fetch_recent_authenticated_prompts_for_session(session_id, 4)
+    else {
+        return false;
+    };
+    if prompts.is_empty() {
+        return false;
+    }
+    let engine = runtime.resolve_decision_engine(false);
+    if engine.name() == "lexical-cosine" {
+        return false;
+    }
+    fc_ai::evaluate_human_lift_authorization(&*engine, &prompts, target, op_label, None)
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,7 +413,7 @@ impl SpaceAdapter for LocalBackend {
 /// `UPDATE` execute inside ONE SQLite savepoint with zero TOCTOU race.
 fn execute_kb_reanchor(
     runtime: &AppRuntime,
-    ctx: ExecutionContext,
+    ctx: &ExecutionContext,
     id: &str,
     anchor_specs: &[String],
 ) -> Result<SkillOut, CliError> {
@@ -342,14 +453,14 @@ pub fn execute_local_op(
     if ctx.single_workspace_only {
         runtime.suppress_global_memory = true;
     }
-    let res = execute_local_op_inner(runtime, *ctx, op);
+    let res = execute_local_op_inner(runtime, ctx, op);
     runtime.suppress_global_memory = prev_suppress_global;
     res
 }
 
 fn execute_local_op_inner(
     runtime: &mut AppRuntime,
-    ctx: ExecutionContext,
+    ctx: &ExecutionContext,
     op: SkillOp,
 ) -> Result<SkillOut, CliError> {
     let knowledge_on =
@@ -836,8 +947,8 @@ fn execute_local_op_inner(
             };
             let mut provenance_note: Option<String> = None;
             if is_agent {
-                let active_session_id = crate::runtime::resolve_ambient_session_id(None);
-                let colliding_global_guardrail = id
+                let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
+            let colliding_global_guardrail = id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1144,13 +1255,13 @@ fn execute_local_op_inner(
             }
 
             let active_session_id = if is_agent {
-                crate::runtime::resolve_ambient_session_id(None)
+                resolve_authenticated_session_id(runtime, ctx, None)
             } else {
                 None
             };
             let verified_human = if is_agent && let Some(ref existing) = existing_for_checks {
                 active_session_id.as_deref().is_some_and(|sid| {
-                    source_quote.as_deref().is_some_and(|q| {
+                    let deterministic_ok = source_quote.as_deref().is_some_and(|q| {
                         runtime
                             .store
                             .verify_authenticated_operation_authorization_for_session(
@@ -1163,7 +1274,9 @@ fn execute_local_op_inner(
                                 GuardrailMutationOp::SupersedeOrRelax,
                             )
                             .unwrap_or(false)
-                    })
+                    });
+                    deterministic_ok
+                        || verify_semantic_live_human_lift(runtime, sid, existing, "supersede")
                 })
             } else {
                 false
@@ -1488,9 +1601,9 @@ fn execute_local_op_inner(
                 && is_protected
                 && let Some(ref existing) = existing
             {
-                let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                 active_session_id.as_deref().is_some_and(|sid| {
-                    runtime
+                    let deterministic_ok = runtime
                         .store
                         .verify_authenticated_session_operation_for_target(
                             Some(sid),
@@ -1500,7 +1613,9 @@ fn execute_local_op_inner(
                             &existing.anchors,
                             GuardrailMutationOp::Withdraw,
                         )
-                        .unwrap_or(false)
+                        .unwrap_or(false);
+                    deterministic_ok
+                        || verify_semantic_live_human_lift(runtime, sid, existing, "withdraw")
                 })
             } else {
                 false
@@ -1547,7 +1662,7 @@ fn execute_local_op_inner(
                 return Err(CliError::Usage("Layer 'knowledge' is disabled".into()));
             }
             let (_, args_json) = op.to_mcp_call();
-            let val = apply_decision_from_json_with_ctx(runtime, &args_json, &ctx)?;
+            let val = apply_decision_from_json_with_ctx(runtime, &args_json, ctx)?;
             Ok(SkillOut::Decide(val))
         }
 
@@ -1580,7 +1695,7 @@ fn execute_local_op_inner(
                 let old_trimmed = existing.done_when.trim();
                 let new_trimmed = new_dw.trim();
                 if !is_strictly_conjunctive_done_when_extension(old_trimmed, new_trimmed) {
-                    let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                    let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                     let verified_human = active_session_id.as_deref().is_some_and(|sid| {
                         source_quote.as_deref().is_some_and(|q| {
                             runtime
@@ -1900,12 +2015,12 @@ fn execute_local_op_inner(
         }
 
         SkillOp::Batch { payload } => {
-            let val = execute_batch_op(runtime, &ctx, &payload)?;
+            let val = execute_batch_op(runtime, ctx, &payload)?;
             Ok(SkillOut::Batch(val))
         }
 
         SkillOp::Code { code } => {
-            let val = execute_code_mode_with_ctx(runtime, &ctx, &code)?;
+            let val = execute_code_mode_with_ctx(runtime, ctx, &code)?;
             Ok(SkillOut::Code(val))
         }
 
@@ -2180,7 +2295,7 @@ fn execute_local_op_inner(
 
 fn execute_search_op(
     runtime: &mut AppRuntime,
-    ctx: ExecutionContext,
+    ctx: &ExecutionContext,
     args: &Value,
 ) -> Result<Value, CliError> {
     let mode = str_arg(args, &["mode"])
@@ -2349,7 +2464,7 @@ pub fn apply_decision_from_json_with_ctx(
             });
             let quote = str_arg(args, &["source_quote", "sourceQuote"]);
             let (auth, effective_quote, always_include) = if caller == CallerOrigin::Agent {
-                let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                 let verified_human = active_session_id.as_deref().is_some_and(|sid| {
                     quote.as_deref().is_some_and(|q| {
                         runtime
@@ -2436,7 +2551,7 @@ pub fn apply_decision_from_json_with_ctx(
             }
             let expected_ver = existing_dec.cas_version_token();
             let effective_quote = if caller == CallerOrigin::Agent && exp_r1_consensus_enabled() {
-                let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                 // If caller explicitly supplied `source_quote`, verify ONLY that quote (never
                 // fall back to `&answer`, which would persist a forged `source_quote`). Only when
                 // `source_quote` is omitted/empty, verify `&answer` and persist that verified text.
@@ -2513,7 +2628,7 @@ pub fn apply_decision_from_json_with_ctx(
                     )));
                 }
                 let verified_human = if caller == CallerOrigin::Agent {
-                    let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                    let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                     // Verify ONLY `candidate_quote` (caller's explicit `source_quote`, or
                     // `pre_ans` when omitted) with zero fallback so a forged `source_quote` can
                     // never be persisted.
@@ -2579,7 +2694,7 @@ pub fn apply_decision_from_json_with_ctx(
                 runtime.parse_anchors_with_head(&str_array_arg(args, &["anchors", "anchor"]))?;
 
             if caller == CallerOrigin::Agent {
-                let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                 // Verify ONLY `candidate_quote` with zero fallback to `&pre_ans`.
                 let verified_human = active_session_id.as_deref().is_some_and(|sid| {
                     runtime
@@ -2667,7 +2782,7 @@ pub fn apply_decision_from_json_with_ctx(
                 }
                 let candidate_quote = explicit_quote.as_deref().unwrap_or(pa.as_str());
                 if caller == CallerOrigin::Agent {
-                    let active_session_id = crate::runtime::resolve_ambient_session_id(None);
+                    let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                     // Verify ONLY `candidate_quote` with zero fallback to `pa`.
                     let verified_human = active_session_id.as_deref().is_some_and(|sid| {
                         runtime
@@ -3227,6 +3342,8 @@ fn is_strictly_conjunctive_done_when_extension(old_trimmed: &str, new_trimmed: &
 const ALLOWED_BATCH_KEYS: &[&str] = &[
     "cwd",
     "raw",
+    "session_id",
+    "sessionId",
     "stream",
     "orient",
     "include_orient",
@@ -3288,6 +3405,12 @@ pub fn execute_batch_op(
             unknown_keys.join(", ")
         )));
     }
+
+    let batch_ctx = match str_arg(args, &["session_id", "sessionId"]) {
+        Some(sid) => ctx.with_session_id(Some(sid)),
+        None => ctx.clone(),
+    };
+    let ctx = &batch_ctx;
 
     let knowledge_on =
         !ctx.enforce_layer_gates || runtime.config.layers.contains(&Layer::Knowledge);

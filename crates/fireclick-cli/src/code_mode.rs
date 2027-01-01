@@ -417,16 +417,16 @@ struct ActiveCodeState {
 
 thread_local! {
     static ACTIVE_CODE_STATE: RefCell<Option<ActiveCodeState>> = const { RefCell::new(None) };
-    static ACTIVE_CODE_CTX: Cell<ExecutionContext> = const { Cell::new(ExecutionContext::agent()) };
+    static ACTIVE_CODE_CTX: RefCell<ExecutionContext> = const { RefCell::new(ExecutionContext::agent()) };
 }
 
 fn invoke_mcp_tool(rt: &mut AppRuntime, tool_name: &str, args: &Value) -> Result<Value, CliError> {
-    let ctx = ACTIVE_CODE_CTX.with(Cell::get);
+    let ctx = ACTIVE_CODE_CTX.with(|cell| cell.borrow().clone());
     invoke_mcp_tool_with_ctx(rt, &ctx, tool_name, args)
 }
 
 fn require_host_admin_in_code(capability: &str) -> Result<(), CliError> {
-    let ctx = ACTIVE_CODE_CTX.with(Cell::get);
+    let ctx = ACTIVE_CODE_CTX.with(|cell| cell.borrow().clone());
     if ctx.single_workspace_only || !ctx.allow_host_admin {
         return Err(CliError::Usage(format!(
             "[fc_authz] `{capability}` is not permitted in single-workspace /v1/space Code Mode"
@@ -494,7 +494,7 @@ impl<'a> RuntimeLeaseGuard<'a> {
 
 impl Drop for RuntimeLeaseGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_CODE_CTX.with(|cell| cell.set(self.prev_ctx));
+        ACTIVE_CODE_CTX.with(|cell| cell.replace(self.prev_ctx.clone()));
         ACTIVE_CODE_STATE.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
                 st.runtime.defer_projection_sync = false;
@@ -798,7 +798,7 @@ pub fn execute_code_mode_with_ctx(
         result_json,
         mut logs,
         proj_warn,
-    } = run_prepared_code_in_savepoint(runtime, *ctx, &prepared)?;
+    } = run_prepared_code_in_savepoint(runtime, ctx.clone(), &prepared)?;
 
     if let Some(ref w) = proj_warn {
         logs.push(w.clone());
@@ -1932,7 +1932,7 @@ fn host_kb_supersede(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
 }
 
 fn require_layer_in_code(rt: &AppRuntime, layer: Layer) -> Result<(), CliError> {
-    let ctx = ACTIVE_CODE_CTX.with(Cell::get);
+    let ctx = ACTIVE_CODE_CTX.with(|cell| cell.borrow().clone());
     if ctx.enforce_layer_gates && !rt.config.layers.contains(&layer) {
         return Err(CliError::Usage(format!(
             "Layer '{}' is disabled",

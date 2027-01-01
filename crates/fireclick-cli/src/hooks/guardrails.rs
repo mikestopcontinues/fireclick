@@ -355,7 +355,7 @@ pub(super) fn handle_pre_tool_use_inner(
                             .find(|r| &r.id == viol_id)
                             .map_or("", |r| r.body.as_str());
                         let reason = format!(
-                            "[fc_guardrail] Semantic guardrail `{viol_id}` ({title}, p={prob:.2}) blocked edit to `{rel_path}`: {body} (To resolve: align the edit with this invariant, or if the rule is outdated/drifted or superseded by the live user, call `fc_kb_supersede`; never search outside the workspace.)"
+                            "[fc_guardrail] Semantic guardrail `{viol_id}` ({title}, p={prob:.2}) blocked edit to `{rel_path}`: {body} (To resolve: align the edit with this invariant, or if superseded by the live user call `fc_batch({{ supersede: ... }})` / open a `Needs you` decision via `fc_batch({{ decision: {{ action: \"open\", ... }} }})`; never search outside the workspace.)"
                         );
                         return Ok(Some(format_deny_output(target, &reason)));
                     }

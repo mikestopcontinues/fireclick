@@ -822,7 +822,7 @@ fn fetch_remote_portfolio_projects(
     check_live: bool,
 ) -> Result<Vec<PortfolioProjectSummary>, String> {
     use crate::backend::{ExecutionContext, RemoteSpaceAdapter, SpaceAdapter};
-    use crate::ops::{CallerOrigin, SkillOp};
+    use crate::ops::SkillOp;
 
     let mut backend = RemoteSpaceAdapter::new(
         home.clone(),
@@ -838,13 +838,7 @@ fn fetch_remote_portfolio_projects(
     .map_err(|e| e.to_string())?;
     let _ = backend.refresh_descriptor();
     let desc_project_id = backend.descriptor().project_id.clone();
-    let ctx = ExecutionContext {
-        caller: CallerOrigin::HumanOperator,
-        enforce_layer_gates: false,
-        single_workspace_only: false,
-        allow_host_admin: true,
-        restrict_consumer_ops: false,
-    };
+    let ctx = ExecutionContext::human();
 
     // Query the remote workspace's single-space frontier via `/v1/space` (never initiating
     // server-side portfolio federation).

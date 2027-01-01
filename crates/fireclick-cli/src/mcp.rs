@@ -1549,7 +1549,7 @@ fn dispatch_rpc_request_session(
                 Err(e) => Err(e),
             };
 
-            let ctx = ExecutionContext::agent();
+            let ctx = ExecutionContext::mcp(CallerOrigin::Agent);
 
             let call_res: Result<(Value, Option<PathBuf>), CliError> = match decoded_op {
                 Err(e) => Err(e),

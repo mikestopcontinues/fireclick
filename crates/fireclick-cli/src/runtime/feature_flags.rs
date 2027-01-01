@@ -197,13 +197,13 @@ pub fn exp_p15_mode2_arbiter_enabled() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    static AMBIENT_SESSION_ID_OVERRIDE: std::cell::RefCell<Option<String>> =
+    static AMBIENT_SESSION_ID_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) struct AmbientSessionIdGuard {
-    prev: Option<String>,
+    prev: Option<Option<String>>,
 }
 
 #[cfg(test)]
@@ -217,9 +217,19 @@ impl Drop for AmbientSessionIdGuard {
 
 #[cfg(test)]
 pub(crate) fn push_ambient_session_id_override(session_id: Option<&str>) -> AmbientSessionIdGuard {
-    let prev =
-        AMBIENT_SESSION_ID_OVERRIDE.with(|cell| cell.replace(session_id.map(ToString::to_string)));
+    let prev = AMBIENT_SESSION_ID_OVERRIDE
+        .with(|cell| cell.replace(Some(session_id.map(ToString::to_string))));
     AmbientSessionIdGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn ambient_session_id_override_is_explicit_none() -> bool {
+    AMBIENT_SESSION_ID_OVERRIDE.with(|cell| matches!(&*cell.borrow(), Some(None)))
+}
+
+#[cfg(not(test))]
+pub(crate) const fn ambient_session_id_override_is_explicit_none() -> bool {
+    false
 }
 
 /// Resolves the active session identifier from explicit input or ambient harness environment variables
@@ -229,8 +239,8 @@ pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {
         return Some(s.to_string());
     }
     #[cfg(test)]
-    if let Some(s) = AMBIENT_SESSION_ID_OVERRIDE.with(|cell| cell.borrow().clone()) {
-        return Some(s);
+    if let Some(overridden) = AMBIENT_SESSION_ID_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return overridden;
     }
     for var in [
         "FIRECLICK_SESSION_ID",

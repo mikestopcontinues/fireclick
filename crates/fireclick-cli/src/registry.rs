@@ -1070,6 +1070,10 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                 json!({ "type": "array", "items": { "type": "string" }, "description": "Withdraw multiple obsolete L1 entries by id." }),
             );
             batch_props.insert(
+                "session_id".to_string(),
+                json!({ "type": "string", "description": "Optional active session ID to disambiguate live human provenance when multiple sessions run concurrently." }),
+            );
+            batch_props.insert(
                 "secretary_answer".to_string(),
                 json!({
                     "type": "object",
