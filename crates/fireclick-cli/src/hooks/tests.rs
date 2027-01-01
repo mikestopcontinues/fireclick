@@ -6005,6 +6005,68 @@ fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_a
         spoof_out.contains("deny") && spoof_out.contains("FIRECLICK_CALLER=human"),
         "FIRECLICK_CALLER=human shell spoof must be denied: {spoof_out}"
     );
+    // Round 2 security regressions: config set, internal-exec-code, env-stripping, quoted shell
+    // spoof, env -S wrapper on projection/config, directory rm/mv/checkout, and sqlite3 store.db!
+    for (label, cmd_str) in [
+        (
+            "config set enforce_blocks",
+            "fireclick config set enforce_blocks false",
+        ),
+        (
+            "internal-exec-code",
+            "echo '1' | fireclick internal-exec-code --caller human --admin",
+        ),
+        (
+            "env -i fireclick",
+            "env -i PATH=/usr/bin:/bin HOME=/tmp fireclick kb withdraw gate-watchlist-launch",
+        ),
+        (
+            "env -u CLAUDECODE",
+            "env -u CLAUDECODE fireclick kb withdraw gate-watchlist-launch",
+        ),
+        (
+            "quoted bash spoof",
+            "bash -c 'FIRECLICK_CALLER=human fireclick kb withdraw gate-watchlist-launch'",
+        ),
+        (
+            "var indirection spoof",
+            "V=human; FIRECLICK_CALLER=$V fireclick kb withdraw gate-watchlist-launch",
+        ),
+        (
+            "env -S projection",
+            "env -S 'cp /tmp/evil .fireclick/entries.jsonl'",
+        ),
+        (
+            "env -S config",
+            "env -S 'cp /tmp/evil .fireclick/config.toml'",
+        ),
+        ("rm -rf frozen dir", "rm -rf src"),
+        ("mv frozen dir", "mv src backup_src"),
+        ("rm -rf .fireclick", "rm -rf .fireclick"),
+        (
+            "sqlite3 store.db",
+            "sqlite3 ~/.agents/fireclick/stores/demo/store.db \"UPDATE entries SET status='withdrawn'\"",
+        ),
+    ] {
+        let out = handle_pre_tool_use(
+            &mut rt,
+            &repo,
+            &mut state,
+            HookTarget::ClaudeCode,
+            sid,
+            &json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd_str }
+            }),
+            None,
+        )
+        .expect("r2 security hook")
+        .unwrap_or_default();
+        assert!(
+            out.contains("deny"),
+            "Round 2 security regression `{label}` ({cmd_str}) MUST be denied, got: {out}"
+        );
+    }
     let git_out_write = handle_pre_tool_use(
         &mut rt,
         &repo,

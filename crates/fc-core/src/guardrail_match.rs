@@ -628,10 +628,12 @@ fn match_action_preset_on_invocations(
                 let push_args = &rest[1..];
                 let is_force = push_args.iter().any(|a| {
                     a == "--force"
+                        || a.starts_with("--force=")
                         || a == "-f"
                         || short_flag_contains(a, 'f')
                         || a.starts_with("--force-with-lease")
                         || a == "--force-if-includes"
+                        || a == "--mirror"
                         || a.starts_with('+')
                 });
                 let deletes_default_branch = push_args.iter().any(|a| {
@@ -665,7 +667,15 @@ fn match_action_preset_on_invocations(
                     let is_write_method = inv.args.iter().any(|a| {
                         let al = a.to_ascii_uppercase();
                         matches!(al.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
-                            || matches!(a.as_str(), "-d" | "--data" | "--data-raw" | "--json")
+                            || matches!(
+                                a.as_str(),
+                                "-d" | "--data"
+                                    | "--data-raw"
+                                    | "--data-binary"
+                                    | "--data-urlencode"
+                                    | "--data-ascii"
+                                    | "--json"
+                            )
                     });
                     let external_send_host = [
                         "api.resend.com",
@@ -1630,6 +1640,34 @@ fn shell_command_mutates_guarded_paths_inner(
     let mut dir_stack: Vec<PathBuf> = Vec::new();
     for seg in split_shell_segments(shell_cmd) {
         let toks = tokenize_shell_segment(seg);
+        // Unwrap `env -S "<cmd>"` / `env --split-string="<cmd>"` BEFORE `skip_shell_wrappers`
+        // consumes `-S <arg>`, matching `parse_shell_invocations_inner` 1:1.
+        if let Some(env_pos) = toks
+            .iter()
+            .position(|t| t.rsplit('/').next() == Some("env"))
+            && let Some(s_pos) = toks[env_pos + 1..]
+                .iter()
+                .position(|a| a == "-S" || a.starts_with("--split-string="))
+        {
+            let abs = env_pos + 1 + s_pos;
+            let inner = if let Some(val) = toks[abs].strip_prefix("--split-string=") {
+                Some(val.to_string())
+            } else {
+                toks.get(abs + 1).cloned()
+            };
+            if let Some(inner_cmd) = inner
+                && let Some(hit) = shell_command_mutates_guarded_paths_inner(
+                    &inner_cmd,
+                    workspace_root,
+                    &current_dir,
+                    patterns,
+                    path_resolver,
+                    depth + 1,
+                )
+            {
+                return Some(hit);
+            }
+        }
         let idx = skip_shell_wrappers(&toks);
         let Some(cmd_raw) = toks.get(idx) else {
             continue;
@@ -1662,7 +1700,8 @@ fn shell_command_mutates_guarded_paths_inner(
             continue;
         }
 
-        // Recurse into `eval`, `sh/bash/zsh/dash/fish -c`, `xargs`, `find -exec`, `docker/kubectl exec`.
+        // Recurse into `eval`, `sh/bash/zsh/dash/fish -c`, `op run --`, `pnpm/npm/yarn exec`,
+        // `npx`/`bunx`, `xargs`, `find -exec`, and `docker`/`kubectl exec`.
         if cmd_base == "eval" && !args.is_empty() {
             let joined = args.join(" ");
             if let Some(hit) = shell_command_mutates_guarded_paths_inner(
@@ -1694,6 +1733,78 @@ fn shell_command_mutates_guarded_paths_inner(
                 return Some(hit);
             }
             continue;
+        }
+        if cmd_base == "op"
+            && args.first().map(String::as_str) == Some("run")
+            && let Some(dash_pos) = args.iter().position(|a| a == "--")
+            && dash_pos + 1 < args.len()
+        {
+            let joined = args[dash_pos + 1..].join(" ");
+            if let Some(hit) = shell_command_mutates_guarded_paths_inner(
+                &joined,
+                workspace_root,
+                &current_dir,
+                patterns,
+                path_resolver,
+                depth + 1,
+            ) {
+                return Some(hit);
+            }
+            continue;
+        }
+        if matches!(cmd_base.as_str(), "pnpm" | "yarn" | "npm")
+            && let Some(exec_pos) = find_pkg_exec_subcommand(args)
+            && exec_pos + 1 < args.len()
+        {
+            let mut inner_slice = &args[exec_pos + 1..];
+            if inner_slice.first().map(String::as_str) == Some("--") {
+                inner_slice = &inner_slice[1..];
+            }
+            if !inner_slice.is_empty() {
+                let joined = inner_slice.join(" ");
+                if let Some(hit) = shell_command_mutates_guarded_paths_inner(
+                    &joined,
+                    workspace_root,
+                    &current_dir,
+                    patterns,
+                    path_resolver,
+                    depth + 1,
+                ) {
+                    return Some(hit);
+                }
+            }
+            continue;
+        }
+        if matches!(cmd_base.as_str(), "npx" | "bunx") {
+            let mut inner_start = 0usize;
+            while inner_start < args.len() {
+                let a = args[inner_start].as_str();
+                if a == "--" {
+                    inner_start += 1;
+                    break;
+                }
+                if matches!(a, "-p" | "--package" | "-c" | "--call") {
+                    inner_start += 2;
+                } else if a.starts_with('-') {
+                    inner_start += 1;
+                } else {
+                    break;
+                }
+            }
+            if inner_start < args.len() {
+                let joined = args[inner_start..].join(" ");
+                if let Some(hit) = shell_command_mutates_guarded_paths_inner(
+                    &joined,
+                    workspace_root,
+                    &current_dir,
+                    patterns,
+                    path_resolver,
+                    depth + 1,
+                ) {
+                    return Some(hit);
+                }
+                continue;
+            }
         }
         if let Some(wrapped) = unwrap_wrapper_subcommand(&cmd_base, args) {
             let joined = wrapped.join(" ");
@@ -1775,7 +1886,7 @@ fn shell_command_mutates_guarded_paths_inner(
                         {
                             return Some(hit);
                         }
-                        if let Some(hit) = match_token_against_guarded_patterns(
+                        if let Some(hit) = match_directory_overlaps_guarded_patterns(
                             a,
                             workspace_root,
                             &current_dir,
@@ -1810,7 +1921,7 @@ fn shell_command_mutates_guarded_paths_inner(
                 .collect();
             if cmd_base == "mv" {
                 for a in &nf {
-                    if let Some(hit) = match_token_against_guarded_patterns(
+                    if let Some(hit) = match_directory_overlaps_guarded_patterns(
                         a,
                         workspace_root,
                         &current_dir,
@@ -1863,8 +1974,23 @@ fn shell_command_mutates_guarded_paths_inner(
                     }
                 }
             }
-            "tee" | "rm" | "truncate" | "touch" | "chmod" | "chown" | "ln" | "dd" | "unlink"
-            | "shred" | "patch" => {
+            "rm" => {
+                for a in args {
+                    if !a.starts_with('-')
+                        && let Some(hit) = match_directory_overlaps_guarded_patterns(
+                            a,
+                            workspace_root,
+                            &current_dir,
+                            patterns,
+                            path_resolver,
+                        )
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+            "tee" | "truncate" | "touch" | "chmod" | "chown" | "ln" | "dd" | "unlink" | "shred"
+            | "patch" => {
                 for a in args {
                     if let Some(hit) = match_token_against_guarded_patterns(
                         a.strip_prefix("of=").unwrap_or(a),
@@ -1896,7 +2022,8 @@ fn shell_command_mutates_guarded_paths_inner(
                 }
             }
             "perl" | "php" => {
-                let lower = seg.to_ascii_lowercase();
+                let scan_text = if seg.contains("<<") { shell_cmd } else { seg };
+                let lower = scan_text.to_ascii_lowercase();
                 let mutating_script = args.iter().any(|a| short_flag_contains(a, 'i'))
                     || [
                         "open(",
@@ -1912,7 +2039,7 @@ fn shell_command_mutates_guarded_paths_inner(
                     .any(|k| lower.contains(k));
                 if mutating_script
                     && let Some(hit) = find_guarded_pattern_in_segment_text(
-                        seg,
+                        scan_text,
                         workspace_root,
                         &current_dir,
                         patterns,
@@ -1923,7 +2050,8 @@ fn shell_command_mutates_guarded_paths_inner(
                 }
             }
             "python" | "python3" | "node" | "ruby" => {
-                let lower = seg.to_ascii_lowercase();
+                let scan_text = if seg.contains("<<") { shell_cmd } else { seg };
+                let lower = scan_text.to_ascii_lowercase();
                 let mutating_script = [
                     "write",
                     "open(",
@@ -1938,6 +2066,7 @@ fn shell_command_mutates_guarded_paths_inner(
                     "rmsync",
                     "renamesync",
                     "truncatesync",
+                    ".touch(",
                     "shutil.",
                     "write_text",
                     "write_bytes",
@@ -1949,7 +2078,7 @@ fn shell_command_mutates_guarded_paths_inner(
                 .any(|k| lower.contains(k));
                 if mutating_script
                     && let Some(hit) = find_guarded_pattern_in_segment_text(
-                        seg,
+                        scan_text,
                         workspace_root,
                         &current_dir,
                         patterns,

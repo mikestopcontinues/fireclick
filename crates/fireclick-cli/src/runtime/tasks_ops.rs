@@ -7,10 +7,9 @@ use super::{
     compute_workspace_diff_fingerprint, decision_dag_and_roles_default_enabled, env,
     env_flag_truthy, exp_overlap_leases_lenses_enabled, exp_p5_epistemic_loops_enabled,
     exp_p5_parallel_briefs_enabled, exp_p5_streams_intake_enabled, exp_p15_validation_gate_enabled,
-    exp_r1_consensus_enabled, exp_r2_consensus_enabled, exp_r3_consensus_enabled,
-    exp_task_slices_verify_enabled, fs, glob_matches, json, lease_guard_default_enabled,
-    normalize_rel_path, resolve_ambient_session_id, safety_anchor_and_upsert_enabled,
-    short_sha256_hex,
+    exp_r1_consensus_enabled, exp_r2_consensus_enabled, exp_task_slices_verify_enabled, fs,
+    glob_matches, json, lease_guard_default_enabled, normalize_rel_path,
+    resolve_ambient_session_id, safety_anchor_and_upsert_enabled, short_sha256_hex,
 };
 
 /// Clips `s` to at most `max_bytes` UTF-8 bytes without ever splitting a multi-byte scalar.
@@ -171,7 +170,7 @@ impl AppRuntime {
         let Some(vb) = verified_by.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());
         };
-        if exp_r3_consensus_enabled() && claims_unproven_preexisting_failure(vb) {
+        if claims_unproven_preexisting_failure(vb) {
             return Err(CliError::Usage(format!(
                 "[fc_baseline_proof] Task '{id}' cannot dismiss failing checks as pre-existing/flaky (`{vb}`) without reproducing the exact failure on the unchanged baseline (`git worktree`/`git stash` + `base_sha`) or fixing the regression so `0 fail` passes."
             )));

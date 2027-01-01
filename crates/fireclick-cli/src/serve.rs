@@ -1535,6 +1535,18 @@ fn run_code_in_subprocess(
     if !exec_ctx.enforce_layer_gates {
         cmd.arg("--no-layer-gates");
     }
+    for harness_var in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "GROK_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "PI_SESSION_ID",
+        "FIRECLICK_HARNESS",
+    ] {
+        cmd.env_remove(harness_var);
+    }
     cmd.env("FIRECLICK_SUBPROCESS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

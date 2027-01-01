@@ -673,6 +673,7 @@ pub(super) fn handle_trusted_remote_hook(
             // projection stores, and Fireclick provenance env vars from direct agent tampering
             // across primary checkout and sibling worktrees.
             let user_cfg_path = home.config_path();
+            let stores_root = home.as_path().join("stores");
             let user_proj_path = cfg.user_projection_path.as_deref();
             let proj_dir = cfg.projection.dir.as_str();
             let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
@@ -692,7 +693,7 @@ pub(super) fn handle_trusted_remote_hook(
                         );
                     }
                     let reason = format!(
-                        "[fc_guardrail] Blocked shell attempt to override Fireclick provenance guard `{spoofed_var}`: agents cannot escalate to `human` caller origin or disable security invariants."
+                        "[fc_guardrail] Blocked shell attempt to bypass Fireclick provenance or admin control `{spoofed_var}`: agents cannot escalate to `human` caller origin, invoke internal/config mutators, or disable security invariants."
                     );
                     return Ok(Some(format_deny_output(target, &reason)));
                 }
@@ -727,6 +728,23 @@ pub(super) fn handle_trusted_remote_hook(
                     }
                     let reason = format!(
                         "[fc_guardrail] Blocked shell mutation targeting Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
+                    );
+                    return Ok(Some(format_deny_output(target, &reason)));
+                }
+                if let Some(db_hit) = super::guardrails::shell_command_mutates_sqlite_store(
+                    shell_cmd,
+                    &cfg.workspace.store_dir,
+                    &stores_root,
+                ) {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = format!(
+                        "[fc_guardrail] Blocked shell mutation targeting Fireclick SQLite store `{db_hit}`: agents must mutate state only through `fc_batch` / `fireclick kb`."
                     );
                     return Ok(Some(format_deny_output(target, &reason)));
                 }
@@ -787,6 +805,22 @@ pub(super) fn handle_trusted_remote_hook(
                     let reason = format!(
                         "[fc_guardrail] Blocked direct agent edit to Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
                     );
+                    return Ok(Some(format_deny_output(target, &reason)));
+                }
+                if super::guardrails::direct_tool_targets_sqlite_store(
+                    Some(tool_args),
+                    invocation_cwd,
+                    &cfg.workspace.store_dir,
+                    &stores_root,
+                ) {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = "[fc_guardrail] Blocked direct agent edit to Fireclick SQLite store: agents must mutate state only through `fc_batch` / `fireclick kb`.".to_string();
                     return Ok(Some(format_deny_output(target, &reason)));
                 }
             }

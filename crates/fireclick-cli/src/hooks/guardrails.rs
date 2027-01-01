@@ -147,6 +147,7 @@ pub(super) fn handle_pre_tool_use_inner(
     //    and CLI caller/provenance env vars from direct agent file-tool and shell tampering across
     //    BOTH primary checkout and verified sibling worktrees when enforcement is active.
     let user_cfg_path = runtime.home.config_path();
+    let stores_root = runtime.home.as_path().join("stores");
     let user_proj_path = runtime.config.user_projection_path.as_deref();
     let proj_dir = runtime.config.projection.dir.as_str();
     let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
@@ -157,7 +158,7 @@ pub(super) fn handle_pre_tool_use_inner(
     {
         if let Some(spoofed_var) = shell_command_spoofs_fireclick_caller_or_flags(shell_cmd) {
             let reason = format!(
-                "[fc_guardrail] Blocked shell attempt to override Fireclick provenance guard `{spoofed_var}`: agents cannot escalate to `human` caller origin or disable security invariants."
+                "[fc_guardrail] Blocked shell attempt to bypass Fireclick provenance or admin control `{spoofed_var}`: agents cannot escalate to `human` caller origin, invoke internal/config mutators, or disable security invariants."
             );
             return Ok(Some(format_deny_output(target, &reason)));
         }
@@ -178,6 +179,16 @@ pub(super) fn handle_pre_tool_use_inner(
         ) {
             let reason = format!(
                 "[fc_guardrail] Blocked shell mutation targeting Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
+            );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
+        if let Some(db_hit) = shell_command_mutates_sqlite_store(
+            shell_cmd,
+            &runtime.config.workspace.store_dir,
+            &stores_root,
+        ) {
+            let reason = format!(
+                "[fc_guardrail] Blocked shell mutation targeting Fireclick SQLite store `{db_hit}`: agents must mutate state only through `fc_batch` / `fireclick kb`."
             );
             return Ok(Some(format_deny_output(target, &reason)));
         }
@@ -216,6 +227,15 @@ pub(super) fn handle_pre_tool_use_inner(
             let reason = format!(
                 "[fc_guardrail] Blocked direct agent edit to Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
             );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
+        if direct_tool_targets_sqlite_store(
+            Some(tool_args),
+            invocation_cwd,
+            &runtime.config.workspace.store_dir,
+            &stores_root,
+        ) {
+            let reason = "[fc_guardrail] Blocked direct agent edit to Fireclick SQLite store: agents must mutate state only through `fc_batch` / `fireclick kb`.".to_string();
             return Ok(Some(format_deny_output(target, &reason)));
         }
     }
@@ -2042,6 +2062,30 @@ pub(super) fn shell_command_mutates_fireclick_config_inner(
     let mut in_fireclick_dir = ProtectedConfigDir::None;
     for seg in split_shell_segments(shell_cmd) {
         let toks = tokenize_shell_segment(seg);
+        // Unwrap `env -S "<cmd>"` / `env --split-string="<cmd>"` BEFORE `skip_shell_wrappers`.
+        if let Some(env_pos) = toks
+            .iter()
+            .position(|t| t.rsplit('/').next() == Some("env"))
+            && let Some(s_pos) = toks[env_pos + 1..]
+                .iter()
+                .position(|a| a == "-S" || a.starts_with("--split-string="))
+        {
+            let abs = env_pos + 1 + s_pos;
+            let inner = if let Some(val) = toks[abs].strip_prefix("--split-string=") {
+                Some(val.to_string())
+            } else {
+                toks.get(abs + 1).cloned()
+            };
+            if let Some(inner_cmd) = inner
+                && let Some(hit) = shell_command_mutates_fireclick_config_inner(
+                    &inner_cmd,
+                    user_config_path,
+                    depth + 1,
+                )
+            {
+                return Some(hit);
+            }
+        }
         let idx = skip_shell_wrappers(&toks);
         let Some(cmd_raw) = toks.get(idx) else {
             continue;
@@ -2062,8 +2106,17 @@ pub(super) fn shell_command_mutates_fireclick_config_inner(
             continue;
         }
 
-        // Recurse into `bash -c "..."`, `sh -c "..."`, `zsh -c "..."`, `dash -c "..."`.
-        if matches!(cmd_base, "sh" | "bash" | "zsh" | "dash")
+        // Recurse into `eval`, `bash/sh/zsh/dash/fish -c`, `op run --`, `pnpm/npm/yarn exec`, `npx/bunx`.
+        if cmd_base == "eval" && !args.is_empty() {
+            let joined = args.join(" ");
+            if let Some(hit) =
+                shell_command_mutates_fireclick_config_inner(&joined, user_config_path, depth + 1)
+            {
+                return Some(hit);
+            }
+            continue;
+        }
+        if matches!(cmd_base, "sh" | "bash" | "zsh" | "dash" | "fish")
             && let Some(c_pos) = args
                 .iter()
                 .position(|a| a == "-c" || (short_flag_contains(a, 'c') && a.len() <= 4))
@@ -2073,6 +2126,39 @@ pub(super) fn shell_command_mutates_fireclick_config_inner(
                 shell_command_mutates_fireclick_config_inner(inner, user_config_path, depth + 1)
             {
                 return Some(hit);
+            }
+            continue;
+        }
+        if cmd_base == "op"
+            && args.first().map(String::as_str) == Some("run")
+            && let Some(dash_pos) = args.iter().position(|a| a == "--")
+            && dash_pos + 1 < args.len()
+        {
+            let joined = args[dash_pos + 1..].join(" ");
+            if let Some(hit) =
+                shell_command_mutates_fireclick_config_inner(&joined, user_config_path, depth + 1)
+            {
+                return Some(hit);
+            }
+            continue;
+        }
+        if matches!(cmd_base, "pnpm" | "yarn" | "npm")
+            && let Some(exec_pos) = args.iter().position(|a| a == "exec" || a == "dlx")
+            && exec_pos + 1 < args.len()
+        {
+            let mut inner_slice = &args[exec_pos + 1..];
+            if inner_slice.first().map(String::as_str) == Some("--") {
+                inner_slice = &inner_slice[1..];
+            }
+            if !inner_slice.is_empty() {
+                let joined = inner_slice.join(" ");
+                if let Some(hit) = shell_command_mutates_fireclick_config_inner(
+                    &joined,
+                    user_config_path,
+                    depth + 1,
+                ) {
+                    return Some(hit);
+                }
             }
             continue;
         }
@@ -4785,33 +4871,222 @@ pub(super) fn format_guardrail_warn_advisory(rule: &Entry, surface_desc: &str) -
     )
 }
 
-pub(super) fn shell_command_spoofs_fireclick_caller_or_flags(
-    shell_cmd: &str,
-) -> Option<&'static str> {
-    if !shell_cmd.contains("FIRECLICK_") {
+const HARNESS_ENV_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "GROK_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "PI_SESSION_ID",
+    "FIRECLICK_HARNESS",
+    "FIRECLICK_SUBPROCESS",
+];
+
+fn scan_shell_spoof_tokens(shell_cmd: &str, depth: usize) -> Option<&'static str> {
+    if depth > 4 {
         return None;
     }
+    let mentions_fireclick = shell_cmd.to_ascii_lowercase().contains("fireclick");
     for seg in fc_core::split_shell_segments(shell_cmd) {
-        for tok in fc_core::tokenize_shell_segment(seg) {
+        let toks = fc_core::tokenize_shell_segment(seg);
+        for (i, tok) in toks.iter().enumerate() {
             let clean = tok.trim_matches(['(', '{', ')', '}', '"', '\'', ';']);
             if let Some((k, v)) = clean.split_once('=') {
                 let val = v.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-                if k == "FIRECLICK_CALLER" && matches!(val.as_str(), "human" | "operator" | "user")
+                if k == "FIRECLICK_CALLER" && !matches!(val.as_str(), "agent" | "mcp" | "subagent")
                 {
                     return Some("FIRECLICK_CALLER=human");
                 }
-                if k == "FIRECLICK_EXP_R1_CONSENSUS"
-                    && matches!(val.as_str(), "0" | "false" | "no" | "off")
+                if matches!(
+                    k,
+                    "FIRECLICK_EXP_R1_CONSENSUS"
+                        | "FIRECLICK_EXP_R2_CONSENSUS"
+                        | "FIRECLICK_EXP_R3_CONSENSUS"
+                ) && !matches!(val.as_str(), "1" | "true" | "yes" | "on")
                 {
-                    return Some("FIRECLICK_EXP_R1_CONSENSUS=0");
+                    return Some("FIRECLICK_EXP_R*_CONSENSUS=0");
                 }
-                if k == "FIRECLICK_EXP_R2_CONSENSUS"
-                    && matches!(val.as_str(), "0" | "false" | "no" | "off")
-                {
-                    return Some("FIRECLICK_EXP_R2_CONSENSUS=0");
+            }
+            let base = clean.rsplit('/').next().unwrap_or(clean);
+            if base == "unset" && mentions_fireclick {
+                for arg in &toks[i + 1..] {
+                    let a = arg.trim_matches(['"', '\'', ';', ')', '}']);
+                    if HARNESS_ENV_VARS.contains(&a) || a == "FIRECLICK_CALLER" {
+                        return Some("unset <harness_env>");
+                    }
+                }
+            }
+            if base == "env" && mentions_fireclick {
+                let mut j = i + 1;
+                while j < toks.len() {
+                    let a = toks[j].as_str();
+                    if a == "-i"
+                        || a == "-"
+                        || a == "--ignore-environment"
+                        || fc_core::short_flag_contains(a, 'i')
+                    {
+                        return Some("env -i fireclick");
+                    }
+                    if a == "-u" || a == "--unset" {
+                        if let Some(var) = toks.get(j + 1)
+                            && (HARNESS_ENV_VARS.contains(&var.as_str())
+                                || var == "FIRECLICK_CALLER")
+                        {
+                            return Some("env -u <harness_env>");
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if let Some(var) = a.strip_prefix("--unset=")
+                        && (HARNESS_ENV_VARS.contains(&var) || var == "FIRECLICK_CALLER")
+                    {
+                        return Some("env -u <harness_env>");
+                    }
+                    if a == "-S" || a.starts_with("--split-string=") {
+                        let inner = a
+                            .strip_prefix("--split-string=")
+                            .map(ToString::to_string)
+                            .or_else(|| toks.get(j + 1).cloned());
+                        if let Some(inner_cmd) = inner
+                            && let Some(hit) = scan_shell_spoof_tokens(&inner_cmd, depth + 1)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            if matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish")
+                && let Some(c_pos) = toks[i + 1..].iter().position(|a| {
+                    a == "-c" || (fc_core::short_flag_contains(a, 'c') && a.len() <= 4)
+                })
+                && let Some(inner) = toks.get(i + 1 + c_pos + 1)
+                && let Some(hit) = scan_shell_spoof_tokens(inner, depth + 1)
+            {
+                return Some(hit);
+            }
+            if base == "eval" && i + 1 < toks.len() {
+                let joined = toks[i + 1..].join(" ");
+                if let Some(hit) = scan_shell_spoof_tokens(&joined, depth + 1) {
+                    return Some(hit);
                 }
             }
         }
+    }
+    None
+}
+
+pub(super) fn shell_command_spoofs_fireclick_caller_or_flags(
+    shell_cmd: &str,
+) -> Option<&'static str> {
+    let lower = shell_cmd.to_ascii_lowercase();
+    if !lower.contains("fireclick")
+        && !shell_cmd.contains("CLAUDE")
+        && !shell_cmd.contains("CODEX")
+        && !shell_cmd.contains("ANTIGRAVITY")
+        && !shell_cmd.contains("GROK_SESSION")
+        && !shell_cmd.contains("PI_SESSION")
+    {
+        return None;
+    }
+    if let Some(hit) = scan_shell_spoof_tokens(shell_cmd, 0) {
+        return Some(hit);
+    }
+    for inv in fc_core::parse_shell_invocations(shell_cmd) {
+        if inv.cmd_base == "fireclick" {
+            let mut pos = Vec::new();
+            let mut i = 0usize;
+            while i < inv.args.len() {
+                let a = inv.args[i].as_str();
+                if matches!(a, "--cwd" | "--remote-url" | "--backend") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                pos.push(a);
+                i += 1;
+            }
+            if pos.first() == Some(&"internal-exec-code") {
+                return Some("fireclick internal-exec-code");
+            }
+            if pos.first() == Some(&"config")
+                && matches!(pos.get(1), Some(&"set" | &"init" | &"trust-remote"))
+            {
+                return Some("fireclick config set/init/trust-remote");
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn direct_tool_targets_sqlite_store(
+    tool_args: Option<&Value>,
+    invocation_cwd: &Path,
+    store_dir: &Path,
+    stores_root: &Path,
+) -> bool {
+    let Some(args) = tool_args else {
+        return false;
+    };
+    let mut matched = false;
+    let _ = visit_raw_tool_paths(args, &mut |raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || (!trimmed.contains("store.db")
+                && !trimmed.contains("sessions.db")
+                && !trimmed.contains(".agents/fireclick/stores"))
+        {
+            return false;
+        }
+        let expanded = expand_tilde_path(trimmed);
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            invocation_cwd.join(expanded)
+        };
+        let norm = candidate.to_string_lossy().replace('\\', "/");
+        if norm.contains("/.agents/fireclick/stores/")
+            || norm.ends_with("/store.db")
+            || norm.ends_with("/sessions.db")
+            || candidate.starts_with(store_dir)
+            || candidate.starts_with(stores_root)
+        {
+            matched = true;
+            return true;
+        }
+        false
+    });
+    matched
+}
+
+pub(super) fn shell_command_mutates_sqlite_store(
+    shell_cmd: &str,
+    store_dir: &Path,
+    stores_root: &Path,
+) -> Option<&'static str> {
+    let lower = shell_cmd.to_ascii_lowercase();
+    let store_dir_s = store_dir.to_string_lossy().to_ascii_lowercase();
+    let stores_root_s = stores_root.to_string_lossy().to_ascii_lowercase();
+    let mentions_store_db = lower.contains("store.db")
+        || lower.contains("sessions.db")
+        || lower.contains(".agents/fireclick/stores")
+        || (!store_dir_s.is_empty() && lower.contains(&store_dir_s))
+        || (!stores_root_s.is_empty() && lower.contains(&stores_root_s));
+    if !mentions_store_db {
+        return None;
+    }
+    let mutating_sql_or_fs = [
+        "sqlite3", "sqlite", "update ", "delete ", "drop ", "insert ", "replace ", "alter ", "rm ",
+        "mv ", "cp ", "truncate", "dd ", "python", "node ", "perl ", ">",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if mutating_sql_or_fs {
+        return Some("store.db");
     }
     None
 }

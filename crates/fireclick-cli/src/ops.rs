@@ -121,14 +121,21 @@ pub enum SkillOp {
         authority: Option<String>,
         confidence: Option<String>,
         rule_effect: Option<String>,
+        #[serde(default)]
         freeze_paths: bool,
+        #[serde(default)]
         release_when: Option<String>,
         source_quote: Option<String>,
+        #[serde(default)]
         applies_to: Vec<String>,
+        #[serde(default)]
         always_include: bool,
         scope: Option<String>,
+        #[serde(default)]
         tags: Vec<String>,
+        #[serde(default)]
         anchors: Vec<String>,
+        #[serde(default)]
         links: Vec<String>,
     },
     KbSupersede {
@@ -147,7 +154,9 @@ pub enum SkillOp {
         #[serde(default)]
         applies_to: Vec<String>,
         always_include: Option<bool>,
+        #[serde(default)]
         tags: Vec<String>,
+        #[serde(default)]
         anchors: Vec<String>,
     },
     KbWithdraw {

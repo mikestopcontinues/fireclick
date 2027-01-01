@@ -23,7 +23,7 @@ use crate::ops::{CallerOrigin, SkillOp, SkillOut};
 use crate::runtime::{
     AppRuntime, CliError, KbQueryParams, TaskUpsertParams, exp_l2_scout_enabled,
     exp_overlap_leases_lenses_enabled, exp_r1_consensus_enabled, exp_r2_consensus_enabled,
-    exp_r3_consensus_enabled, exp_subtractive_diet_enabled,
+    exp_subtractive_diet_enabled,
 };
 
 static SERVE_PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1703,7 +1703,6 @@ fn execute_local_op_inner(
                 return Err(CliError::Usage("Layer 'tasks' is disabled".into()));
             }
             if is_agent
-                && exp_r3_consensus_enabled()
                 && let Some(ref existing_id) = id
                 && let Some(existing) = runtime.store.get_task(existing_id)?
                 && existing.status == TaskStatus::InProgress

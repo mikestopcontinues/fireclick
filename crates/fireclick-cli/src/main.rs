@@ -1662,6 +1662,28 @@ fn run_command(
                     std::process::exit(124);
                 }
             });
+            let in_coding_harness = [
+                "CLAUDECODE",
+                "CLAUDE_CODE_SESSION_ID",
+                "CODEX_SANDBOX",
+                "CODEX_THREAD_ID",
+                "GROK_SESSION_ID",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "PI_SESSION_ID",
+                "FIRECLICK_HARNESS",
+            ]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+            if in_coding_harness && (admin || matches!(caller.trim(), "human_operator" | "human")) {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "error": "[fc_security] `internal-exec-code` cannot escalate to `--admin` or `--caller human` inside an agent harness."
+                    }))?
+                );
+                return Ok(());
+            }
             let parsed_caller = match caller.trim() {
                 "human_operator" | "human" => CallerOrigin::HumanOperator,
                 _ => CallerOrigin::Agent,
@@ -2587,6 +2609,12 @@ fn run_config_command(
             local,
             user: _,
         } => {
+            if CallerOrigin::detect_cli_default() != CallerOrigin::HumanOperator {
+                return Err(CliError::Usage(
+                    "[fc_security] `fireclick config set` requires a direct human operator and cannot be invoked by an automated coding agent."
+                        .to_string(),
+                ));
+            }
             let target_path = if local {
                 rt.config.workspace.repo_local_config_path.clone()
             } else if repo {
@@ -2632,6 +2660,12 @@ fn run_config_command(
             projection,
             projection_dir,
         } => {
+            if CallerOrigin::detect_cli_default() != CallerOrigin::HumanOperator {
+                return Err(CliError::Usage(
+                    "[fc_security] `fireclick config init` requires a direct human operator and cannot be invoked by an automated coding agent."
+                        .to_string(),
+                ));
+            }
             let target_path = if repo || rt.config.workspace.is_git_repo {
                 rt.config.workspace.repo_config_path.clone()
             } else {
