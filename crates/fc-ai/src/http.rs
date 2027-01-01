@@ -59,30 +59,44 @@ where
     }
 }
 
-pub fn build_http_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
+/// Builds a PQ-TLS `reqwest::Client` with explicit connect and total timeouts.
+/// Returns an error rather than ever falling back to a timeout-less client.
+pub fn try_build_http_client(
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
     ensure_rustls_pq_provider();
-    let builder = reqwest::Client::builder()
+    let primary_err = match reqwest::Client::builder()
         .connect_timeout(connect_timeout)
-        .timeout(timeout);
-    match builder.build() {
+        .timeout(timeout)
+        .build()
+    {
+        Ok(client) => return Ok(client),
+        Err(err) => err,
+    };
+    let no_proxy_err = match reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()
+    {
+        Ok(client) => return Ok(client),
+        Err(err) => err,
+    };
+    Err(format!(
+        "failed to build reqwest client with explicit timeouts (primary={primary_err}; no_proxy={no_proxy_err})"
+    ))
+}
+
+/// Builds a PQ-TLS `reqwest::Client` with explicit connect and total timeouts.
+/// Refuses to silently fall back to a timeout-less `reqwest::Client::new()`; callers
+/// that can handle construction errors should prefer [`try_build_http_client`].
+pub fn build_http_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
+    match try_build_http_client(connect_timeout, timeout) {
         Ok(client) => client,
-        Err(primary_err) => {
-            // Retry once with minimal TLS/timeout config so we never silently fall back
-            // to an unbounded timeout-less client.
-            match reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(connect_timeout)
-                .timeout(timeout)
-                .build()
-            {
-                Ok(client) => client,
-                Err(fallback_err) => {
-                    eprintln!(
-                        "fc-ai: failed to build reqwest client with explicit timeouts (primary={primary_err}; fallback={fallback_err})"
-                    );
-                    reqwest::Client::new()
-                }
-            }
+        Err(err) => {
+            eprintln!("fc-ai: {err}; refusing timeout-less reqwest::Client::new() fallback");
+            std::process::exit(1);
         }
     }
 }
@@ -135,5 +149,12 @@ mod tests {
             provider.kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768
         );
+    }
+
+    #[test]
+    fn try_build_http_client_succeeds_with_explicit_timeouts() {
+        let client = try_build_http_client(Duration::from_secs(2), Duration::from_secs(5));
+        assert!(client.is_ok(), "expected Ok client, got: {client:?}");
+        let _ = build_http_client(Duration::from_secs(2), Duration::from_secs(5));
     }
 }

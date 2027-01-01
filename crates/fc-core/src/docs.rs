@@ -920,18 +920,12 @@ pub fn write_doc_note_guarded(
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 // O_NOFOLLOW atomically refuses following a final-component symlink.
-                #[cfg(target_os = "macos")]
-                const O_NOFOLLOW: i32 = 0x0100;
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                const O_NOFOLLOW: i32 = 0x0002_0000;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                const O_NOFOLLOW: i32 = 0x0001_0000;
                 #[cfg(any(
                     target_os = "macos",
                     all(target_os = "linux", target_arch = "x86_64"),
                     all(target_os = "linux", target_arch = "aarch64"),
                 ))]
-                opts.custom_flags(O_NOFOLLOW);
+                opts.custom_flags(UNIX_O_NOFOLLOW);
             }
             let mut file = opts.open(&full_target).map_err(|e| {
                 if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
@@ -953,6 +947,17 @@ pub fn write_doc_note_guarded(
         }
     }
 }
+
+// Platform UAPI fcntl.h values for O_NOFOLLOW:
+// - macOS: 0x0100
+// - Linux x86_64: 0x0002_0000 (0o00400000)
+// - Linux aarch64: 0x0000_8000 (0o00100000; 0x0001_0000 is O_DIRECT on arm64)
+#[cfg(target_os = "macos")]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const UNIX_O_NOFOLLOW: i32 = 0x0000_8000;
 
 fn reject_symlinks_under_root(canonical_root: &Path, rel_path: &str) -> CoreResult<()> {
     let mut cur = canonical_root.to_path_buf();
@@ -1450,6 +1455,21 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    ))]
+    #[test]
+    fn unix_o_nofollow_matches_platform_abi() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0100);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0002_0000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0000_8000);
+    }
 
     #[test]
     fn indexes_markdown_docs_excludes_projection_dir_and_confines_inbox_writes() -> CoreResult<()> {

@@ -1490,8 +1490,10 @@ impl ResolvedConfig {
                     provider_api_key_cmds.insert(k.to_ascii_lowercase(), v);
                 }
             }
-            // Security boundary: untrusted repo-tree configs cannot disable System-1 checks
-            // (`llm.mode = "off"`) or hijack outbound API providers/models.
+            // Security boundary: `[llm]` mode/provider/model/api_key_cmd overrides are user-only
+            // so untrusted repo-tree configs cannot disable System-1 checks (`llm.mode = "off"`)
+            // or hijack outbound API providers/models; per-repo `layers = ["knowledge"]` remains
+            // the explicit opt-out for repos that only want the knowledge layer.
             if is_user_cfg && let Some(l) = parsed.llm {
                 if let Some(mode) = l.mode {
                     llm.mode = mode;

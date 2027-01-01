@@ -39,8 +39,12 @@ static AUTH_HEADER_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static API_KEY_HEADER_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)\b(x-goog-api-key|x-api-key)(\s*:\s*)([^\s"',;\}]+)"#).ok());
 
-static URL_BASIC_AUTH_PATTERN: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(https?://)([^/\s:@]+):([^/\s@]+)@").ok());
+static URL_BASIC_AUTH_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)((?:https?|postgres(?:ql)?|mysql|mariadb|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)([^/\s:@]+):([^/\s@]+)@",
+    )
+    .ok()
+});
 
 static URL_QUERY_SECRET_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?i)([?&](?:key|api_key|apikey|token|access_token|secret)=)([^&\s"'<>]+)"#).ok()
@@ -48,14 +52,14 @@ static URL_QUERY_SECRET_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 static ENV_ASSIGN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"\b([A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_TOKEN))(\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'"\r\n]+))"#,
+        r#"\b([A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_ACCESS_KEY))(\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'"\r\n]+))"#,
     )
     .ok()
 });
 
 static KV_SECRET_ASSIGN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:("(?:api_key|apikey|api-key|secret|access_token|client_secret|password)"|\b(?:api_key|apikey|password|client_secret))(\s*[:=]\s*)(?:(\[REDACTED:[A-Z0-9_]+\])|"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'",\}\]\r\n]+)))"#,
+        r#"(?i)(?:("(?:api_key|apikey|api-key|x-api-key|x-goog-api-key|secret|access_token|client_secret|password)"|\b(?:api_key|apikey|password|client_secret))(\s*[:=]\s*)(?:(\[REDACTED:[A-Z0-9_]+\])|"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'",\}\]\r\n]+)))"#,
     )
     .ok()
 });
@@ -84,6 +88,23 @@ fn contains_slug_bounded_prefix(haystack: &str, prefix: &str) -> bool {
     false
 }
 
+fn contains_word_bounded_prefix(haystack: &str, prefix: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(prefix) {
+        let idx = offset + rel;
+        let prev_is_word = idx > 0 && {
+            let b = bytes[idx - 1];
+            b.is_ascii_alphanumeric() || b == b'_'
+        };
+        if !prev_is_word {
+            return true;
+        }
+        offset = idx + prefix.len();
+    }
+    false
+}
+
 fn may_contain_prefixed_token(s: &str) -> bool {
     s.contains("-----BEGIN")
         || contains_slug_bounded_prefix(s, "sk-")
@@ -95,8 +116,8 @@ fn may_contain_prefixed_token(s: &str) -> bool {
         || contains_slug_bounded_prefix(s, "ghr_")
         || contains_slug_bounded_prefix(s, "github_pat_")
         || contains_slug_bounded_prefix(s, "xai-")
-        || contains_slug_bounded_prefix(s, "AKIA")
-        || contains_slug_bounded_prefix(s, "ASIA")
+        || contains_word_bounded_prefix(s, "AKIA")
+        || contains_word_bounded_prefix(s, "ASIA")
 }
 
 fn may_contain_auth_header(s: &str) -> bool {
@@ -121,10 +142,16 @@ fn may_contain_url_query_secret(s: &str) -> bool {
 }
 
 fn may_contain_env_assign(s: &str) -> bool {
-    s.contains('=') && (s.contains("_API_KEY") || s.contains("_SECRET") || s.contains("_TOKEN"))
+    s.contains('=')
+        && (s.contains("_API_KEY")
+            || s.contains("_SECRET")
+            || s.contains("_TOKEN")
+            || s.contains("_PASSWORD")
+            || s.contains("_ACCESS_KEY"))
 }
 
 fn may_contain_kv_secret(s: &str) -> bool {
+    // Note: `api-key` also matches `x-api-key` and `x-goog-api-key` with no extra scan.
     (s.contains(':') || s.contains('='))
         && (contains_ascii_icase(s, b"api_key")
             || contains_ascii_icase(s, b"apikey")
@@ -422,9 +449,109 @@ mod tests {
 
     #[test]
     fn preserves_non_secret_placeholders_and_normal_urls() {
-        let safe = "https://example.com/search?page=2&sort=asc\n\"password\": null\nOPENAI_API_KEY=$OPENAI_API_KEY";
+        let safe = "https://example.com/search?page=2&sort=asc\n\"password\": null\nOPENAI_API_KEY=$OPENAI_API_KEY\nDB_PASSWORD=$DB_PASSWORD";
         assert_eq!(redact_secrets(safe), safe);
         let idempotent = redact_secrets(&redact_secrets("x-api-key: abc12345"));
         assert_eq!(idempotent, "x-api-key: [REDACTED:API_KEY_HEADER]");
+    }
+
+    #[test]
+    fn redacts_hyphen_prefixed_aws_keys_without_weakening_slug_guard() {
+        let aws_key = "AKIA1234567890ABCDEF";
+        let hyphen_prefixed = format!("key-{aws_key}");
+        let redacted = redact_secrets(&hyphen_prefixed);
+        assert_eq!(redacted, "key-[REDACTED:AWS_KEY]");
+        assert_eq!(redact_secrets(&redacted), redacted);
+
+        let asia_key = "ASIA1234567890ABCDEF";
+        assert_eq!(
+            redact_secrets(&format!("cred-{asia_key}")),
+            "cred-[REDACTED:AWS_KEY]"
+        );
+
+        let word_prefixed = format!("foo{aws_key}");
+        assert_eq!(redact_secrets(&word_prefixed), word_prefixed);
+
+        let slug_non_secret = "task-sk-notarealtoken1234567890";
+        assert!(matches!(
+            redact_secrets_cow(slug_non_secret),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn redacts_password_access_key_env_and_json_api_key_headers() {
+        let aws_env = "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let aws_redacted = redact_secrets(aws_env);
+        assert_eq!(aws_redacted, "AWS_SECRET_ACCESS_KEY=[REDACTED:ENV_SECRET]");
+        assert_eq!(redact_secrets(&aws_redacted), aws_redacted);
+
+        let db_env = r#"DB_PASSWORD="supersecretdbpass""#;
+        let db_redacted = redact_secrets(db_env);
+        assert_eq!(db_redacted, "DB_PASSWORD=[REDACTED:ENV_SECRET]");
+        assert_eq!(redact_secrets(&db_redacted), db_redacted);
+
+        let json_headers = r#"{"x-api-key": "secret123", "x-goog-api-key": "gsecret456"}"#;
+        let json_redacted = redact_secrets(json_headers);
+        assert_eq!(
+            json_redacted,
+            r#"{"x-api-key": "[REDACTED:SECRET]", "x-goog-api-key": "[REDACTED:SECRET]"}"#
+        );
+        assert_eq!(redact_secrets(&json_redacted), json_redacted);
+    }
+
+    #[test]
+    fn redacts_database_and_broker_url_basic_auth() {
+        let cases = [
+            (
+                "postgres://user:hunter2@db.internal:5432/app",
+                "postgres://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@db.internal:5432/app",
+            ),
+            (
+                "postgresql://admin:s3cr3t@db.internal/app",
+                "postgresql://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@db.internal/app",
+            ),
+            (
+                "mysql://root:pw123@127.0.0.1:3306/shop",
+                "mysql://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@127.0.0.1:3306/shop",
+            ),
+            (
+                "mariadb://app:pw123@db.internal/shop",
+                "mariadb://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@db.internal/shop",
+            ),
+            (
+                "redis://default:rpass@cache.internal:6379/0",
+                "redis://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@cache.internal:6379/0",
+            ),
+            (
+                "rediss://default:rpass@cache.internal:6380/0",
+                "rediss://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@cache.internal:6380/0",
+            ),
+            (
+                "mongodb://svc:mpass@mongo.internal:27017/db",
+                "mongodb://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@mongo.internal:27017/db",
+            ),
+            (
+                "mongodb+srv://svc:mpass@cluster.example.net/db",
+                "mongodb+srv://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@cluster.example.net/db",
+            ),
+            (
+                "amqp://guest:guestpw@mq.internal:5672/vhost",
+                "amqp://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@mq.internal:5672/vhost",
+            ),
+            (
+                "amqps://svc:mqpass@mq.internal:5671/vhost",
+                "amqps://[REDACTED:URL_USER]:[REDACTED:URL_PASS]@mq.internal:5671/vhost",
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let once = redact_secrets(raw);
+            assert_eq!(once, expected, "input={raw}");
+            assert_eq!(redact_secrets(&once), expected, "idempotency input={raw}");
+        }
+
+        let clean = "postgres://db.internal:5432/app";
+        assert!(matches!(redact_secrets_cow(clean), Cow::Borrowed(_)));
     }
 }
