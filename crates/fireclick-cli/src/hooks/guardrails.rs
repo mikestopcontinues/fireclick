@@ -1,15 +1,14 @@
 use super::{
-    AnchorKind, AppRuntime, BTreeMap, BTreeSet, CliError, Command, Entry, EntryKind,
-    GROK_ADDITIONAL_CONTEXT_CAP, HookEventKind, HookTarget, Layer, LinkRelation, Path, PathBuf,
-    PendingTier1Skill, RuleEffect, SessionHookState, SessionSkillState, SkillDrainState,
-    StagedSkillDelivery, StagedSkillPayload, TargetKind, Value, advise_subagent_model_route,
-    canonicalize_or_existing_ancestor_hook, commit_tier1_skills,
-    decision_dag_and_roles_default_enabled, drain_grok_brief_committed, entry_brief_fp, env,
-    env_flag_truthy, evaluate_diff_guardrails, exp_overlap_leases_lenses_enabled,
-    exp_r1_consensus_enabled, extract_explicit_exec_cwd, extract_tool_args, extract_tool_name,
-    flatten_json_text, format_context_output, format_deny_output, format_pre_tool_advisory_output,
-    fs, glob_matches, infer_risk_review_lens, inspect_file_exists,
-    is_global_guardrail_authorized_override, is_valid_staged_skill_delivery,
+    AppRuntime, BTreeMap, BTreeSet, CliError, Command, Entry, GROK_ADDITIONAL_CONTEXT_CAP,
+    HookEventKind, HookTarget, Layer, Path, PathBuf, PendingTier1Skill, RuleEffect,
+    SessionHookState, SessionSkillState, SkillDrainState, StagedSkillDelivery, StagedSkillPayload,
+    Value, advise_subagent_model_route, canonicalize_or_existing_ancestor_hook,
+    commit_tier1_skills, decision_dag_and_roles_default_enabled, drain_grok_brief_committed,
+    entry_brief_fp, env, env_flag_truthy, evaluate_command_guardrails, evaluate_diff_guardrails,
+    exp_overlap_leases_lenses_enabled, exp_r1_consensus_enabled, extract_explicit_exec_cwd,
+    extract_tool_args, extract_tool_name, flatten_json_text, format_context_output,
+    format_deny_output, format_pre_tool_advisory_output, fs, glob_matches, infer_risk_review_lens,
+    inspect_file_exists, is_global_guardrail_authorized_override, is_valid_staged_skill_delivery,
     knowledge_v2_default_enabled, lease_guard_default_enabled, mark_foreign_flag,
     neutral_allow_output, normalize_rel_path, prepare_post_tool_tier1_skills,
     prune_ineligible_staged_skills, push_staged_antigravity_update,
@@ -147,11 +146,14 @@ pub(super) fn handle_pre_tool_use_inner(
     //    direct agent file-tool and shell mutations across BOTH primary checkout and verified
     //    sibling worktrees when enforcement is active.
     let user_cfg_path = runtime.home.config_path();
+    let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
+    let effective_shell_cwd =
+        extract_explicit_exec_cwd(payload).unwrap_or_else(|| invocation_cwd.to_path_buf());
     if runtime.config.guardrails.enforce_blocks
-        && let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
+        && let Some(ref shell_cmd) = shell_cmd
     {
         if let Some(cfg_path) =
-            shell_command_mutates_fireclick_config(&shell_cmd, Some(&user_cfg_path))
+            shell_command_mutates_fireclick_config(shell_cmd, Some(&user_cfg_path))
         {
             let reason = format!(
                 "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
@@ -184,32 +186,45 @@ pub(super) fn handle_pre_tool_use_inner(
         }
     }
 
-    // 0b. On trusted remote-mounted workspaces, still enforce machine-local global user Block
-    // guardrails and deliver staged Grok briefs without touching local project SQLite.
+    // Collect advisories (`Warn` guardrails, subagent route hints, soft-claim overlaps, peer presence).
+    let mut advisories: Vec<String> = Vec::new();
+
+    // 0b. On trusted remote-mounted workspaces, still enforce machine-local global user guardrails
+    // (`tool:`, `cmd:`/`action:`, frozen-path shell writes, and `freeze_paths` file edits) and
+    // deliver staged Grok briefs without touching local project SQLite.
     if runtime.config.backend.mode == fc_core::BackendMode::Remote
         && runtime.config.backend.url_trusted
     {
-        if mutating
-            && runtime.config.guardrails.enforce_blocks
-            && runtime.config.memory.enforce_global_guardrails
-            && has_any_targets
+        if runtime.config.memory.enforce_global_guardrails
             && let Some(user_store) = runtime.open_user_store_read_only()
             && let Ok(global_rules) = user_store.list_active_guardrail_rules()
+            && !global_rules.is_empty()
         {
-            for rel_path in primary_paths
-                .iter()
-                .map(String::as_str)
-                .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
-            {
-                if let Some(rule) = global_rules
+            if let Some(deny_reason) = evaluate_deterministic_tool_and_shell_guardrails(
+                &global_rules,
+                &tool_name,
+                shell_cmd.as_deref(),
+                &runtime.config.workspace.workspace_root,
+                &effective_shell_cwd,
+                runtime.config.guardrails.enforce_blocks,
+                &mut advisories,
+            ) {
+                return Ok(Some(format_deny_output(target, &deny_reason)));
+            }
+            if mutating && has_any_targets {
+                for rel_path in primary_paths
                     .iter()
-                    .find(|e| e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path))
+                    .map(String::as_str)
+                    .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
                 {
-                    let reason = format!(
-                        "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}) [global user guardrail]: {}",
-                        rule.id, rule.title, rule.body
-                    );
-                    return Ok(Some(format_deny_output(target, &reason)));
+                    if let Some(deny_reason) = evaluate_frozen_file_edit_guardrails(
+                        &global_rules,
+                        rel_path,
+                        runtime.config.guardrails.enforce_blocks,
+                        &mut advisories,
+                    ) {
+                        return Ok(Some(format_deny_output(target, &deny_reason)));
+                    }
                 }
             }
         }
@@ -231,16 +246,32 @@ pub(super) fn handle_pre_tool_use_inner(
             )
         {
             *state_dirty = false;
-            let capped = truncate_chars_safe(&staged, GROK_ADDITIONAL_CONTEXT_CAP);
-            return Ok(Some(format_pre_tool_advisory_output(target, &capped)));
+            advisories.insert(0, staged);
         }
-        return Ok(neutral_allow_output(target, HookEventKind::PreToolUse));
+        if advisories.is_empty() {
+            return Ok(neutral_allow_output(target, HookEventKind::PreToolUse));
+        }
+        let joined = advisories.join("\n\n");
+        if target == HookTarget::Antigravity {
+            push_staged_antigravity_update(&mut state.staged_antigravity_updates, &joined);
+            *state_dirty = true;
+            return Ok(Some("{\"decision\":\"allow\"}".to_string()));
+        }
+        let capped = if target == HookTarget::Grok {
+            truncate_chars_safe(&joined, GROK_ADDITIONAL_CONTEXT_CAP)
+        } else {
+            joined
+        };
+        return Ok(Some(format_pre_tool_advisory_output(target, &capped)));
     }
 
-    // 1. Evaluate `RuleEffect::Block` and `RuleEffect::Verify` guardrails on mutating file edits
-    //    across BOTH primary checkout and verified sibling worktrees, reading each checkout's own
-    //    file content for semantic diffs.
-    if mutating && runtime.config.layers.contains(&Layer::Knowledge) && has_any_targets {
+    // 1. Evaluate 4-level (`Warn` / `Gate` / `Block`) multi-surface guardrails across:
+    //    (a) `tool:<glob>` matchers,
+    //    (b) `freeze_paths` shell mutation protection,
+    //    (c) deterministic `cmd:` + `action:` shell command matchers,
+    //    (d) scoped System-1 `DecisionEngine` semantic shell command checks (non-read-only only),
+    //    (e) file-edit `freeze_paths` + semantic diff checks across primary & sibling worktrees.
+    if runtime.config.layers.contains(&Layer::Knowledge) {
         let mut guardrail_entries = runtime.store.list_active_guardrail_rules()?;
         if runtime.config.memory.enforce_global_guardrails
             && let Some(user_store) = runtime.open_user_store_read_only()
@@ -248,15 +279,14 @@ pub(super) fn handle_pre_tool_use_inner(
             && !global_rules.is_empty()
         {
             // Security monotonicity: NEVER allow a local entry to suppress an active global
-            // `Block` or `Verify` guardrail merely by sharing `id`, title, or authority.
-            // Suppress a global `Block`/`Verify` guardrail ONLY when the local store has an
-            // active, non-open `HumanDecided` `Rule` entry with the exact same `id` AND an
-            // explicit `override_global` tag (stripped for unverified agent callers in
-            // `backend.rs`).
+            // `Block`, `Gate`, or `Warn` guardrail merely by sharing `id`, title, or authority.
+            // Suppress a global guardrail ONLY when the local store has an active, non-open
+            // `HumanDecided` `Rule` entry with the exact same `id` AND an explicit
+            // `override_global` tag (stripped for unverified agent callers in `backend.rs`).
             let mut human_local_rules: Option<Vec<Entry>> = None;
             for rule in global_rules {
                 let suppressed = match rule.rule_effect {
-                    RuleEffect::Block | RuleEffect::Verify => {
+                    RuleEffect::Block | RuleEffect::Gate | RuleEffect::Warn => {
                         is_global_guardrail_authorized_override(&runtime.store, &rule)
                     }
                     RuleEffect::Guide => {
@@ -282,82 +312,136 @@ pub(super) fn handle_pre_tool_use_inner(
             }
         }
 
-        for (checkout_root, rel_path) in primary_paths
-            .iter()
-            .map(|p| {
-                (
-                    runtime.config.workspace.workspace_root.as_path(),
-                    p.as_str(),
-                )
-            })
-            .chain(
-                sibling_wt_hits
-                    .iter()
-                    .map(|(root, rel)| (root.as_path(), rel.as_str())),
-            )
-        {
-            // 1a. Deterministic `RuleEffect::Block` path rules.
-            let block_rules: Vec<&Entry> = guardrail_entries
-                .iter()
-                .filter(|e| e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path))
-                .collect();
-
-            if let Some(rule) = block_rules.first()
-                && runtime.config.guardrails.enforce_blocks
-            {
-                let scope_note = if rule.scope.kind == fc_core::ScopeKind::User {
-                    " [global user guardrail]"
-                } else {
-                    ""
-                };
-                let reason = format!(
-                    "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}){scope_note}: {}",
-                    rule.id, rule.title, rule.body
-                );
-                return Ok(Some(format_deny_output(target, &reason)));
+        if !guardrail_entries.is_empty() {
+            // 1a–1c. Deterministic `tool:`, frozen-path shell write, and `cmd:`/`action:` checks.
+            if let Some(deny_reason) = evaluate_deterministic_tool_and_shell_guardrails(
+                &guardrail_entries,
+                &tool_name,
+                shell_cmd.as_deref(),
+                &runtime.config.workspace.workspace_root,
+                &effective_shell_cwd,
+                runtime.config.guardrails.enforce_blocks,
+                &mut advisories,
+            ) {
+                return Ok(Some(format_deny_output(target, &deny_reason)));
             }
 
-            // 1b. Semantic `RuleEffect::Verify` rules via System-1 DecisionEngine.
-            let verify_rules: Vec<Entry> = guardrail_entries
-                .iter()
-                .filter(|e| {
-                    e.rule_effect == RuleEffect::Verify && rule_applies_or_global(e, rel_path)
-                })
-                .cloned()
-                .collect();
-
-            if !verify_rules.is_empty() {
-                let proposed_text =
-                    extract_proposed_edit_content(checkout_root, rel_path, tool_args);
-                if !proposed_text.trim().is_empty() {
+            // 1d. Scoped System-1 `DecisionEngine` semantic check on non-read-only shell commands
+            //     (strictly skipped on `lexical-cosine` so bag-of-words never false-positives).
+            if let Some(ref cmd) = shell_cmd
+                && !fc_core::is_read_only_or_local_check_shell_command(cmd)
+            {
+                let semantic_cmd_rules: Vec<Entry> = guardrail_entries
+                    .iter()
+                    .filter(|e| fc_core::rule_applies_to_semantic_shell_check(e))
+                    .cloned()
+                    .collect();
+                if !semantic_cmd_rules.is_empty() {
                     let engine = runtime.resolve_decision_engine(false);
-                    let eval_text = if engine.name() == "lexical-cosine" {
-                        strip_line_comments(&proposed_text)
-                    } else {
-                        proposed_text
-                    };
-                    let threshold = runtime.config.guardrails.semantic_diff_threshold;
-                    if let Ok((violations, _)) = evaluate_diff_guardrails(
-                        &*engine,
+                    if engine.name() != "lexical-cosine" {
+                        let threshold = runtime.config.guardrails.semantic_diff_threshold;
+                        if let Ok((violations, _)) = evaluate_command_guardrails(
+                            &*engine,
+                            cmd,
+                            &semantic_cmd_rules,
+                            threshold,
+                        ) {
+                            for (viol_id, prob) in violations {
+                                if let Some(rule) =
+                                    semantic_cmd_rules.iter().find(|r| r.id == viol_id)
+                                {
+                                    let surface =
+                                        format!("shell command (semantic match p={prob:.2})");
+                                    if rule.rule_effect.is_enforcing()
+                                        && runtime.config.guardrails.enforce_blocks
+                                    {
+                                        let reason = format_guardrail_deny_reason(rule, &surface);
+                                        return Ok(Some(format_deny_output(target, &reason)));
+                                    }
+                                    if rule.rule_effect == RuleEffect::Warn {
+                                        advisories
+                                            .push(format_guardrail_warn_advisory(rule, &surface));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1e. File-edit `freeze_paths` + semantic diff checks across primary & sibling worktrees.
+            if mutating && has_any_targets {
+                for (checkout_root, rel_path) in primary_paths
+                    .iter()
+                    .map(|p| {
+                        (
+                            runtime.config.workspace.workspace_root.as_path(),
+                            p.as_str(),
+                        )
+                    })
+                    .chain(
+                        sibling_wt_hits
+                            .iter()
+                            .map(|(root, rel)| (root.as_path(), rel.as_str())),
+                    )
+                {
+                    if let Some(deny_reason) = evaluate_frozen_file_edit_guardrails(
+                        &guardrail_entries,
                         rel_path,
-                        &eval_text,
-                        &verify_rules,
-                        threshold,
-                    ) && let Some((viol_id, prob)) = violations.first()
-                        && runtime.config.guardrails.enforce_blocks
-                    {
-                        let title = verify_rules
-                            .iter()
-                            .find(|r| &r.id == viol_id)
-                            .map_or(viol_id.as_str(), |r| r.title.as_str());
-                        let body = verify_rules
-                            .iter()
-                            .find(|r| &r.id == viol_id)
-                            .map_or("", |r| r.body.as_str());
-                        let reason = format!(
-                            "[fc_guardrail] Semantic guardrail `{viol_id}` ({title}, p={prob:.2}) blocked edit to `{rel_path}`: {body} (To resolve: align the edit with this invariant, or if superseded by the live user call `fc_batch({{ supersede: ... }})` / open a `Needs you` decision via `fc_batch({{ decision: {{ action: \"open\", ... }} }})`; never search outside the workspace.)"
-                        );
-                        return Ok(Some(format_deny_output(target, &reason)));
+                        runtime.config.guardrails.enforce_blocks,
+                        &mut advisories,
+                    ) {
+                        return Ok(Some(format_deny_output(target, &deny_reason)));
+                    }
+
+                    let semantic_rules: Vec<Entry> = guardrail_entries
+                        .iter()
+                        .filter(|e| {
+                            !e.freeze_paths && fc_core::rule_applies_to_file_edit(e, rel_path)
+                        })
+                        .cloned()
+                        .collect();
+
+                    if !semantic_rules.is_empty() {
+                        let proposed_text =
+                            extract_proposed_edit_content(checkout_root, rel_path, tool_args);
+                        if !proposed_text.trim().is_empty() {
+                            let engine = runtime.resolve_decision_engine(false);
+                            let eval_text = if engine.name() == "lexical-cosine" {
+                                strip_line_comments(&proposed_text)
+                            } else {
+                                proposed_text
+                            };
+                            let threshold = runtime.config.guardrails.semantic_diff_threshold;
+                            if let Ok((violations, _)) = evaluate_diff_guardrails(
+                                &*engine,
+                                rel_path,
+                                &eval_text,
+                                &semantic_rules,
+                                threshold,
+                            ) {
+                                for (viol_id, prob) in violations {
+                                    if let Some(rule) =
+                                        semantic_rules.iter().find(|r| r.id == viol_id)
+                                    {
+                                        let surface =
+                                            format!("edit to `{rel_path}` (semantic p={prob:.2})");
+                                        if rule.rule_effect.is_enforcing()
+                                            && runtime.config.guardrails.enforce_blocks
+                                        {
+                                            let reason =
+                                                format_guardrail_deny_reason(rule, &surface);
+                                            return Ok(Some(format_deny_output(target, &reason)));
+                                        }
+                                        if rule.rule_effect == RuleEffect::Warn {
+                                            advisories.push(format_guardrail_warn_advisory(
+                                                rule, &surface,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -365,7 +449,6 @@ pub(super) fn handle_pre_tool_use_inner(
     }
 
     // 2. Collect soft-claim overlap advisories (and enforce earlier-claim-leads SQLite subtree leases under W2).
-    let mut advisories: Vec<String> = Vec::new();
     if let Some(route_hint) =
         advise_subagent_model_route(runtime, target, &tool_name, tool_args, payload)
     {
@@ -530,8 +613,8 @@ pub(super) fn handle_pre_tool_use_inner(
     if exp_r1_consensus_enabled()
         && runtime.config.workspace.is_git_repo
         && runtime.config.guardrails.enforce_blocks
-        && let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
-        && is_whole_tree_git_stage_or_commit(&shell_cmd)
+        && let Some(ref shell_cmd) = shell_cmd
+        && is_whole_tree_git_stage_or_commit(shell_cmd)
     {
         let own_lease_globs: Vec<String> = runtime
             .store
@@ -4580,6 +4663,123 @@ pub(super) fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
     });
 }
 
+pub(super) fn format_guardrail_deny_reason(rule: &Entry, surface_desc: &str) -> String {
+    let scope_note = if rule.scope.kind == fc_core::ScopeKind::User {
+        " [global user guardrail]"
+    } else {
+        ""
+    };
+    if rule.rule_effect == RuleEffect::Gate {
+        let criteria = rule
+            .release_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_default(|c| format!(" Release criteria: {c}."));
+        format!(
+            "[fc_guardrail] Gate `{}` ({}){scope_note} blocked {surface_desc}: {}{criteria} (Once the user confirms the release criteria in a live prompt, lift via `fc_batch({{ withdraw_id: \"{}\" }})` or open a `Needs you` decision via `fc_batch({{ decision: {{ action: \"open\", ... }} }})`.)",
+            rule.id, rule.title, rule.body, rule.id
+        )
+    } else {
+        format!(
+            "[fc_guardrail] Blocked {surface_desc} by rule `{}` ({}){scope_note}: {} (To resolve: align with this invariant, or if superseded by the live user call `fc_batch({{ supersede: ... }})` / open a `Needs you` decision via `fc_batch({{ decision: {{ action: \"open\", ... }} }})`; never search outside the workspace.)",
+            rule.id, rule.title, rule.body
+        )
+    }
+}
+
+pub(super) fn format_guardrail_warn_advisory(rule: &Entry, surface_desc: &str) -> String {
+    let scope_note = if rule.scope.kind == fc_core::ScopeKind::User {
+        " [global user guardrail]"
+    } else {
+        ""
+    };
+    format!(
+        "[fc_advisory] Guardrail `{}` ({}){scope_note} warning on {surface_desc}: {}",
+        rule.id, rule.title, rule.body
+    )
+}
+
+pub(super) fn evaluate_deterministic_tool_and_shell_guardrails(
+    rules: &[Entry],
+    tool_name: &str,
+    shell_cmd: Option<&str>,
+    workspace_root: &Path,
+    effective_shell_cwd: &Path,
+    enforce_blocks: bool,
+    advisories: &mut Vec<String>,
+) -> Option<String> {
+    // (a) `tool:<glob>` matchers.
+    for rule in rules {
+        if let Some(matched) = fc_core::match_tool_name_against_rule(tool_name, rule) {
+            if rule.rule_effect.is_enforcing() && enforce_blocks {
+                return Some(format_guardrail_deny_reason(rule, &matched));
+            }
+            if rule.rule_effect == RuleEffect::Warn {
+                advisories.push(format_guardrail_warn_advisory(rule, &matched));
+            }
+        }
+    }
+
+    if let Some(cmd) = shell_cmd {
+        // (b) `freeze_paths` shell mutation protection.
+        for rule in rules.iter().filter(|r| r.freeze_paths) {
+            let patterns = fc_core::entry_file_patterns(rule);
+            if !patterns.is_empty()
+                && let Some(hit_path) = fc_core::shell_command_mutates_guarded_paths(
+                    cmd,
+                    workspace_root,
+                    effective_shell_cwd,
+                    &patterns,
+                )
+            {
+                let surface = format!("shell mutation targeting frozen path `{hit_path}`");
+                if rule.rule_effect.is_enforcing() && enforce_blocks {
+                    return Some(format_guardrail_deny_reason(rule, &surface));
+                }
+                if rule.rule_effect == RuleEffect::Warn {
+                    advisories.push(format_guardrail_warn_advisory(rule, &surface));
+                }
+            }
+        }
+
+        // (c) Deterministic `cmd:` + `action:` matchers.
+        for rule in rules {
+            if let Some(matched) = fc_core::match_shell_command_against_rule(cmd, rule) {
+                let surface = format!("shell command ({matched})");
+                if rule.rule_effect.is_enforcing() && enforce_blocks {
+                    return Some(format_guardrail_deny_reason(rule, &surface));
+                }
+                if rule.rule_effect == RuleEffect::Warn {
+                    advisories.push(format_guardrail_warn_advisory(rule, &surface));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn evaluate_frozen_file_edit_guardrails(
+    rules: &[Entry],
+    rel_path: &str,
+    enforce_blocks: bool,
+    advisories: &mut Vec<String>,
+) -> Option<String> {
+    for rule in rules
+        .iter()
+        .filter(|e| e.freeze_paths && rule_matches_path(e, rel_path))
+    {
+        let surface = format!("edit to `{rel_path}`");
+        if rule.rule_effect.is_enforcing() && enforce_blocks {
+            return Some(format_guardrail_deny_reason(rule, &surface));
+        }
+        if rule.rule_effect == RuleEffect::Warn {
+            advisories.push(format_guardrail_warn_advisory(rule, &surface));
+        }
+    }
+    None
+}
+
 pub(super) fn rule_matches_path(entry: &Entry, rel_path: &str) -> bool {
     let patterns = entry_path_patterns(entry);
     patterns
@@ -4587,38 +4787,8 @@ pub(super) fn rule_matches_path(entry: &Entry, rel_path: &str) -> bool {
         .any(|pat| pat == rel_path || glob_matches(pat, rel_path))
 }
 
-pub(super) fn rule_applies_or_global(entry: &Entry, rel_path: &str) -> bool {
-    if entry.kind != EntryKind::Rule && entry.rule_effect == RuleEffect::Guide {
-        return false;
-    }
-    let patterns = entry_path_patterns(entry);
-    if patterns.is_empty() {
-        return true;
-    }
-    patterns
-        .iter()
-        .any(|pat| pat == rel_path || glob_matches(pat, rel_path))
-}
-
 pub(super) fn entry_path_patterns(entry: &Entry) -> Vec<String> {
-    let mut out = Vec::new();
-    for link in &entry.links {
-        if link.relation == LinkRelation::AppliesTo && link.target_kind == TargetKind::File {
-            let norm = normalize_rel_path(&link.target_ref);
-            if !norm.is_empty() && !out.contains(&norm) {
-                out.push(norm);
-            }
-        }
-    }
-    for anchor in &entry.anchors {
-        if matches!(anchor.kind, AnchorKind::File | AnchorKind::Symbol) {
-            let norm = normalize_rel_path(&anchor.path);
-            if !norm.is_empty() && !out.contains(&norm) {
-                out.push(norm);
-            }
-        }
-    }
-    out
+    fc_core::entry_file_patterns(entry)
 }
 
 pub(super) fn extract_proposed_edit_content(

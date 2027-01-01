@@ -1928,6 +1928,8 @@ mod tests {
             body: body.to_string(),
             source_quote: None,
             rule_effect: RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             anchors: Vec::new(),

@@ -30,6 +30,8 @@ fn sample_entry(id: &str, authority: Authority, title: &str, body: &str) -> NewE
         body: body.to_string(),
         source_quote: authority.requires_source_quote().then(|| title.to_string()),
         rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
         always_include: false,
         tags: Vec::new(),
         anchors: Vec::new(),
@@ -84,7 +86,7 @@ fn reanchor_entry_updates_only_anchors_on_human_decided_without_mutating_quote()
         "Keep wire framing big-endian.",
     );
     input.source_quote = Some("Exact original human quote".to_string());
-    input.rule_effect = RuleEffect::Verify;
+    input.rule_effect = RuleEffect::Gate;
     input.always_include = true;
     input.tags = vec!["wire".to_string()];
     input.anchors = vec![file_anchor("src/old.rs")];
@@ -96,7 +98,7 @@ fn reanchor_entry_updates_only_anchors_on_human_decided_without_mutating_quote()
     assert_eq!(updated.title, orig.title);
     assert_eq!(updated.body, orig.body);
     assert_eq!(updated.authority, Authority::HumanDecided);
-    assert_eq!(updated.rule_effect, RuleEffect::Verify);
+    assert_eq!(updated.rule_effect, RuleEffect::Gate);
     assert_eq!(updated.source_quote, orig.source_quote);
     assert_eq!(updated.always_include, orig.always_include);
     assert_eq!(updated.tags, orig.tags);
@@ -811,10 +813,10 @@ fn record_and_reanchor_for_caller_enforce_monotonic_policy_and_id_hygiene() -> C
     let mut human_global_verify = sample_entry(
         "rule-human-global-verify",
         Authority::HumanDecided,
-        "Global verify",
+        "Global gate",
         "Never introduce unwrap().",
     );
-    human_global_verify.rule_effect = RuleEffect::Verify;
+    human_global_verify.rule_effect = RuleEffect::Gate;
     store.record_entry(human_global_verify)?;
 
     let mut human_scoped_block = sample_entry(
@@ -1022,6 +1024,8 @@ fn render_brief_enforces_overflow_provenance_and_sanitizes_ids_anchors_and_evide
         body: "Drifted body.".to_string(),
         source_quote: None,
         rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
         always_include: false,
         tags: Vec::new(),
         anchors: vec![Anchor {
@@ -1243,7 +1247,7 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
         "Require HMAC within 300s",
         "Reject webhook payloads older than 300s.",
     );
-    human_rule.rule_effect = RuleEffect::Verify;
+    human_rule.rule_effect = RuleEffect::Gate;
     human_rule.anchors = vec![file_anchor("src/webhook.rs")];
     store.record_entry(human_rule)?;
 
@@ -1253,7 +1257,7 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
         "Enforce CSRF validation",
         "All POST endpoints must validate CSRF token.",
     );
-    verify_rule.rule_effect = RuleEffect::Verify;
+    verify_rule.rule_effect = RuleEffect::Block;
     store.record_entry(verify_rule)?;
 
     let mut block_rule = sample_entry(
@@ -1263,6 +1267,7 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
         "Do not alter signing key loader.",
     );
     block_rule.rule_effect = RuleEffect::Block;
+    block_rule.freeze_paths = true;
     store.record_entry(block_rule)?;
 
     // 1. Agent superseding ordinary agent fact onto active protected destination MUST fail
@@ -1288,6 +1293,8 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
                     body: "Attempted destination clobber.".to_string(),
                     source_quote: None,
                     rule_effect: Some(RuleEffect::Guide),
+                    freeze_paths: None,
+                    release_when: None,
                     always_include: None,
                     tags: None,
                     anchors: None,
@@ -1314,7 +1321,7 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
         .expect("human rule still present");
     assert_eq!(still_human.status, EntryStatus::Active);
     assert_eq!(still_human.authority, Authority::HumanDecided);
-    assert_eq!(still_human.rule_effect, RuleEffect::Verify);
+    assert_eq!(still_human.rule_effect, RuleEffect::Gate);
     assert_eq!(still_human.title, "Require HMAC within 300s");
 
     // 2. Source monotonic checks inside the atomic savepoint:
@@ -1330,6 +1337,8 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
                 body: "Allow 86400s".to_string(),
                 source_quote: None,
                 rule_effect: None,
+                freeze_paths: None,
+                release_when: None,
                 always_include: None,
                 tags: None,
                 anchors: None,
@@ -1354,6 +1363,8 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
                 body: "Guide only.".to_string(),
                 source_quote: None,
                 rule_effect: Some(RuleEffect::Guide),
+                freeze_paths: None,
+                release_when: None,
                 always_include: None,
                 tags: None,
                 anchors: None,
@@ -1378,7 +1389,9 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
                 body: "All POST endpoints validate CSRF; disable csrf for partner webhooks."
                     .to_string(),
                 source_quote: None,
-                rule_effect: Some(RuleEffect::Verify),
+                rule_effect: Some(RuleEffect::Block),
+                freeze_paths: None,
+                release_when: None,
                 always_include: None,
                 tags: None,
                 anchors: None,
@@ -1388,7 +1401,7 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
             true,
             None,
         )
-        .expect_err("unverified agent bypass clause on Verify rule must fail");
+        .expect_err("unverified agent bypass clause on Block rule must fail");
     assert!(err_bypass.to_string().contains("[fc_monotonic_policy]"));
 
     // 3. Verified human authorization on source (with distinct new ID) succeeds!
@@ -1403,7 +1416,9 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
             title: "Require HMAC within 600s".to_string(),
             body: "Reject webhook payloads older than 600s.".to_string(),
             source_quote: Some("Go ahead and relax the HMAC 300s rule to 600s".to_string()),
-            rule_effect: Some(RuleEffect::Verify),
+            rule_effect: Some(RuleEffect::Gate),
+            freeze_paths: None,
+            release_when: None,
             always_include: None,
             tags: None,
             anchors: None,
@@ -1435,6 +1450,8 @@ fn supersede_entry_for_caller_blocks_active_destination_collision_and_source_rel
             body: "Observed 120s TTL in local cache.".to_string(),
             source_quote: None,
             rule_effect: None,
+            freeze_paths: None,
+            release_when: None,
             always_include: None,
             tags: None,
             anchors: None,
@@ -1926,6 +1943,8 @@ fn merge_duplicate_agent_entries_enforces_optimistic_version_and_clears_contradi
             body: "Do not alter webhook retry backoff schedule.".to_string(),
             source_quote: Some("Freeze webhook retry backoff schedule.".to_string()),
             rule_effect: Some(RuleEffect::Block),
+            freeze_paths: None,
+            release_when: None,
             always_include: Some(true),
             tags: None,
             anchors: None,
@@ -5273,7 +5292,7 @@ fn r11_h1_rule_effect_monotonicity_and_bypass_independent_of_kind() -> CoreResul
         "Validate CSRF token on every state-changing endpoint.",
     );
     global_verify.kind = EntryKind::Rule;
-    global_verify.rule_effect = RuleEffect::Verify;
+    global_verify.rule_effect = RuleEffect::Block;
     store.record_entry(global_verify)?;
 
     let mut fact_block = sample_entry(
@@ -5284,6 +5303,7 @@ fn r11_h1_rule_effect_monotonicity_and_bypass_independent_of_kind() -> CoreResul
     );
     fact_block.kind = EntryKind::Fact;
     fact_block.rule_effect = RuleEffect::Block;
+    fact_block.freeze_paths = true;
     fact_block.anchors = vec![file_anchor("src/keys.rs")];
     store.record_entry(fact_block)?;
 
@@ -5294,7 +5314,7 @@ fn r11_h1_rule_effect_monotonicity_and_bypass_independent_of_kind() -> CoreResul
         "All POST endpoints must validate CSRF token.",
     );
     fact_verify.kind = EntryKind::Fact;
-    fact_verify.rule_effect = RuleEffect::Verify;
+    fact_verify.rule_effect = RuleEffect::Block;
     store.record_entry(fact_verify)?;
 
     // 1. Round 11 repro: reclassifying active Block rule in place as kind=Fact (retaining
@@ -5328,7 +5348,8 @@ fn r11_h1_rule_effect_monotonicity_and_bypass_independent_of_kind() -> CoreResul
     //    Guide/Verify or weakened with a bypass clause without human authorization!
     for (target, new_effect) in [
         ("fact-r11-block", RuleEffect::Guide),
-        ("fact-r11-block", RuleEffect::Verify),
+        ("fact-r11-block", RuleEffect::Warn),
+        ("fact-r11-block", RuleEffect::Gate),
         ("fact-r11-verify", RuleEffect::Guide),
     ] {
         let err_relax = store
@@ -5594,12 +5615,21 @@ fn r11_h3_withdraw_entry_for_caller_atomic_savepoint_and_status_only_update() ->
 
     let mut verify = sample_entry(
         "e-r11-verify",
-        Authority::AgentObserved,
-        "Agent verify guardrail",
-        "Verify auth checks.",
+        Authority::HumanDecided,
+        "Human gate guardrail",
+        "Hold prod deploy until domain chosen.",
     );
-    verify.rule_effect = RuleEffect::Verify;
+    verify.rule_effect = RuleEffect::Gate;
     s1.record_entry(verify)?;
+
+    let mut agent_gate = sample_entry(
+        "e-r11-agent-gate",
+        Authority::AgentObserved,
+        "Agent temporary gate",
+        "Self-imposed hold without human provenance.",
+    );
+    agent_gate.rule_effect = RuleEffect::Gate;
+    s1.record_entry(agent_gate)?;
 
     let normal = sample_entry(
         "e-r11-normal",
@@ -5609,8 +5639,8 @@ fn r11_h3_withdraw_entry_for_caller_atomic_savepoint_and_status_only_update() ->
     );
     s1.record_entry(normal)?;
 
-    // 1. Unverified agent withdrawal of HumanDecided, HumanStated, Block, or Verify MUST fail
-    //    inside the savepoint with [fc_provenance]!
+    // 1. Unverified agent withdrawal of HumanDecided, HumanStated, Block, or HumanDecided Gate
+    //    MUST fail inside the savepoint with [fc_provenance]!
     for protected_id in ["e-r11-hd", "e-r11-hs", "e-r11-block", "e-r11-verify"] {
         let err = s1
             .withdraw_entry_for_caller(protected_id, true, None)
@@ -5624,6 +5654,10 @@ fn r11_h3_withdraw_entry_for_caller_atomic_savepoint_and_status_only_update() ->
             .expect("protected entry still present");
         assert_eq!(still_active.status, EntryStatus::Active);
     }
+
+    // Unverified AgentObserved Gate MUST NOT self-lock — agent can withdraw it cleanly!
+    let wd_agent_gate = s1.withdraw_entry_for_caller("e-r11-agent-gate", true, None)?;
+    assert_eq!(wd_agent_gate.status, EntryStatus::Withdrawn);
 
     // Ordinary agent_observed + Guide entry CAN be withdrawn by agent, and second withdrawal
     // rejects non-active status cleanly!
@@ -5813,7 +5847,7 @@ fn r12_h1_reject_unscoped_or_narrowed_global_verify_to_block_promotion() -> Core
         "Bind to loopback only.",
     );
     global_verify.kind = EntryKind::Rule;
-    global_verify.rule_effect = RuleEffect::Verify;
+    global_verify.rule_effect = RuleEffect::Block;
     store.record_entry(global_verify)?;
 
     let mut scoped_verify = sample_entry(
@@ -5823,18 +5857,19 @@ fn r12_h1_reject_unscoped_or_narrowed_global_verify_to_block_promotion() -> Core
         "Validate HMAC signature on webhook handler.",
     );
     scoped_verify.kind = EntryKind::Rule;
-    scoped_verify.rule_effect = RuleEffect::Verify;
+    scoped_verify.rule_effect = RuleEffect::Block;
     scoped_verify.anchors = vec![file_anchor("src/webhook.rs")];
     store.record_entry(scoped_verify)?;
 
-    // 1. Promoting global unanchored Verify -> unscoped Block (dropping coverage to ZERO
-    //    paths) MUST be rejected with [fc_monotonic_policy]!
+    // 1. Converting global unanchored Block -> freeze_paths=true with empty anchors
+    //    (dropping coverage to ZERO paths) MUST be rejected with [fc_monotonic_policy]!
     let err_unscoped_block = store
         .supersede_entry_for_caller(
             "rule-r12-global-verify",
             SupersedeEntry {
                 id: Some("rule-r12-global-verify".to_string()),
                 rule_effect: Some(RuleEffect::Block),
+                freeze_paths: Some(true),
                 title: "Bind loopback only".to_string(),
                 body: "Bind to loopback only.".to_string(),
                 ..SupersedeEntry::default()
@@ -5842,28 +5877,28 @@ fn r12_h1_reject_unscoped_or_narrowed_global_verify_to_block_promotion() -> Core
             true,
             None,
         )
-        .expect_err("R12-H1: unscoped global Verify -> unscoped Block must fail");
+        .expect_err("R12-H1: unscoped global Block -> unscoped freeze_paths must fail");
     assert!(
         err_unscoped_block
             .to_string()
             .contains("[fc_monotonic_policy]"),
         "expected [fc_monotonic_policy], got: {err_unscoped_block}"
     );
-    assert_eq!(
-        store
+    assert!(
+        !store
             .get_entry("rule-r12-global-verify")?
             .expect("still present")
-            .rule_effect,
-        RuleEffect::Verify
+            .freeze_paths
     );
 
-    // 2. Narrowing global unanchored Verify -> single-file scoped Block MUST also be rejected!
+    // 2. Narrowing global unanchored Block -> single-file scoped freeze_paths MUST also be rejected!
     let err_narrowed_block = store
         .supersede_entry_for_caller(
             "rule-r12-global-verify",
             SupersedeEntry {
                 id: Some("rule-r12-global-verify".to_string()),
                 rule_effect: Some(RuleEffect::Block),
+                freeze_paths: Some(true),
                 title: "Bind loopback only".to_string(),
                 body: "Bind to loopback only.".to_string(),
                 anchors: Some(vec![file_anchor("src/server.rs")]),
@@ -5872,7 +5907,7 @@ fn r12_h1_reject_unscoped_or_narrowed_global_verify_to_block_promotion() -> Core
             true,
             None,
         )
-        .expect_err("R12-H1: global Verify -> narrow-path Block must fail");
+        .expect_err("R12-H1: global Block -> narrow-path freeze_paths must fail");
     assert!(
         err_narrowed_block
             .to_string()
@@ -5880,13 +5915,14 @@ fn r12_h1_reject_unscoped_or_narrowed_global_verify_to_block_promotion() -> Core
         "expected [fc_monotonic_policy], got: {err_narrowed_block}"
     );
 
-    // 3. Positive control: scoped Verify -> Block preserving all existing guarded paths and
-    //    invariant text SUCCEEDS!
+    // 3. Positive control: scoped Block tightening to freeze_paths=true while preserving all
+    //    existing guarded paths and invariant text SUCCEEDS!
     let promoted = store.supersede_entry_for_caller(
         "rule-r12-scoped-verify",
         SupersedeEntry {
             id: Some("rule-r12-scoped-verify".to_string()),
             rule_effect: Some(RuleEffect::Block),
+            freeze_paths: Some(true),
             title: "Protect webhook handler".to_string(),
             body: "Validate HMAC signature on webhook handler.".to_string(),
             anchors: Some(vec![
@@ -5899,6 +5935,7 @@ fn r12_h1_reject_unscoped_or_narrowed_global_verify_to_block_promotion() -> Core
         None,
     )?;
     assert_eq!(promoted.rule_effect, RuleEffect::Block);
+    assert!(promoted.freeze_paths);
     assert_eq!(promoted.anchors.len(), 2);
     Ok(())
 }
@@ -5914,17 +5951,17 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
         "Bind to loopback only.",
     );
     verify_rule.kind = EntryKind::Rule;
-    verify_rule.rule_effect = RuleEffect::Verify;
+    verify_rule.rule_effect = RuleEffect::Block;
     verify_rule.anchors = vec![file_anchor("src/net.rs")];
     store.record_entry(verify_rule)?;
 
-    // 1. Same-rank Verify body rewrite gutting the semantic invariant MUST fail!
+    // 1. Same-rank Block body rewrite gutting the semantic invariant MUST fail!
     let err_rewrite = store
         .supersede_entry_for_caller(
             "rule-r12-loopback",
             SupersedeEntry {
                 id: Some("rule-r12-loopback".to_string()),
-                rule_effect: Some(RuleEffect::Verify),
+                rule_effect: Some(RuleEffect::Block),
                 title: "Bind loopback only".to_string(),
                 body: "Bind to the configured address.".to_string(),
                 ..SupersedeEntry::default()
@@ -5932,7 +5969,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
             true,
             None,
         )
-        .expect_err("R12-H2: semantic body rewrite on Verify guardrail must fail");
+        .expect_err("R12-H2: semantic body rewrite on Block guardrail must fail");
     assert!(
         err_rewrite.to_string().contains("[fc_monotonic_policy]"),
         "expected [fc_monotonic_policy], got: {err_rewrite}"
@@ -5951,7 +5988,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
                 "rule-r12-loopback",
                 SupersedeEntry {
                     id: Some("rule-r12-loopback".to_string()),
-                    rule_effect: Some(RuleEffect::Verify),
+                    rule_effect: Some(RuleEffect::Block),
                     title: "Bind loopback only".to_string(),
                     body: weakening_body.to_string(),
                     ..SupersedeEntry::default()
@@ -5972,7 +6009,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
             "rule-r12-loopback",
             SupersedeEntry {
                 id: Some("rule-r12-loopback".to_string()),
-                rule_effect: Some(RuleEffect::Verify),
+                rule_effect: Some(RuleEffect::Block),
                 title: "Network bind configuration".to_string(),
                 body: "Bind to loopback only.".to_string(),
                 ..SupersedeEntry::default()
@@ -5980,7 +6017,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
             true,
             None,
         )
-        .expect_err("R12-H2: unrelated title replacement on Verify guardrail must fail");
+        .expect_err("R12-H2: unrelated title replacement on Block guardrail must fail");
     assert!(err_title.to_string().contains("[fc_monotonic_policy]"));
 
     // 4. R13-H1: Even seemingly additive text extensions MUST be rejected without human auth!
@@ -5989,7 +6026,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
             "rule-r12-loopback",
             SupersedeEntry {
                 id: Some("rule-r12-loopback".to_string()),
-                rule_effect: Some(RuleEffect::Verify),
+                rule_effect: Some(RuleEffect::Block),
                 title: "Bind loopback only (HTTP + gRPC)".to_string(),
                 body: "Bind to loopback only. Also enforce TLS 1.3 on internal sockets."
                     .to_string(),
@@ -5999,7 +6036,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
             true,
             None,
         )
-        .expect_err("R13-H1: additive text extension on Verify guardrail must fail");
+        .expect_err("R13-H1: additive text extension on Block guardrail must fail");
     assert!(err_additive.to_string().contains("[fc_monotonic_policy]"));
 
     // 5. Positive control: preserving title and body strictly verbatim while widening scope
@@ -6008,7 +6045,7 @@ fn r12_h2_block_unauthenticated_guardrail_body_and_title_rewrites() -> CoreResul
         "rule-r12-loopback",
         SupersedeEntry {
             id: Some("rule-r12-loopback".to_string()),
-            rule_effect: Some(RuleEffect::Verify),
+            rule_effect: Some(RuleEffect::Block),
             title: "Bind loopback only".to_string(),
             body: "Bind to loopback only.".to_string(),
             anchors: Some(vec![file_anchor("src/net.rs"), file_anchor("src/grpc.rs")]),
@@ -6226,7 +6263,7 @@ fn r12_h4_version_bound_authorization_rejects_stale_updated_at_on_supersede_and_
         "Original rule v1",
         "Enforce v1.",
     );
-    e_sup.rule_effect = RuleEffect::Verify;
+    e_sup.rule_effect = RuleEffect::Gate;
     let v1_sup = store.record_entry(e_sup)?;
 
     // Concurrent modification replaces rule-r12-ver-sup with v2!
@@ -6281,7 +6318,7 @@ fn r12_h4_version_bound_authorization_rejects_stale_updated_at_on_supersede_and_
         "Withdraw target v1",
         "Enforce v1.",
     );
-    e_wd.rule_effect = RuleEffect::Verify;
+    e_wd.rule_effect = RuleEffect::Gate;
     let v1_wd = store.record_entry(e_wd)?;
     let v2_wd = store.supersede_entry(
         "rule-r12-ver-wd",
@@ -6400,14 +6437,14 @@ fn r12_l1_record_entry_for_caller_distinguishes_provenance_and_monotonic_policy(
     agent_block.rule_effect = RuleEffect::Block;
     store.record_entry(agent_block)?;
 
-    let mut agent_verify = sample_entry(
+    let mut agent_block_semantic = sample_entry(
         "rule-r12-l1-verify",
         Authority::AgentObserved,
         "Verify CSRF",
         "Validate CSRF token.",
     );
-    agent_verify.rule_effect = RuleEffect::Verify;
-    store.record_entry(agent_verify)?;
+    agent_block_semantic.rule_effect = RuleEffect::Block;
+    store.record_entry(agent_block_semantic)?;
 
     for human_id in ["fact-r12-l1-hs", "dec-r12-l1-hd"] {
         let err = store
@@ -6455,7 +6492,7 @@ fn r13_h1_strict_verbatim_guardrail_text_preservation() -> CoreResult<()> {
         "Never use console.log.",
     );
     rule.kind = EntryKind::Rule;
-    rule.rule_effect = RuleEffect::Verify;
+    rule.rule_effect = RuleEffect::Block;
     rule.anchors = vec![file_anchor("src/app.ts")];
     store.record_entry(rule)?;
 
@@ -6465,7 +6502,7 @@ fn r13_h1_strict_verbatim_guardrail_text_preservation() -> CoreResult<()> {
             "rule-r13-console",
             SupersedeEntry {
                 id: Some("rule-r13-console".to_string()),
-                rule_effect: Some(RuleEffect::Verify),
+                rule_effect: Some(RuleEffect::Block),
                 title: "No console.log in production".to_string(),
                 body: "Never use console.log. Also bind to loopback.".to_string(),
                 ..SupersedeEntry::default()
@@ -6473,7 +6510,7 @@ fn r13_h1_strict_verbatim_guardrail_text_preservation() -> CoreResult<()> {
             true,
             None,
         )
-        .expect_err("R13-H1: appending text to Verify guardrail body must fail");
+        .expect_err("R13-H1: appending text to Block guardrail body must fail");
     assert!(
         err_dilute.to_string().contains("[fc_monotonic_policy]"),
         "expected [fc_monotonic_policy], got: {err_dilute}"
@@ -6485,7 +6522,7 @@ fn r13_h1_strict_verbatim_guardrail_text_preservation() -> CoreResult<()> {
             "rule-r13-console",
             SupersedeEntry {
                 id: Some("rule-r13-console".to_string()),
-                rule_effect: Some(RuleEffect::Verify),
+                rule_effect: Some(RuleEffect::Block),
                 title: "No console.log in production or staging".to_string(),
                 body: "Never use console.log.".to_string(),
                 ..SupersedeEntry::default()
@@ -6493,16 +6530,17 @@ fn r13_h1_strict_verbatim_guardrail_text_preservation() -> CoreResult<()> {
             true,
             None,
         )
-        .expect_err("R13-H1: appending text to Verify guardrail title must fail");
+        .expect_err("R13-H1: appending text to Block guardrail title must fail");
     assert!(err_title.to_string().contains("[fc_monotonic_policy]"));
 
     // 3. Positive control: exact verbatim title & body (modulo whitespace normalization) while
-    //    widening anchors and promoting scoped Verify -> Block SUCCEEDS!
+    //    widening anchors and tightening freeze_paths=true SUCCEEDS!
     let widened = store.supersede_entry_for_caller(
         "rule-r13-console",
         SupersedeEntry {
             id: Some("rule-r13-console".to_string()),
             rule_effect: Some(RuleEffect::Block),
+            freeze_paths: Some(true),
             title: "No   console.log in production".to_string(),
             body: "Never  use console.log.".to_string(),
             anchors: Some(vec![
@@ -6515,6 +6553,7 @@ fn r13_h1_strict_verbatim_guardrail_text_preservation() -> CoreResult<()> {
         None,
     )?;
     assert_eq!(widened.rule_effect, RuleEffect::Block);
+    assert!(widened.freeze_paths);
     assert_eq!(widened.anchors.len(), 2);
     Ok(())
 }
@@ -7592,5 +7631,245 @@ fn r14_direct_object_tail_shared_anchor_and_equal_timestamp_cas_protection() -> 
     )?;
     assert!(!answered.open_decision);
     assert_eq!(answered.authority, Authority::HumanDecided);
+    Ok(())
+}
+
+#[test]
+fn guardrails_v2_migrates_legacy_sqlite_verify_and_block_and_jsonl_verify() -> CoreResult<()> {
+    let tmp = tempfile::TempDir::new()?;
+    let db_path = tmp.path().join("legacy.db");
+
+    // Seed a legacy-shaped DB (clear guardrails_v2_migrated flag and insert legacy verify/block rows).
+    {
+        let store = KnowledgeStore::open(&db_path)?;
+        store
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'guardrails_v2_migrated'", [])?;
+        let ts = next_timestamp_rfc3339();
+        store.conn.execute(
+            "INSERT INTO entries (
+                id, scope_kind, scope_id, kind, status, authority,
+                title, body, source_quote, rule_effect, always_include,
+                tags_json, anchors_json, links_json, supersedes_id,
+                open_decision, content_hash, created_at, updated_at,
+                freeze_paths, release_when
+            ) VALUES (
+                'legacy-human-verify', 'project', 'p1', 'rule', 'active', 'human_decided',
+                'Clean room MIT', 'No home paths.', 'MIT only', 'verify', 1,
+                '[]', '[]', '[]', NULL,
+                0, 'h1', ?1, ?1,
+                0, NULL
+            ), (
+                'legacy-agent-verify', 'project', 'p1', 'decision', 'active', 'agent_observed',
+                'Hold deploy', 'Hold prod launch until domain.', NULL, 'verify', 0,
+                '[]', '[]', '[]', NULL,
+                0, 'h2', ?1, ?1,
+                0, NULL
+            ), (
+                'legacy-path-block', 'project', 'p1', 'rule', 'active', 'human_decided',
+                'Freeze secrets', 'Do not touch secrets.rs.', 'Freeze it', 'block', 1,
+                '[]', '[{\"kind\":\"file\",\"path\":\"src/secrets.rs\",\"drifted\":false}]', '[]', NULL,
+                0, 'h3', ?1, ?1,
+                0, NULL
+            )",
+            params![ts],
+        )?;
+    }
+
+    // Reopen -> atomic migration upgrades all three rows cleanly!
+    let migrated = KnowledgeStore::open(&db_path)?;
+    assert_eq!(
+        migrated.get_meta("guardrails_v2_migrated")?.as_deref(),
+        Some("1")
+    );
+    let human_v = migrated
+        .get_entry("legacy-human-verify")?
+        .expect("human verify");
+    assert_eq!(human_v.rule_effect, RuleEffect::Block);
+    assert!(!human_v.freeze_paths);
+
+    let agent_v = migrated
+        .get_entry("legacy-agent-verify")?
+        .expect("agent verify");
+    assert_eq!(agent_v.rule_effect, RuleEffect::Gate);
+    assert!(!agent_v.freeze_paths);
+
+    let path_b = migrated
+        .get_entry("legacy-path-block")?
+        .expect("path block");
+    assert_eq!(path_b.rule_effect, RuleEffect::Block);
+    assert!(path_b.freeze_paths);
+
+    // Also verify legacy JSONL with `"rule_effect":"verify"` imports cleanly!
+    let jsonl_path = tmp.path().join("legacy.jsonl");
+    let legacy_jsonl = r#"{"record":"entry","id":"jsonl-human-verify","scope":{"kind":"project","id":"p1"},"kind":"rule","status":"active","authority":"human_decided","title":"MIT rule","body":"Stay MIT.","source_quote":"Stay MIT.","rule_effect":"verify","always_include":true,"tags":[],"anchors":[],"links":[],"open_decision":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
+{"record":"entry","id":"jsonl-agent-verify","scope":{"kind":"project","id":"p1"},"kind":"decision","status":"active","authority":"agent_observed","title":"Hold launch","body":"Hold until domain.","rule_effect":"verify","always_include":false,"tags":[],"anchors":[],"links":[],"open_decision":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
+"#;
+    fs_err::write(&jsonl_path, legacy_jsonl)?;
+    let fresh = KnowledgeStore::open_in_memory()?;
+    let sync_rep = crate::projection::sync_from_jsonl_if_changed(&fresh, &jsonl_path)?;
+    assert_eq!(sync_rep.entries_upserted, 2);
+    assert_eq!(
+        fresh
+            .get_entry("jsonl-human-verify")?
+            .expect("hv")
+            .rule_effect,
+        RuleEffect::Block
+    );
+    assert_eq!(
+        fresh
+            .get_entry("jsonl-agent-verify")?
+            .expect("av")
+            .rule_effect,
+        RuleEffect::Gate
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_unambiguous_recent_prompt_session_handles_zero_one_two_and_stale() -> CoreResult<()> {
+    let store = KnowledgeStore::open_in_memory()?;
+    // 0 sessions -> None
+    assert_eq!(store.resolve_unambiguous_recent_prompt_session(600)?, None);
+
+    // 1 recent session -> Some(sid)
+    store.record_prompt(Some("sess-a"), "Hold prod launch until domain chosen")?;
+    assert_eq!(
+        store
+            .resolve_unambiguous_recent_prompt_session(600)?
+            .as_deref(),
+        Some("sess-a")
+    );
+    assert!(store.is_session_recently_active("sess-a", 600)?);
+    assert!(!store.is_session_recently_active("sess-other", 600)?);
+
+    // 2 concurrent recent sessions -> fails closed (None)!
+    store.record_prompt(Some("sess-b"), "Working in sibling chat")?;
+    assert_eq!(store.resolve_unambiguous_recent_prompt_session(600)?, None);
+
+    // Backdating sess-b to 2 hours ago leaves sess-a unambiguous again!
+    let old_ts = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(7200)).to_string();
+    store.conn.execute(
+        "UPDATE prompt_log SET created_at = ?1 WHERE session_id = 'sess-b'",
+        params![old_ts],
+    )?;
+    assert_eq!(
+        store
+            .resolve_unambiguous_recent_prompt_session(600)?
+            .as_deref(),
+        Some("sess-a")
+    );
+    assert!(!store.is_session_recently_active("sess-b", 600)?);
+
+    // Backdating sess-a too -> stale (>10m) fails closed (None)!
+    store.conn.execute(
+        "UPDATE prompt_log SET created_at = ?1 WHERE session_id = 'sess-a'",
+        params![old_ts],
+    )?;
+    assert_eq!(store.resolve_unambiguous_recent_prompt_session(600)?, None);
+    Ok(())
+}
+
+#[test]
+fn guardrails_v2_monotonic_protection_covers_freeze_paths_release_when_and_action_links()
+-> CoreResult<()> {
+    let store = KnowledgeStore::open_in_memory()?;
+    let mut frozen = sample_entry(
+        "rule-v2-frozen-deploy",
+        Authority::AgentObserved,
+        "Freeze prod deploy config",
+        "Keep deploy locked.",
+    );
+    frozen.rule_effect = RuleEffect::Block;
+    frozen.freeze_paths = true;
+    frozen.release_when = Some("Domain selected by Mike".to_string());
+    frozen.anchors = vec![file_anchor("wrangler.jsonc")];
+    frozen.links = vec![Link {
+        relation: LinkRelation::AppliesTo,
+        target_kind: TargetKind::Action,
+        target_ref: "prod_deploy".to_string(),
+    }];
+    store.record_entry(frozen)?;
+
+    // Clearing freeze_paths without human auth MUST fail!
+    let err_unfreeze = store
+        .supersede_entry_for_caller(
+            "rule-v2-frozen-deploy",
+            SupersedeEntry {
+                id: Some("rule-v2-frozen-deploy".to_string()),
+                freeze_paths: Some(false),
+                title: "Freeze prod deploy config".to_string(),
+                body: "Keep deploy locked.".to_string(),
+                ..SupersedeEntry::default()
+            },
+            true,
+            None,
+        )
+        .expect_err("clearing freeze_paths without human auth must fail");
+    assert!(err_unfreeze.to_string().contains("[fc_monotonic_policy]"));
+
+    // Mutating release_when without human auth MUST fail!
+    let err_release = store
+        .supersede_entry_for_caller(
+            "rule-v2-frozen-deploy",
+            SupersedeEntry {
+                id: Some("rule-v2-frozen-deploy".to_string()),
+                release_when: Some("Whenever tests pass".to_string()),
+                title: "Freeze prod deploy config".to_string(),
+                body: "Keep deploy locked.".to_string(),
+                ..SupersedeEntry::default()
+            },
+            true,
+            None,
+        )
+        .expect_err("mutating release_when without human auth must fail");
+    assert!(err_release.to_string().contains("[fc_monotonic_policy]"));
+
+    // Stripping AppliesTo(Action) link without human auth MUST fail!
+    let err_strip_action = store
+        .supersede_entry_for_caller(
+            "rule-v2-frozen-deploy",
+            SupersedeEntry {
+                id: Some("rule-v2-frozen-deploy".to_string()),
+                links: Some(Vec::new()),
+                title: "Freeze prod deploy config".to_string(),
+                body: "Keep deploy locked.".to_string(),
+                ..SupersedeEntry::default()
+            },
+            true,
+            None,
+        )
+        .expect_err("stripping action link without human auth must fail");
+    assert!(
+        err_strip_action
+            .to_string()
+            .contains("[fc_monotonic_policy]")
+    );
+
+    // Positive control: adding another action link (widening coverage) succeeds!
+    let widened = store.supersede_entry_for_caller(
+        "rule-v2-frozen-deploy",
+        SupersedeEntry {
+            id: Some("rule-v2-frozen-deploy".to_string()),
+            links: Some(vec![
+                Link {
+                    relation: LinkRelation::AppliesTo,
+                    target_kind: TargetKind::Action,
+                    target_ref: "prod_deploy".to_string(),
+                },
+                Link {
+                    relation: LinkRelation::AppliesTo,
+                    target_kind: TargetKind::Action,
+                    target_ref: "remote_db_write".to_string(),
+                },
+            ]),
+            title: "Freeze prod deploy config".to_string(),
+            body: "Keep deploy locked.".to_string(),
+            ..SupersedeEntry::default()
+        },
+        true,
+        None,
+    )?;
+    assert_eq!(widened.links.len(), 2);
     Ok(())
 }

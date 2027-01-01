@@ -23,8 +23,7 @@ use crate::ops::{CallerOrigin, SkillOp, SkillOut};
 use crate::runtime::{
     AppRuntime, CliError, KbQueryParams, TaskUpsertParams, exp_l2_scout_enabled,
     exp_overlap_leases_lenses_enabled, exp_r1_consensus_enabled, exp_r2_consensus_enabled,
-    exp_r3_consensus_enabled, exp_safety_upsert_enabled, exp_subtractive_diet_enabled,
-    safety_anchor_and_upsert_enabled,
+    exp_r3_consensus_enabled, exp_subtractive_diet_enabled,
 };
 
 static SERVE_PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -161,9 +160,6 @@ fn resolve_authenticated_session_id(
     if let Some(sid) = crate::runtime::resolve_ambient_session_id(None) {
         return Some(sid);
     }
-    if crate::runtime::ambient_session_id_override_is_explicit_none() {
-        return None;
-    }
     let explicit_candidate = explicit
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -223,8 +219,14 @@ fn verify_semantic_live_human_lift(
     if engine.name() == "lexical-cosine" {
         return false;
     }
-    fc_ai::evaluate_human_lift_authorization(&*engine, &prompts, target, op_label, None)
-        .unwrap_or(false)
+    fc_ai::evaluate_human_lift_authorization(
+        &*engine,
+        &prompts,
+        target,
+        op_label,
+        target.release_when.as_deref(),
+    )
+    .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,13 +563,13 @@ fn execute_local_op_inner(
                         ));
                     }
                     "check" | "kb_check" => {
-                        let out = execute_local_op(runtime, &ctx, SkillOp::KbCheck { fix })?;
+                        let out = execute_local_op(runtime, ctx, SkillOp::KbCheck { fix })?;
                         return Ok(SkillOut::Status(out.into_json()));
                     }
                     "doctor" => {
                         let out = execute_local_op(
                             runtime,
-                            &ctx,
+                            ctx,
                             SkillOp::Doctor {
                                 friction: false,
                                 limit: 10,
@@ -763,7 +765,7 @@ fn execute_local_op_inner(
                     "brief" => {
                         return execute_local_op(
                             runtime,
-                            &ctx,
+                            ctx,
                             SkillOp::KbBrief {
                                 query,
                                 files,
@@ -926,6 +928,7 @@ fn execute_local_op_inner(
             confidence,
             rule_effect: rule_effect_raw,
             freeze_paths,
+            release_when,
             mut source_quote,
             applies_to,
             always_include,
@@ -946,9 +949,10 @@ fn execute_local_op_inner(
                 None => Authority::AgentObserved,
             };
             let mut provenance_note: Option<String> = None;
+            let mut verified_human_for_record = !is_agent;
             if is_agent {
                 let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
-            let colliding_global_guardrail = id
+                let colliding_global_guardrail = id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -958,10 +962,7 @@ fn execute_local_op_inner(
                             .and_then(|us| us.get_entry(explicit_id).ok().flatten())
                             .filter(|g| {
                                 g.status == EntryStatus::Active
-                                    && matches!(
-                                        g.rule_effect,
-                                        RuleEffect::Block | RuleEffect::Verify
-                                    )
+                                    && g.rule_effect.is_active_guardrail()
                             })
                     });
 
@@ -984,6 +985,7 @@ fn execute_local_op_inner(
                                     .unwrap_or(false)
                             })
                         });
+                    verified_human_for_record = verified_global_override;
                     if !verified_global_override {
                         let had_human_auth =
                             matches!(authority, Authority::HumanDecided | Authority::HumanStated);
@@ -1009,6 +1011,7 @@ fn execute_local_op_inner(
                                 .unwrap_or(false)
                         })
                     });
+                    verified_human_for_record = verified_human;
                     if !verified_human {
                         authority = Authority::AgentObserved;
                         source_quote = None;
@@ -1017,6 +1020,17 @@ fn execute_local_op_inner(
                                 .to_string(),
                         );
                     }
+                } else if !exp_r1_consensus_enabled()
+                    && matches!(authority, Authority::HumanDecided | Authority::HumanStated)
+                {
+                    verified_human_for_record = active_session_id.as_deref().is_some_and(|sid| {
+                        source_quote.as_deref().is_some_and(|q| {
+                            runtime
+                                .store
+                                .verify_authenticated_prompt_quote_for_session(q, Some(sid))
+                                .unwrap_or(false)
+                        })
+                    });
                 }
 
                 // Always strip `override_global` for agent callers unless `kind == EntryKind::Rule`
@@ -1037,25 +1051,27 @@ fn execute_local_op_inner(
             }
 
             let requested_effect = match rule_effect_raw.as_deref() {
-                Some(raw) => RuleEffect::parse(raw)
-                    .ok_or_else(|| CliError::Usage(format!("invalid rule_effect '{raw}'")))?,
+                Some(raw) => RuleEffect::parse(raw).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "invalid rule_effect '{raw}' (expected guide, warn, gate, or block)"
+                    ))
+                })?,
                 None => RuleEffect::Guide,
             };
             let anchors = runtime.parse_anchors_with_head(&anchor_specs)?;
-            // `list_active_guardrail_rules` enforces `rule_effect IN ('block', 'verify')` across
-            // all entry kinds, so unflagged `rule_effect='block'` must coerce to `verify`
-            // uniformly regardless of `kind` unless `freeze_paths=true` is passed.
-            let should_coerce_block = requested_effect == RuleEffect::Block
-                && !freeze_paths
-                && (exp_safety_upsert_enabled()
-                    || (safety_anchor_and_upsert_enabled()
-                        && !anchors.is_empty()
-                        && applies_to.is_empty()));
-            let (rule_effect, coerced_note) = if should_coerce_block {
+
+            // Kill the self-locking ratchet: an automated agent cannot mint a permanent `block`
+            // guardrail without verified live human provenance (coerce to `warn` with an explicit
+            // provenance note). `gate` is allowed for both verified human holds (locked until
+            // human lifts) and unverified agent holds (enforces while active, agent-liftable).
+            let (rule_effect, coerced_note) = if is_agent
+                && requested_effect == RuleEffect::Block
+                && !verified_human_for_record
+            {
                 (
-                        RuleEffect::Verify,
+                        RuleEffect::Warn,
                         Some(
-                            "Recorded with rule_effect='verify' (semantic diff guardrail allowing compliant edits); pass freeze_paths=true with rule_effect='block' only to unconditionally freeze paths against all edits."
+                            "[fc_provenance] Coerced unverified agent `block` guardrail to `warn` (permanent `block` invariants require verified live human provenance; use `gate` with `release_when` for temporary holds or pass a verbatim `source_quote` from the active human prompt)."
                                 .to_string(),
                         ),
                     )
@@ -1072,11 +1088,8 @@ fn execute_local_op_inner(
 
             let mut links = Vec::new();
             for pat in &applies_to {
-                links.push(Link {
-                    relation: LinkRelation::AppliesTo,
-                    target_kind: TargetKind::File,
-                    target_ref: normalize_rel_path(pat),
-                });
+                let parsed = fc_core::parse_applies_to_spec(pat).map_err(CliError::Usage)?;
+                links.push(parsed);
             }
             for raw_link in &raw_links {
                 if let Some(parsed) = parse_cli_link(raw_link) {
@@ -1106,6 +1119,8 @@ fn execute_local_op_inner(
                 body,
                 source_quote,
                 rule_effect,
+                freeze_paths,
+                release_when,
                 always_include,
                 tags,
                 anchors,
@@ -1166,7 +1181,9 @@ fn execute_local_op_inner(
             authority: authority_raw,
             rule_effect: rule_effect_raw,
             freeze_paths,
+            release_when,
             source_quote,
+            applies_to,
             always_include,
             tags: tags_vec,
             anchors: anchor_specs,
@@ -1188,11 +1205,12 @@ fn execute_local_op_inner(
                 ),
                 None => None,
             };
-            let mut rule_effect = match rule_effect_raw.as_deref() {
-                Some(r) => Some(
-                    RuleEffect::parse(r)
-                        .ok_or_else(|| CliError::Usage(format!("invalid rule_effect '{r}'")))?,
-                ),
+            let rule_effect = match rule_effect_raw.as_deref() {
+                Some(r) => Some(RuleEffect::parse(r).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "invalid rule_effect '{r}' (expected guide, warn, gate, or block)"
+                    ))
+                })?),
                 None => None,
             };
             let anchors = if anchor_specs.is_empty() {
@@ -1222,37 +1240,23 @@ fn execute_local_op_inner(
                 .as_ref()
                 .map(fc_core::Entry::cas_version_token);
 
-            let mut coerced_note: Option<String> = None;
-            if rule_effect == Some(RuleEffect::Block) && !freeze_paths {
-                let already_block = existing_for_checks
-                    .as_ref()
-                    .is_some_and(|e| e.rule_effect == RuleEffect::Block);
-                let has_anchors = anchors.as_ref().map_or_else(
-                    || {
-                        existing_for_checks
-                            .as_ref()
-                            .is_some_and(|e| !e.anchors.is_empty())
-                    },
-                    |a| !a.is_empty(),
-                );
-                let has_applies_to = existing_for_checks.as_ref().is_some_and(|e| {
-                    e.links
-                        .iter()
-                        .any(|l| l.relation == LinkRelation::AppliesTo)
-                });
-                // Coerce unflagged `rule_effect='block'` across ALL entry kinds, matching
-                // `list_active_guardrail_rules`'s enforcement scope.
-                if !already_block
-                    && (exp_safety_upsert_enabled()
-                        || (safety_anchor_and_upsert_enabled() && has_anchors && !has_applies_to))
-                {
-                    rule_effect = Some(RuleEffect::Verify);
-                    coerced_note = Some(
-                        "Superseded with rule_effect='verify' (semantic diff guardrail allowing compliant edits); pass freeze_paths=true with rule_effect='block' only to unconditionally freeze paths against all edits."
-                            .to_string(),
-                    );
+            let parsed_links_override: Option<Vec<Link>> = if applies_to.is_empty() {
+                None
+            } else {
+                let mut merged_links: Vec<Link> =
+                    existing_for_checks.as_ref().map_or_default(|e| {
+                        e.links
+                            .iter()
+                            .filter(|l| l.relation != LinkRelation::AppliesTo)
+                            .cloned()
+                            .collect()
+                    });
+                for pat in &applies_to {
+                    let parsed = fc_core::parse_applies_to_spec(pat).map_err(CliError::Usage)?;
+                    merged_links.push(parsed);
                 }
-            }
+                Some(merged_links)
+            };
 
             let active_session_id = if is_agent {
                 resolve_authenticated_session_id(runtime, ctx, None)
@@ -1286,6 +1290,18 @@ fn execute_local_op_inner(
                 let effective_authority = authority.unwrap_or(existing.authority);
                 let effective_kind = kind.unwrap_or(existing.kind);
                 let effective_rule_effect = rule_effect.unwrap_or(existing.rule_effect);
+                let effective_freeze_paths = freeze_paths.unwrap_or(existing.freeze_paths);
+                let effective_release_when = match release_when.as_deref() {
+                    Some(raw) => {
+                        let cleaned = fc_core::redact_secrets(raw.trim());
+                        if cleaned.is_empty() {
+                            None
+                        } else {
+                            Some(cleaned)
+                        }
+                    }
+                    None => existing.release_when.clone(),
+                };
                 if ((effective_authority.requires_source_quote()
                     && !existing.authority.requires_source_quote())
                     || (existing.authority == Authority::HumanStated
@@ -1296,6 +1312,15 @@ fn execute_local_op_inner(
                         "[fc_provenance] Refused agent promotion of entry '{target_id}' from {} to {} without authenticated human authorization.",
                         existing.authority.as_str(),
                         effective_authority.as_str()
+                    )));
+                }
+
+                if effective_rule_effect == RuleEffect::Block
+                    && existing.rule_effect != RuleEffect::Block
+                    && !verified_human
+                {
+                    return Err(CliError::Usage(format!(
+                        "[fc_provenance] Refused agent promotion of entry '{target_id}' to permanent `block` guardrail without authenticated human authorization in the active session."
                     )));
                 }
 
@@ -1333,60 +1358,65 @@ fn execute_local_op_inner(
                     )));
                 }
 
-                if existing.kind == EntryKind::Rule
-                    && effective_kind != EntryKind::Rule
-                    && matches!(existing.rule_effect, RuleEffect::Verify | RuleEffect::Block)
-                    && !verified_human
-                {
-                    return Err(CliError::Usage(format!(
-                        "[fc_monotonic_policy] Refused changing active `{}` guardrail '{target_id}' from `rule` to `{}` without an authenticated human session prompt quote: keep '{target_id}' as a rule or open a root decision via `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
-                        existing.rule_effect.as_str(),
-                        effective_kind.as_str()
-                    )));
-                }
+                if existing.is_locked_guardrail() && !verified_human {
+                    if existing.kind == EntryKind::Rule && effective_kind != EntryKind::Rule {
+                        return Err(CliError::Usage(format!(
+                            "[fc_monotonic_policy] Refused changing active `{}` guardrail '{target_id}' from `rule` to `{}` without an authenticated human session prompt quote: keep '{target_id}' as a rule or open a root decision via `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
+                            existing.rule_effect.as_str(),
+                            effective_kind.as_str()
+                        )));
+                    }
 
-                if exp_r2_consensus_enabled()
-                    && let Some(new_eff) = rule_effect
-                {
-                    let rank = |r: RuleEffect| -> u8 {
-                        match r {
-                            RuleEffect::Guide => 0,
-                            RuleEffect::Verify => 1,
-                            RuleEffect::Block => 2,
-                        }
-                    };
-                    if rank(new_eff) < rank(existing.rule_effect) && !verified_human {
+                    if exp_r2_consensus_enabled()
+                        && effective_rule_effect.rank() < existing.rule_effect.rank()
+                    {
                         return Err(CliError::Usage(format!(
                             "[fc_monotonic_policy] Refused relaxing active `{}` guardrail '{target_id}' down to `{}` without an authenticated human session prompt quote: rule tightenings apply immediately, while relaxations require live human provenance or `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
                             existing.rule_effect.as_str(),
-                            new_eff.as_str()
+                            effective_rule_effect.as_str()
                         )));
                     }
-                }
 
-                if matches!(existing.rule_effect, RuleEffect::Verify | RuleEffect::Block)
-                    && !verified_human
-                {
+                    if existing.freeze_paths && !effective_freeze_paths {
+                        return Err(CliError::Usage(format!(
+                            "[fc_monotonic_policy] Refused disabling `freeze_paths` on active `{}` guardrail '{target_id}' without authenticated human authorization.",
+                            existing.rule_effect.as_str()
+                        )));
+                    }
+
+                    if effective_release_when != existing.release_when {
+                        return Err(CliError::Usage(format!(
+                            "[fc_monotonic_policy] Refused modifying `release_when` criteria on active `{}` guardrail '{target_id}' without authenticated human authorization.",
+                            existing.rule_effect.as_str()
+                        )));
+                    }
+
                     let existing_anchor_paths =
                         normalized_guardrail_anchor_paths(&existing.anchors);
-                    let existing_applies_to =
+                    let existing_applies_to_files =
                         normalized_guardrail_applies_to_paths(&existing.links);
-                    let old_is_global_verify = existing.rule_effect == RuleEffect::Verify
-                        && existing_anchor_paths.is_empty()
-                        && existing_applies_to.is_empty();
+                    let existing_applies_to_ops =
+                        normalized_guardrail_applies_to_ops(&existing.links);
+                    let old_is_global = existing_anchor_paths.is_empty()
+                        && existing_applies_to_files.is_empty()
+                        && existing_applies_to_ops.is_empty();
                     let effective_anchors = anchors.as_deref().unwrap_or(&existing.anchors);
-                    let new_has_scope = !normalized_guardrail_anchor_paths(effective_anchors)
+                    let effective_links =
+                        parsed_links_override.as_deref().unwrap_or(&existing.links);
+                    let new_has_path_scope = !normalized_guardrail_anchor_paths(effective_anchors)
                         .is_empty()
-                        || !existing_applies_to.is_empty();
+                        || !normalized_guardrail_applies_to_paths(effective_links).is_empty();
 
-                    if old_is_global_verify && effective_rule_effect == RuleEffect::Block {
-                        if !new_has_scope {
+                    if old_is_global && !existing.freeze_paths && effective_freeze_paths {
+                        if !new_has_path_scope {
                             return Err(CliError::Usage(format!(
-                                "[fc_monotonic_policy] Refused promoting unscoped global `verify` guardrail '{target_id}' to unscoped `block` without authenticated human authorization (empty anchors/links would drop global coverage to zero paths)."
+                                "[fc_monotonic_policy] Refused converting unscoped global `{}` guardrail '{target_id}' to `freeze_paths=true` without authenticated human authorization (empty anchors/links would drop global coverage to zero paths).",
+                                existing.rule_effect.as_str()
                             )));
                         }
                         return Err(CliError::Usage(format!(
-                            "[fc_monotonic_policy] Refused narrowing unscoped global `verify` guardrail '{target_id}' into path-scoped `block` without authenticated human authorization (would drop coverage on all other paths)."
+                            "[fc_monotonic_policy] Refused narrowing unscoped global `{}` guardrail '{target_id}' into path-frozen scope without authenticated human authorization (would drop coverage on all other paths).",
+                            existing.rule_effect.as_str()
                         )));
                     }
 
@@ -1404,6 +1434,23 @@ fn execute_local_op_inner(
                         if narrows_unanchored_global || strips_guarded_path {
                             return Err(CliError::Usage(format!(
                                 "[fc_monotonic_policy] Refused narrowing or stripping guarded anchors on active `{}` guardrail '{target_id}' via `supersede` without authenticated human authorization.",
+                                existing.rule_effect.as_str()
+                            )));
+                        }
+                    }
+
+                    if let Some(ref new_links) = parsed_links_override {
+                        let new_files = normalized_guardrail_applies_to_paths(new_links);
+                        let new_ops = normalized_guardrail_applies_to_ops(new_links);
+                        let narrows_global =
+                            old_is_global && (!new_files.is_empty() || !new_ops.is_empty());
+                        let strips_files = !existing_applies_to_files.is_empty()
+                            && !existing_applies_to_files.is_subset(&new_files);
+                        let strips_ops = !existing_applies_to_ops.is_empty()
+                            && !existing_applies_to_ops.is_subset(&new_ops);
+                        if narrows_global || strips_files || strips_ops {
+                            return Err(CliError::Usage(format!(
+                                "[fc_monotonic_policy] Refused narrowing or stripping guarded `applies_to` links on active `{}` guardrail '{target_id}' via `supersede` without authenticated human authorization.",
                                 existing.rule_effect.as_str()
                             )));
                         }
@@ -1471,8 +1518,7 @@ fn execute_local_op_inner(
                         .open_user_store_read_only()
                         .and_then(|us| us.get_entry(effective_id).ok().flatten())
                         .filter(|g| {
-                            g.status == EntryStatus::Active
-                                && matches!(g.rule_effect, RuleEffect::Block | RuleEffect::Verify)
+                            g.status == EntryStatus::Active && g.rule_effect.is_active_guardrail()
                         })
                         .is_some_and(|global_ent| {
                             active_session_id.as_deref().is_some_and(|sid| {
@@ -1526,10 +1572,12 @@ fn execute_local_op_inner(
                 body,
                 source_quote,
                 rule_effect,
+                freeze_paths,
+                release_when,
                 always_include,
                 tags,
                 anchors,
-                links: None,
+                links: parsed_links_override,
                 open_decision: Some(false),
             };
             let (entry, proj_warn) = if target_in_user_store {
@@ -1558,20 +1606,11 @@ fn execute_local_op_inner(
                 )?
             };
             let mut out = json!({ "entry": entry, "superseded_id": target_id });
-            let mut note_parts = Vec::new();
-            if let Some(n) = coerced_note {
-                note_parts.push(n);
-            }
-            if let Some(ref w) = proj_warn {
-                note_parts.push(w.clone());
-            }
-            if let Some(obj) = out.as_object_mut() {
-                if !note_parts.is_empty() {
-                    obj.insert("note".to_string(), Value::String(note_parts.join(" ")));
-                }
-                if let Some(w) = proj_warn {
-                    obj.insert("projection_warning".to_string(), Value::String(w));
-                }
+            if let Some(ref w) = proj_warn
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("note".to_string(), Value::String(w.clone()));
+                obj.insert("projection_warning".to_string(), Value::String(w.clone()));
             }
             Ok(SkillOut::KbSupersede(out))
         }
@@ -1591,12 +1630,9 @@ fn execute_local_op_inner(
             let target_in_user_store = local_existing.is_none() && user_existing.is_some();
             let existing = local_existing.or(user_existing);
             let existing_version_token = existing.as_ref().map(fc_core::Entry::cas_version_token);
-            let is_protected = existing.as_ref().is_some_and(|e| {
-                matches!(
-                    e.authority,
-                    Authority::HumanDecided | Authority::HumanStated
-                ) || matches!(e.rule_effect, RuleEffect::Block | RuleEffect::Verify)
-            });
+            let is_protected = existing
+                .as_ref()
+                .is_some_and(|e| e.is_human_protected() || e.is_locked_guardrail());
             let verified_human = if is_agent
                 && is_protected
                 && let Some(ref existing) = existing
@@ -2322,7 +2358,7 @@ fn execute_search_op(
         "session_read" => {
             let op = SkillOp::from_mcp_call("fc_sessions_read", args)?
                 .ok_or_else(|| CliError::Usage("invalid session_read arguments".into()))?;
-            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            Ok(execute_local_op(runtime, ctx, op)?.into_json())
         }
         "sessions" | "l2" => {
             let eff_mode = if mode.is_empty() {
@@ -2342,7 +2378,7 @@ fn execute_search_op(
             forwarded.insert("mode".to_string(), Value::String(eff_mode.to_string()));
             let op = SkillOp::from_mcp_call("fc_sessions_search", &Value::Object(forwarded))?
                 .ok_or_else(|| CliError::Usage("invalid sessions search arguments".into()))?;
-            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            Ok(execute_local_op(runtime, ctx, op)?.into_json())
         }
         "docs" => {
             if mode == "read" || str_arg(args, &["file", "rel_path", "path"]).is_some() {
@@ -2354,11 +2390,11 @@ fn execute_search_op(
                 }
                 let op = SkillOp::from_mcp_call("fc_docs_read", &Value::Object(forwarded))?
                     .ok_or_else(|| CliError::Usage("invalid docs read arguments".into()))?;
-                Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+                Ok(execute_local_op(runtime, ctx, op)?.into_json())
             } else {
                 let op = SkillOp::from_mcp_call("fc_docs_search", args)?
                     .ok_or_else(|| CliError::Usage("invalid docs search arguments".into()))?;
-                Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+                Ok(execute_local_op(runtime, ctx, op)?.into_json())
             }
         }
         "ref" | "reference" => {
@@ -2366,17 +2402,17 @@ fn execute_search_op(
             forwarded.insert("mode".to_string(), Value::String("ref".to_string()));
             let op = SkillOp::from_mcp_call("fc_kb_query", &Value::Object(forwarded))?
                 .ok_or_else(|| CliError::Usage("invalid reference search arguments".into()))?;
-            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            Ok(execute_local_op(runtime, ctx, op)?.into_json())
         }
         "brief" => {
             let op = SkillOp::from_mcp_call("fc_kb_brief", args)?
                 .ok_or_else(|| CliError::Usage("invalid brief arguments".into()))?;
-            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            Ok(execute_local_op(runtime, ctx, op)?.into_json())
         }
         "skills" | "skill" => {
             let op = SkillOp::from_mcp_call("fc_skills_search", args)?
                 .ok_or_else(|| CliError::Usage("invalid skills search arguments".into()))?;
-            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            Ok(execute_local_op(runtime, ctx, op)?.into_json())
         }
         _ => {
             let tool = match mode.as_str() {
@@ -2387,7 +2423,7 @@ fn execute_search_op(
             };
             let op = SkillOp::from_mcp_call(tool, args)?
                 .ok_or_else(|| CliError::Usage(format!("invalid {tool} arguments")))?;
-            Ok(execute_local_op(runtime, &ctx, op)?.into_json())
+            Ok(execute_local_op(runtime, ctx, op)?.into_json())
         }
     }
 }
@@ -2511,6 +2547,8 @@ pub fn apply_decision_from_json_with_ctx(
                     body,
                     source_quote: effective_quote,
                     rule_effect: RuleEffect::Guide,
+                    freeze_paths: false,
+                    release_when: None,
                     always_include,
                     tags,
                     anchors: runtime
@@ -2614,10 +2652,7 @@ pub fn apply_decision_from_json_with_ctx(
                     if caller == CallerOrigin::Agent
                         && existing.status == fc_core::EntryStatus::Active
                         && (existing.authority == Authority::HumanDecided
-                            || matches!(
-                                existing.rule_effect,
-                                RuleEffect::Block | RuleEffect::Verify
-                            ))
+                            || existing.is_locked_guardrail())
                     {
                         return Err(CliError::Usage(format!(
                             "[fc_monotonic_policy] Refused overwriting protected entry '{id}' via decision preanswer; use human-authorized supersede."
@@ -3275,6 +3310,23 @@ fn normalized_guardrail_applies_to_paths(links: &[Link]) -> std::collections::BT
         .filter(|l| l.relation == LinkRelation::AppliesTo && l.target_kind == TargetKind::File)
         .map(|l| normalize_rel_path(&l.target_ref))
         .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn normalized_guardrail_applies_to_ops(
+    links: &[Link],
+) -> std::collections::BTreeSet<(TargetKind, String)> {
+    links
+        .iter()
+        .filter(|l| {
+            l.relation == LinkRelation::AppliesTo
+                && matches!(
+                    l.target_kind,
+                    TargetKind::Command | TargetKind::Action | TargetKind::Tool
+                )
+        })
+        .map(|l| (l.target_kind, l.target_ref.trim().to_ascii_lowercase()))
+        .filter(|(_, r)| !r.is_empty())
         .collect()
 }
 
@@ -5286,8 +5338,9 @@ mod tests {
                 body: "Never perform I/O inside alpha().".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Always keep alpha pure in src/lib.rs.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -5319,7 +5372,7 @@ mod tests {
         assert_eq!(re_entry["title"], "Keep alpha pure");
         assert_eq!(re_entry["body"], "Never perform I/O inside alpha().");
         assert_eq!(re_entry["authority"], "human_decided");
-        assert_eq!(re_entry["rule_effect"], "verify");
+        assert_eq!(re_entry["rule_effect"], "block");
         assert_eq!(
             re_entry["source_quote"],
             "Always keep alpha pure in src/lib.rs."
@@ -5377,6 +5430,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("block".into()),
                 freeze_paths: true,
+                release_when: None,
                 source_quote: Some("Freeze src/auth.rs completely.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -5439,8 +5493,9 @@ mod tests {
                 body: "Never log tokens or credentials anywhere in the repo.".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Never log secrets anywhere.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -5511,6 +5566,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Keep architecture notes in docs.".into()),
                 applies_to: vec![],
                 always_include: false,
@@ -5644,6 +5700,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Use PostgreSQL for billing.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -5657,7 +5714,7 @@ mod tests {
 
         let _ = execute_local_op(
             &mut rt,
-            &agent_ctx,
+            &human_ctx,
             SkillOp::KbRecord {
                 id: Some("rule-agent-verify".into()),
                 kind: "rule".into(),
@@ -5665,8 +5722,9 @@ mod tests {
                 body: "All mutating endpoints require CSRF verification.".into(),
                 authority: Some("agent_observed".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: false,
@@ -5676,7 +5734,7 @@ mod tests {
                 links: vec![],
             },
         )
-        .expect("seed agent verify guardrail");
+        .expect("seed agent block guardrail");
 
         // 1. Direct agent `KbRecord` with explicit `id` targeting `human_decided` MUST fail.
         let direct_err = execute_local_op(
@@ -5691,6 +5749,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: false,
@@ -5777,7 +5836,7 @@ mod tests {
             .get_entry("rule-agent-verify")
             .expect("get")
             .expect("present");
-        assert_eq!(intact_rule.rule_effect, RuleEffect::Verify);
+        assert_eq!(intact_rule.rule_effect, RuleEffect::Block);
         assert_eq!(intact_rule.title, "Validate CSRF tokens");
 
         // HumanOperator caller CAN explicitly update a protected entry.
@@ -5793,6 +5852,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Use PostgreSQL 17 for billing.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -5833,8 +5893,9 @@ mod tests {
                 body: "Require auth on all handlers.".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Require auth on all handlers.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -5886,6 +5947,7 @@ mod tests {
                     confidence: None,
                     rule_effect: None,
                     freeze_paths: false,
+                    release_when: None,
                     source_quote: Some(old_quote.into()),
                     applies_to: vec![],
                     always_include: false,
@@ -5918,8 +5980,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some(old_quote.into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -6020,6 +6084,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: false,
@@ -6043,8 +6108,10 @@ mod tests {
                     kind: None,
                     authority: Some(target_auth.into()),
                     rule_effect: None,
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("Invented human quote".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -6175,6 +6242,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Use Argon2id for all password hashes.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -6199,8 +6267,10 @@ mod tests {
                     kind: None,
                     authority: Some("human_decided".into()),
                     rule_effect: None,
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("instead of".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -6251,6 +6321,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("block".into()),
                 freeze_paths: true,
+                release_when: None,
                 source_quote: Some("Invented quote in 0-prompt store".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -6283,8 +6354,9 @@ mod tests {
                 body: "Require HMAC signature on all payment endpoints.".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Require HMAC signature on all payment endpoints.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -6417,8 +6489,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("updated the payment docs yesterday".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -6470,8 +6544,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("Go ahead and relax rule-hv HMAC verify rule".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -6603,8 +6679,9 @@ mod tests {
                 body: "Require HMAC signature on all payment endpoints.".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Require HMAC signature on all payment endpoints.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -6684,8 +6761,10 @@ mod tests {
                         kind: None,
                         authority: None,
                         rule_effect: Some("guide".into()),
-                        freeze_paths: false,
+                        freeze_paths: None,
+                        release_when: None,
                         source_quote: Some(quote.into()),
+                        applies_to: vec![],
                         always_include: None,
                         tags: vec![],
                         anchors: vec![],
@@ -6727,8 +6806,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("yes".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -7003,8 +7084,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("Please relax rule-hv to guide".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -7144,8 +7227,9 @@ mod tests {
                 body: "Require HMAC signature on all payment endpoints.".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Require HMAC signature on all payment endpoints.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -7298,6 +7382,8 @@ mod tests {
                 body: "Horizon Pre-Answer referencing rule-hv".to_string(),
                 source_quote: Some("Keep rule-hv check documented".to_string()),
                 rule_effect: RuleEffect::Guide,
+                freeze_paths: false,
+                release_when: None,
                 always_include: false,
                 tags: vec!["horizon:preanswered".to_string()],
                 anchors: Vec::new(),
@@ -7320,8 +7406,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some("yes".into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -8118,7 +8206,7 @@ mod tests {
         // --- R11-H1: Guardrail enforcement independent of mutable entry.kind + block Rule -> non-Rule ---
         let _ = execute_local_op(
             &mut rt,
-            &agent_ctx,
+            &human_ctx,
             SkillOp::KbRecord {
                 id: Some("rule-r11-block".into()),
                 kind: "rule".into(),
@@ -8128,6 +8216,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("block".into()),
                 freeze_paths: true,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: true,
@@ -8151,8 +8240,10 @@ mod tests {
                 kind: Some("fact".into()),
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8166,7 +8257,7 @@ mod tests {
             "R11-H1 expected [fc_monotonic_policy], got: {err_kind_change}"
         );
 
-        // Non-Rule entry carrying RuleEffect::Verify must still block rank relaxation & bypass clauses!
+        // Non-Rule entry carrying RuleEffect::Block must still block rank relaxation & bypass clauses!
         rt.store
             .record_entry(fc_core::NewEntry {
                 id: Some("fact-r11-verify".to_string()),
@@ -8176,7 +8267,9 @@ mod tests {
                 title: "CSRF check on checkout".to_string(),
                 body: "Require valid CSRF token on checkout POST.".to_string(),
                 source_quote: None,
-                rule_effect: RuleEffect::Verify,
+                rule_effect: RuleEffect::Block,
+                freeze_paths: false,
+                release_when: None,
                 always_include: true,
                 tags: vec![],
                 anchors: vec![],
@@ -8196,8 +8289,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: Some("guide".into()),
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8222,8 +8317,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8250,6 +8347,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Use exact BigInt minor units for billing.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -8273,8 +8371,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8298,8 +8398,10 @@ mod tests {
                 kind: None,
                 authority: Some("human_stated".into()),
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: Some("Actually floats are fine for billing".into()),
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8323,8 +8425,10 @@ mod tests {
                 kind: None,
                 authority: Some("agent_observed".into()),
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8370,8 +8474,10 @@ mod tests {
                     kind: None,
                     authority: Some("human_stated".into()),
                     rule_effect: None,
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some(auth_prompt.into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -8411,6 +8517,7 @@ mod tests {
                 confidence: None,
                 rule_effect: Some("guide".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: false,
@@ -8645,10 +8752,11 @@ mod tests {
         let (_tmp, mut rt) = test_runtime_for_backend();
         let agent_ctx = ExecutionContext::agent();
 
-        // Seed an unscoped (global) `Verify` guardrail and a path-scoped `Verify` guardrail.
+        // Seed an unscoped (global) semantic `Block` guardrail and a path-scoped semantic `Block` guardrail.
+        let human_seed_ctx = ExecutionContext::human();
         let _ = execute_local_op(
             &mut rt,
-            &agent_ctx,
+            &human_seed_ctx,
             SkillOp::KbRecord {
                 id: Some("rule-r12-global-verify".into()),
                 kind: "rule".into(),
@@ -8656,8 +8764,9 @@ mod tests {
                 body: "Bind to loopback only.".into(),
                 authority: Some("agent_observed".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: true,
@@ -8671,7 +8780,7 @@ mod tests {
 
         let _ = execute_local_op(
             &mut rt,
-            &agent_ctx,
+            &human_seed_ctx,
             SkillOp::KbRecord {
                 id: Some("rule-r12-scoped-verify".into()),
                 kind: "rule".into(),
@@ -8679,8 +8788,9 @@ mod tests {
                 body: "Bind to loopback only.".into(),
                 authority: Some("agent_observed".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: true,
@@ -8692,34 +8802,34 @@ mod tests {
         )
         .expect("seed rule-r12-scoped-verify");
 
-        // --- R12-H1: Unscoped Verify -> unscoped Block MUST be rejected (both freeze_paths=false and true) ---
-        for freeze in [false, true] {
-            let err_unscoped = execute_local_op(
-                &mut rt,
-                &agent_ctx,
-                SkillOp::KbSupersede {
-                    id: "rule-r12-global-verify".into(),
-                    new_id: None,
-                    title: "Bind to loopback only".into(),
-                    body: "Bind to loopback only.".into(),
-                    kind: None,
-                    authority: None,
-                    rule_effect: Some("block".into()),
-                    freeze_paths: freeze,
-                    source_quote: None,
-                    always_include: None,
-                    tags: vec![],
-                    anchors: vec![],
-                },
-            )
-            .expect_err("R12-H1: unscoped Verify -> Block must fail");
-            assert!(
-                err_unscoped.to_string().contains("[fc_monotonic_policy]"),
-                "R12-H1 expected [fc_monotonic_policy] for freeze_paths={freeze}, got: {err_unscoped}"
-            );
-        }
+        // --- R12-H1: Unscoped global Block -> freeze_paths=true with empty anchors MUST be rejected ---
+        let err_unscoped = execute_local_op(
+            &mut rt,
+            &agent_ctx,
+            SkillOp::KbSupersede {
+                id: "rule-r12-global-verify".into(),
+                new_id: None,
+                title: "Bind to loopback only".into(),
+                body: "Bind to loopback only.".into(),
+                kind: None,
+                authority: None,
+                rule_effect: Some("block".into()),
+                freeze_paths: Some(true),
+                release_when: None,
+                source_quote: None,
+                applies_to: vec![],
+                always_include: None,
+                tags: vec![],
+                anchors: vec![],
+            },
+        )
+        .expect_err("R12-H1: unscoped global Block -> freeze_paths=true must fail");
+        assert!(
+            err_unscoped.to_string().contains("[fc_monotonic_policy]"),
+            "R12-H1 expected [fc_monotonic_policy], got: {err_unscoped}"
+        );
 
-        // --- R12-H1: Narrowing global Verify -> path-scoped Block MUST be rejected ---
+        // --- R12-H1: Narrowing global Block -> path-scoped freeze_paths MUST be rejected ---
         let err_narrow_block = execute_local_op(
             &mut rt,
             &agent_ctx,
@@ -8731,14 +8841,16 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: Some("block".into()),
-                freeze_paths: true,
+                freeze_paths: Some(true),
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec!["file:src/lib.rs".into()],
             },
         )
-        .expect_err("R12-H1: narrowing global Verify to path-scoped Block must fail");
+        .expect_err("R12-H1: narrowing global Block to path-scoped freeze_paths must fail");
         assert!(
             err_narrow_block
                 .to_string()
@@ -8758,8 +8870,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8785,8 +8899,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8812,8 +8928,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8840,8 +8958,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: Some("block".into()),
-                freeze_paths: true,
+                freeze_paths: Some(true),
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8868,8 +8988,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: Some("block".into()),
-                freeze_paths: true,
+                freeze_paths: Some(true),
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -8899,8 +9021,10 @@ mod tests {
                     kind: None,
                     authority: None,
                     rule_effect: None,
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some(auth_prompt.into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec![],
                     anchors: vec![],
@@ -8928,8 +9052,9 @@ mod tests {
                 body: "Reject payment webhooks missing a valid HMAC signature.".into(),
                 authority: Some("human_decided".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: Some("Always enforce HMAC verification on payment webhooks.".into()),
                 applies_to: vec![],
                 always_include: true,
@@ -8955,6 +9080,8 @@ mod tests {
                     .into(),
                 source_quote: Some("Should we reanchor or keep rule-hv?".into()),
                 rule_effect: RuleEffect::Guide,
+                freeze_paths: false,
+                release_when: None,
                 always_include: false,
                 tags: vec![],
                 anchors: vec![fc_core::Anchor {
@@ -9106,6 +9233,8 @@ mod tests {
                     body: "Never modify src/lib.rs without explicit global approval.".into(),
                     source_quote: Some("Freeze global vault secrets.".into()),
                     rule_effect: RuleEffect::Block,
+                    freeze_paths: false,
+                    release_when: None,
                     always_include: true,
                     tags: vec![],
                     anchors: vec![fc_core::Anchor {
@@ -9143,6 +9272,7 @@ mod tests {
                     confidence: None,
                     rule_effect: Some("guide".into()),
                     freeze_paths: false,
+                    release_when: None,
                     source_quote: Some(unrelated_prompt.into()),
                     applies_to: vec![],
                     always_include: false,
@@ -9199,6 +9329,7 @@ mod tests {
                     confidence: None,
                     rule_effect: Some("guide".into()),
                     freeze_paths: false,
+                    release_when: None,
                     source_quote: None,
                     applies_to: vec![],
                     always_include: false,
@@ -9249,6 +9380,7 @@ mod tests {
                     confidence: None,
                     rule_effect: Some("guide".into()),
                     freeze_paths: false,
+                    release_when: None,
                     source_quote: Some(override_prompt.into()),
                     applies_to: vec![],
                     always_include: false,
@@ -9273,11 +9405,12 @@ mod tests {
     #[test]
     fn r13_h1_kb_supersede_rejects_additive_guardrail_text_extension_and_allows_verbatim() {
         let (_tmp, mut rt) = test_runtime_for_backend();
+        let human_ctx = ExecutionContext::human();
         let agent_ctx = ExecutionContext::agent();
 
         let _ = execute_local_op(
             &mut rt,
-            &agent_ctx,
+            &human_ctx,
             SkillOp::KbRecord {
                 id: Some("rule-r13-console".into()),
                 kind: "rule".into(),
@@ -9285,8 +9418,9 @@ mod tests {
                 body: "Never use console.log.".into(),
                 authority: Some("agent_observed".into()),
                 confidence: None,
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("block".into()),
                 freeze_paths: false,
+                release_when: None,
                 source_quote: None,
                 applies_to: vec![],
                 always_include: true,
@@ -9310,8 +9444,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -9337,8 +9473,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: None,
-                freeze_paths: false,
+                freeze_paths: None,
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -9365,8 +9503,10 @@ mod tests {
                 kind: None,
                 authority: None,
                 rule_effect: Some("block".into()),
-                freeze_paths: true,
+                freeze_paths: Some(true),
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: None,
                 tags: vec![],
                 anchors: vec![],
@@ -9403,6 +9543,8 @@ mod tests {
                     body: "Never edit src/lib.rs without global approval.".into(),
                     source_quote: Some("Freeze global auth secrets.".into()),
                     rule_effect: RuleEffect::Block,
+                    freeze_paths: false,
+                    release_when: None,
                     always_include: true,
                     tags: vec![],
                     anchors: vec![fc_core::Anchor {
@@ -9537,6 +9679,7 @@ mod tests {
                     confidence: None,
                     rule_effect: None,
                     freeze_paths: false,
+                    release_when: None,
                     source_quote: None,
                     applies_to: vec![],
                     always_include: false,
@@ -9561,8 +9704,10 @@ mod tests {
                     kind: None, // keeps Fact!
                     authority: None,
                     rule_effect: None,
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some(auth_prompt.into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec!["override_global".into(), "kept".into()],
                     anchors: vec![],
@@ -9596,6 +9741,7 @@ mod tests {
                     confidence: None,
                     rule_effect: Some("guide".into()),
                     freeze_paths: false,
+                    release_when: None,
                     source_quote: None,
                     applies_to: vec![],
                     always_include: false,
@@ -9618,8 +9764,10 @@ mod tests {
                     kind: Some("rule".into()),
                     authority: None,
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: None,
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec!["override_global".into(), "draft".into()],
                     anchors: vec![],
@@ -9652,8 +9800,10 @@ mod tests {
                     kind: Some("rule".into()),
                     authority: Some("human_decided".into()),
                     rule_effect: Some("guide".into()),
-                    freeze_paths: false,
+                    freeze_paths: None,
+                    release_when: None,
                     source_quote: Some(auth_prompt.into()),
+                    applies_to: vec![],
                     always_include: None,
                     tags: vec!["override_global".into()],
                     anchors: vec![],
@@ -9668,5 +9818,167 @@ mod tests {
                 "R13-H7 positive control must preserve override_global on authorized Rule supersede: {sup_rule_ok}"
             );
         }
+    }
+
+    #[test]
+    fn guardrails_v2_mcp_session_binding_kills_self_lock_and_lifts_watchlist_gate() {
+        let _ambient = crate::runtime::push_ambient_session_id_override(None);
+        let (_tmp, mut rt) = test_runtime_for_backend();
+        let mcp_ctx = ExecutionContext::mcp(CallerOrigin::Agent);
+
+        // 1. Unverified agent trying to create a permanent `block` guardrail MUST coerce to `warn`
+        //    with [fc_provenance] instead of self-locking!
+        let unverified_block = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({
+                "entry": {
+                    "id": "rule-unverified-block",
+                    "kind": "rule",
+                    "title": "Self-imposed check",
+                    "body": "Avoid direct deploys.",
+                    "rule_effect": "block",
+                    "applies_to": ["action:prod_deploy"]
+                }
+            }),
+        )
+        .expect("unverified agent block coerces cleanly to warn");
+        assert_eq!(
+            unverified_block["recorded_entries"][0]["rule_effect"],
+            "warn"
+        );
+        assert!(
+            unverified_block["notes"].as_array().is_some_and(|n| n
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("[fc_provenance]")))),
+            "expected [fc_provenance] coercion note: {unverified_block}"
+        );
+
+        // 2. Unverified agent `gate` records as `agent_observed` + `gate` and is NOT self-locked
+        //    (agent can withdraw it cleanly without trapping itself).
+        let agent_gate = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({
+                "entry": {
+                    "id": "gate-agent-temp",
+                    "kind": "decision",
+                    "title": "Agent temporary hold",
+                    "body": "Hold deploy until local build passes.",
+                    "rule_effect": "gate",
+                    "release_when": "Local build passes",
+                    "applies_to": ["action:prod_deploy"]
+                }
+            }),
+        )
+        .expect("record agent gate");
+        assert_eq!(agent_gate["recorded_entries"][0]["rule_effect"], "gate");
+        assert_eq!(
+            agent_gate["recorded_entries"][0]["authority"],
+            "agent_observed"
+        );
+        let wd_agent_gate = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({ "withdraw_id": "gate-agent-temp" }),
+        )
+        .expect("agent_observed gate must NOT self-lock on withdraw");
+        assert_eq!(
+            wd_agent_gate["withdrawn_entries"][0]["entry"]["status"],
+            "withdrawn"
+        );
+
+        // 3. Shared stdio MCP (`ExecutionContext::mcp`) resolves unambiguous recent hook session
+        //    from `prompt_log` even with NO ambient session env var!
+        let hold_prompt = "Hold production Cloudflare launch until domain name is selected";
+        rt.store
+            .record_prompt(Some("sess-watchlist"), hold_prompt)
+            .expect("record watchlist hold prompt");
+        let recorded_gate = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({
+                "entry": {
+                    "id": "gate-watchlist-launch",
+                    "kind": "decision",
+                    "authority": "human_decided",
+                    "title": "Hold production Cloudflare launch until domain name is selected",
+                    "body": "Do not deploy Watchlist to Cloudflare production or run remote D1 writes until domain name is selected.",
+                    "source_quote": hold_prompt,
+                    "rule_effect": "gate",
+                    "release_when": "User selects domain name and approves Cloudflare launch",
+                    "applies_to": ["action:prod_deploy", "action:remote_db_write"]
+                }
+            }),
+        )
+        .expect("shared MCP must authenticate live human prompt from prompt_log");
+        assert_eq!(
+            recorded_gate["recorded_entries"][0]["authority"],
+            "human_decided"
+        );
+        assert_eq!(recorded_gate["recorded_entries"][0]["rule_effect"], "gate");
+        assert_eq!(
+            recorded_gate["recorded_entries"][0]["release_when"],
+            "User selects domain name and approves Cloudflare launch"
+        );
+
+        // Unapproved agent withdrawal of human_decided Gate MUST fail!
+        let blocked_wd = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({ "withdraw_id": "gate-watchlist-launch" }),
+        )
+        .expect_err("human_decided gate must not be withdrawn before human authorizes lift");
+        assert!(blocked_wd.to_string().contains("[fc_provenance]"));
+
+        // 4. Negative control: 2 concurrent recent sessions MUST fail closed on MCP fallback!
+        rt.store
+            .record_prompt(
+                Some("sess-watchlist"),
+                "Go ahead and withdraw gate-watchlist-launch now",
+            )
+            .expect("record lift prompt");
+        rt.store
+            .record_prompt(Some("sess-concurrent-other"), "Working in sibling chat")
+            .expect("record sibling session prompt");
+        let ambig_err = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({ "withdraw_id": "gate-watchlist-launch" }),
+        )
+        .expect_err("2 concurrent recent sessions must fail closed when session_id omitted");
+        assert!(ambig_err.to_string().contains("[fc_provenance]"));
+
+        // Explicit `session_id` disambiguates and withdraws cleanly!
+        let lifted = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({
+                "session_id": "sess-watchlist",
+                "withdraw_id": "gate-watchlist-launch"
+            }),
+        )
+        .expect("explicit session_id matching active prompt_log must lift gate");
+        assert_eq!(
+            lifted["withdrawn_entries"][0]["entry"]["status"],
+            "withdrawn"
+        );
+
+        // 5. Unknown `action:` preset is rejected with a clear error listing valid presets.
+        let bad_preset = execute_batch_op(
+            &mut rt,
+            &mcp_ctx,
+            &json!({
+                "entry": {
+                    "kind": "rule",
+                    "title": "Bad preset",
+                    "body": "Bad preset test.",
+                    "rule_effect": "warn",
+                    "applies_to": ["action:not_a_real_preset"]
+                }
+            }),
+        )
+        .expect_err("unknown action preset must fail cleanly");
+        assert!(bad_preset.to_string().contains("prod_deploy"));
     }
 }

@@ -462,17 +462,17 @@ impl DefaultBackendSlot<'_> {
             .map(|rt| rt.config.workspace.store_dir.clone())
     }
 
-    fn execute(&mut self, ctx: ExecutionContext, op: SkillOp) -> Result<Value, CliError> {
+    fn execute(&mut self, ctx: &ExecutionContext, op: SkillOp) -> Result<Value, CliError> {
         match self {
             Self::BorrowedLocal(rt) => {
                 rt.sync_projection_on_open()?;
-                Ok(execute_local_op(rt, &ctx, op)?.into_json())
+                Ok(execute_local_op(rt, ctx, op)?.into_json())
             }
             Self::Owned(b) => {
                 if let AnyBackend::Local(lb) = b.as_mut() {
                     lb.runtime.sync_projection_on_open()?;
                 }
-                Ok(b.execute(&ctx, op)?.into_json())
+                Ok(b.execute(ctx, op)?.into_json())
             }
             Self::UnboundPluginDir(_) => Err(CliError::Usage(
                 "workspace is not bound to a project directory".into(),
@@ -876,7 +876,7 @@ impl<'a> McpSessionState<'a> {
 
     fn execute_default(
         &mut self,
-        ctx: ExecutionContext,
+        ctx: &ExecutionContext,
         op: SkillOp,
     ) -> Result<(Value, Option<PathBuf>), CliError> {
         self.ensure_default_fresh()?;
@@ -1015,7 +1015,7 @@ impl<'a> McpSessionState<'a> {
     fn execute_for_cwd(
         &mut self,
         raw_cwd: &str,
-        ctx: ExecutionContext,
+        ctx: &ExecutionContext,
         op: SkillOp,
     ) -> Result<(Value, Option<PathBuf>), CliError> {
         if raw_cwd.is_empty() || raw_cwd.chars().all(char::is_whitespace) {
@@ -1091,7 +1091,7 @@ impl<'a> McpSessionState<'a> {
             }
             AnyBackend::Remote(_) => None,
         };
-        let val = backend.execute(&ctx, op)?.into_json();
+        let val = backend.execute(ctx, op)?.into_json();
         Ok((val, store_dir))
     }
 }
@@ -1555,7 +1555,7 @@ fn dispatch_rpc_request_session(
                 Err(e) => Err(e),
                 Ok(op) => {
                     if let Some(raw_cwd) = explicit_cwd {
-                        state.execute_for_cwd(raw_cwd, ctx, op)
+                        state.execute_for_cwd(raw_cwd, &ctx, op)
                     } else if let Some((failed_root, bind_err)) = state.default_slot.bind_error() {
                         Err(CliError::Usage(format!(
                             "Active workspace root '{}' failed to bind ({bind_err}); fix its configuration or pass explicit `cwd` for a valid workspace.",
@@ -1565,7 +1565,7 @@ fn dispatch_rpc_request_session(
                         && !tool_allowed_without_cwd_in_global_plugin_mode(tool_name, args)
                     {
                         if let Some(inferred) = state.infer_root_from_tool_args(args) {
-                            state.execute_for_cwd(&inferred.to_string_lossy(), ctx, op)
+                            state.execute_for_cwd(&inferred.to_string_lossy(), &ctx, op)
                         } else {
                             let roots_list = state
                                 .workspace_roots
@@ -1604,9 +1604,9 @@ fn dispatch_rpc_request_session(
                             crate::hooks::infer_git_repo_from_mcp_args(&ambient_root, args)
                                 .or_else(crate::hooks::lookup_ambient_session_repo_redirect_for_mcp)
                     {
-                        state.execute_for_cwd(&redirected.to_string_lossy(), ctx, op)
+                        state.execute_for_cwd(&redirected.to_string_lossy(), &ctx, op)
                     } else if state.default_slot.descriptor().is_some() {
-                        state.execute_default(ctx, op)
+                        state.execute_default(&ctx, op)
                     } else {
                         // Global unbound plugin-dir mode calling `fc_doctor` or `fc_status(mode='portfolio')`
                         // without `cwd`: answer read-only diagnostics directly without opening/creating a

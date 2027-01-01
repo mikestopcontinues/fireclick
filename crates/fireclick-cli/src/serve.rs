@@ -1504,7 +1504,7 @@ fn run_code_in_subprocess(
     exe: &Path,
     ws_root: &Path,
     grant_is_admin: bool,
-    exec_ctx: ExecutionContext,
+    exec_ctx: &ExecutionContext,
     code: &str,
 ) -> Result<Result<crate::ops::SkillOut, String>, String> {
     use std::io::{Read as _, Write as _};
@@ -1696,7 +1696,7 @@ async fn handle_space_op(
             {
                 let ws_root = rt.config.workspace.workspace_root.clone();
                 let outcome =
-                    run_code_in_subprocess(&exe, &ws_root, grant.is_admin, exec_ctx, code);
+                    run_code_in_subprocess(&exe, &ws_root, grant.is_admin, &exec_ctx, code);
                 if matches!(outcome, Ok(Ok(_))) {
                     let _ = rt.sync_projection_on_open();
                 }

@@ -379,7 +379,11 @@ impl KnowledgeStore {
                         }
                     }
                 }
-                TargetKind::File | TargetKind::SessionTurn => {}
+                TargetKind::File
+                | TargetKind::SessionTurn
+                | TargetKind::Command
+                | TargetKind::Action
+                | TargetKind::Tool => {}
             }
         }
         Ok(snaps)
@@ -728,7 +732,11 @@ impl KnowledgeStore {
                         }
                     }
                 }
-                TargetKind::File | TargetKind::SessionTurn => {}
+                TargetKind::File
+                | TargetKind::SessionTurn
+                | TargetKind::Command
+                | TargetKind::Action
+                | TargetKind::Tool => {}
             }
         }
 
@@ -1505,7 +1513,11 @@ impl KnowledgeStore {
                                     .or_default()
                                     .push(task_node.clone());
                             }
-                            TargetKind::File | TargetKind::SessionTurn => {}
+                            TargetKind::File
+                            | TargetKind::SessionTurn
+                            | TargetKind::Command
+                            | TargetKind::Action
+                            | TargetKind::Tool => {}
                         }
                     }
                 }
@@ -1794,7 +1806,11 @@ fn is_task_ready(
                         && (!entry.open_decision || valid_horizon_ids.contains(&entry.id)) => {}
                 _ => return false,
             },
-            TargetKind::File | TargetKind::SessionTurn => {}
+            TargetKind::File
+            | TargetKind::SessionTurn
+            | TargetKind::Command
+            | TargetKind::Action
+            | TargetKind::Tool => {}
         }
     }
     true

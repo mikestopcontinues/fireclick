@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use fc_ai::{evaluate_diff_guardrails, should_extract_turn};
+use fc_ai::{evaluate_command_guardrails, evaluate_diff_guardrails, should_extract_turn};
+#[cfg(test)]
+use fc_core::EntryKind;
 use fc_core::{
-    AnchorKind, Entry, EntryKind, Layer, Link, LinkRelation, LlmMode, NewSession, RuleEffect,
-    TargetKind, TurnInput, glob_matches, normalize_rel_path, parse_transcript_jsonl,
+    Entry, Layer, Link, LinkRelation, LlmMode, NewSession, RuleEffect, TargetKind, TurnInput,
+    glob_matches, normalize_rel_path, parse_transcript_jsonl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,9 +59,8 @@ use self::guardrails::{
     extract_shell_command_if_shell_tool, extract_tool_workdir, handle_post_tool_use,
     handle_pre_tool_use, inspect_tool_workspace_paths, is_mutating_file_tool,
     is_posix_env_var_name, resolve_path_kernel_like, resolve_sibling_worktree_paths,
-    rule_matches_path, shell_command_has_unanchored_operands,
-    shell_command_mutates_fireclick_config, shell_tool_response_failed,
-    snapshot_fireclick_config_hashes, split_shell_items,
+    shell_command_has_unanchored_operands, shell_command_mutates_fireclick_config,
+    shell_tool_response_failed, snapshot_fireclick_config_hashes, split_shell_items,
 };
 use self::remote_bridge::{
     append_remote_sync_error_log, apply_remote_brief_delta, drain_remote_outbox_for_cfg,

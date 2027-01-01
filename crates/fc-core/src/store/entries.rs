@@ -27,6 +27,10 @@ impl KnowledgeStore {
             .source_quote
             .map(|q| redact_secrets(q.trim()))
             .filter(|q| !q.is_empty());
+        let release_when = input
+            .release_when
+            .map(|r| redact_secrets(r.trim()))
+            .filter(|r| !r.is_empty());
 
         let tx = self.savepoint()?;
         let (id, created_at, updated_at) = if let Some(explicit) = input
@@ -39,7 +43,7 @@ impl KnowledgeStore {
                     "SELECT id, scope_kind, scope_id, kind, status, authority,
                             title, body, source_quote, rule_effect, always_include,
                             tags_json, anchors_json, links_json, supersedes_id,
-                            open_decision, created_at, updated_at
+                            open_decision, created_at, updated_at, freeze_paths, release_when
                      FROM entries
                      WHERE id = ?1",
                     params![explicit],
@@ -60,7 +64,7 @@ impl KnowledgeStore {
                         prev.id
                     )));
                 }
-                if matches!(prev.rule_effect, RuleEffect::Block | RuleEffect::Verify) {
+                if prev.is_locked_guardrail() {
                     return Err(CoreError::InvalidArgument(format!(
                         "[fc_monotonic_policy] Cannot overwrite existing protected `{}` guardrail '{}' via record; use human-authorized supersede.",
                         prev.rule_effect.as_str(),
@@ -97,6 +101,8 @@ impl KnowledgeStore {
             body,
             source_quote,
             rule_effect: input.rule_effect,
+            freeze_paths: input.freeze_paths,
+            release_when,
             always_include: input.always_include,
             tags,
             anchors: input.anchors,
@@ -129,6 +135,10 @@ impl KnowledgeStore {
             .source_quote
             .map(|q| redact_secrets(q.trim()))
             .filter(|q| !q.is_empty());
+        let release_when = input
+            .release_when
+            .map(|r| redact_secrets(r.trim()))
+            .filter(|r| !r.is_empty());
 
         let tx = self.savepoint()?;
         let ts = next_timestamp_rfc3339();
@@ -167,6 +177,8 @@ impl KnowledgeStore {
             body,
             source_quote,
             rule_effect: input.rule_effect,
+            freeze_paths: input.freeze_paths,
+            release_when,
             always_include: input.always_include,
             tags,
             anchors: input.anchors,
@@ -187,12 +199,14 @@ impl KnowledgeStore {
                 id, scope_kind, scope_id, kind, status, authority,
                 title, body, source_quote, rule_effect, always_include,
                 tags_json, anchors_json, links_json, supersedes_id,
-                open_decision, content_hash, created_at, updated_at
+                open_decision, content_hash, created_at, updated_at,
+                freeze_paths, release_when
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19
+                ?16, ?17, ?18, ?19,
+                ?20, ?21
             )",
             params![
                 entry.id,
@@ -214,6 +228,8 @@ impl KnowledgeStore {
                 new_hash,
                 entry.created_at,
                 entry.updated_at,
+                i32::from(entry.freeze_paths),
+                entry.release_when,
             ],
         )?;
 
@@ -255,7 +271,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1 AND status = 'active'",
                 params![id],
@@ -345,7 +361,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![superseded_id],
@@ -369,6 +385,18 @@ impl KnowledgeStore {
         let effective_kind = overrides.kind.unwrap_or(old.kind);
         let effective_authority = overrides.authority.unwrap_or(old.authority);
         let effective_rule_effect = overrides.rule_effect.unwrap_or(old.rule_effect);
+        let effective_freeze_paths = overrides.freeze_paths.unwrap_or(old.freeze_paths);
+        let effective_release_when = match overrides.release_when {
+            Some(raw) => {
+                let cleaned = redact_secrets(raw.trim());
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            }
+            None => old.release_when.clone(),
+        };
         let effective_scope = overrides.scope.unwrap_or_else(|| old.scope.clone());
 
         let override_quote = overrides
@@ -440,42 +468,55 @@ impl KnowledgeStore {
                     "[fc_provenance] Refused superseding `human_stated` entry '{superseded_id}' without authenticated human authorization."
                 )));
             }
-            if rule_effect_rank(effective_rule_effect) < rule_effect_rank(old.rule_effect) {
-                return Err(CoreError::InvalidArgument(format!(
-                    "[fc_monotonic_policy] Refused relaxing active `{}` guardrail '{superseded_id}' down to `{}` without an authenticated human session prompt quote: rule tightenings apply immediately, while relaxations require live human provenance or `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
-                    old.rule_effect.as_str(),
-                    effective_rule_effect.as_str()
-                )));
-            }
-            if old.kind == EntryKind::Rule
-                && effective_kind != EntryKind::Rule
-                && matches!(old.rule_effect, RuleEffect::Verify | RuleEffect::Block)
-            {
-                return Err(CoreError::InvalidArgument(format!(
-                    "[fc_monotonic_policy] Refused reclassifying active `{}` rule '{superseded_id}' from `rule` to `{}` without an authenticated human session prompt quote: keep '{superseded_id}' as a rule or open a decision via `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
-                    old.rule_effect.as_str(),
-                    effective_kind.as_str()
-                )));
-            }
-            if matches!(old.rule_effect, RuleEffect::Verify | RuleEffect::Block) {
+            if old.is_locked_guardrail() {
+                if rule_effect_rank(effective_rule_effect) < rule_effect_rank(old.rule_effect) {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "[fc_monotonic_policy] Refused relaxing active `{}` guardrail '{superseded_id}' down to `{}` without an authenticated human session prompt quote: rule tightenings apply immediately, while relaxations require live human provenance or `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
+                        old.rule_effect.as_str(),
+                        effective_rule_effect.as_str()
+                    )));
+                }
+                if old.kind == EntryKind::Rule && effective_kind != EntryKind::Rule {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "[fc_monotonic_policy] Refused reclassifying active `{}` rule '{superseded_id}' from `rule` to `{}` without an authenticated human session prompt quote: keep '{superseded_id}' as a rule or open a decision via `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
+                        old.rule_effect.as_str(),
+                        effective_kind.as_str()
+                    )));
+                }
+                if old.freeze_paths && !effective_freeze_paths {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "[fc_monotonic_policy] Refused disabling `freeze_paths` on active `{}` guardrail '{superseded_id}' without authenticated human authorization.",
+                        old.rule_effect.as_str()
+                    )));
+                }
+                if effective_release_when != old.release_when {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "[fc_monotonic_policy] Refused modifying `release_when` criteria on active `{}` guardrail '{superseded_id}' without authenticated human authorization.",
+                        old.rule_effect.as_str()
+                    )));
+                }
+
                 let existing_anchor_paths = normalized_anchor_path_set(&old.anchors);
-                let existing_applies_to = normalized_applies_to_path_set(&old.links);
-                let old_is_global_verify = old.rule_effect == RuleEffect::Verify
-                    && existing_anchor_paths.is_empty()
-                    && existing_applies_to.is_empty();
+                let existing_applies_to_files = normalized_applies_to_path_set(&old.links);
+                let existing_applies_to_ops = normalized_applies_to_op_set(&old.links);
+                let old_is_global = existing_anchor_paths.is_empty()
+                    && existing_applies_to_files.is_empty()
+                    && existing_applies_to_ops.is_empty();
                 let effective_anchors = overrides.anchors.as_deref().unwrap_or(&old.anchors);
                 let effective_links = overrides.links.as_deref().unwrap_or(&old.links);
-                let new_has_scope = !normalized_anchor_path_set(effective_anchors).is_empty()
+                let new_has_path_scope = !normalized_anchor_path_set(effective_anchors).is_empty()
                     || !normalized_applies_to_path_set(effective_links).is_empty();
 
-                if old_is_global_verify && effective_rule_effect == RuleEffect::Block {
-                    if !new_has_scope {
+                if old_is_global && !old.freeze_paths && effective_freeze_paths {
+                    if !new_has_path_scope {
                         return Err(CoreError::InvalidArgument(format!(
-                            "[fc_monotonic_policy] Refused promoting unscoped global `verify` guardrail '{superseded_id}' to unscoped `block` (empty anchors/links would drop global coverage to zero paths)."
+                            "[fc_monotonic_policy] Refused converting unscoped global `{}` guardrail '{superseded_id}' to `freeze_paths=true` with empty anchors/links (would drop global coverage to zero paths).",
+                            old.rule_effect.as_str()
                         )));
                     }
                     return Err(CoreError::InvalidArgument(format!(
-                        "[fc_monotonic_policy] Refused narrowing unscoped global `verify` guardrail '{superseded_id}' into path-scoped `block` without authenticated human authorization (would drop coverage on all other paths)."
+                        "[fc_monotonic_policy] Refused narrowing unscoped global `{}` guardrail '{superseded_id}' into path-frozen scope without authenticated human authorization (would drop coverage on all other paths).",
+                        old.rule_effect.as_str()
                     )));
                 }
 
@@ -495,15 +536,17 @@ impl KnowledgeStore {
                     }
                 }
                 if let Some(ref new_links) = overrides.links {
-                    let new_applies_to = normalized_applies_to_path_set(new_links);
-                    let narrows_global_links = existing_anchor_paths.is_empty()
-                        && existing_applies_to.is_empty()
-                        && !new_applies_to.is_empty();
-                    let strips_applies_to = !existing_applies_to.is_empty()
-                        && !existing_applies_to.is_subset(&new_applies_to);
-                    if narrows_global_links || strips_applies_to {
+                    let new_applies_to_files = normalized_applies_to_path_set(new_links);
+                    let new_applies_to_ops = normalized_applies_to_op_set(new_links);
+                    let narrows_global_links = old_is_global
+                        && (!new_applies_to_files.is_empty() || !new_applies_to_ops.is_empty());
+                    let strips_applies_to_files = !existing_applies_to_files.is_empty()
+                        && !existing_applies_to_files.is_subset(&new_applies_to_files);
+                    let strips_applies_to_ops = !existing_applies_to_ops.is_empty()
+                        && !existing_applies_to_ops.is_subset(&new_applies_to_ops);
+                    if narrows_global_links || strips_applies_to_files || strips_applies_to_ops {
                         return Err(CoreError::InvalidArgument(format!(
-                            "[fc_monotonic_policy] Refused narrowing or stripping guarded `applies_to` file links on active `{}` guardrail '{superseded_id}' via `supersede` without authenticated human authorization.",
+                            "[fc_monotonic_policy] Refused narrowing or stripping guarded `applies_to` links on active `{}` guardrail '{superseded_id}' via `supersede` without authenticated human authorization.",
                             old.rule_effect.as_str()
                         )));
                     }
@@ -543,7 +586,7 @@ impl KnowledgeStore {
                     "SELECT id, scope_kind, scope_id, kind, status, authority,
                             title, body, source_quote, rule_effect, always_include,
                             tags_json, anchors_json, links_json, supersedes_id,
-                            open_decision, created_at, updated_at
+                            open_decision, created_at, updated_at, freeze_paths, release_when
                      FROM entries
                      WHERE id = ?1",
                     params![eid],
@@ -614,6 +657,8 @@ impl KnowledgeStore {
             body,
             source_quote: effective_quote,
             rule_effect: effective_rule_effect,
+            freeze_paths: effective_freeze_paths,
+            release_when: effective_release_when,
             always_include: overrides.always_include.unwrap_or(old.always_include),
             tags: inherited_tags,
             anchors: overrides.anchors.unwrap_or_else(|| old.anchors.clone()),
@@ -657,13 +702,15 @@ impl KnowledgeStore {
                      open_decision = ?15,
                      content_hash = ?16,
                      created_at = ?17,
-                     updated_at = ?18
-                 WHERE id = ?19
-                   AND status = ?20
-                   AND authority = ?21
-                   AND rule_effect = ?22
-                   AND updated_at = ?23
-                   AND content_hash = ?24",
+                     updated_at = ?18,
+                     freeze_paths = ?19,
+                     release_when = ?20
+                 WHERE id = ?21
+                   AND status = ?22
+                   AND authority = ?23
+                   AND rule_effect = ?24
+                   AND updated_at = ?25
+                   AND content_hash = ?26",
                 params![
                     new_entry.scope.kind.as_str(),
                     new_entry.scope.id,
@@ -683,6 +730,8 @@ impl KnowledgeStore {
                     new_hash,
                     new_entry.created_at,
                     new_entry.updated_at,
+                    i32::from(new_entry.freeze_paths),
+                    new_entry.release_when,
                     old.id,
                     old.status.as_str(),
                     old.authority.as_str(),
@@ -767,8 +816,10 @@ impl KnowledgeStore {
                          open_decision = ?15,
                          content_hash = ?16,
                          created_at = ?17,
-                         updated_at = ?18
-                     WHERE id = ?19 AND status != 'active' AND updated_at = ?20",
+                         updated_at = ?18,
+                         freeze_paths = ?19,
+                         release_when = ?20
+                     WHERE id = ?21 AND status != 'active' AND updated_at = ?22",
                     params![
                         new_entry.scope.kind.as_str(),
                         new_entry.scope.id,
@@ -788,6 +839,8 @@ impl KnowledgeStore {
                         new_hash,
                         new_entry.created_at,
                         new_entry.updated_at,
+                        i32::from(new_entry.freeze_paths),
+                        new_entry.release_when,
                         dest.id,
                         dest.updated_at,
                     ],
@@ -816,12 +869,14 @@ impl KnowledgeStore {
                         id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, content_hash, created_at, updated_at
+                        open_decision, content_hash, created_at, updated_at,
+                        freeze_paths, release_when
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10, ?11,
                         ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18, ?19
+                        ?16, ?17, ?18, ?19,
+                        ?20, ?21
                     )",
                     params![
                         new_entry.id,
@@ -843,6 +898,8 @@ impl KnowledgeStore {
                         new_hash,
                         new_entry.created_at,
                         new_entry.updated_at,
+                        i32::from(new_entry.freeze_paths),
+                        new_entry.release_when,
                     ],
                 )?;
                 tx.execute("DELETE FROM entry_fts WHERE id = ?1", params![new_entry.id])?;
@@ -881,7 +938,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![winner_id],
@@ -896,7 +953,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![loser_id],
@@ -1022,7 +1079,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![winner.id],
@@ -1055,7 +1112,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![entry_id],
@@ -1200,7 +1257,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![id],
@@ -1230,10 +1287,7 @@ impl KnowledgeStore {
 
         if enforce_agent_monotonic_policy
             && !verified_for_this_version
-            && (matches!(
-                entry.authority,
-                Authority::HumanDecided | Authority::HumanStated
-            ) || matches!(entry.rule_effect, RuleEffect::Block | RuleEffect::Verify))
+            && (entry.is_human_protected() || entry.is_locked_guardrail())
         {
             return Err(CoreError::InvalidArgument(format!(
                 "[fc_provenance] Refused withdrawing protected entry '{id}' ({}/{}) without authenticated human authorization.",
@@ -1294,7 +1348,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![id],
@@ -1315,7 +1369,7 @@ impl KnowledgeStore {
             "SELECT id, scope_kind, scope_id, kind, status, authority,
                     title, body, source_quote, rule_effect, always_include,
                     tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at
+                    open_decision, created_at, updated_at, freeze_paths, release_when
              FROM entries
              WHERE id = ?1",
         )?;
@@ -1337,7 +1391,7 @@ impl KnowledgeStore {
             "SELECT id, scope_kind, scope_id, kind, status, authority,
                     title, body, source_quote, rule_effect, always_include,
                     tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at
+                    open_decision, created_at, updated_at, freeze_paths, release_when
              FROM entries
              WHERE status = 'active'
              ORDER BY id ASC",
@@ -1346,17 +1400,17 @@ impl KnowledgeStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
-    /// Fast indexed lookup returning only active `RuleEffect::Block` and `RuleEffect::Verify`
-    /// guardrail entries (avoids deserializing facts, decisions, and advisory guide rules on every
-    /// `PreToolUse` hook).
+    /// Fast indexed lookup returning only active `RuleEffect::Block`, `RuleEffect::Gate`, and
+    /// `RuleEffect::Warn` guardrail entries (avoids deserializing facts, decisions, and guide
+    /// rules on every `PreToolUse` hook).
     pub fn list_active_guardrail_rules(&self) -> CoreResult<Vec<Entry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, scope_kind, scope_id, kind, status, authority,
                     title, body, source_quote, rule_effect, always_include,
                     tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at
+                    open_decision, created_at, updated_at, freeze_paths, release_when
              FROM entries
-             WHERE status = 'active' AND rule_effect IN ('block', 'verify')
+             WHERE status = 'active' AND rule_effect IN ('block', 'gate', 'warn')
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], row_to_entry)?;
@@ -1412,7 +1466,7 @@ impl KnowledgeStore {
             "SELECT id, scope_kind, scope_id, kind, status, authority,
                     title, body, source_quote, rule_effect, always_include,
                     tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at
+                    open_decision, created_at, updated_at, freeze_paths, release_when
              FROM entries
              ORDER BY id ASC",
         )?;
@@ -1430,6 +1484,8 @@ impl KnowledgeStore {
             body: input.body,
             source_quote: input.source_quote,
             rule_effect: RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: input.tags,
             anchors: input.anchors,
@@ -1462,7 +1518,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![id],
@@ -1615,7 +1671,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![id],
@@ -1724,7 +1780,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE status = 'active'
                    AND kind = 'decision'
@@ -1769,7 +1825,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE status = 'active'",
             )?;
@@ -1801,7 +1857,7 @@ impl KnowledgeStore {
                         "SELECT id, scope_kind, scope_id, kind, status, authority,
                                 title, body, source_quote, rule_effect, always_include,
                                 tags_json, anchors_json, links_json, supersedes_id,
-                                open_decision, created_at, updated_at
+                                open_decision, created_at, updated_at, freeze_paths, release_when
                          FROM entries
                          WHERE id = ?1",
                         params![cand.base_id],
@@ -1840,6 +1896,12 @@ impl KnowledgeStore {
                     strip_override_global_tags(&mut tags);
                 }
 
+                let release_when = cand
+                    .entry
+                    .release_when
+                    .as_deref()
+                    .map(|r| redact_secrets(r.trim()))
+                    .filter(|r| !r.is_empty());
                 let entry = Entry {
                     id: entry_id,
                     scope: cand.entry.scope.clone(),
@@ -1850,6 +1912,8 @@ impl KnowledgeStore {
                     body,
                     source_quote,
                     rule_effect: cand.entry.rule_effect,
+                    freeze_paths: cand.entry.freeze_paths,
+                    release_when,
                     always_include: cand.entry.always_include,
                     tags,
                     anchors: cand.entry.anchors.clone(),
@@ -1870,12 +1934,14 @@ impl KnowledgeStore {
                         id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, content_hash, created_at, updated_at
+                        open_decision, content_hash, created_at, updated_at,
+                        freeze_paths, release_when
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10, ?11,
                         ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18, ?19
+                        ?16, ?17, ?18, ?19,
+                        ?20, ?21
                     )",
                     params![
                         entry.id,
@@ -1897,6 +1963,8 @@ impl KnowledgeStore {
                         new_hash,
                         entry.created_at,
                         entry.updated_at,
+                        i32::from(entry.freeze_paths),
+                        entry.release_when,
                     ],
                 )?;
 
@@ -1978,7 +2046,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![id],
@@ -2007,9 +2075,7 @@ impl KnowledgeStore {
         }
 
         if enforce_agent_monotonic_policy && !verified_human_authorization {
-            if existing.authority == Authority::HumanDecided
-                || matches!(existing.rule_effect, RuleEffect::Block | RuleEffect::Verify)
-            {
+            if existing.authority == Authority::HumanDecided || existing.is_locked_guardrail() {
                 return Err(CoreError::InvalidArgument(format!(
                     "[fc_monotonic_policy] Refused mutating protected decision '{id}' via pre-answer without verified human authorization."
                 )));
@@ -2169,7 +2235,7 @@ pub(super) fn clear_contradictions_referencing_in_tx(
         "SELECT id, scope_kind, scope_id, kind, status, authority,
                 title, body, source_quote, rule_effect, always_include,
                 tags_json, anchors_json, links_json, supersedes_id,
-                open_decision, created_at, updated_at
+                open_decision, created_at, updated_at, freeze_paths, release_when
          FROM entries
          WHERE status = 'active'
            AND id <> ?1
@@ -2263,17 +2329,25 @@ pub(crate) fn upsert_entry_in_tx(
     let anchors_json = serde_json::to_string(&entry.anchors)?;
     let links_json = serde_json::to_string(&entry.links)?;
 
+    let release_when = entry
+        .release_when
+        .as_deref()
+        .map(|r| redact_secrets(r.trim()))
+        .filter(|r| !r.is_empty());
+
     tx.execute(
         "INSERT INTO entries (
             id, scope_kind, scope_id, kind, status, authority,
             title, body, source_quote, rule_effect, always_include,
             tags_json, anchors_json, links_json, supersedes_id,
-            open_decision, content_hash, created_at, updated_at
+            open_decision, content_hash, created_at, updated_at,
+            freeze_paths, release_when
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15,
-            ?16, ?17, ?18, ?19
+            ?16, ?17, ?18, ?19,
+            ?20, ?21
         )
         ON CONFLICT(id) DO UPDATE SET
             scope_kind = excluded.scope_kind,
@@ -2293,7 +2367,9 @@ pub(crate) fn upsert_entry_in_tx(
             open_decision = excluded.open_decision,
             content_hash = excluded.content_hash,
             created_at = excluded.created_at,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            freeze_paths = excluded.freeze_paths,
+            release_when = excluded.release_when",
         params![
             entry.id,
             entry.scope.kind.as_str(),
@@ -2314,6 +2390,8 @@ pub(crate) fn upsert_entry_in_tx(
             new_hash,
             entry.created_at,
             entry.updated_at,
+            i32::from(entry.freeze_paths),
+            release_when,
         ],
     )?;
 
@@ -2377,6 +2455,21 @@ fn normalized_applies_to_path_set(links: &[Link]) -> BTreeSet<String> {
         .filter(|l| l.relation == LinkRelation::AppliesTo && l.target_kind == TargetKind::File)
         .map(|l| normalize_rel_path(&l.target_ref))
         .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn normalized_applies_to_op_set(links: &[Link]) -> BTreeSet<(TargetKind, String)> {
+    links
+        .iter()
+        .filter(|l| {
+            l.relation == LinkRelation::AppliesTo
+                && matches!(
+                    l.target_kind,
+                    TargetKind::Command | TargetKind::Action | TargetKind::Tool
+                )
+        })
+        .map(|l| (l.target_kind, l.target_ref.trim().to_ascii_lowercase()))
+        .filter(|(_, r)| !r.is_empty())
         .collect()
 }
 

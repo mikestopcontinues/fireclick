@@ -118,6 +118,7 @@ pub enum SkillOp {
         confidence: Option<String>,
         rule_effect: Option<String>,
         freeze_paths: bool,
+        release_when: Option<String>,
         source_quote: Option<String>,
         applies_to: Vec<String>,
         always_include: bool,
@@ -134,8 +135,10 @@ pub enum SkillOp {
         kind: Option<String>,
         authority: Option<String>,
         rule_effect: Option<String>,
-        freeze_paths: bool,
+        freeze_paths: Option<bool>,
+        release_when: Option<String>,
         source_quote: Option<String>,
+        applies_to: Vec<String>,
         always_include: Option<bool>,
         tags: Vec<String>,
         anchors: Vec<String>,
@@ -459,6 +462,7 @@ impl SkillOp {
                 confidence,
                 rule_effect,
                 freeze_paths,
+                release_when,
                 source_quote,
                 applies_to,
                 always_include,
@@ -476,6 +480,7 @@ impl SkillOp {
                 insert_opt_str(&mut m, "confidence", confidence.as_deref());
                 insert_opt_str(&mut m, "rule_effect", rule_effect.as_deref());
                 m.insert("freeze_paths".to_string(), Value::Bool(*freeze_paths));
+                insert_opt_str(&mut m, "release_when", release_when.as_deref());
                 insert_opt_str(&mut m, "source_quote", source_quote.as_deref());
                 if !applies_to.is_empty() {
                     m.insert("applies_to".to_string(), json!(applies_to));
@@ -502,7 +507,9 @@ impl SkillOp {
                 authority,
                 rule_effect,
                 freeze_paths,
+                release_when,
                 source_quote,
+                applies_to,
                 always_include,
                 tags,
                 anchors,
@@ -515,8 +522,14 @@ impl SkillOp {
                 insert_opt_str(&mut m, "kind", kind.as_deref());
                 insert_opt_str(&mut m, "authority", authority.as_deref());
                 insert_opt_str(&mut m, "rule_effect", rule_effect.as_deref());
-                m.insert("freeze_paths".to_string(), Value::Bool(*freeze_paths));
+                if let Some(fp) = freeze_paths {
+                    m.insert("freeze_paths".to_string(), Value::Bool(*fp));
+                }
+                insert_opt_str(&mut m, "release_when", release_when.as_deref());
                 insert_opt_str(&mut m, "source_quote", source_quote.as_deref());
+                if !applies_to.is_empty() {
+                    m.insert("applies_to".to_string(), json!(applies_to));
+                }
                 if let Some(ai) = always_include {
                     m.insert("always_include".to_string(), Value::Bool(*ai));
                 }
@@ -943,6 +956,7 @@ impl SkillOp {
                     confidence: str_arg(args, &["confidence"]),
                     rule_effect: str_arg(args, &["rule_effect", "ruleEffect"]),
                     freeze_paths: bool_arg(args, &["freeze_paths", "freezePaths"]).unwrap_or(false),
+                    release_when: str_arg(args, &["release_when", "releaseWhen"]),
                     source_quote: str_arg(args, &["source_quote", "sourceQuote"]),
                     applies_to: str_array_arg(args, &["applies_to", "appliesTo"]),
                     always_include: bool_arg(args, &["always_include", "alwaysInclude"])
@@ -964,8 +978,10 @@ impl SkillOp {
                 kind: str_arg(args, &["kind"]),
                 authority: str_arg(args, &["authority"]),
                 rule_effect: str_arg(args, &["rule_effect", "ruleEffect"]),
-                freeze_paths: bool_arg(args, &["freeze_paths", "freezePaths"]).unwrap_or(false),
+                freeze_paths: bool_arg(args, &["freeze_paths", "freezePaths"]),
+                release_when: str_arg(args, &["release_when", "releaseWhen"]),
                 source_quote: str_arg(args, &["source_quote", "sourceQuote"]),
+                applies_to: str_array_arg(args, &["applies_to", "appliesTo"]),
                 always_include: bool_arg(args, &["always_include", "alwaysInclude"]),
                 tags: str_array_arg(args, &["tags", "tag"]),
                 anchors: str_array_arg(args, &["anchors", "anchor"]),
@@ -2078,10 +2094,11 @@ mod tests {
                 body: "Integer cents only.".into(),
                 authority: Some("agent_observed".into()),
                 confidence: Some("verified".into()),
-                rule_effect: Some("verify".into()),
+                rule_effect: Some("gate".into()),
                 freeze_paths: false,
+                release_when: Some("Migration complete".into()),
                 source_quote: None,
-                applies_to: vec![],
+                applies_to: vec!["action:prod_deploy".into()],
                 always_include: false,
                 scope: None,
                 tags: vec!["money".into()],
@@ -2095,9 +2112,11 @@ mod tests {
                 body: "Strict integer cents.".into(),
                 kind: None,
                 authority: None,
-                rule_effect: Some("verify".into()),
-                freeze_paths: false,
+                rule_effect: Some("block".into()),
+                freeze_paths: Some(true),
+                release_when: None,
                 source_quote: None,
+                applies_to: vec![],
                 always_include: Some(true),
                 tags: vec!["money".into()],
                 anchors: vec![],

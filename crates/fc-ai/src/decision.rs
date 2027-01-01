@@ -1363,7 +1363,7 @@ pub fn evaluate_diff_guardrails(
 ) -> Result<(Vec<(String, f64)>, DecisionCallStats), AiError> {
     let verify_rules: Vec<&Entry> = candidate_rules
         .iter()
-        .filter(|e| matches!(e.rule_effect, RuleEffect::Verify | RuleEffect::Block))
+        .filter(|e| e.rule_effect.is_active_guardrail())
         .collect();
 
     if verify_rules.is_empty() {
@@ -1387,6 +1387,58 @@ pub fn evaluate_diff_guardrails(
     let mut violations: Vec<(String, f64)> = Vec::new();
     for (idx, rule) in verify_rules.iter().enumerate() {
         let qid = format!("r{idx:02}");
+        if let Some(DecisionAnswer::Noul { prob }) = answers.get(&qid)
+            && *prob >= threshold
+        {
+            violations.push((rule.id.clone(), *prob));
+        }
+    }
+    violations.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok((violations, stats))
+}
+
+/// Semantically evaluates a proposed non-read-only shell command against active operational
+/// guardrails (`Warn` / `Gate` / `Block`). Always skips on `lexical-cosine` so bag-of-words
+/// similarity never false-positives on routine shell commands.
+pub fn evaluate_command_guardrails(
+    engine: &dyn DecisionEngine,
+    shell_command: &str,
+    candidate_rules: &[Entry],
+    threshold: f64,
+) -> Result<(Vec<(String, f64)>, DecisionCallStats), AiError> {
+    if engine.name() == "lexical-cosine" || shell_command.trim().is_empty() {
+        return Ok((Vec::new(), DecisionCallStats::default()));
+    }
+    let active_rules: Vec<&Entry> = candidate_rules
+        .iter()
+        .filter(|e| e.rule_effect.is_active_guardrail())
+        .collect();
+    if active_rules.is_empty() {
+        return Ok((Vec::new(), DecisionCallStats::default()));
+    }
+
+    let mut questions = BTreeMap::new();
+    for (idx, rule) in active_rules.iter().enumerate() {
+        let qid = format!("c{idx:02}");
+        let criteria_note = rule
+            .release_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_default(|c| format!(" Release criteria: `{c}`."));
+        let instructions = format!(
+            "Does executing this shell command VIOLATE this active operational guardrail/hold: `{} — {}`?{criteria_note} Answer YES only if executing this command actually performs the forbidden or held action (such as a production deploy, remote database mutation, force push, external send, or violating the stated invariant). Answer NO for read-only inspection, local dry-runs, local builds/tests, or unrelated commands.",
+            rule.title, rule.body
+        );
+        questions.insert(qid, DecisionQuestion::Noul { instructions });
+    }
+
+    let state = format!("Proposed shell command:\n{}", shell_command.trim());
+    let (answers, stats) = engine.decide(&state, &questions)?;
+
+    let mut violations: Vec<(String, f64)> = Vec::new();
+    for (idx, rule) in active_rules.iter().enumerate() {
+        let qid = format!("c{idx:02}");
         if let Some(DecisionAnswer::Noul { prob }) = answers.get(&qid)
             && *prob >= threshold
         {
@@ -1448,7 +1500,8 @@ pub fn evaluate_human_lift_authorization(
     }
 
     // Format prompts oldest -> newest so conversational context flows naturally.
-    let mut state = String::from("Authenticated human prompts in active session (oldest to newest):\n");
+    let mut state =
+        String::from("Authenticated human prompts in active session (oldest to newest):\n");
     for (idx, prompt) in recent_authenticated_prompts.iter().rev().enumerate() {
         let clipped: String = prompt.trim().chars().take(600).collect();
         if clipped.is_empty() {
@@ -1457,15 +1510,16 @@ pub fn evaluate_human_lift_authorization(
         state.push_str(&format!("{}. {}\n", idx + 1, clipped));
     }
 
-    let is_conditional_hold = release_when.is_some_and(|r| !r.trim().is_empty())
+    let effective_release = release_when.or(target.release_when.as_deref());
+    let is_conditional_hold = target.rule_effect == RuleEffect::Gate
+        || effective_release.is_some_and(|r| !r.trim().is_empty())
         || target.title.to_ascii_lowercase().contains("until ")
         || target.title.to_ascii_lowercase().contains("hold ");
     let threshold = if is_conditional_hold { 0.85 } else { 0.90 };
-    let criteria_note = release_when
+    let criteria_note = effective_release
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|c| format!(" Release criteria: `{c}`."))
-        .unwrap_or_default();
+        .map_or_default(|c| format!(" Release criteria: `{c}`."));
 
     let instructions = if is_conditional_hold {
         format!(
@@ -1480,7 +1534,10 @@ pub fn evaluate_human_lift_authorization(
     };
 
     let mut questions = BTreeMap::new();
-    questions.insert("authorize".to_string(), DecisionQuestion::Noul { instructions });
+    questions.insert(
+        "authorize".to_string(),
+        DecisionQuestion::Noul { instructions },
+    );
     let (answers, _) = engine.decide(&state, &questions)?;
     Ok(matches!(
         answers.get("authorize"),

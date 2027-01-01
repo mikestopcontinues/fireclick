@@ -1255,6 +1255,8 @@ impl AppRuntime {
                 body: input.body,
                 source_quote: input.source_quote,
                 rule_effect: RuleEffect::Guide,
+                freeze_paths: false,
+                release_when: None,
                 always_include: false,
                 tags,
                 anchors: input.anchors,
@@ -1630,13 +1632,17 @@ impl AppRuntime {
                         candidate_files.push(np);
                     }
                 }
-                TargetKind::Task | TargetKind::SessionTurn => {}
+                TargetKind::Task
+                | TargetKind::SessionTurn
+                | TargetKind::Command
+                | TargetKind::Action
+                | TargetKind::Tool => {}
             }
         }
 
         if let Ok(active_entries) = self.store.list_active_entries() {
             for e in active_entries {
-                if matches!(e.rule_effect, RuleEffect::Block | RuleEffect::Verify)
+                if e.rule_effect.is_active_guardrail()
                     && !premises
                         .iter()
                         .any(|p| p.get("id").and_then(Value::as_str) == Some(&e.id))
@@ -1647,6 +1653,8 @@ impl AppRuntime {
                         "kind": e.kind.as_str(),
                         "authority": e.authority.as_str(),
                         "rule_effect": e.rule_effect.as_str(),
+                        "freeze_paths": e.freeze_paths,
+                        "release_when": e.release_when,
                         "title": e.title,
                         "body": e.body,
                     }));

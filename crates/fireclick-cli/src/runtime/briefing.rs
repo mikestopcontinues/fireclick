@@ -1,9 +1,9 @@
 use super::{
     AgentRole, Anchor, AnchorKind, AppRuntime, Authority, BTreeMap, BTreeSet, BriefRenderOptions,
     BriefRequest, CliError, DEFAULT_LOCAL_RERANK_MIN_PROB, Entry, EntryKind, HybridQuery, Layer,
-    LinkRelation, LlmMode, Path, PathBuf, RiskReviewLens, RuleEffect, SessionQueryContext,
-    TargetKind, TaskRecord, TaskStatus, ToolArchMode, ValidationTier, Value,
-    WorkspaceDiffFingerprint, cached_local_reranker, compute_workspace_diff_fingerprint,
+    LinkRelation, LlmMode, Path, PathBuf, RiskReviewLens, SessionQueryContext, TargetKind,
+    TaskRecord, TaskStatus, ToolArchMode, ValidationTier, Value, WorkspaceDiffFingerprint,
+    cached_local_reranker, compute_workspace_diff_fingerprint,
     decision_dag_and_roles_default_enabled, detect_active_harness_id, entry_overlaps_path, env,
     estimate_tokens, exp_l2_scout_enabled, exp_overlap_leases_lenses_enabled,
     exp_p5_anchor_refs_enabled, exp_p5_epistemic_loops_enabled, exp_p5_named_critics_enabled,
@@ -865,7 +865,7 @@ impl AppRuntime {
         for e in active_entries.iter().filter(|e| {
             !e.anchors.iter().any(|a| a.drifted)
                 && (e.always_include
-                    || matches!(e.rule_effect, RuleEffect::Block | RuleEffect::Verify)
+                    || e.rule_effect.is_active_guardrail()
                     || scoped_files.iter().any(|sf| entry_overlaps_path(e, sf)))
         }) {
             if matches!(
@@ -1335,7 +1335,7 @@ impl AppRuntime {
             for e in entries {
                 if !e.anchors.iter().any(|a| a.drifted)
                     && (e.always_include
-                        || matches!(e.rule_effect, RuleEffect::Block | RuleEffect::Verify)
+                        || e.rule_effect.is_active_guardrail()
                         || task
                             .soft_claim_paths
                             .iter()
@@ -2350,10 +2350,12 @@ pub(super) fn semantic_entry_brief_fingerprint(entry: &Entry) -> String {
         .into_iter()
         .collect();
     let payload = format!(
-        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         entry.title,
         entry.body,
         entry.rule_effect.as_str(),
+        entry.freeze_paths,
+        entry.release_when.as_deref().unwrap_or(""),
         entry.authority.as_str(),
         entry.open_decision,
         entry.scope.kind.as_str(),

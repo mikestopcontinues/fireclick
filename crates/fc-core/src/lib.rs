@@ -9,6 +9,7 @@ pub mod docs;
 pub mod effects;
 pub mod error;
 pub mod glob;
+pub mod guardrail_match;
 pub mod import_claude;
 pub mod projection;
 pub mod redact;
@@ -52,6 +53,14 @@ pub use effects::{
 };
 pub use error::{CoreError, CoreResult, LeaseFenceError, TaskGateError};
 pub use glob::{glob_matches, glob_to_regex, normalize_rel_path};
+pub use guardrail_match::{
+    ShellInvocation, entry_file_patterns, entry_has_explicit_action_or_tool_scope,
+    is_read_only_or_local_check_shell_command, is_shell_env_assignment,
+    match_shell_command_against_rule, match_tool_name_against_rule, matches_action_preset,
+    parse_applies_to_spec, parse_shell_invocations, rule_applies_to_file_edit,
+    rule_applies_to_semantic_shell_check, shell_command_mutates_guarded_paths, short_flag_contains,
+    skip_git_global_flags, skip_shell_wrappers, split_shell_segments, tokenize_shell_segment,
+};
 pub use import_claude::{
     ClaudeImportOptions, ClaudeImportReport, LocalSessionsImportReport, import_claude_export,
     import_local_jsonl_sessions,

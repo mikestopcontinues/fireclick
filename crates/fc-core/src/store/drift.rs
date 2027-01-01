@@ -95,7 +95,7 @@ impl KnowledgeStore {
                 "SELECT id, scope_kind, scope_id, kind, status, authority,
                         title, body, source_quote, rule_effect, always_include,
                         tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at
+                        open_decision, created_at, updated_at, freeze_paths, release_when
                  FROM entries
                  WHERE id = ?1",
                 params![id],
@@ -111,9 +111,7 @@ impl KnowledgeStore {
             )));
         }
 
-        if enforce_agent_monotonic_policy
-            && matches!(entry.rule_effect, RuleEffect::Block | RuleEffect::Verify)
-        {
+        if enforce_agent_monotonic_policy && entry.is_locked_guardrail() {
             let existing_paths = normalized_anchor_path_set(&entry.anchors);
             let new_paths = normalized_anchor_path_set(&anchors);
             if entry.anchors.is_empty() || existing_paths.is_empty() {

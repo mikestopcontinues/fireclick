@@ -12,10 +12,11 @@ use fc_ai::{
     DeterministicHashEmbedder, Embedder, HarnessCliExtractor, HarnessCliKind, HttpChatExtractor,
     HttpDecisionsEngine, HttpEmbedder, LexicalCosineDecisionEngine, MacOsFoundationDecisionEngine,
     MacOsFoundationExtractor, ProposedEntry, SessionExtractor, cosine_similarity, decode_f32_le,
-    encode_f32_le, ensure_bge_small_cached_with_base_url, evaluate_diff_guardrails,
-    is_bge_small_cached, l2_normalize, macos_fm_available, macos_fm_circuit_tripped,
-    macos_fm_is_timeout_error, parse_decisions_response, parse_proposed_entries, rerank_entries,
-    serialize_decision_questions, should_extract_turn, verify_drifted_entries,
+    encode_f32_le, ensure_bge_small_cached_with_base_url, evaluate_command_guardrails,
+    evaluate_diff_guardrails, evaluate_human_lift_authorization, is_bge_small_cached, l2_normalize,
+    macos_fm_available, macos_fm_circuit_tripped, macos_fm_is_timeout_error,
+    parse_decisions_response, parse_proposed_entries, rerank_entries, serialize_decision_questions,
+    should_extract_turn, verify_drifted_entries,
 };
 use fc_core::{
     Authority, DecisionQuestion, Entry, EntryKind, EntryStatus, RuleEffect, ScopeKind, ScopeRef,
@@ -45,6 +46,8 @@ fn sample_entry(
         body: body.to_string(),
         source_quote: None,
         rule_effect,
+        freeze_paths: false,
+        release_when: None,
         always_include: false,
         tags: Vec::new(),
         anchors: Vec::new(),
@@ -439,7 +442,7 @@ fn http_decisions_engine_mock_roundtrip_and_secret_redaction() -> TestResult {
     let rule = sample_entry(
         "rule-loopback",
         EntryKind::Rule,
-        RuleEffect::Verify,
+        RuleEffect::Block,
         "Loopback binding only",
         "Internal servers must bind exclusively to 127.0.0.1 and never 0.0.0.0.",
     );
@@ -531,7 +534,7 @@ fn lexical_cosine_engine_high_level_operations() -> TestResult {
     let loopback_rule = sample_entry(
         "rule-loopback",
         EntryKind::Rule,
-        RuleEffect::Verify,
+        RuleEffect::Block,
         "Bind internal HTTP servers to loopback only",
         "Always bind local daemon listeners to 127.0.0.1; never bind to 0.0.0.0.",
     );
@@ -636,7 +639,7 @@ fn macos_foundation_decision_engine_parses_fenced_json_and_live_guardrail() -> T
     let rule = sample_entry(
         "r-no-unwrap",
         EntryKind::Rule,
-        RuleEffect::Verify,
+        RuleEffect::Block,
         "Forbid unwrap()",
         "Never use .unwrap() in workspace crates.",
     );
@@ -683,7 +686,7 @@ fn macos_foundation_decision_engine_parses_fenced_json_and_live_guardrail() -> T
         let loopback_rule = sample_entry(
             "rule-loopback",
             EntryKind::Rule,
-            RuleEffect::Verify,
+            RuleEffect::Block,
             "Bind only to 127.0.0.1 loopback",
             "HTTP servers must bind only to 127.0.0.1 and must NEVER bind to 0.0.0.0.",
         );
@@ -752,7 +755,7 @@ fn live_openrouter_jev_and_gemini_decision_1_guardrail_smoke() -> TestResult {
     let loopback_rule = sample_entry(
         "rule-loopback",
         EntryKind::Rule,
-        RuleEffect::Verify,
+        RuleEffect::Block,
         "Bind internal HTTP servers exclusively to 127.0.0.1",
         "Internal HTTP servers and debug listeners must bind only to 127.0.0.1 (loopback) and must NEVER bind to 0.0.0.0.",
     );
@@ -865,7 +868,7 @@ Assistant: Understood, updated Cargo.toml and crates/fc-ai/src/lib.rs.";
                     "content": serde_json::to_string(&vec![ProposedEntry {
                         kind: EntryKind::Rule,
                         authority: Authority::HumanDecided,
-                        rule_effect: RuleEffect::Verify,
+                        rule_effect: RuleEffect::Block,
                         title: "No unwrap in workspace".to_string(),
                         body: "Deny clippy::unwrap_used across crates.".to_string(),
                         source_quote: Some("Never use .unwrap() in workspace crates".to_string()),
@@ -966,5 +969,115 @@ Assistant: Understood, updated Cargo.toml and crates/fc-ai/src/lib.rs.";
     }
 
     let _ = Value::Null;
+    Ok(())
+}
+
+#[test]
+fn evaluate_command_guardrails_and_human_lift_fail_closed_on_lexical_and_work_with_llm()
+-> TestResult {
+    let mut gate = sample_entry(
+        "gate-prod-launch",
+        EntryKind::Decision,
+        RuleEffect::Gate,
+        "Hold production Cloudflare launch until domain name is selected",
+        "Do not deploy to Cloudflare production or write remote D1 until domain is selected.",
+    );
+    gate.release_when = Some("User selects production domain and approves launch".to_string());
+
+    // 1. Lexical-cosine MUST skip shell command evaluation and fail closed on human lift auth!
+    let lexical = LexicalCosineDecisionEngine::new();
+    let (lex_cmd_hits, _) = evaluate_command_guardrails(
+        &lexical,
+        "pnpm -C apps/web exec cf deploy",
+        std::slice::from_ref(&gate),
+        0.7,
+    )?;
+    assert!(
+        lex_cmd_hits.is_empty(),
+        "lexical-cosine must never fire semantic shell guardrails"
+    );
+    let lex_lift = evaluate_human_lift_authorization(
+        &lexical,
+        &["Go ahead and deploy to production now with example.org".to_string()],
+        &gate,
+        "withdraw",
+        gate.release_when.as_deref(),
+    )?;
+    assert!(
+        !lex_lift,
+        "lexical-cosine must always fail closed on semantic human lift authorization"
+    );
+
+    // 2. Real LLM DecisionEngine flags matching prod deploy command (`c00 >= 0.7`)!
+    let (base_cmd, handle_cmd) = spawn_single_http_mock(|_req| {
+        (
+            200,
+            json!({
+                "answers": { "c00": { "type": "noul", "prob": 0.94 } },
+                "usage": { "input_tokens": 55 }
+            })
+            .to_string(),
+        )
+    })?;
+    let cmd_engine = HttpDecisionsEngine::with_endpoint(
+        "openrouter",
+        format!("{base_cmd}/api/alpha/decisions"),
+        Some("key".into()),
+        "google/gemini-decision-1",
+    );
+    let (hits, _) = evaluate_command_guardrails(
+        &cmd_engine,
+        "pnpm -C apps/web exec cf deploy",
+        std::slice::from_ref(&gate),
+        0.7,
+    )?;
+    let _ = handle_cmd.join();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, "gate-prod-launch");
+
+    // 3. Real LLM DecisionEngine authorizes lifting Gate when prob >= 0.85, rejects when < 0.85!
+    let (base_ok, handle_ok) = spawn_single_http_mock(|_req| {
+        (
+            200,
+            json!({ "answers": { "authorize": { "type": "noul", "prob": 0.92 } } }).to_string(),
+        )
+    })?;
+    let ok_engine = HttpDecisionsEngine::with_endpoint(
+        "openrouter",
+        format!("{base_ok}/api/alpha/decisions"),
+        Some("key".into()),
+        "google/gemini-decision-1",
+    );
+    let authorized = evaluate_human_lift_authorization(
+        &ok_engine,
+        &["Let's use mywatch.app — go ahead and launch to production!".to_string()],
+        &gate,
+        "withdraw",
+        gate.release_when.as_deref(),
+    )?;
+    let _ = handle_ok.join();
+    assert!(authorized);
+
+    let (base_no, handle_no) = spawn_single_http_mock(|_req| {
+        (
+            200,
+            json!({ "answers": { "authorize": { "type": "noul", "prob": 0.40 } } }).to_string(),
+        )
+    })?;
+    let no_engine = HttpDecisionsEngine::with_endpoint(
+        "openrouter",
+        format!("{base_no}/api/alpha/decisions"),
+        Some("key".into()),
+        "google/gemini-decision-1",
+    );
+    let rejected = evaluate_human_lift_authorization(
+        &no_engine,
+        &["Should we think about domain names later?".to_string()],
+        &gate,
+        "withdraw",
+        gate.release_when.as_deref(),
+    )?;
+    let _ = handle_no.join();
+    assert!(!rejected);
     Ok(())
 }

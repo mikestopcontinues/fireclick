@@ -3,7 +3,7 @@
 This workspace integrates `fireclick` across three composable layers. When calling `fireclick` MCP tools from a global plugin installation, pass `cwd` set to the active workspace root so reads and writes target this repository's store.
 
 ## 1. Three-Layer Memory (`knowledge`)
-- **L0 (Hot Cache):** `SessionStart` and `PreInvocation` automatically push scoped briefs, staged file-touch updates, and anchor-drift notices; `PreToolUse` enforces deterministic `block` and semantic `verify` guardrails before edits.
+- **L0 (Hot Cache):** `SessionStart` and `PreInvocation` automatically push scoped briefs, staged file-touch updates, and anchor-drift notices; `PreToolUse` enforces 4-level multi-surface guardrails (`guide`/`warn`/`gate`/`block` across file edits, shell commands, curated action presets, and tools).
 - **L1 (Structured SQLite + Opt-In Projection / Mounted Remote Space):** Query with `fc_search({ target: "kb" | "docs" | "brief" | "ref", query })` before designing or editing when L0 does not already answer the question. Record durable facts, rules, and decisions (`fc_batch({ entry | supersede | decision })`) with `anchors: ["file:<relpath>"]` or `["symbol:<relpath>#<Name>"]`. Never supersede a `human_decided` entry without explicit human confirmation.
 - **L2 (Redacted Session Archive):** Query **on demand** (`fc_search({ target: "sessions" | "session_read", ... })`) when an entry is flagged as drifted, a scratch file was deleted, or exact earlier error traces/constraints are missing from L0/L1.
 

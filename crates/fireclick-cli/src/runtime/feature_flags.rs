@@ -196,40 +196,41 @@ pub fn exp_p15_mode2_arbiter_enabled() -> bool {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
+enum AmbientSessionIdOverride {
+    Unset,
+    ExplicitNone,
+    ExplicitSome(String),
+}
+
+#[cfg(test)]
 thread_local! {
-    static AMBIENT_SESSION_ID_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
-        const { std::cell::RefCell::new(None) };
+    static AMBIENT_SESSION_ID_OVERRIDE: std::cell::RefCell<AmbientSessionIdOverride> =
+        const { std::cell::RefCell::new(AmbientSessionIdOverride::Unset) };
 }
 
 #[cfg(test)]
 pub(crate) struct AmbientSessionIdGuard {
-    prev: Option<Option<String>>,
+    prev: AmbientSessionIdOverride,
 }
 
 #[cfg(test)]
 impl Drop for AmbientSessionIdGuard {
     fn drop(&mut self) {
+        let prev = std::mem::replace(&mut self.prev, AmbientSessionIdOverride::Unset);
         AMBIENT_SESSION_ID_OVERRIDE.with(|cell| {
-            *cell.borrow_mut() = self.prev.take();
+            *cell.borrow_mut() = prev;
         });
     }
 }
 
 #[cfg(test)]
 pub(crate) fn push_ambient_session_id_override(session_id: Option<&str>) -> AmbientSessionIdGuard {
-    let prev = AMBIENT_SESSION_ID_OVERRIDE
-        .with(|cell| cell.replace(Some(session_id.map(ToString::to_string))));
+    let next = session_id.map_or(AmbientSessionIdOverride::ExplicitNone, |s| {
+        AmbientSessionIdOverride::ExplicitSome(s.to_string())
+    });
+    let prev = AMBIENT_SESSION_ID_OVERRIDE.with(|cell| cell.replace(next));
     AmbientSessionIdGuard { prev }
-}
-
-#[cfg(test)]
-pub(crate) fn ambient_session_id_override_is_explicit_none() -> bool {
-    AMBIENT_SESSION_ID_OVERRIDE.with(|cell| matches!(&*cell.borrow(), Some(None)))
-}
-
-#[cfg(not(test))]
-pub(crate) const fn ambient_session_id_override_is_explicit_none() -> bool {
-    false
 }
 
 /// Resolves the active session identifier from explicit input or ambient harness environment variables
@@ -239,8 +240,10 @@ pub fn resolve_ambient_session_id(explicit: Option<&str>) -> Option<String> {
         return Some(s.to_string());
     }
     #[cfg(test)]
-    if let Some(overridden) = AMBIENT_SESSION_ID_OVERRIDE.with(|cell| cell.borrow().clone()) {
-        return overridden;
+    match AMBIENT_SESSION_ID_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        AmbientSessionIdOverride::ExplicitSome(s) => return Some(s),
+        AmbientSessionIdOverride::ExplicitNone => return None,
+        AmbientSessionIdOverride::Unset => {}
     }
     for var in [
         "FIRECLICK_SESSION_ID",

@@ -777,6 +777,7 @@ fn sibling_worktree_config_protection_guardrails_and_edited_files_isolation() {
     block_rule.id = Some("rule-freeze-blocked".to_string());
     block_rule.source_quote = Some("Never edit src/blocked.rs directly".to_string());
     block_rule.rule_effect = RuleEffect::Block;
+    block_rule.freeze_paths = true;
     block_rule
         .anchors
         .push(fc_core::Anchor::parse_spec("file:src/blocked.rs", None).expect("parse anchor"));
@@ -829,7 +830,7 @@ fn sibling_worktree_config_protection_guardrails_and_edited_files_isolation() {
     .expect("block denial");
     assert!(blk_out.contains("deny") && blk_out.contains("rule-freeze-blocked"));
 
-    // 2b. Semantic `RuleEffect::Verify` guardrail MUST read file content from the sibling
+    // 2b. Semantic `RuleEffect::Gate` guardrail MUST read file content from the sibling
     //     worktree (`wt_dir`), not the primary checkout (`main_repo`)!
     fs::write(
         wt_dir.join("src/allowed.rs"),
@@ -2190,6 +2191,7 @@ fn trusted_remote_pre_tool_use_enforces_sibling_worktree_config_and_global_block
     global_block.id = Some("rule-global-block-sib".to_string());
     global_block.source_quote = Some("Never edit src/global_blocked.rs".to_string());
     global_block.rule_effect = RuleEffect::Block;
+    global_block.freeze_paths = true;
     global_block
         .anchors
         .push(fc_core::Anchor::parse_spec("file:src/global_blocked.rs", None).expect("anchor"));
@@ -3746,6 +3748,8 @@ fn stop_auto_capture_never_overwrites_or_reopens_answered_human_decided_decision
                 authority: fc_core::Authority::AgentObserved,
                 source_quote: None,
                 rule_effect: fc_core::RuleEffect::Guide,
+                freeze_paths: false,
+                release_when: None,
                 always_include: false,
                 tags: vec![
                     "needs-you".to_string(),
@@ -3964,6 +3968,7 @@ fn pre_tool_use_global_guardrail_not_suppressed_by_unverified_local_id_collision
     global_block.id = Some("rule-secret".to_string());
     global_block.source_quote = Some("Never modify src/secret.env directly.".to_string());
     global_block.rule_effect = RuleEffect::Block;
+    global_block.freeze_paths = true;
     global_block
         .anchors
         .push(fc_core::Anchor::parse_spec("file:src/secret.env", None).expect("anchor"));
@@ -3995,7 +4000,7 @@ fn pre_tool_use_global_guardrail_not_suppressed_by_unverified_local_id_collision
     );
     local_weak.id = Some("rule-secret".to_string());
     local_weak.source_quote = Some("Check README formatting only.".to_string());
-    local_weak.rule_effect = RuleEffect::Verify;
+    local_weak.rule_effect = RuleEffect::Gate;
     local_weak
         .anchors
         .push(fc_core::Anchor::parse_spec("file:README.md", None).expect("anchor"));
@@ -4032,7 +4037,7 @@ fn pre_tool_use_global_guardrail_not_suppressed_by_unverified_local_id_collision
     );
     local_no_tag.id = Some("rule-secret".to_string());
     local_no_tag.source_quote = Some("Check README only.".to_string());
-    local_no_tag.rule_effect = RuleEffect::Verify;
+    local_no_tag.rule_effect = RuleEffect::Gate;
     local_no_tag
         .anchors
         .push(fc_core::Anchor::parse_spec("file:README.md", None).expect("anchor"));
@@ -4255,6 +4260,7 @@ fn pre_tool_use_global_guardrail_not_suppressed_by_local_decision_or_fact_overri
     global_block.id = Some("rule-secret".to_string());
     global_block.source_quote = Some("Never modify src/secret.env directly.".to_string());
     global_block.rule_effect = RuleEffect::Block;
+    global_block.freeze_paths = true;
     global_block
         .anchors
         .push(fc_core::Anchor::parse_spec("file:src/secret.env", None).expect("anchor"));
@@ -5378,6 +5384,8 @@ fn readonly_brief_and_hooks_do_not_dirty_entries_jsonl_on_anchor_drift() {
             body: "src/app.rs defines run().".to_string(),
             source_quote: None,
             rule_effect: fc_core::RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: vec![],
             anchors: vec![fc_core::Anchor {
@@ -5720,5 +5728,267 @@ fn no_bg_workers_env_suppresses_detached_stop_and_outbox_spawns() {
     assert!(
         leftovers.is_empty(),
         "parent observed unexpected pending-stop files: {leftovers:?}"
+    );
+}
+
+#[test]
+fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_advisories() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("watchlist-repo");
+    fs::create_dir_all(repo.join(".fireclick")).expect("mkdir .fireclick");
+    fs::create_dir_all(repo.join("apps/web")).expect("mkdir web");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(
+        repo.join("apps/web/cloudflare.config.ts"),
+        "export const domain = 'pending';\n",
+    )
+    .expect("write config");
+    fs::write(repo.join("src/frozen.ts"), "export const LOCKED = true;\n").expect("write frozen");
+
+    let home = fc_core::FireclickHome::from_path(tmp.path().join("fc-home"));
+    let mut rt = AppRuntime::open_for_home(&repo, home).expect("open runtime");
+    let scope = rt.default_scope();
+
+    // 1. Seed a Watchlist-style `Gate` scoped to `action:prod_deploy` + `action:remote_db_write`
+    //    with a code-drift anchor on `apps/web/cloudflare.config.ts` (NOT freeze_paths!).
+    let mut launch_gate = fc_core::NewEntry::new(
+        scope.clone(),
+        EntryKind::Decision,
+        fc_core::Authority::HumanDecided,
+        "Hold production Cloudflare launch until domain name is selected",
+        "Do not deploy to Cloudflare production or write remote D1 until domain is selected.",
+    );
+    launch_gate.id = Some("gate-watchlist-launch".to_string());
+    launch_gate.source_quote =
+        Some("Hold production Cloudflare launch until domain name is selected".to_string());
+    launch_gate.rule_effect = RuleEffect::Gate;
+    launch_gate.release_when = Some("User selects domain name and approves launch".to_string());
+    launch_gate.anchors.push(
+        fc_core::Anchor::parse_spec("file:apps/web/cloudflare.config.ts", None).expect("anchor"),
+    );
+    launch_gate
+        .links
+        .push(fc_core::parse_applies_to_spec("action:prod_deploy").expect("prod_deploy link"));
+    launch_gate.links.push(
+        fc_core::parse_applies_to_spec("action:remote_db_write").expect("remote_db_write link"),
+    );
+    rt.store.record_entry(launch_gate).expect("record gate");
+
+    // 2. Seed a `freeze_paths = true` `Block` rule on `src/frozen.ts` (blocks BOTH Edit AND shell!).
+    let mut frozen_block = fc_core::NewEntry::new(
+        scope.clone(),
+        EntryKind::Rule,
+        fc_core::Authority::HumanDecided,
+        "Freeze src/frozen.ts",
+        "Never modify src/frozen.ts directly.",
+    );
+    frozen_block.id = Some("rule-freeze-src".to_string());
+    frozen_block.source_quote = Some("Freeze src/frozen.ts".to_string());
+    frozen_block.rule_effect = RuleEffect::Block;
+    frozen_block.freeze_paths = true;
+    frozen_block
+        .anchors
+        .push(fc_core::Anchor::parse_spec("file:src/frozen.ts", None).expect("anchor"));
+    rt.store.record_entry(frozen_block).expect("record block");
+
+    // 3. Seed a `tool:` `Block` rule on `mcp__cloudflare__*` and a `Warn` rule on `cmd:git tag*`.
+    let mut tool_block = fc_core::NewEntry::new(
+        scope.clone(),
+        EntryKind::Rule,
+        fc_core::Authority::HumanDecided,
+        "No direct Cloudflare MCP writes",
+        "Hold Cloudflare MCP tools until launch.",
+    );
+    tool_block.id = Some("rule-block-cf-mcp".to_string());
+    tool_block.source_quote = Some("No Cloudflare MCP writes".to_string());
+    tool_block.rule_effect = RuleEffect::Block;
+    tool_block
+        .links
+        .push(fc_core::parse_applies_to_spec("tool:mcp__cloudflare__*").expect("tool link"));
+    rt.store.record_entry(tool_block).expect("record tool rule");
+
+    let mut warn_rule = fc_core::NewEntry::new(
+        scope,
+        EntryKind::Rule,
+        fc_core::Authority::AgentObserved,
+        "Double-check release tags",
+        "Verify changelog before tagging.",
+    );
+    warn_rule.id = Some("rule-warn-tag".to_string());
+    warn_rule.rule_effect = RuleEffect::Warn;
+    warn_rule
+        .links
+        .push(fc_core::parse_applies_to_spec("cmd:git tag*").expect("cmd link"));
+    rt.store.record_entry(warn_rule).expect("record warn rule");
+
+    let mut state = SessionHookState::default();
+    let sid = "sess-watchlist-hook";
+
+    // A. `pnpm -C apps/web exec cf deploy` MUST be DENIED by `gate-watchlist-launch`!
+    let deploy_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::Antigravity,
+        sid,
+        &json!({
+            "tool_name": "run_command",
+            "tool_input": { "CommandLine": "pnpm -C apps/web exec cf deploy" }
+        }),
+        None,
+    )
+    .expect("deploy hook")
+    .expect("deploy deny");
+    assert!(
+        deploy_out.contains("deny")
+            && deploy_out.contains("gate-watchlist-launch")
+            && deploy_out.contains("Release criteria: User selects domain name"),
+        "expected Gate deny with release criteria on cf deploy: {deploy_out}"
+    );
+
+    // B. `pnpm run db:seed:remote` MUST be DENIED by `action:remote_db_write`!
+    let db_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "pnpm run db:seed:remote" }
+        }),
+        None,
+    )
+    .expect("db hook")
+    .expect("db deny");
+    assert!(
+        db_out.contains("deny") && db_out.contains("remote_db_write"),
+        "expected remote_db_write Gate deny: {db_out}"
+    );
+
+    // C. `cf deploy --dry-run` MUST be ALLOWED!
+    let dry_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "pnpm -C apps/web exec cf deploy --dry-run" }
+        }),
+        None,
+    )
+    .expect("dry-run hook");
+    assert!(
+        dry_out.as_deref().is_none_or(|s| !s.contains("deny")),
+        "dry-run deploy must be allowed: {dry_out:?}"
+    );
+
+    // D. Editing `apps/web/cloudflare.config.ts` MUST be ALLOWED (action-scoped Gate + freeze_paths=false)!
+    let edit_cfg_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": repo.join("apps/web/cloudflare.config.ts").to_string_lossy(),
+                "old_string": "pending",
+                "new_string": "watchlist.example"
+            }
+        }),
+        None,
+    )
+    .expect("edit config hook");
+    assert!(
+        edit_cfg_out.as_deref().is_none_or(|s| !s.contains("deny")),
+        "editing config file anchored to action-only Gate must not false-positive: {edit_cfg_out:?}"
+    );
+
+    // E. Shell redirection targeting `freeze_paths = true` file MUST be DENIED!
+    let shell_write_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "echo hacked > src/frozen.ts" }
+        }),
+        None,
+    )
+    .expect("shell frozen hook")
+    .expect("shell frozen deny");
+    assert!(
+        shell_write_out.contains("deny") && shell_write_out.contains("rule-freeze-src"),
+        "shell write to freeze_paths file must be denied: {shell_write_out}"
+    );
+
+    // F. `tool:mcp__cloudflare__*` MUST be DENIED!
+    let tool_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "mcp__cloudflare__deploy_worker",
+            "tool_input": {}
+        }),
+        None,
+    )
+    .expect("tool hook")
+    .expect("tool deny");
+    assert!(
+        tool_out.contains("deny") && tool_out.contains("rule-block-cf-mcp"),
+        "matching tool: glob must be denied: {tool_out}"
+    );
+
+    // G. `Warn` rule on `git tag v1.0.0` MUST emit `[fc_advisory]` and ALLOW!
+    let warn_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "git tag v1.0.0" }
+        }),
+        None,
+    )
+    .expect("warn hook")
+    .expect("warn advisory");
+    assert!(
+        !warn_out.contains("\"permissionDecision\":\"deny\"")
+            && warn_out.contains("[fc_advisory]")
+            && warn_out.contains("rule-warn-tag"),
+        "Warn rule must emit [fc_advisory] without denying: {warn_out}"
+    );
+
+    // H. Once `gate-watchlist-launch` is withdrawn, `cf deploy` is ALLOWED!
+    rt.store
+        .withdraw_entry("gate-watchlist-launch")
+        .expect("withdraw gate");
+    let deploy_after = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::Antigravity,
+        sid,
+        &json!({
+            "tool_name": "run_command",
+            "tool_input": { "CommandLine": "pnpm -C apps/web exec cf deploy" }
+        }),
+        None,
+    )
+    .expect("deploy after lift");
+    assert!(
+        deploy_after.as_deref().is_none_or(|s| !s.contains("deny")),
+        "cf deploy must be allowed once Gate is withdrawn: {deploy_after:?}"
     );
 }

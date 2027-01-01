@@ -143,7 +143,7 @@ fn version_doctor_and_entries_jsonl_bidirectional_hydration() -> TestResult {
             "--source-quote",
             "Bind to 127.0.0.1, never 0.0.0.0.",
             "--rule-effect",
-            "verify",
+            "block",
             "--applies-to",
             "src/**",
             "--anchor",
@@ -265,6 +265,7 @@ fn five_harness_hooks_wire_contracts_guardrails_overlap_drift_and_stop() -> Test
                 "Do not create or edit .env files directly.",
                 "--rule-effect",
                 "block",
+                "--freeze-paths",
                 "--applies-to",
                 ".env*",
             ],
@@ -291,7 +292,7 @@ fn five_harness_hooks_wire_contracts_guardrails_overlap_drift_and_stop() -> Test
                 "--body",
                 "Always bind servers to 127.0.0.1; never bind to 0.0.0.0.",
                 "--rule-effect",
-                "verify",
+                "block",
                 "--applies-to",
                 "src/**",
                 "--anchor",
@@ -1196,7 +1197,13 @@ fn phase2_factorial_m1_m2_m3_mechanisms_end_to_end() -> TestResult {
     )?;
     assert_eq!(coerced.code, 0, "stderr: {}", coerced.stderr);
     let coerced_val: Value = serde_json::from_str(coerced.stdout.trim())?;
-    assert_eq!(coerced_val["entry"]["rule_effect"], "verify");
+    assert_eq!(coerced_val["entry"]["rule_effect"], "block");
+    assert!(
+        !coerced_val["entry"]["freeze_paths"]
+            .as_bool()
+            .unwrap_or(false),
+        "human CLI block without --freeze-paths keeps freeze_paths=false (semantic block)"
+    );
     let anchors = coerced_val["entry"]["anchors"]
         .as_array()
         .ok_or("missing anchors")?;
@@ -2060,7 +2067,7 @@ fn round1_subtractive_and_consensus_mechanisms_end_to_end() -> TestResult {
                     "id": "rule-hmac-300",
                     "kind": "rule",
                     "authority": "human_decided",
-                    "rule_effect": "verify",
+                    "rule_effect": "block",
                     "title": "Strict 300s HMAC window",
                     "body": "Keep HMAC window <= 300s.",
                     "source_quote": "Enforce strict 300s HMAC window at all times",
@@ -2949,7 +2956,7 @@ fn research_loop_v2_l0_token_budget_gate_and_l2_doctor_friction_miner() -> TestR
             "--body",
             "Never use IEEE-754 floating-point Math.round for currency.",
             "--rule-effect",
-            "verify",
+            "block",
             "--anchor",
             "file:src/money.ts",
         ],
@@ -3195,7 +3202,7 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
             "--authority",
             "human_decided",
             "--rule-effect",
-            "verify",
+            "block",
             "--source-quote",
             "Enforce TLS 1.3 minimum in src/tls.rs without downgrades.",
             "--anchor",
@@ -3293,7 +3300,7 @@ fn unified_skill_op_drift_guards_remote_trust_oauth_login_and_loopback_parity() 
             "--authority",
             "human_decided",
             "--rule-effect",
-            "verify",
+            "block",
             "--anchor",
             "file:src/tls.rs",
             "--json",
@@ -6633,7 +6640,7 @@ fn wave11_mcp_ambient_home_routes_fc_batch_to_repo_without_home_pollution()
                         "kind": "rule",
                         "title": "Use BigInt ceiling for settlement fees",
                         "body": "Never use Math.round for settlement fees; minimum floor is 35 cents.",
-                        "rule_effect": "verify",
+                        "rule_effect": "gate",
                         "anchors": ["file:Code/ledger-api/src/fee-calc.mjs"]
                     }]
                 }
@@ -6712,7 +6719,7 @@ fn core4_exposes_compact_orthogonal_schemas_and_dispatch_end_to_end()
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}).to_string(),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string(),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fc_batch","arguments":{
-            "entry": { "kind": "rule", "title": "Core4 rule", "body": "Never divide by zero.", "rule_effect": "verify", "anchors": ["file:src/lib.rs"] },
+            "entry": { "kind": "rule", "title": "Core4 rule", "body": "Never divide by zero.", "rule_effect": "gate", "anchors": ["file:src/lib.rs"] },
             "task": { "id": "t-core4", "title": "Verify core4", "done_when": "tests pass" }
         }}}).to_string(),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fc_search","arguments":{"target":"kb","query":"divide by zero"}}}).to_string(),
@@ -7073,12 +7080,14 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
     let sup_val: Value = serde_json::from_str(sup_text)?;
     assert_eq!(
         sup_val["superseded_entries"][0]["entry"]["rule_effect"],
-        json!("verify"),
-        "unflagged supersede block must coerce to verify: {sup_val}"
+        json!("block"),
+        "human-authorized supersede block without freeze_paths keeps semantic block: {sup_val}"
     );
     assert!(
-        sup_val["notes"].as_array().is_some_and(|n| !n.is_empty()),
-        "coercion note must be returned in batch notes: {sup_val}"
+        !sup_val["superseded_entries"][0]["entry"]["freeze_paths"]
+            .as_bool()
+            .unwrap_or(false),
+        "unflagged supersede block must leave freeze_paths=false: {sup_val}"
     );
 
     // 3. Explicit `freeze_paths: true` on supersede must preserve `rule_effect: "block"`.
@@ -7156,6 +7165,11 @@ fn kb_supersede_coerces_unflagged_block_and_strips_numbered_correction_titles()
         freeze_val["superseded_entries"][0]["entry"]["rule_effect"],
         json!("block"),
         "explicit freeze_paths=true must preserve block: {freeze_val}"
+    );
+    assert_eq!(
+        freeze_val["superseded_entries"][0]["entry"]["freeze_paths"],
+        json!(true),
+        "explicit freeze_paths=true must set freeze_paths=true: {freeze_val}"
     );
 
     Ok(())

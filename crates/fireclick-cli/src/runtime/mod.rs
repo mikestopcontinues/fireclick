@@ -3473,6 +3473,8 @@ impl AppRuntime {
                 body: clean_body,
                 source_quote: clean_quote,
                 rule_effect: passive_rule_effect,
+                freeze_paths: false,
+                release_when: None,
                 always_include: false,
                 tags: passive_tags,
                 anchors,

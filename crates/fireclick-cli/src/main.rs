@@ -374,6 +374,8 @@ struct KbRecordArgs {
     #[arg(long)]
     freeze_paths: bool,
     #[arg(long)]
+    release_when: Option<String>,
+    #[arg(long)]
     source_quote: Option<String>,
     #[arg(long)]
     applies_to: Vec<String>,
@@ -408,9 +410,13 @@ struct KbSupersedeArgs {
     #[arg(long)]
     rule_effect: Option<String>,
     #[arg(long)]
-    freeze_paths: bool,
+    freeze_paths: Option<bool>,
+    #[arg(long)]
+    release_when: Option<String>,
     #[arg(long)]
     source_quote: Option<String>,
+    #[arg(long)]
+    applies_to: Vec<String>,
     #[arg(long)]
     always_include: Option<bool>,
     #[arg(long = "tag", visible_alias = "tags")]
@@ -1914,6 +1920,7 @@ fn run_kb_command(
                 confidence: args.confidence,
                 rule_effect: args.rule_effect,
                 freeze_paths: args.freeze_paths,
+                release_when: args.release_when,
                 source_quote: args.source_quote,
                 applies_to: expand_csv_items(&args.applies_to),
                 always_include: args.always_include,
@@ -1944,7 +1951,9 @@ fn run_kb_command(
                 authority: args.authority,
                 rule_effect: args.rule_effect,
                 freeze_paths: args.freeze_paths,
+                release_when: args.release_when,
                 source_quote: args.source_quote,
+                applies_to: expand_csv_items(&args.applies_to),
                 always_include: args.always_include,
                 tags: expand_csv_items(&args.tags),
                 anchors: expand_csv_items(&args.anchors),

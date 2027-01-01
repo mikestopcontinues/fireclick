@@ -159,7 +159,7 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
     );
     rule.id = Some("rule-loopback-only".to_string());
     rule.source_quote = Some("Always bind to 127.0.0.1 only".to_string());
-    rule.rule_effect = RuleEffect::Verify;
+    rule.rule_effect = RuleEffect::Block;
     if let Some(a) = Anchor::parse_spec("file:src/server.rs", None) {
         rule.anchors.push(a);
     }
@@ -417,7 +417,7 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
         );
         g_rule.id = Some("rule-global-no-secrets".to_string());
         g_rule.source_quote = Some("Never hardcode secrets in source files".to_string());
-        g_rule.rule_effect = RuleEffect::Verify;
+        g_rule.rule_effect = RuleEffect::Block;
         g_rule.always_include = true;
         user_store.record_entry(g_rule)?;
         for i in 0..8usize {

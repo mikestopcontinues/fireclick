@@ -54,8 +54,68 @@ pub enum EntryStatus {
 pub enum RuleEffect {
     #[default]
     Guide,
-    Verify,
+    Warn,
+    Gate,
     Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPreset {
+    ProdDeploy,
+    RemoteDbWrite,
+    ForcePush,
+    ExternalSend,
+    SpendMoney,
+}
+
+impl ActionPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::ProdDeploy,
+        Self::RemoteDbWrite,
+        Self::ForcePush,
+        Self::ExternalSend,
+        Self::SpendMoney,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProdDeploy => "prod_deploy",
+            Self::RemoteDbWrite => "remote_db_write",
+            Self::ForcePush => "force_push",
+            Self::ExternalSend => "external_send",
+            Self::SpendMoney => "spend_money",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "prod_deploy" | "prod-deploy" | "deploy" => Some(Self::ProdDeploy),
+            "remote_db_write" | "remote-db-write" | "remote_db" => Some(Self::RemoteDbWrite),
+            "force_push" | "force-push" => Some(Self::ForcePush),
+            "external_send" | "external-send" => Some(Self::ExternalSend),
+            "spend_money" | "spend-money" | "billing" => Some(Self::SpendMoney),
+            _ => None,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ProdDeploy => {
+                "Production deploys (cf/wrangler/fly/vercel/netlify/terraform/kubectl/helm/publish/gh workflow enable)"
+            }
+            Self::RemoteDbWrite => {
+                "Remote database migrations, seeds, and mutating SQL writes (excluding --local and --dry-run)"
+            }
+            Self::ForcePush => "Git force pushes and default-branch remote deletions",
+            Self::ExternalSend => {
+                "Outbound emails, PR/issue posts, and webhook/messaging API writes"
+            }
+            Self::SpendMoney => {
+                "Paid provisioning, billing, zone creation, and cloud scaling actions"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,13 +147,16 @@ pub enum LinkRelation {
     AppliesTo,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
     Entry,
     Task,
     File,
     SessionTurn,
+    Command,
+    Action,
+    Tool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +179,10 @@ pub struct Entry {
     pub source_quote: Option<String>,
     #[serde(default = "default_rule_effect")]
     pub rule_effect: RuleEffect,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub freeze_paths: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_when: Option<String>,
     #[serde(default)]
     pub always_include: bool,
     #[serde(default)]
@@ -387,7 +454,8 @@ impl RuleEffect {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Guide => "guide",
-            Self::Verify => "verify",
+            Self::Warn => "warn",
+            Self::Gate => "gate",
             Self::Block => "block",
         }
     }
@@ -395,10 +463,66 @@ impl RuleEffect {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "guide" => Some(Self::Guide),
-            "verify" => Some(Self::Verify),
+            "warn" => Some(Self::Warn),
+            "gate" => Some(Self::Gate),
             "block" => Some(Self::Block),
             _ => None,
         }
+    }
+
+    /// Parses persisted SQLite/JSONL values, upgrading legacy `"verify"` rows cleanly without
+    /// weakening human-authored invariants (`HumanDecided`/`HumanStated` -> `Block`;
+    /// `AgentObserved`/`AgentInferred` -> `Gate`).
+    pub fn parse_persisted(s: &str, authority: Authority) -> Option<Self> {
+        if let Some(effect) = Self::parse(s) {
+            return Some(effect);
+        }
+        if s.trim().eq_ignore_ascii_case("verify") {
+            return Some(if authority.requires_source_quote() {
+                Self::Block
+            } else {
+                Self::Gate
+            });
+        }
+        None
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Guide => 0,
+            Self::Warn => 1,
+            Self::Gate => 2,
+            Self::Block => 3,
+        }
+    }
+
+    /// Returns `true` for effects that can deny tool execution (`Gate` or `Block`).
+    pub const fn is_enforcing(self) -> bool {
+        matches!(self, Self::Gate | Self::Block)
+    }
+
+    /// Returns `true` for effects evaluated during `PreToolUse` (`Warn`, `Gate`, or `Block`).
+    pub const fn is_active_guardrail(self) -> bool {
+        !matches!(self, Self::Guide)
+    }
+}
+
+impl Entry {
+    /// Returns `true` when this entry is protected against unauthenticated agent mutation,
+    /// relaxation, narrowing, or withdrawal (`HumanDecided`/`HumanStated` authority OR permanent
+    /// `Block` rule). Unverified `AgentObserved`/`AgentInferred` `Warn` and `Gate` entries are
+    /// NOT permanently agent-locked (preventing self-locking ratchets).
+    pub const fn is_human_protected(&self) -> bool {
+        self.authority.requires_source_quote() || matches!(self.rule_effect, RuleEffect::Block)
+    }
+
+    /// Returns `true` when this entry is a locked enforcing guardrail (`Block` OR a human-authored
+    /// `Gate`) whose enforcement scope, `freeze_paths`, and invariant text cannot be weakened
+    /// without authenticated human authorization.
+    pub const fn is_locked_guardrail(&self) -> bool {
+        matches!(self.rule_effect, RuleEffect::Block)
+            || (matches!(self.rule_effect, RuleEffect::Gate)
+                && self.authority.requires_source_quote())
     }
 }
 
@@ -513,6 +637,9 @@ impl TargetKind {
             Self::Task => "task",
             Self::File => "file",
             Self::SessionTurn => "session_turn",
+            Self::Command => "command",
+            Self::Action => "action",
+            Self::Tool => "tool",
         }
     }
 
@@ -520,8 +647,11 @@ impl TargetKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "entry" => Some(Self::Entry),
             "task" => Some(Self::Task),
-            "file" => Some(Self::File),
+            "file" | "path" => Some(Self::File),
             "session_turn" | "session-turn" => Some(Self::SessionTurn),
+            "command" | "cmd" => Some(Self::Command),
+            "action" => Some(Self::Action),
+            "tool" => Some(Self::Tool),
             _ => None,
         }
     }

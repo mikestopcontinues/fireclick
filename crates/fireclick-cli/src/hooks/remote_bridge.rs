@@ -2,8 +2,8 @@ use super::{
     ArchiveAckOutcome, BTreeMap, BTreeSet, CheckpointScanResult, CliError, Command,
     CompactionOutcome, CompactionTrigger, Duration, GROK_ADDITIONAL_CONTEXT_CAP, HookEventKind,
     HookTarget, Layer, MultiWorkspaceContext, NewSession, ObligationDiscovery, Path, PathBuf,
-    RuleEffect, SessionHookState, SessionSkillState, Stdio, TranscriptCompactionEvidence,
-    TurnAdvanceMode, Value, canonical_prompt_hash, classify_transcript_ingest_outcome,
+    SessionHookState, SessionSkillState, Stdio, TranscriptCompactionEvidence, TurnAdvanceMode,
+    Value, canonical_prompt_hash, classify_transcript_ingest_outcome,
     collect_antigravity_transcript_evidence, collect_shared_checkpoint_obligations,
     delta_l0_enabled, detach_background_process_group, detect_new_antigravity_checkpoint_with_lens,
     direct_tool_targets_repo_config, direct_tool_targets_user_config, drain_grok_brief_committed,
@@ -14,13 +14,14 @@ use super::{
     inspect_multi_workspace_session_activity_ext, inspect_tool_workspace_paths,
     is_compaction_or_resume_event, is_mutating_file_tool, mark_foreign_flag,
     mark_sibling_taint_flag, mark_touched_flag, neutral_allow_output, payload_transcript_path,
-    prune_stale_hook_states, prune_stale_staged_skills_by_epoch, reconcile_session_compaction,
-    reconcile_stateless_early_return_compaction, reconcile_tool_event_transcript_compaction,
-    record_inline_stop_commit, reset_session_brief_state_on_compaction,
-    resolve_current_skill_epoch, resolve_inline_stop_new_turns, resolve_physical_workspace_root,
-    resolve_sibling_worktree_paths, resolve_validated_manual_skill_reads, rule_matches_path,
-    shell_command_mutates_fireclick_config, should_spawn_detached_worker,
-    snapshot_fireclick_config_hashes, stop_output_with_ack, truncate_chars_safe,
+    prune_stale_hook_states, prune_stale_staged_skills_by_epoch, push_staged_antigravity_update,
+    reconcile_session_compaction, reconcile_stateless_early_return_compaction,
+    reconcile_tool_event_transcript_compaction, record_inline_stop_commit,
+    reset_session_brief_state_on_compaction, resolve_current_skill_epoch,
+    resolve_inline_stop_new_turns, resolve_physical_workspace_root, resolve_sibling_worktree_paths,
+    resolve_validated_manual_skill_reads, shell_command_mutates_fireclick_config,
+    should_spawn_detached_worker, snapshot_fireclick_config_hashes, stop_output_with_ack,
+    truncate_chars_safe,
 };
 
 pub(super) fn extract_remote_brief_alerts_digest(rb_text: &str) -> String {
@@ -698,37 +699,63 @@ pub(super) fn handle_trusted_remote_hook(
                 }
             }
 
-            // Evaluate machine-local global user Block guardrails read-only when enabled across
-            // BOTH primary checkout and verified sibling worktrees.
-            if mutating
-                && cfg.guardrails.enforce_blocks
-                && cfg.memory.enforce_global_guardrails
-                && has_any_targets
+            // Evaluate machine-local global user guardrails (`tool:`, `cmd:`/`action:`,
+            // frozen-path shell writes, and `freeze_paths` file edits) read-only when enabled
+            // across BOTH primary checkout and verified sibling worktrees.
+            let mut advisories: Vec<String> = Vec::new();
+            if cfg.memory.enforce_global_guardrails
                 && cfg.workspace.user_store_db_path.is_file()
                 && let Ok(user_store) =
                     fc_core::KnowledgeStore::open_read_only(&cfg.workspace.user_store_db_path)
                 && let Ok(global_rules) = user_store.list_active_guardrail_rules()
+                && !global_rules.is_empty()
             {
-                for rel_path in primary_paths
-                    .iter()
-                    .map(String::as_str)
-                    .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
+                let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
+                let effective_shell_cwd = extract_explicit_exec_cwd(payload)
+                    .unwrap_or_else(|| invocation_cwd.to_path_buf());
+                if let Some(deny_reason) =
+                    super::guardrails::evaluate_deterministic_tool_and_shell_guardrails(
+                        &global_rules,
+                        &tool_name,
+                        shell_cmd.as_deref(),
+                        &cfg.workspace.workspace_root,
+                        &effective_shell_cwd,
+                        cfg.guardrails.enforce_blocks,
+                        &mut advisories,
+                    )
                 {
-                    if let Some(rule) = global_rules.iter().find(|e| {
-                        e.rule_effect == RuleEffect::Block && rule_matches_path(e, rel_path)
-                    }) {
-                        if state_dirty {
-                            state.save(
-                                &cfg.workspace.store_dir,
-                                &cfg.workspace.workspace_root,
-                                session_id,
-                            );
-                        }
-                        let reason = format!(
-                            "[fc_guardrail] Blocked edit to `{rel_path}` by rule `{}` ({}) [global user guardrail]: {}",
-                            rule.id, rule.title, rule.body
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
                         );
-                        return Ok(Some(format_deny_output(target, &reason)));
+                    }
+                    return Ok(Some(format_deny_output(target, &deny_reason)));
+                }
+                if mutating && has_any_targets {
+                    for rel_path in primary_paths
+                        .iter()
+                        .map(String::as_str)
+                        .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
+                    {
+                        if let Some(deny_reason) =
+                            super::guardrails::evaluate_frozen_file_edit_guardrails(
+                                &global_rules,
+                                rel_path,
+                                cfg.guardrails.enforce_blocks,
+                                &mut advisories,
+                            )
+                        {
+                            if state_dirty {
+                                state.save(
+                                    &cfg.workspace.store_dir,
+                                    &cfg.workspace.workspace_root,
+                                    session_id,
+                                );
+                            }
+                            return Ok(Some(format_deny_output(target, &deny_reason)));
+                        }
                     }
                 }
             }
@@ -740,6 +767,11 @@ pub(super) fn handle_trusted_remote_hook(
                         state_dirty = true;
                     }
                 }
+            }
+            if target == HookTarget::Antigravity && !advisories.is_empty() {
+                let joined = advisories.join("\n\n");
+                push_staged_antigravity_update(&mut state.staged_antigravity_updates, &joined);
+                state_dirty = true;
             }
             if state_dirty {
                 state.save(
@@ -761,10 +793,18 @@ pub(super) fn handle_trusted_remote_hook(
                     session_id,
                 )
             {
-                let capped = truncate_chars_safe(&staged, GROK_ADDITIONAL_CONTEXT_CAP);
-                return Ok(Some(format_pre_tool_advisory_output(target, &capped)));
+                advisories.insert(0, staged);
             }
-            Ok(neutral_allow_output(target, HookEventKind::PreToolUse))
+            if advisories.is_empty() || target == HookTarget::Antigravity {
+                return Ok(neutral_allow_output(target, HookEventKind::PreToolUse));
+            }
+            let joined = advisories.join("\n\n");
+            let capped = if target == HookTarget::Grok {
+                truncate_chars_safe(&joined, GROK_ADDITIONAL_CONTEXT_CAP)
+            } else {
+                joined
+            };
+            Ok(Some(format_pre_tool_advisory_output(target, &capped)))
         }
         HookEventKind::PostToolUse => {
             let manual_read_skills =

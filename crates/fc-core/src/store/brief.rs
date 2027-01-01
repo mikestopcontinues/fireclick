@@ -1,7 +1,7 @@
 use super::{
     ActiveLens, AnchorKind, Authority, BTreeSet, BriefRenderOptions, BriefRequest, CoreResult,
     Entry, EntryKind, HashMap, HybridQuery, KnowledgeStore, Layer, LensConfig, LinkRelation,
-    SessionArchive, SessionQueryContext, TargetKind, glob_matches, normalize_rel_path,
+    RuleEffect, SessionArchive, SessionQueryContext, TargetKind, glob_matches, normalize_rel_path,
     redact_secrets, tokenize_words,
 };
 
@@ -899,11 +899,35 @@ pub fn format_brief_entry_capped(entry: &Entry, max_body_chars: usize) -> String
     };
     let body = indent_brief_continuation_lines(&capped_body);
     let provenance_tag = format_brief_provenance_tag(entry.authority);
+    let effect_suffix = match entry.rule_effect {
+        RuleEffect::Guide => String::new(),
+        RuleEffect::Warn => ", warn".to_string(),
+        RuleEffect::Gate => {
+            if entry.freeze_paths {
+                ", gate+freeze".to_string()
+            } else {
+                ", gate".to_string()
+            }
+        }
+        RuleEffect::Block => {
+            if entry.freeze_paths {
+                ", block+freeze".to_string()
+            } else {
+                ", block".to_string()
+            }
+        }
+    };
     let mut s = format!(
-        "- [{}:{safe_id}] ({provenance_tag}, {}) {title}\n  {body}\n",
+        "- [{}:{safe_id}] ({provenance_tag}, {}{effect_suffix}) {title}\n  {body}\n",
         entry.kind.as_str(),
         entry.scope.kind.as_str(),
     );
+    if let Some(ref cond) = entry.release_when {
+        let clean_cond = sanitize_brief_inline_field(cond);
+        if !clean_cond.is_empty() {
+            s.push_str(&format!("  Release when: {clean_cond}\n"));
+        }
+    }
     if let Some(ref quote) = entry.source_quote {
         let raw_q = if is_human {
             strip_non_newline_controls(quote)

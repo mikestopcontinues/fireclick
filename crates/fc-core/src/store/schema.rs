@@ -45,6 +45,16 @@ impl Entry {
         feed(&mut h, b"rule_effect", self.rule_effect.as_str().as_bytes());
         feed(
             &mut h,
+            b"freeze_paths",
+            if self.freeze_paths { b"1" } else { b"0" },
+        );
+        feed(
+            &mut h,
+            b"release_when",
+            self.release_when.as_deref().unwrap_or("").as_bytes(),
+        );
+        feed(
+            &mut h,
             b"always_include",
             if self.always_include { b"1" } else { b"0" },
         );
@@ -111,6 +121,8 @@ impl KnowledgeStore {
                 body TEXT NOT NULL,
                 source_quote TEXT,
                 rule_effect TEXT NOT NULL,
+                freeze_paths INTEGER NOT NULL DEFAULT 0,
+                release_when TEXT,
                 always_include INTEGER NOT NULL DEFAULT 0,
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 anchors_json TEXT NOT NULL DEFAULT '[]',
@@ -291,6 +303,8 @@ impl KnowledgeStore {
             "ALTER TABLE tasks ADD COLUMN stream TEXT",
             "ALTER TABLE tasks ADD COLUMN not_before_utc TEXT",
             "ALTER TABLE tasks ADD COLUMN rechecked_premises_json TEXT",
+            "ALTER TABLE entries ADD COLUMN freeze_paths INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE entries ADD COLUMN release_when TEXT",
         ] {
             if let Err(err) = self.conn.execute(alter_sql, []) {
                 let msg = err.to_string().to_ascii_lowercase();
@@ -298,6 +312,39 @@ impl KnowledgeStore {
                     return Err(err.into());
                 }
             }
+        }
+        // One-time atomic Guardrails v2 migration on pre-existing stores:
+        // 1. Pre-existing `block` rows with file/symbol anchors or applies_to links were
+        //    unconditional path freezes -> set `freeze_paths = 1`.
+        // 2. Upgrade legacy `verify` rows cleanly without weakening human invariants
+        //    (`human_decided`/`human_stated` -> `block`, `agent_*` -> `gate`).
+        if self.get_meta("guardrails_v2_migrated")?.as_deref() != Some("1") {
+            let tx = self.savepoint()?;
+            tx.execute_batch(
+                "UPDATE entries
+                 SET freeze_paths = 1
+                 WHERE rule_effect = 'block'
+                   AND freeze_paths = 0
+                   AND (
+                       anchors_json LIKE '%\"kind\":\"file\"%'
+                       OR anchors_json LIKE '%\"kind\":\"symbol\"%'
+                       OR links_json LIKE '%\"applies_to\"%'
+                   );
+                 UPDATE entries
+                 SET rule_effect = 'block'
+                 WHERE rule_effect = 'verify'
+                   AND authority IN ('human_decided', 'human_stated');
+                 UPDATE entries
+                 SET rule_effect = 'gate'
+                 WHERE rule_effect = 'verify'
+                   AND authority NOT IN ('human_decided', 'human_stated');",
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('guardrails_v2_migrated', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -330,12 +377,15 @@ pub(super) fn row_to_entry(row: &DbRow) -> DbResult<Entry> {
     let kind_raw: String = row.get(3)?;
     let status_raw: String = row.get(4)?;
     let auth_raw: String = row.get(5)?;
+    let authority = Authority::parse(&auth_raw).unwrap_or(Authority::AgentObserved);
     let effect_raw: String = row.get(9)?;
     let always_inc: i32 = row.get(10)?;
     let tags_json: String = row.get(11)?;
     let anchors_json: String = row.get(12)?;
     let links_json: String = row.get(13)?;
     let open_dec: i32 = row.get(15)?;
+    let freeze_paths_raw: i32 = row.get(18).unwrap_or(0);
+    let release_when: Option<String> = row.get(19).unwrap_or(None);
 
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     let anchors: Vec<Anchor> = serde_json::from_str(&anchors_json).unwrap_or_default();
@@ -349,11 +399,14 @@ pub(super) fn row_to_entry(row: &DbRow) -> DbResult<Entry> {
         },
         kind: EntryKind::parse(&kind_raw).unwrap_or(EntryKind::Fact),
         status: EntryStatus::parse(&status_raw).unwrap_or(EntryStatus::Active),
-        authority: Authority::parse(&auth_raw).unwrap_or(Authority::AgentObserved),
+        authority,
         title: row.get(6)?,
         body: row.get(7)?,
         source_quote: row.get(8)?,
-        rule_effect: RuleEffect::parse(&effect_raw).unwrap_or(RuleEffect::Guide),
+        rule_effect: RuleEffect::parse_persisted(&effect_raw, authority)
+            .unwrap_or(RuleEffect::Guide),
+        freeze_paths: freeze_paths_raw != 0,
+        release_when: release_when.filter(|s| !s.trim().is_empty()),
         always_include: always_inc != 0,
         tags,
         anchors,

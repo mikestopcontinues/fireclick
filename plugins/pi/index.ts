@@ -974,19 +974,23 @@ export function buildCliArgsForTool(
       const authority = strParam(params, "authority");
       const confidence = strParam(params, "confidence");
       const ruleEffect = strParam(params, "rule_effect", "ruleEffect");
+      const releaseWhen = strParam(params, "release_when", "releaseWhen");
       const sourceQuote = strParam(params, "source_quote", "sourceQuote");
-      const appliesTo = strParam(params, "applies_to", "appliesTo");
+      const appliesTo = strArrayParam(params, "applies_to", "appliesTo");
       if (id !== undefined) args.push("--id", id);
       if (scope !== undefined) args.push("--scope", scope);
       if (authority !== undefined) args.push("--authority", authority);
       if (confidence !== undefined) args.push("--confidence", confidence);
       if (ruleEffect !== undefined) args.push("--rule-effect", ruleEffect);
       if (boolParam(params, "freeze_paths", "freezePaths") === true) args.push("--freeze-paths");
+      if (releaseWhen !== undefined) args.push("--release-when", releaseWhen);
       if (boolParam(params, "always_include", "alwaysInclude") === true) {
         args.push("--always-include");
       }
       if (sourceQuote !== undefined) args.push("--source-quote", sourceQuote);
-      if (appliesTo !== undefined) args.push("--applies-to", appliesTo);
+      for (const spec of appliesTo) {
+        args.push("--applies-to", spec);
+      }
       for (const tag of strArrayParam(params, "tags", "tag")) {
         args.push("--tag", tag);
       }
@@ -1462,10 +1466,14 @@ function buildToolDefinitions(
     {
       type: "object",
       properties: {
+        session_id: {
+          type: "string",
+          description: "Optional active session ID to disambiguate live human prompt provenance.",
+        },
         entries: {
           type: "array",
           description:
-            "L1 entries to record (`kind`: 'fact'|'decision'|'rule', `title`, `body`, optional `id`, `authority`, `rule_effect`, `source_quote`, `anchors`: ['file:path']).",
+            "L1 entries to record (`kind`: 'fact'|'decision'|'rule', `title`, `body`, optional `id`, `authority`, `rule_effect`: 'guide'|'warn'|'gate'|'block', `freeze_paths`, `release_when`, `applies_to`: ['file:...'|'cmd:...'|'action:prod_deploy'|'tool:...'], `source_quote`, `anchors`: ['file:path']).",
           items: {
             type: "object",
             required: ["kind", "title", "body"],
@@ -1481,11 +1489,13 @@ function buildToolDefinitions(
               },
               rule_effect: {
                 type: "string",
-                enum: ["guide", "verify", "block"],
+                enum: ["guide", "warn", "gate", "block"],
                 description:
-                  "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only with freeze_paths=true.",
+                  "4-level ladder: 'guide' (context only), 'warn' (advisory), 'gate' (conditional hold with release_when; blocks until lifted), 'block' (permanent invariant; requires live human provenance).",
               },
               freeze_paths: { type: "boolean" },
+              release_when: { type: "string" },
+              applies_to: { type: "array", items: { type: "string" } },
               source_quote: { type: "string" },
               anchors: { type: "array", items: { type: "string" } },
               tags: { type: "array", items: { type: "string" } },
@@ -1495,7 +1505,7 @@ function buildToolDefinitions(
         supersedes: {
           type: "array",
           description:
-            "Existing L1 entries to supersede (`id`, `title`, `body`, optional `authority`, `source_quote`, `anchors`).",
+            "Existing L1 entries to supersede (`id`, `title`, `body`, optional `authority`, `rule_effect`, `freeze_paths`, `release_when`, `applies_to`, `source_quote`, `anchors`).",
           items: {
             type: "object",
             required: ["id", "title", "body"],
@@ -1509,11 +1519,13 @@ function buildToolDefinitions(
               },
               rule_effect: {
                 type: "string",
-                enum: ["guide", "verify", "block"],
+                enum: ["guide", "warn", "gate", "block"],
                 description:
-                  "Use 'verify' for semantic code/security invariants (allows compliant edits); 'block' freezes paths against ALL edits only with freeze_paths=true.",
+                  "4-level ladder: 'guide' (context only), 'warn' (advisory), 'gate' (conditional hold with release_when), 'block' (permanent invariant; requires live human provenance).",
               },
               freeze_paths: { type: "boolean" },
+              release_when: { type: "string" },
+              applies_to: { type: "array", items: { type: "string" } },
               source_quote: { type: "string" },
               anchors: { type: "array", items: { type: "string" } },
             },

@@ -1,9 +1,9 @@
-use crate::db::OptionalRowExt as _;
 use super::{
     Anchor, Authority, BTreeSet, CoreResult, Entry, EntryKind, EntryStatus, GuardrailMutationOp,
     KnowledgeStore, RuleEffect, next_timestamp_rfc3339, normalized_anchor_path_set, params,
     redact_secrets, row_to_entry,
 };
+use crate::db::OptionalRowExt as _;
 
 impl KnowledgeStore {
     pub fn record_prompt(&self, session_id: Option<&str>, prompt_text: &str) -> CoreResult<i64> {
@@ -1092,7 +1092,7 @@ impl KnowledgeStore {
             "SELECT id, scope_kind, scope_id, kind, status, authority,
                     title, body, source_quote, rule_effect, always_include,
                     tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at
+                    open_decision, created_at, updated_at, freeze_paths, release_when
              FROM entries
              WHERE status = 'active' AND open_decision = 1",
         )?;
@@ -1264,11 +1264,7 @@ fn is_ambiguous_or_negative_short_quote(needle: &str) -> bool {
 }
 
 pub(super) const fn rule_effect_rank(effect: RuleEffect) -> u8 {
-    match effect {
-        RuleEffect::Guide => 0,
-        RuleEffect::Verify => 1,
-        RuleEffect::Block => 2,
-    }
+    effect.rank()
 }
 
 pub(super) fn normalize_smart_apostrophes(raw: &str) -> String {

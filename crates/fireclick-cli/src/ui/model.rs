@@ -348,7 +348,11 @@ impl InspectorData {
                                 badge: dep_bucket.badge().to_string(),
                             });
                     }
-                    TargetKind::File | TargetKind::SessionTurn => {}
+                    TargetKind::File
+                    | TargetKind::SessionTurn
+                    | TargetKind::Command
+                    | TargetKind::Action
+                    | TargetKind::Tool => {}
                 }
             }
         }
@@ -515,7 +519,11 @@ fn classify_task_bucket(
                             has_other_blocker = true;
                         }
                     }
-                    TargetKind::File | TargetKind::SessionTurn => {}
+                    TargetKind::File
+                    | TargetKind::SessionTurn
+                    | TargetKind::Command
+                    | TargetKind::Action
+                    | TargetKind::Tool => {}
                 }
             }
 
@@ -649,6 +657,16 @@ fn resolve_requires_edge(
             detail_note: None,
             is_problem: false,
             jump_target: parse_session_turn_jump(&link.target_ref),
+        },
+        TargetKind::Command | TargetKind::Action | TargetKind::Tool => TaskEdge {
+            relation: link.relation,
+            target_kind: link.target_kind,
+            target_ref: link.target_ref.clone(),
+            target_title: None,
+            badge: format!("[{}]", link.target_kind.as_str().to_ascii_uppercase()),
+            detail_note: None,
+            is_problem: false,
+            jump_target: None,
         },
     }
 }
@@ -788,6 +806,16 @@ fn resolve_uses_edge(
             detail_note: None,
             is_problem: false,
             jump_target: parse_session_turn_jump(&link.target_ref),
+        },
+        TargetKind::Command | TargetKind::Action | TargetKind::Tool => TaskEdge {
+            relation: link.relation,
+            target_kind: link.target_kind,
+            target_ref: link.target_ref.clone(),
+            target_title: None,
+            badge: format!("[SCOPE: {}]", link.target_kind.as_str()),
+            detail_note: None,
+            is_problem: false,
+            jump_target: None,
         },
     }
 }

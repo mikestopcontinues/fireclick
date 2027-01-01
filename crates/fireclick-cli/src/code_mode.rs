@@ -185,8 +185,8 @@ declare const fc: {
     brief(opts?: string | { query?: string; files?: string[]; role?: "director"|"worker"|"critic"; task_id?: string; lens?: "code"|"research"|"security"|"skeptic"|"verifier"; max_tokens?: number }): { brief: string };
     query(q: string | { query: string; mode?: "query"|"brief"|"check"|"ref"; kind?: "fact"|"decision"|"rule"; scope?: "project"|"user"|"all"; project?: string; files?: string[]; tags?: string[]; limit?: number; rerank?: boolean }): { count: number; entries: Entry[] };
     get(ids: string | string[]): { mode: "exact_id"; count: number; entries: Entry[]; missing_ids: string[] };
-    record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; scope?: "project"|"user"; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"verify"|"block"; freeze_paths?: boolean; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string }): { entry: Entry };
-    supersede(upd: { id: string; new_id?: string; title: string; body: string; authority?: string; source_quote?: string; anchors?: string[]; tags?: string[] }): { entry: Entry; superseded_id: string };
+    record(entry: { id?: string; kind: "fact"|"decision"|"rule"; title: string; body: string; scope?: "project"|"user"; authority?: "human_decided"|"human_stated"|"agent_observed"|"agent_inferred"; rule_effect?: "guide"|"warn"|"gate"|"block"; freeze_paths?: boolean; release_when?: string; source_quote?: string; anchors?: string[]; tags?: string[]; applies_to?: string | string[] }): { entry: Entry };
+    supersede(upd: { id: string; new_id?: string; title: string; body: string; authority?: string; rule_effect?: "guide"|"warn"|"gate"|"block"; freeze_paths?: boolean; release_when?: string; source_quote?: string; applies_to?: string | string[]; anchors?: string[]; tags?: string[] }): { entry: Entry; superseded_id: string };
     reanchor(id: string, anchors: string[]): { entry: Entry };
     withdraw(id: string): { entry: Entry };
     check(opts?: { fix?: boolean }): KbCheckReport;
@@ -297,8 +297,8 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
     SdkCatalogItem {
         namespace: "kb",
         method: "fc.kb.record",
-        signature: "fc.kb.record({ id?, kind: 'fact'|'decision'|'rule', title, body, scope?: 'project'|'user', authority?, rule_effect?: 'guide'|'verify'|'block', freeze_paths?, source_quote?, anchors?: ['file:path' | 'symbol:path#Name'], tags? })",
-        summary: "Record a durable project or global user-scoped L1 fact, decision, or guardrail rule (code-anchored rules default to semantic 'verify' unless freeze_paths=true).",
+        signature: "fc.kb.record({ id?, kind: 'fact'|'decision'|'rule', title, body, scope?: 'project'|'user', authority?, rule_effect?: 'guide'|'warn'|'gate'|'block', freeze_paths?, release_when?, source_quote?, applies_to?: ['file:...'|'cmd:...'|'action:prod_deploy'|'tool:...'], anchors?: ['file:path' | 'symbol:path#Name'], tags? })",
+        summary: "Record a durable project or global user-scoped L1 fact, decision, or guardrail (guide/warn/gate/block with optional freeze_paths, release_when, and file/cmd/action/tool scopes).",
     },
     SdkCatalogItem {
         namespace: "projects",
@@ -3468,7 +3468,9 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
             title: rule_text.clone(),
             body: rule_text,
             source_quote: None,
-            rule_effect: fc_core::RuleEffect::Verify,
+            rule_effect: fc_core::RuleEffect::Block,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: Vec::new(),
             anchors: Vec::new(),

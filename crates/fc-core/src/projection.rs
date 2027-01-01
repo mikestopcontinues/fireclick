@@ -2017,7 +2017,7 @@ fn sync_from_jsonl_with_mode(
         if trimmed.is_empty() {
             continue;
         }
-        let rec: JsonlRecord = serde_json::from_str(trimmed).map_err(|e| {
+        let rec: JsonlRecord = parse_jsonl_record_line(trimmed).map_err(|e| {
             CoreError::InvalidArgument(format!("invalid JSONL record at line {}: {e}", idx + 1))
         })?;
         match (mode, rec) {
@@ -2193,6 +2193,49 @@ fn sync_from_jsonl_with_mode(
         embeddings_preserved,
         sha256: Some(current_sha),
     })
+}
+
+fn parse_jsonl_record_line(trimmed: &str) -> Result<JsonlRecord, serde_json::Error> {
+    match serde_json::from_str::<JsonlRecord>(trimmed) {
+        Ok(rec) => Ok(rec),
+        Err(first_err) => {
+            // Upgrade legacy persisted `"rule_effect": "verify"` JSONL rows cleanly on import
+            // without exposing a public `verify` API shim (`human_*` -> `block`, `agent_*` -> `gate`).
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return Err(first_err);
+            };
+            let upgraded = if let Some(obj) = val.as_object_mut()
+                && obj.get("record").and_then(serde_json::Value::as_str) == Some("entry")
+                && obj
+                    .get("rule_effect")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("verify"))
+            {
+                let auth = obj
+                    .get("authority")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::types::Authority::parse)
+                    .unwrap_or(crate::types::Authority::AgentObserved);
+                let next_effect = if auth.requires_source_quote() {
+                    "block"
+                } else {
+                    "gate"
+                };
+                obj.insert(
+                    "rule_effect".to_string(),
+                    serde_json::Value::String(next_effect.to_string()),
+                );
+                true
+            } else {
+                false
+            };
+            if upgraded {
+                serde_json::from_value(val)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 fn canonicalize_timestamp_str(ts: &str) -> String {
@@ -2708,6 +2751,16 @@ fn format_projected_entry_markdown(entry: &Entry) -> String {
             .unwrap_or_else(|_| format!("\"{}\"", entry.updated_at)),
         serde_json::to_string(&content_sha).unwrap_or_else(|_| format!("\"{content_sha}\"")),
     );
+    if entry.rule_effect != crate::types::RuleEffect::Guide {
+        fm.push_str(&format!("rule_effect: {}\n", entry.rule_effect.as_str()));
+    }
+    if entry.freeze_paths {
+        fm.push_str("freeze_paths: true\n");
+    }
+    if let Some(ref cond) = entry.release_when {
+        let escaped = serde_json::to_string(cond).unwrap_or_else(|_| "\"\"".to_string());
+        fm.push_str(&format!("release_when: {escaped}\n"));
+    }
     if let Some(ref quote) = entry.source_quote {
         let escaped = serde_json::to_string(quote).unwrap_or_else(|_| "\"\"".to_string());
         fm.push_str(&format!("source_quote: {escaped}\n"));
@@ -3193,6 +3246,8 @@ mod tests {
                 body: "    code_line_1();\n    code_line_2();".to_string(),
                 source_quote: None,
                 rule_effect: None,
+                freeze_paths: None,
+                release_when: None,
                 always_include: None,
                 tags: None,
                 anchors: None,
@@ -3298,6 +3353,8 @@ mod tests {
             body: "Newer authoritative SQLite body at .11Z".to_string(),
             source_quote: Some("Newer authoritative SQLite body".to_string()),
             rule_effect: crate::types::RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: Vec::new(),
             anchors: Vec::new(),
@@ -3625,6 +3682,8 @@ mod tests {
             body: "Pending future decision body.".to_string(),
             source_quote: None,
             rule_effect: crate::types::RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: Vec::new(),
             anchors: Vec::new(),
@@ -4401,6 +4460,8 @@ mod tests {
             body: "Run workspace checks before pushing to remote.".into(),
             source_quote: Some("Always run tests before push".into()),
             rule_effect: crate::types::RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: true,
             tags: vec!["workflow".into()],
             anchors: vec![],
@@ -4416,6 +4477,8 @@ mod tests {
             body: "Must never export into user JSONL.".into(),
             source_quote: None,
             rule_effect: crate::types::RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags: vec![],
             anchors: vec![],
@@ -4447,6 +4510,8 @@ mod tests {
             body: "Default to SI metric units in engineering contexts.".into(),
             source_quote: Some("Use metric units".into()),
             rule_effect: crate::types::RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: true,
             tags: vec!["prefs".into()],
             anchors: vec![],

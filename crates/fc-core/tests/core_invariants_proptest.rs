@@ -405,6 +405,8 @@ proptest! {
             body: format!("body-{id}"),
             source_quote: None,
             rule_effect: RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
             always_include: false,
             tags,
             anchors: Vec::new(),

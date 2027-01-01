@@ -52,7 +52,7 @@ impl KnowledgeStore {
             "SELECT e.id, e.scope_kind, e.scope_id, e.kind, e.status, e.authority,
                     e.title, e.body, e.source_quote, e.rule_effect, e.always_include,
                     e.tags_json, e.anchors_json, e.links_json, e.supersedes_id,
-                    e.open_decision, e.created_at, e.updated_at
+                    e.open_decision, e.created_at, e.updated_at, e.freeze_paths, e.release_when
              FROM entries e
              LEFT JOIN embeddings emb
                ON emb.entry_id = e.id

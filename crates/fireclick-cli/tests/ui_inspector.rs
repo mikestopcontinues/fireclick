@@ -112,7 +112,7 @@ fn ui_once_and_json_render_entries_stale_blocked_dag_edges_and_redacted_l2_sessi
             "--source-quote",
             "Keep metrics strictly on 127.0.0.1.",
             "--rule-effect",
-            "verify",
+            "block",
             "--tag",
             "networking",
             "--anchor",
