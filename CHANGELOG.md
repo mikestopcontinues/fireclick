@@ -2,6 +2,15 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.13.3]
+
+### Fixed
+- **Pi Roam Native Plugin (`plugins/pi-roam/{core,worker}.ts`, `evals/pi-roam-plugin.test.ts`):**
+  - Fixed live crash blocking every non-read-only tool (`bash`, `codemode`, `write`, `edit`) in Pi Roam with `Tool call blocked: n.trim is not a function`: parameterized `FireclickRoamBridge` and all Durable hook interfaces over branded numeric `ConversationId`, `EntryId`, and `TaskId` (`RoamId = number | string`), normalized via `normalizeRoamIdKey`, and passed raw typed IDs cleanly back to Durable (`conversationKey(conversationId)`, `api.entries({ minEntryId, maxEntryId })`) with zero unsafe type assertions in `worker.ts`.
+  - Fixed `onRunEnd` multi-page archival pagination to read Durable's real `Page.next` opaque `Cursor` object (replacing obsolete `page.nextCursor`), serialize concurrent `onRunEnd` observers per conversation in strict FIFO order without evicting active tails, deduplicate cyclic cursors and overlapping continued-run entries, pin incomplete task start floors across retries, and anchor numeric batch `event_id`s to immutable Durable `EntryId` spans.
+  - Added dual-layer fail-open `try/catch` containment across all five hooks (`beforeTool`, `beforeRequest`, `afterTool`, `beforeCompact`, `onRunEnd`) in both `core.ts` and `worker.ts` plus centralized guarded timeout cancellation (`armHookDeadline`), ensuring unexpected internal bridge failures can never brick a Pi Roam session while explicit FireClick guardrail denials still return `{ block }`.
+  - Hardened `toRoamJsonObject`/`toRoamJsonValue` to preserve own `"__proto__"` properties on plain `Object.prototype` objects and strip lone surrogates, added `"invalid_park"` to `HARNESS_ERROR_DIAGNOSTIC_CODES`, guarded `resolveFireclickBinary` against unexpanded leading `~` paths, and added numeric-ID unit/live-binary tests plus real `@earendil-works/pi-roam` `plugin check` and `tsc --noEmit` verification when Pi Roam is installed.
+
 ## [0.13.2]
 
 ### Architecture & Maintainability
