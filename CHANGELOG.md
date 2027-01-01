@@ -2,6 +2,23 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.15.0]
+
+### Added
+- **Guardrails v2 — Orthogonal 4-Level Enforcement Ladder (`fc-core`, `fc-ai`, `fireclick-cli`, all 5 harness plugins + Pi Roam):**
+  - Replaced the 3-level `RuleEffect` (`guide | verify | block`) with an orthogonal 4-level ladder (**`guide | warn | gate | block`**) plus first-class `Entry` fields **`freeze_paths: bool`** (decoupling unconditional file-path freezes from `block`) and **`release_when: Option<String>`** (explicit release criteria for conditional `gate` holds).
+  - Eliminated accidental agent self-locking: unverified agent attempts to create a permanent `block` coerce cleanly to `warn` with `[fc_provenance]`; unverified `agent_observed` `gate` entries enforce while active without locking the agent out of withdrawing them; `human_decided`/`human_stated` `gate` and permanent `block` rules remain monotonically protected until live human authorization.
+  - Added pure zero-I/O multi-surface matchers (`crates/fc-core/src/guardrail_match.rs`) with `TargetKind::{Command, Action, Tool}` (`cmd:<glob>`, `tool:<glob>`, and curated `action:` presets: `prod_deploy`, `remote_db_write`, `force_push`, `external_send`, `spend_money`) that unwrap `op run --`, `pnpm`/`npm`/`yarn exec [--]`, `npx`/`bunx`, `sh`/`bash`/`zsh`/`dash`/`fish -c`, `eval`, `env -S`, `$(...)`/backticks, `xargs`, `find -exec`, `ssh`, and `docker`/`kubectl exec`, while honoring `--dry-run` and per-tool `--local` exclusions (`cf`/`wrangler`/`supabase`).
+  - Extended `PreToolUse` enforcement across all four surfaces — `tool:<glob>` (including Antigravity `call_mcp_tool` inner `ServerName`/`ToolName` unwrapping), symlink/wildcard/directory-aware `freeze_paths` shell mutation guards (`>`, `tee`, `sed -i`, `mv`/`cp`/`rm`/`install -t`/`rsync`/`scp`, `git --output=/reset --hard/clean/checkout/restore`, `curl -o`/`wget -O`, inline/heredoc interpreters), deterministic `cmd:`/`action:` checks, and scoped System-1 `DecisionEngine` semantic shell checks for unscoped operational holds — across local stores, trusted remote-mounted workspaces (via cached remote project guardrails), and global user guardrails, while delivering non-blocking `[fc_advisory]` warnings for `Warn` rules.
+  - Added one-time exclusive `BEGIN IMMEDIATE` SQLite schema migration (`guardrails_v2_migrated`) with atomic JSONL baseline and Markdown manifest hash reconciliation, legacy pre-v0.15 read-only SQLite compatibility (`open_read_only`), and strict Markdown guardrail frontmatter conflict detection.
+
+### Fixed & Hardened
+- **Shared Stdio MCP Provenance & Live Human Lift Authorization (`fc-core::store::auth`, `fc-ai::decision`, `fireclick-cli::{backend,mcp}`):**
+  - Resolved active hook session provenance for shared long-lived stdio MCP servers (`ExecutionContext::mcp`) via unambiguous recent `prompt_log` fallback (`<= 10 min`, failing closed on `0` or `>= 2` concurrent sessions) plus validated explicit `session_id` disambiguation on `fc_batch`.
+  - Upgraded live human lift authorization with a deterministic fast path plus System-1 LLM `DecisionEngine` fallback strictly over hook-authenticated, fence-stripped `prompt_log` rows (failing closed on `lexical-cosine` or retractions).
+  - Hardened caller-origin and tamper perimeters: harness env vars take precedence over `FIRECLICK_CALLER`, `fireclick config set/init` require `HumanOperator`, `internal-exec-code` refuses `--admin`/`--caller human` inside coding harnesses, `PreToolUse` blocks direct and shell tampering of projection files (`.fireclick/entries.jsonl`, `<projection_dir>/entries/**`, `user_projection_path`), SQLite stores (`store.db` and `~/.agents/fireclick` ancestors), and caller/flag spoofing (`env -i`/`env -u`/`unset`/`export -n`/`exec -c`/inline interpreters), `distill` clamps auto-extracted entries to `agent_inferred`/`guide`, `[fc_peer_presence]` hashes peer session IDs, and all R1/R2/R3 provenance & monotonicity invariants are unconditionally enforced.
+  - Widened Claude Code (`Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*`), Codex (`apply_patch|Edit|Write|MultiEdit|exec_command|Bash|shell|mcp__.*`), and Antigravity (`call_mcp_tool`) `PreToolUse` hooks, synced `plugins/pi/index.ts` and `skills/knowledge/SKILL.md` across all 6 plugin copies, and fixed `fc_kb_supersede` empty-string `release_when` wire round-tripping and `#[serde(default)]` RPC compatibility.
+
 ## [0.14.0]
 
 ### Added
