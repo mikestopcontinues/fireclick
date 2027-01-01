@@ -1978,7 +1978,8 @@ fn validator_round4_all_r3_high_and_medium_invariants() {
     // 5. R3-H4: Grok PreToolUse denial MUST preserve `staged_grok_brief` and deliver it on the next
     //    allowed PreToolUse!
     let grok_sid = "sess-r4-grok-deny";
-    let add_rule = Command::new(bin_path())
+    let mut add_cmd = Command::new(bin_path());
+    add_cmd
         .args([
             "--cwd",
             &repo.display().to_string(),
@@ -2001,9 +2002,21 @@ fn validator_round4_all_r3_high_and_medium_invariants() {
             "file:frozen.txt",
         ])
         .env("HOME", &fake_home)
-        .env("FIRECLICK_HOME", &fc_home)
-        .output()
-        .expect("add block rule");
+        .env("FIRECLICK_HOME", &fc_home);
+    for hv in [
+        "FIRECLICK_SUBPROCESS",
+        "FIRECLICK_HARNESS",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "GROK_SESSION_ID",
+        "PI_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ] {
+        add_cmd.env_remove(hv);
+    }
+    let add_rule = add_cmd.output().expect("add block rule");
     assert!(
         add_rule.status.success(),
         "kb add failed: {}",
@@ -5891,13 +5904,26 @@ fn validator_round6_compaction_parity_contention_and_remote_cli_isolation() {
     //      full-brief delivery obligation after a deferred mid-turn checkpoint!
     //      Record a canary rule in `repo_b` so we can detect full-brief delivery cleanly.
     let run_cli_in = |cwd: &Path, args: &[&str]| -> i32 {
-        Command::new(bin_path())
-            .arg("--cwd")
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--cwd")
             .arg(cwd)
             .args(args)
             .env("HOME", &fake_home)
-            .env("FIRECLICK_HOME", &fc_home)
-            .status()
+            .env("FIRECLICK_HOME", &fc_home);
+        for hv in [
+            "FIRECLICK_SUBPROCESS",
+            "FIRECLICK_HARNESS",
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_SANDBOX",
+            "CODEX_THREAD_ID",
+            "GROK_SESSION_ID",
+            "PI_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ] {
+            cmd.env_remove(hv);
+        }
+        cmd.status()
             .expect("run fireclick cli")
             .code()
             .unwrap_or(-1)
