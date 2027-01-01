@@ -4472,21 +4472,344 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     assert.equal(stopPayloads[2]?.["archive_only"], undefined);
     assert.equal(stopPayloads[2]?.["last_assistant_message"], "a2-final");
 
-    // 7. Cycle detection on repeated opaque object cursors terminates cleanly without hanging.
+    // 7. Cycle detection on repeated opaque object cursors terminates cleanly without duplicate archival.
     let loopPages = 0;
+    const payloadsBeforeCycle = recordedPayloads.length;
+    const cyclicEntry: RoamEntryRecord<number> = {
+      id: 200,
+      kind: "pi.user",
+      model: [{ role: "user", content: "cyclic-only-once", timestamp: 200 }],
+    };
     const cyclicApi: RoamRunEndApiLike<undefined, number, number, ObjCursor> = {
       conversationId: 1,
       entries: async () => {
         loopPages += 1;
-        return { items: [numericEntries[0]!], next: { afterEntryId: 999 } };
+        return { items: [cyclicEntry], next: { afterEntryId: 999 } };
       },
     };
     await bridge.onRunEnd(
-      { kind: "answered", taskId: 44, first: 100, last: 102 },
+      { kind: "answered", taskId: 44, first: 200, last: 205 },
       cyclicApi,
       undefined,
     );
     assert.equal(loopPages, 2, "repeated object cursor must terminate after first repeat");
+    const cyclePayloads = recordedPayloads.slice(payloadsBeforeCycle);
+    assert.equal(
+      cyclePayloads.length,
+      1,
+      `cyclic cursor must archive entry 200 exactly once, got ${String(cyclePayloads.length)} batches`,
+    );
+    assert.equal(cyclePayloads[0]?.["archive_only"], true);
+    const cycleMsgs = cyclePayloads[0]?.["messages"] as readonly { readonly content?: unknown }[];
+    assert.deepEqual(
+      cycleMsgs.map((m) => m.content),
+      ["cyclic-only-once"],
+    );
+
+    // 8. Continued run under a new taskId overlapping already-committed numeric entries skips duplicates!
+    const payloadsBeforeContinue = recordedPayloads.length;
+    const continuedEntries: RoamEntryRecord<number>[] = [
+      cyclicEntry, // id 200 already committed by taskId 44
+      {
+        id: 201,
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "continued-answer" }],
+            timestamp: 201,
+          },
+        ],
+      },
+    ];
+    await bridge.onRunEnd(
+      { kind: "answered", taskId: 45, first: 200, last: 201 },
+      {
+        conversationId: 1,
+        entries: async () => ({ items: continuedEntries, next: undefined }),
+      },
+      undefined,
+    );
+    const contPayloads = recordedPayloads.slice(payloadsBeforeContinue);
+    assert.equal(contPayloads.length, 1);
+    assert.equal(contPayloads[0]?.["generation_id"], "45");
+    assert.equal(contPayloads[0]?.["archive_only"], undefined);
+    assert.equal(contPayloads[0]?.["last_assistant_message"], "continued-answer");
+    const contMsgs = contPayloads[0]?.["messages"] as readonly { readonly role?: string }[];
+    assert.deepEqual(
+      contMsgs.map((m) => m.role),
+      ["assistant"],
+      "continued run must skip entry 200 already committed by earlier task 44",
+    );
+  });
+
+  it("serializes concurrent onRunEnd notifications per conversation in FIFO order while allowing parallel conversations", async () => {
+    const order: string[] = [];
+    const env = createMockEnv("local:fifo", "/tmp/ws-fifo", "/bin/fc");
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        let stdinBuf = "";
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write(data) {
+            stdinBuf += typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+          closeStdin() {
+            const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
+            order.push(
+              `dispatch:${String(parsed["session_id"])}:${String(parsed["generation_id"])}`,
+            );
+            options.onStdout(
+              new TextEncoder().encode(JSON.stringify({ fireclick_archive_ack: "committed" })),
+            );
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+    const bridge = new FireclickRoamBridge<undefined, number, number, number>({
+      sessionId: "sess-fifo",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+    });
+
+    let releaseRunA!: () => void;
+    const runAGate = new Promise<void>((res) => {
+      releaseRunA = res;
+    });
+
+    const runA = bridge.onRunEnd(
+      { kind: "answered", taskId: 10, first: 1, last: 1 },
+      {
+        conversationId: 1,
+        entries: async () => {
+          order.push("enter:conv1:10");
+          await runAGate;
+          return {
+            items: [
+              { id: 1, kind: "pi.user", model: [{ role: "user", content: "A", timestamp: 1 }] },
+            ],
+          };
+        },
+      },
+      undefined,
+    );
+    const runB = bridge.onRunEnd(
+      { kind: "answered", taskId: 11, first: 2, last: 2 },
+      {
+        conversationId: 1,
+        entries: async () => {
+          order.push("enter:conv1:11");
+          return {
+            items: [
+              { id: 2, kind: "pi.user", model: [{ role: "user", content: "B", timestamp: 2 }] },
+            ],
+          };
+        },
+      },
+      undefined,
+    );
+    // Independent conversation 2 must not be blocked behind stalled conversation 1!
+    const runC = bridge.onRunEnd(
+      { kind: "answered", taskId: 20, first: 1, last: 1 },
+      {
+        conversationId: 2,
+        entries: async () => {
+          order.push("enter:conv2:20");
+          return {
+            items: [
+              { id: 1, kind: "pi.user", model: [{ role: "user", content: "C", timestamp: 1 }] },
+            ],
+          };
+        },
+      },
+      undefined,
+    );
+
+    await runC;
+    assert.ok(order.includes("dispatch:pi-roam:sess-fifo:2:20"));
+    assert.equal(
+      order.includes("enter:conv1:11"),
+      false,
+      "run B on conversation 1 must wait until run A finishes",
+    );
+
+    releaseRunA();
+    await Promise.all([runA, runB]);
+
+    const idxA = order.indexOf("dispatch:pi-roam:sess-fifo:1:10");
+    const idxB = order.indexOf("dispatch:pi-roam:sess-fifo:1:11");
+    assert.ok(idxA >= 0 && idxB > idxA, `expected A before B, got: ${JSON.stringify(order)}`);
+  });
+
+  it("preserves own __proto__ properties and strips lone surrogates in rewritten spawn args, guards throwing cancel handles, and skips invalid_park", async () => {
+    // 1. invalid_park synthetic diagnostic must skip PostToolUse subprocess dispatch.
+    assert.equal(
+      hasHarnessSynthesisDiagnostic([
+        { severity: "error", message: "bad park", code: "invalid_park" },
+      ]),
+      true,
+    );
+    let postToolInvoked = 0;
+    const env = createMockEnv("local:hardening", "/tmp/ws-h", "/bin/fc");
+    const routeReply = {
+      role: "scout",
+      target_band: "band2-scout",
+      family_mode: "open-frontier",
+      policy: {
+        allowed_models: [],
+        denied_models: [],
+        allowed_families: [],
+        auto_cheap_cap_per_1m: 0.25,
+      },
+      recommended: {
+        canonical_key: "deepseek-v4-1-flash",
+        family: "deepseek",
+        band: "band1-workhorse",
+        effort: "low",
+        supports_tools: true,
+        openrouter_id: "deepseek/deepseek-v4.1-flash",
+      },
+      alternatives: [],
+    };
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        if (options.argv.includes("hook")) {
+          postToolInvoked += 1;
+        }
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write() {},
+          closeStdin() {
+            const payload = options.argv.includes("route") ? routeReply : {};
+            options.onStdout(new TextEncoder().encode(JSON.stringify(payload)));
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+    const bridge = new FireclickRoamBridge<undefined, number, number, number>({
+      sessionId: "sess-hardening",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+    });
+    const afterInvalidPark = await bridge.afterTool(
+      { id: "park-1", name: "edit", arguments: { path: "a.ts" } },
+      {
+        isError: true,
+        output: [{ type: "text", text: "invalid park" }],
+        diagnostics: [{ severity: "error", message: "invalid park", code: "invalid_park" }],
+      },
+      createMockHookApi<number, number>(1, 1),
+      undefined,
+    );
+    assert.equal(afterInvalidPark, undefined);
+    assert.equal(postToolInvoked, 0, "invalid_park diagnostic must skip PostToolUse subprocess");
+
+    // 2. Own __proto__ JSON key in nested spawn schema stays an own data property on a plain Object.prototype object!
+    const schemaWithProto = JSON.parse('{"__proto__":{"type":"string"},"ok":"x"}') as Record<
+      string,
+      unknown
+    >;
+    const spawnApi: RoamHookApiLike<undefined, number, number> = {
+      ...createMockHookApi<number, number>(2, 1, {
+        provider: "anthropic",
+        modelId: "claude-opus-5-6",
+      }),
+      models: {
+        getAvailable: async () => [
+          {
+            provider: "anthropic",
+            id: "claude-opus-5-6",
+            reasoning: true,
+            cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6 },
+          },
+          {
+            provider: "openrouter",
+            id: "deepseek/deepseek-v4.1-flash",
+            reasoning: true,
+            cost: { input: 0.05, output: 0.24, cacheRead: 0.024, cacheWrite: 0 },
+          },
+        ],
+      },
+    };
+    const spawnRes = await bridge.beforeTool(
+      {
+        id: "spawn-proto",
+        name: "pi__subagents__tools__spawn",
+        arguments: {
+          name: "scout-1",
+          task: "inspect schema\uD83D",
+          schema: schemaWithProto,
+        },
+      },
+      spawnApi,
+      undefined,
+    );
+    assert.ok(spawnRes?.arguments !== undefined);
+    assert.equal(Object.getPrototypeOf(spawnRes.arguments), Object.prototype);
+    assert.equal(spawnRes.arguments["task"], "inspect schema\uFFFD");
+    const rewrittenSchema = spawnRes.arguments["schema"] as Record<string, unknown>;
+    assert.equal(Object.getPrototypeOf(rewrittenSchema), Object.prototype);
+    assert.equal(Object.hasOwn(rewrittenSchema, "__proto__"), true);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(rewrittenSchema, "__proto__")?.value, {
+      type: "string",
+    });
+
+    // 3. Throwing cancelHandle.cancel() inside timeout callbacks must never hang or escape!
+    const throwingCancelBridge = new FireclickRoamBridge<undefined, number, number, number>({
+      sessionId: "sess-cancel-throw",
+      memoKey: "fireclick.harness.turn-brief",
+      timeouts: { beforeToolMs: 25, autoRouteMs: 25 },
+      withCancel: (ctx) => ({
+        context: ctx,
+        cancel: () => {
+          throw new Error("simulated cancel() failure");
+        },
+      }),
+      resolveEnv: async () => new Promise<undefined>(() => {}),
+      getStarter: () => starter,
+    });
+    const stalledToolRes = await throwingCancelBridge.beforeTool(
+      { id: "stalled-1", name: "bash", arguments: { command: "echo hi" } },
+      createMockHookApi<number, number>(3, 1),
+      undefined,
+    );
+    assert.equal(stalledToolRes, undefined);
+
+    const stalledSpawnApi: RoamHookApiLike<undefined, number, number> = {
+      taskId: 4,
+      conversationId: 1,
+      models: spawnApi.models,
+      agent: async () => new Promise(() => {}),
+      memo: async () => undefined,
+    };
+    const stalledSpawnRes = await throwingCancelBridge.beforeTool(
+      {
+        id: "stalled-spawn",
+        name: "pi__subagents__tools__spawn",
+        arguments: { name: "scout-2", task: "inspect" },
+      },
+      stalledSpawnApi,
+      undefined,
+    );
+    assert.equal(stalledSpawnRes, undefined);
   });
 
   it("fails open on unexpected internal exceptions in beforeTool and all other hooks without blocking tools", async () => {

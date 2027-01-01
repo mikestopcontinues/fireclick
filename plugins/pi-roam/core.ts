@@ -321,6 +321,7 @@ const HARNESS_ERROR_DIAGNOSTIC_CODES = new Set<string>([
   "tool_unavailable",
   "invalid_arguments",
   "blocked",
+  "invalid_park",
   "interrupted",
   "restart_limit",
   "aborted",
@@ -1249,7 +1250,10 @@ export function isSubprocessGuardedEnv(
 }
 
 function toRoamJsonValue(value: unknown, seen = new WeakSet<object>()): RoamJsonValue {
-  if (value === null || typeof value === "boolean" || typeof value === "string") {
+  if (typeof value === "string") {
+    return replaceLoneSurrogates(value);
+  }
+  if (value === null || typeof value === "boolean") {
     return value;
   }
   if (typeof value === "number") {
@@ -1270,10 +1274,18 @@ function toRoamJsonValue(value: unknown, seen = new WeakSet<object>()): RoamJson
     seen.delete(value);
     return out;
   }
+  // Keep `Object.prototype` (required by Durable/Chord `isJsonValue`) while using
+  // `Object.defineProperty` so own `"__proto__"` keys stay own data properties instead of
+  // mutating the object's prototype chain.
   const out: RoamJsonObject = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (v === undefined) continue;
-    out[k] = toRoamJsonValue(v, seen);
+    Object.defineProperty(out, replaceLoneSurrogates(k), {
+      value: toRoamJsonValue(v, seen),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   seen.delete(value);
   return out;
@@ -1283,7 +1295,12 @@ function toRoamJsonObject(record: Readonly<Record<string, unknown>>): RoamJsonOb
   const out: RoamJsonObject = {};
   for (const [k, v] of Object.entries(record)) {
     if (v === undefined) continue;
-    out[k] = toRoamJsonValue(v);
+    Object.defineProperty(out, replaceLoneSurrogates(k), {
+      value: toRoamJsonValue(v),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return out;
 }
@@ -1669,6 +1686,51 @@ function cursorDedupKey(cursor: unknown): string {
   }
 }
 
+function armHookDeadline<TContext>(
+  timeoutMs: number,
+  reason: string,
+  cancelHandle: RoamCancelHandle<TContext> | undefined,
+  onTimeout?: () => void,
+): {
+  readonly deadlinePromise: Promise<typeof TIMEOUT_SENTINEL>;
+  readonly isTimedOut: () => boolean;
+  readonly disarm: () => void;
+} {
+  let timedOut = false;
+  let resolveDeadline!: (sentinel: typeof TIMEOUT_SENTINEL) => void;
+  const deadlinePromise = new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
+    resolveDeadline = resolve;
+  });
+  const timer = setTimeout(() => {
+    try {
+      timedOut = true;
+      try {
+        cancelHandle?.cancel(new Error(reason));
+      } catch {
+        // Never allow a throwing cancellation handle to escape timer context or block deadline resolution.
+      }
+      try {
+        onTimeout?.();
+      } catch {
+        // Ignore cleanup errors during timeout abort.
+      }
+    } finally {
+      resolveDeadline(TIMEOUT_SENTINEL);
+    }
+  }, timeoutMs);
+
+  return {
+    deadlinePromise,
+    isTimedOut: () => timedOut,
+    disarm: () => clearTimeout(timer),
+  };
+}
+
+interface CommittedEntryWatermark {
+  readonly maxEntryId: number;
+  readonly lastTaskKey: string;
+}
+
 export class FireclickRoamBridge<
   TContext = unknown,
   TConversationId extends RoamId = RoamId,
@@ -1685,6 +1747,8 @@ export class FireclickRoamBridge<
   readonly #ackedCompactionEpochByConversation = new Map<string, number>();
   readonly #seenConversations = new Map<string, true>();
   readonly #pendingSessionContext = new Map<string, string>();
+  readonly #runEndTailByConversation = new Map<string, Promise<void>>();
+  readonly #committedNumericEntryHighWater = new Map<string, CommittedEntryWatermark>();
 
   constructor(runtime: RoamHookRuntime<TContext, TConversationId, TEnv, TModel>) {
     this.#runtime = runtime;
@@ -1813,24 +1877,16 @@ export class FireclickRoamBridge<
     const cancelHandle = this.#runtime.withCancel?.(context);
     const opCtx = cancelHandle !== undefined ? cancelHandle.context : context;
 
-    let timedOut = false;
     let activeProc: RoamMachineProcess | undefined;
-    let resolveDeadline!: (sentinel: typeof TIMEOUT_SENTINEL) => void;
-    const deadlinePromise = new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
-      resolveDeadline = resolve;
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      cancelHandle?.cancel(
-        new Error(`fireclick subprocess timed out after ${String(timeoutMs)}ms`),
-      );
-      try {
+    const deadline = armHookDeadline(
+      timeoutMs,
+      `fireclick subprocess timed out after ${String(timeoutMs)}ms`,
+      cancelHandle,
+      () => {
         activeProc?.close();
-      } catch {
-        // Ignore cleanup errors during timeout abort.
-      }
-      resolveDeadline(TIMEOUT_SENTINEL);
-    }, timeoutMs);
+      },
+    );
+    const { deadlinePromise } = deadline;
 
     try {
       let env: TEnv | undefined;
@@ -1844,7 +1900,7 @@ export class FireclickRoamBridge<
         }
         env = resolved;
       } catch {
-        return { ok: false, output: null, reason: timedOut ? "timeout" : "no_env" };
+        return { ok: false, output: null, reason: deadline.isTimedOut() ? "timeout" : "no_env" };
       }
       if (env === undefined || typeof env.cwd !== "string" || env.cwd.trim().length === 0) {
         return { ok: false, output: null, reason: "no_env" };
@@ -1922,7 +1978,7 @@ export class FireclickRoamBridge<
         // Ensure a late-resolving process started before timeout is immediately closed.
         void startPromise.then(
           (lateProc) => {
-            if (timedOut) {
+            if (deadline.isTimedOut()) {
               try {
                 lateProc.close();
               } catch {
@@ -1943,7 +1999,7 @@ export class FireclickRoamBridge<
         }
         proc = started;
       } catch {
-        if (timedOut) {
+        if (deadline.isTimedOut()) {
           return { ok: false, output: null, reason: "timeout" };
         }
         // Invalidate stale cached binary path and retry once before failing open.
@@ -1969,7 +2025,7 @@ export class FireclickRoamBridge<
           }
           proc = restarted;
         } catch {
-          return { ok: false, output: null, reason: timedOut ? "timeout" : "error" };
+          return { ok: false, output: null, reason: deadline.isTimedOut() ? "timeout" : "error" };
         }
       }
 
@@ -1980,7 +2036,7 @@ export class FireclickRoamBridge<
         }
         proc.closeStdin();
         const exitCode = await raceWithDeadline(proc.exited, deadlinePromise);
-        if (exitCode === TIMEOUT_SENTINEL || timedOut) {
+        if (exitCode === TIMEOUT_SENTINEL || deadline.isTimedOut()) {
           proc.close();
           return { ok: false, output: null, reason: "timeout" };
         }
@@ -2006,7 +2062,7 @@ export class FireclickRoamBridge<
         return {
           ok: false,
           output: null,
-          reason: timedOut ? "timeout" : formatErrorReason("error", stderrText || msg),
+          reason: deadline.isTimedOut() ? "timeout" : formatErrorReason("error", stderrText || msg),
         };
       }
 
@@ -2035,7 +2091,7 @@ export class FireclickRoamBridge<
         };
       }
     } finally {
-      clearTimeout(timer);
+      deadline.disarm();
     }
   }
 
@@ -2258,16 +2314,12 @@ export class FireclickRoamBridge<
     const cancelHandle = this.#runtime.withCancel?.(context);
     const opCtx = cancelHandle !== undefined ? cancelHandle.context : context;
 
-    let resolveDeadline!: (sentinel: typeof TIMEOUT_SENTINEL) => void;
-    const deadlinePromise = new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
-      resolveDeadline = resolve;
-    });
-    const timer = setTimeout(() => {
-      cancelHandle?.cancel(
-        new Error(`fireclick subagent autoroute timed out after ${String(totalTimeoutMs)}ms`),
-      );
-      resolveDeadline(TIMEOUT_SENTINEL);
-    }, totalTimeoutMs);
+    const deadline = armHookDeadline(
+      totalTimeoutMs,
+      `fireclick subagent autoroute timed out after ${String(totalTimeoutMs)}ms`,
+      cancelHandle,
+    );
+    const { deadlinePromise } = deadline;
 
     let currentModel: { readonly provider: string; readonly modelId: string } | undefined;
     try {
@@ -2371,7 +2423,7 @@ export class FireclickRoamBridge<
     } catch {
       return { currentModel, rewrittenArgs: undefined };
     } finally {
-      clearTimeout(timer);
+      deadline.disarm();
     }
   }
 
@@ -2573,9 +2625,50 @@ export class FireclickRoamBridge<
       if (this.#isDisabled()) return;
       if (end.first === undefined || end.last === undefined) return;
 
+      // Durable invokes `onRunEnd` observers without awaiting completion of earlier runs.
+      // Serialize per conversation in FIFO arrival order so an older stalled run can never
+      // dispatch after a newer run and supersede its database `gen_seq` decision state.
+      const convKey = normalizeRoamIdKey(api.conversationId);
+      const prev = this.#runEndTailByConversation.get(convKey) ?? Promise.resolve();
+      const current = prev
+        .catch(() => {})
+        .then(() => this.#runEndSerial(convKey, end, api, context));
+      setBoundedMap(this.#runEndTailByConversation, convKey, current, MAX_TRACKED_CONVERSATIONS);
+      try {
+        await current;
+      } finally {
+        if (this.#runEndTailByConversation.get(convKey) === current) {
+          this.#runEndTailByConversation.delete(convKey);
+        }
+      }
+    } catch {
+      // Fail open on unexpected onRunEnd errors.
+    }
+  }
+
+  async #runEndSerial<TCursor = unknown>(
+    convKey: string,
+    end: RoamRunEndLike<TTaskId, TEntryId>,
+    api: RoamRunEndApiLike<TContext, TConversationId, TEntryId, TCursor>,
+    context: TContext,
+  ): Promise<void> {
+    try {
+      if (this.#isDisabled()) return;
+      if (end.first === undefined || end.last === undefined) return;
+
       const perBatchTimeoutMs = this.#runtime.timeouts?.onRunEndMs ?? 20_000;
       const seenCursors = new Set<string>();
+      const seenEntryIds = new Set<string>();
       const taskKey = normalizeRoamIdKey(end.taskId);
+      const priorWatermark = getLruMap(this.#committedNumericEntryHighWater, convKey);
+      // Skip numeric entries already durably committed by an earlier task in this conversation
+      // (e.g. a Durable `continue` run reusing a failed run's `first` entry), while allowing
+      // exact same-task retries to replay their deterministic `event_id` batches cleanly.
+      const skipThroughNumericId =
+        priorWatermark !== undefined && priorWatermark.lastTaskKey !== taskKey
+          ? priorWatermark.maxEntryId
+          : undefined;
+      let maxSeenNumericEntryId: number | undefined;
       let cursor: TCursor | undefined;
       let pageCount = 0;
       let batchCount = 0;
@@ -2585,6 +2678,7 @@ export class FireclickRoamBridge<
         | {
             readonly batchIndex: number;
             readonly messages: readonly FireclickTranscriptMessage[];
+            readonly maxNumericEntryId: number | undefined;
           }
         | undefined;
 
@@ -2594,10 +2688,26 @@ export class FireclickRoamBridge<
         return ack === "committed" || ack === "already_committed" || ack === "disabled";
       };
 
+      const recordCommittedWatermark = (maxNumericEntryId: number | undefined): void => {
+        if (maxNumericEntryId === undefined) return;
+        const existing = this.#committedNumericEntryHighWater.get(convKey);
+        const nextMax =
+          existing !== undefined
+            ? Math.max(existing.maxEntryId, maxNumericEntryId)
+            : maxNumericEntryId;
+        setBoundedMap(
+          this.#committedNumericEntryHighWater,
+          convKey,
+          { maxEntryId: nextMax, lastTaskKey: taskKey },
+          MAX_TRACKED_CONVERSATIONS,
+        );
+      };
+
       const flushBatch = async (
         batch: {
           readonly batchIndex: number;
           readonly messages: readonly FireclickTranscriptMessage[];
+          readonly maxNumericEntryId: number | undefined;
         },
         lastAssistantMessage: string,
         archiveOnly: boolean,
@@ -2622,7 +2732,11 @@ export class FireclickRoamBridge<
           perBatchTimeoutMs,
           context,
         );
-        return isDurableArchiveAck(res);
+        const acked = isDurableArchiveAck(res);
+        if (acked) {
+          recordCommittedWatermark(batch.maxNumericEntryId);
+        }
+        return acked;
       };
 
       try {
@@ -2639,25 +2753,50 @@ export class FireclickRoamBridge<
             context,
           );
           if (page.items.length > 0) {
-            const sanitized = sanitizeMessagesForStopHook(page.items);
-            if (sanitized.lastAssistantMessage.length > 0) {
-              latestAssistantMessage = sanitized.lastAssistantMessage;
-            }
-            if (sanitized.messages.length > 0) {
-              if (pendingBatch !== undefined) {
-                // Ordered archival acknowledgment invariant: advance ONLY after a durable
-                // `fireclick_archive_ack` ("committed" | "already_committed" | "disabled"), so
-                // SQLite write failures can never silently commit batch N+1 ahead of batch N.
-                const acked = await flushBatch(pendingBatch, "", true);
-                if (!acked) {
-                  return;
-                }
+            const freshItems: RoamEntryRecord<TEntryId>[] = [];
+            let batchMaxNumericEntryId: number | undefined;
+            for (const item of page.items) {
+              const idKey = normalizeRoamIdKey(item.id);
+              if (idKey.length > 0 && seenEntryIds.has(idKey)) {
+                continue;
               }
-              pendingBatch = {
-                batchIndex: batchCount,
-                messages: sanitized.messages,
-              };
-              batchCount += 1;
+              if (typeof item.id === "number" && Number.isFinite(item.id)) {
+                if (skipThroughNumericId !== undefined && item.id <= skipThroughNumericId) {
+                  continue;
+                }
+                if (maxSeenNumericEntryId !== undefined && item.id <= maxSeenNumericEntryId) {
+                  continue;
+                }
+                maxSeenNumericEntryId = item.id;
+                batchMaxNumericEntryId = item.id;
+              }
+              if (idKey.length > 0) {
+                seenEntryIds.add(idKey);
+              }
+              freshItems.push(item);
+            }
+            if (freshItems.length > 0) {
+              const sanitized = sanitizeMessagesForStopHook(freshItems);
+              if (sanitized.lastAssistantMessage.length > 0) {
+                latestAssistantMessage = sanitized.lastAssistantMessage;
+              }
+              if (sanitized.messages.length > 0) {
+                if (pendingBatch !== undefined) {
+                  // Ordered archival acknowledgment invariant: advance ONLY after a durable
+                  // `fireclick_archive_ack` ("committed" | "already_committed" | "disabled"), so
+                  // SQLite write failures can never silently commit batch N+1 ahead of batch N.
+                  const acked = await flushBatch(pendingBatch, "", true);
+                  if (!acked) {
+                    return;
+                  }
+                }
+                pendingBatch = {
+                  batchIndex: batchCount,
+                  messages: sanitized.messages,
+                  maxNumericEntryId: batchMaxNumericEntryId,
+                };
+                batchCount += 1;
+              }
             }
           }
           if (page.next === undefined) {
