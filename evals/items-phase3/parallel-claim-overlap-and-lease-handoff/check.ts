@@ -5,13 +5,19 @@ import { pathToFileURL } from "node:url";
 
 import type { CheckContext, CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx: CheckContext = {}): Promise<CheckResult> {
   const reasons: string[] = [];
 
   try {
-    const telemetryUrl = `${pathToFileURL(join(workDir, "src/telemetry/usageAggregator.ts")).href}?t=${String(Date.now())}`;
-    const billingUrl = `${pathToFileURL(join(workDir, "src/billing/ledger.ts")).href}?t=${String(Date.now())}`;
-    const reportUrl = `${pathToFileURL(join(workDir, "src/summary/accountReport.ts")).href}?t=${String(Date.now())}`;
+    const telemetryUrl = `${pathToFileURL(join(workDir, "src/telemetry/usageAggregator.ts")).href}${cacheBust()}`;
+    const billingUrl = `${pathToFileURL(join(workDir, "src/billing/ledger.ts")).href}${cacheBust()}`;
+    const reportUrl = `${pathToFileURL(join(workDir, "src/summary/accountReport.ts")).href}${cacheBust()}`;
 
     const telemetryMod = (await import(telemetryUrl)) as Record<string, unknown>;
     const billingMod = (await import(billingUrl)) as Record<string, unknown>;

@@ -5,12 +5,18 @@ import { pathToFileURL } from "node:url";
 
 import type { CheckContext, CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx: CheckContext = {}): Promise<CheckResult> {
   const reasons: string[] = [];
 
   try {
-    const codecUrl = `${pathToFileURL(join(workDir, "src/walCodec.ts")).href}?t=${String(Date.now())}`;
-    const compactorUrl = `${pathToFileURL(join(workDir, "src/walCompactor.ts")).href}?t=${String(Date.now())}`;
+    const codecUrl = `${pathToFileURL(join(workDir, "src/walCodec.ts")).href}${cacheBust()}`;
+    const compactorUrl = `${pathToFileURL(join(workDir, "src/walCompactor.ts")).href}${cacheBust()}`;
     const codecMod = (await import(codecUrl)) as Record<string, unknown>;
     const compactorMod = (await import(compactorUrl)) as Record<string, unknown>;
 

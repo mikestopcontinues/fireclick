@@ -22,13 +22,18 @@ import type { CheckContext, CheckResult } from "./workflow-item-types.ts";
 
 const SUITE_DIR = resolve(import.meta.dirname, "items-field-reality");
 
+let fieldCheckSeq = 0;
+
 async function runItemCheck(
   itemId: string,
   workDir: string,
   ctx?: CheckContext,
 ): Promise<CheckResult> {
+  fieldCheckSeq += 1;
   const checkPath = join(SUITE_DIR, itemId, "check.ts");
-  const mod = (await import(`${pathToFileURL(checkPath).href}?v=${String(Date.now())}`)) as {
+  const mod = (await import(
+    `${pathToFileURL(checkPath).href}?v=${String(fieldCheckSeq)}-${String(Date.now())}`
+  )) as {
     check: (w: string, c?: CheckContext) => Promise<CheckResult>;
   };
   return await mod.check(workDir, ctx);

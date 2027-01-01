@@ -1108,7 +1108,7 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                     "body": { "type": "string" },
                     "done_when": { "type": "string" },
                     "owner": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["research", "decision", "build", "verify", "delivery"] },
+                    "kind": { "type": "string", "enum": ["research", "decision", "design", "build", "review", "verify", "delivery"] },
                     "stream": { "type": "string" },
                     "not_before_utc": { "type": "string" },
                     "requires": { "type": "array", "items": { "type": "string" } },
@@ -1123,7 +1123,7 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
                 "required": ["id", "status"],
                 "properties": {
                     "id": { "type": "string" },
-                    "status": { "type": "string", "enum": ["begin", "block", "recheck", "finish", "cancel"] },
+                    "status": { "type": "string", "enum": ["begin", "start", "in_progress", "block", "recheck", "finish", "done", "cancel"] },
                     "owner": { "type": "string" },
                     "stream": { "type": "string" },
                     "orient": { "type": "boolean" },
@@ -1176,6 +1176,16 @@ pub fn build_core4_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Val
             );
             batch_props.insert("begin_ready".to_string(), json!({ "type": "boolean" }));
             batch_props.insert("begin_all_ready".to_string(), json!({ "type": "boolean" }));
+            batch_props.insert("finish_id".to_string(), json!({ "type": "string" }));
+            batch_props.insert("verified_by".to_string(), json!({ "type": "string" }));
+            batch_props.insert(
+                "show".to_string(),
+                json!({ "type": "array", "items": { "type": "string" } }),
+            );
+            batch_props.insert("holder".to_string(), json!({ "type": "string" }));
+            batch_props.insert("role".to_string(), json!({ "type": "string" }));
+            batch_props.insert("next_id".to_string(), json!({ "type": "string" }));
+            batch_props.insert("chain_next_ready".to_string(), json!({ "type": "boolean" }));
             batch_props.insert("stream".to_string(), json!({ "type": "string" }));
             batch_props.insert("orient".to_string(), json!({ "type": "boolean" }));
             batch_props.insert("owner".to_string(), json!({ "type": "string" }));
@@ -1389,7 +1399,8 @@ pub fn build_remote_tool_schemas(layers: &[Layer], include_docs: bool) -> Vec<Va
                     "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done", "recheck", "cancel"] },
                     "waiting_on": { "type": "string" },
                     "recheck_note": { "type": "string" },
-                    "verified_by": { "type": "string" }
+                    "verified_by": { "type": "string" },
+                    "reason": { "type": "string" }
                 }
             });
             batch_props.insert("task".to_string(), task_schema.clone());

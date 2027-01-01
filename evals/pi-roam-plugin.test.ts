@@ -554,9 +554,15 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       },
     };
     const msgFlaky: RoamMessage = { role: "user", content: "Start flaky", timestamp: 3005 };
-    await assert.rejects(
-      () => bridge.beforeRequest({ messages: [msgFlaky] }, flakyMemoApi, undefined),
-      /transient memo store unavailable/,
+    const failOpenFlaky = await bridge.beforeRequest(
+      { messages: [msgFlaky] },
+      flakyMemoApi,
+      undefined,
+    );
+    assert.equal(
+      failOpenFlaky?.messages[0]?.content,
+      "Start flaky\n\n[S1-BRIEF]\n\n[TURN-OK]",
+      "api.memo write failure must fail open without breaking the turn",
     );
     const recoveredFlaky = await bridge.beforeRequest(
       { messages: [msgFlaky] },
@@ -667,7 +673,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     );
     assert.equal(fileInfoCalls, 1);
 
-    fakeNow += 5 * 60_000 + 1;
+    fakeNow += 60_000 + 1;
     assert.deepEqual(
       await bridge.invokeHook("c1", { hook_event_name: "tool_call" }, 500, undefined),
       { ok: true },
@@ -4103,5 +4109,131 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("propagates SSH env, captures stderr excerpts, invalidates missing-command cache, and detects stdout truncation", async () => {
+    const seenEnvs: Array<Readonly<Record<string, string>> | undefined> = [];
+    let fileInfoCalls = 0;
+    let mode: "stderr-missing" | "truncate-stdout" | "ok" = "stderr-missing";
+    const env: RoamExecutionEnv<undefined> = {
+      id: "ssh:env-diag-box",
+      cwd: "/srv/project",
+      absolutePath: async () => ({ ok: true, value: "/opt/fc/fireclick" }),
+      fileInfo: async () => {
+        fileInfoCalls += 1;
+        return { ok: true, value: { kind: "file" } };
+      },
+    };
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        seenEnvs.push(options.env);
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write() {},
+          closeStdin() {
+            if (mode === "stderr-missing") {
+              options.onStderr?.(new TextEncoder().encode("sh: /opt/fc/fireclick: not found\n"));
+              resolveExit(127);
+            } else if (mode === "truncate-stdout") {
+              const huge = new Uint8Array(600 * 1024);
+              huge.fill(0x78);
+              options.onStdout(huge);
+              resolveExit(0);
+            } else {
+              options.onStdout(new TextEncoder().encode(JSON.stringify({ ok: true })));
+              resolveExit(0);
+            }
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+
+    const bridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-env-diag",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => starter,
+    });
+
+    const missingOut = await bridge.invokeHookDetailed(
+      "conv-1",
+      { hook_event_name: "tool_call" },
+      500,
+      undefined,
+    );
+    assert.equal(missingOut.ok, false);
+    assert.match(missingOut.reason, /exit 127/);
+    assert.match(missingOut.reason, /not found/);
+    assert.equal(seenEnvs[0]?.["FIRECLICK_HARNESS"], "pi-roam");
+    assert.equal(seenEnvs[0]?.["FIRECLICK_SESSION_ID"], "pi-roam:sess-env-diag:conv-1");
+    assert.equal(fileInfoCalls, 1);
+
+    // Missing-command stderr must have invalidated cached binary path so next call re-stats.
+    mode = "truncate-stdout";
+    const truncOut = await bridge.invokeHookDetailed(
+      "conv-1",
+      { hook_event_name: "tool_call" },
+      500,
+      undefined,
+    );
+    assert.equal(truncOut.ok, false);
+    assert.match(truncOut.reason, /truncated/);
+    assert.equal(fileInfoCalls, 2);
+
+    mode = "ok";
+    const okOut = await bridge.invokeHookDetailed(
+      "conv-1",
+      { hook_event_name: "tool_call" },
+      500,
+      undefined,
+    );
+    assert.equal(okOut.ok, true);
+    assert.deepEqual(okOut.output, { ok: true });
+  });
+
+  it("rejects band3-micro and below-floor fallbacks when target_band is band0-apex", () => {
+    const picked = selectRoamModelChoiceFromRoute(
+      {
+        role: "executor",
+        target_band: "band0-apex",
+        policy: {
+          allowed_models: [],
+          denied_models: [],
+          allowed_families: [],
+          auto_cheap_cap_per_1m: 1,
+        },
+        recommended: {
+          canonical_key: "missing-apex",
+          band: "band0-apex",
+          effort: "high",
+        },
+        alternatives: [
+          { canonical_key: "tiny-micro", band: "band3-micro", effort: "low" },
+          { canonical_key: "too-weak", band: "below-floor", effort: "low" },
+        ],
+      },
+      "executor",
+      [
+        {
+          provider: "test",
+          id: "tiny-micro",
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+        {
+          provider: "test",
+          id: "too-weak",
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+      { provider: "anthropic", modelId: "claude-opus-4" },
+    );
+    assert.equal(picked, null, "band0-apex route must never fall back to band3-micro/below-floor");
   });
 });

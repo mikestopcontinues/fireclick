@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -438,6 +438,40 @@ fn canonicalize_cooldown_key(raw: &str) -> String {
     }
 }
 
+fn first_party_cli_for_provider(prov: &str) -> Option<&'static str> {
+    match prov {
+        "openai-codex" => Some("codex"),
+        "anthropic" => Some("claude"),
+        "xai" | "x-ai" => Some("grok"),
+        _ => None,
+    }
+}
+
+fn equivalent_provider_for_first_party_cli(cli: &str) -> Option<&'static str> {
+    match cli {
+        "codex" => Some("openai-codex"),
+        "claude" => Some("anthropic"),
+        "grok" => Some("xai"),
+        _ => None,
+    }
+}
+
+fn is_quota_or_billing_cooldown(cd: &ProviderCooldown) -> bool {
+    matches!(
+        cd.reason.trim().to_ascii_lowercase().as_str(),
+        "quota"
+            | "rate_limit"
+            | "ratelimit"
+            | "usage_limit"
+            | "429"
+            | "402"
+            | "billing"
+            | "subscription"
+            | "payment"
+            | "plan_ended"
+    )
+}
+
 impl ProviderHealthState {
     pub fn active_cooldown(&self, cli: &str, now_unix: u64) -> Option<&ProviderCooldown> {
         let key = canonicalize_cooldown_key(cli);
@@ -494,6 +528,17 @@ impl ProviderHealthState {
                 }
             }
         }
+        // Map first-party subscription/quota/billing cooldowns onto equivalent direct provider
+        // namespaces (`codex` -> `openai-codex`, `claude` -> `anthropic`, `grok` -> `xai`),
+        // never onto metered `openrouter`.
+        if let Some(fp_cli) = first_party_cli_for_provider(&prov)
+            && let Some(cd) = self
+                .cooldowns
+                .get(fp_cli)
+                .filter(|cd| cd.expires_at_unix > now_unix && is_quota_or_billing_cooldown(cd))
+        {
+            return Some(cd);
+        }
         None
     }
 
@@ -525,6 +570,10 @@ impl ProviderHealthState {
                     if !prov.is_empty() {
                         out.insert(prov);
                     }
+                }
+            } else if let Some(eq_prov) = equivalent_provider_for_first_party_cli(&low) {
+                if is_quota_or_billing_cooldown(cd) {
+                    out.insert(eq_prov.to_string());
                 }
             } else if !matches!(
                 low.as_str(),
@@ -663,6 +712,145 @@ pub fn provider_health_path(home: &FireclickHome) -> PathBuf {
     home.as_path().join("provider-health.json")
 }
 
+pub fn quota_state_path(home: &FireclickHome) -> PathBuf {
+    home.as_path().join("quota.json")
+}
+
+fn default_quota_max_window_utilization() -> f64 {
+    0.8
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaSnapshotWindow {
+    #[serde(default)]
+    used_fraction: Option<f64>,
+    #[serde(default)]
+    resets_at_epoch_sec: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaSnapshot {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    subscription_id: Option<String>,
+    #[serde(default)]
+    five_hour: Option<QuotaSnapshotWindow>,
+    #[serde(default)]
+    weekly: Option<QuotaSnapshotWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaFile {
+    #[serde(default = "default_quota_max_window_utilization")]
+    default_max_window_utilization: f64,
+    #[serde(default)]
+    max_window_utilization_by_key: BTreeMap<String, f64>,
+    #[serde(default)]
+    active_subscriptions: BTreeMap<String, String>,
+    #[serde(default)]
+    snapshots: Vec<QuotaSnapshot>,
+}
+
+fn merge_quota_cooldowns_into_health(
+    state: &mut ProviderHealthState,
+    home: &FireclickHome,
+    now_unix: u64,
+) {
+    let path = quota_state_path(home);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(quota) = serde_json::from_str::<QuotaFile>(&raw) else {
+        return;
+    };
+
+    for snap in &quota.snapshots {
+        let raw_prov = snap.provider.trim().to_ascii_lowercase();
+        if raw_prov.is_empty() {
+            continue;
+        }
+        let norm_prov = normalize_provider_cli(&raw_prov);
+        if norm_prov.is_empty() {
+            continue;
+        }
+        let sub_id = snap
+            .subscription_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let active_sub = quota
+            .active_subscriptions
+            .get(&raw_prov)
+            .or_else(|| quota.active_subscriptions.get(&norm_prov))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        if let (Some(active), Some(sub)) = (active_sub, sub_id)
+            && !sub.eq_ignore_ascii_case(active)
+        {
+            continue;
+        }
+
+        let cap = sub_id
+            .and_then(|sub| {
+                quota
+                    .max_window_utilization_by_key
+                    .get(&format!("{raw_prov}:{sub}"))
+                    .or_else(|| {
+                        quota
+                            .max_window_utilization_by_key
+                            .get(&format!("{norm_prov}:{sub}"))
+                    })
+            })
+            .or_else(|| quota.max_window_utilization_by_key.get(&raw_prov))
+            .or_else(|| quota.max_window_utilization_by_key.get(&norm_prov))
+            .copied()
+            .unwrap_or(quota.default_max_window_utilization);
+
+        let mut max_reset = 0u64;
+        let mut tripped = Vec::new();
+        for (label, win_opt) in [("fiveHour", &snap.five_hour), ("weekly", &snap.weekly)] {
+            if let Some(win) = win_opt
+                && let Some(used) = win.used_fraction
+                && let Some(reset_f) = win.resets_at_epoch_sec
+                && used.is_finite()
+                && reset_f.is_finite()
+                && reset_f > 0.0
+                && used >= cap
+            {
+                let reset_unix = reset_f.floor() as u64;
+                if reset_unix > now_unix {
+                    max_reset = max_reset.max(reset_unix);
+                    tripped.push(format!(
+                        "{label}={:.0}%>=cap({:.0}%)",
+                        used * 100.0,
+                        cap * 100.0
+                    ));
+                }
+            }
+        }
+        if max_reset > now_unix {
+            let synth = ProviderCooldown {
+                cli: norm_prov.clone(),
+                reason: "quota".to_string(),
+                recorded_at_unix: now_unix,
+                expires_at_unix: max_reset,
+                detail: Some(format!("quota.json {}", tripped.join(", "))),
+            };
+            match state.cooldowns.get(&norm_prov) {
+                Some(existing) if existing.expires_at_unix >= synth.expires_at_unix => {}
+                _ => {
+                    state.cooldowns.insert(norm_prov, synth);
+                }
+            }
+        }
+    }
+}
+
 pub fn normalize_provider_cli(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" | "claudecode" | "anthropic" => "claude".to_string(),
@@ -700,6 +888,31 @@ pub fn default_cooldown_ttl_secs(reason: &str) -> u64 {
 }
 
 static PROVIDER_HEALTH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static MODEL_BANDS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn model_bands_lock_path(home: &FireclickHome) -> PathBuf {
+    home.cache_dir().join("model-bands.lock")
+}
+
+fn with_model_bands_lock<T>(
+    home: &FireclickHome,
+    f: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let lock_path = model_bands_lock_path(home);
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    let result = f();
+    let _ = lock_file.unlock();
+    result
+}
 
 pub fn provider_health_lock_path(home: &FireclickHome) -> PathBuf {
     home.as_path().join("provider-health.lock")
@@ -748,7 +961,9 @@ fn preserve_corrupt_provider_health_file(
     Ok(Some(backup_path))
 }
 
-pub fn load_provider_health_checked(home: &FireclickHome) -> (ProviderHealthState, Option<String>) {
+fn load_provider_health_file_checked(
+    home: &FireclickHome,
+) -> (ProviderHealthState, Option<String>) {
     let path = provider_health_path(home);
     let raw = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -794,6 +1009,13 @@ pub fn load_provider_health_checked(home: &FireclickHome) -> (ProviderHealthStat
     }
 }
 
+pub fn load_provider_health_checked(home: &FireclickHome) -> (ProviderHealthState, Option<String>) {
+    let (mut state, err) = load_provider_health_file_checked(home);
+    let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+    merge_quota_cooldowns_into_health(&mut state, home, now_unix);
+    (state, err)
+}
+
 pub fn load_provider_health(home: &FireclickHome) -> ProviderHealthState {
     load_provider_health_checked(home).0
 }
@@ -814,8 +1036,20 @@ fn write_provider_health_atomic(
     let mut clean_state = state.clone();
     clean_state.health_warning = None;
     let serialized = serde_json::to_string_pretty(&clean_state)?;
-    fs::write(&tmp_path, serialized)?;
-    fs::rename(&tmp_path, &path)?;
+    let write_res = (|| -> Result<(), CliError> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(serialized.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(path)
 }
 
@@ -843,7 +1077,7 @@ pub fn record_provider_failure(
     let expires_at_unix = now_unix.saturating_add(ttl_secs);
 
     with_provider_health_lock(home, || {
-        let (mut state, previous_parse_error) = load_provider_health_checked(home);
+        let (mut state, previous_parse_error) = load_provider_health_file_checked(home);
         let corrupt_backup_path = if previous_parse_error.is_some() {
             preserve_corrupt_provider_health_file(home)?
         } else {
@@ -886,7 +1120,7 @@ pub fn clear_provider_failure(home: &FireclickHome, cli: &str) -> Result<Value, 
         ));
     }
     with_provider_health_lock(home, || {
-        let (mut state, previous_parse_error) = load_provider_health_checked(home);
+        let (mut state, previous_parse_error) = load_provider_health_file_checked(home);
         let corrupt_backup_path = if previous_parse_error.is_some() {
             preserve_corrupt_provider_health_file(home)?
         } else {
@@ -1406,7 +1640,119 @@ fn infer_provider_cli_and_segment(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((cli, seg))
 }
 
-fn extract_retry_after_secs(lower: &str) -> Option<u64> {
+fn unit_word_end(s: &str, prefix_len: usize) -> bool {
+    s.get(prefix_len..)
+        .and_then(|rest| rest.chars().next())
+        .is_none_or(|c| !c.is_ascii_alphabetic())
+}
+
+fn parse_relative_duration_multiplier(unit_rest: &str) -> Option<u64> {
+    if unit_rest.starts_with("month") {
+        // Months must never be confused with short `"m"` (minutes).
+        return None;
+    }
+    if unit_rest.starts_with("day") || (unit_rest.starts_with('d') && unit_word_end(unit_rest, 1)) {
+        return Some(86_400);
+    }
+    if unit_rest.starts_with("hour")
+        || unit_rest.starts_with("hr")
+        || (unit_rest.starts_with('h') && unit_word_end(unit_rest, 1))
+    {
+        return Some(3_600);
+    }
+    if unit_rest.starts_with("min") || (unit_rest.starts_with('m') && unit_word_end(unit_rest, 1)) {
+        return Some(60);
+    }
+    if unit_rest.starts_with("sec") || (unit_rest.starts_with('s') && unit_word_end(unit_rest, 1)) {
+        return Some(1);
+    }
+    None
+}
+
+fn parse_month_name(token: &str) -> Option<i8> {
+    match token {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_absolute_reset_epoch(rest: &str, now_unix: u64) -> Option<u64> {
+    let trimmed = rest.trim_start().trim_start_matches(['(', '[', '"', '\'']);
+    let now_ts = jiff::Timestamp::from_second(i64::try_from(now_unix).ok()?).ok()?;
+    let now_date = now_ts.to_zoned(jiff::tz::TimeZone::UTC).date();
+
+    // 1. ISO-8601 / RFC-3339 timestamp or `YYYY-MM-DD` date token.
+    let first_tok: String = trimmed
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ')' | ']' | '"' | '\''))
+        .collect();
+    let clean_iso = first_tok.trim_end_matches('.');
+    if clean_iso.len() >= 10
+        && clean_iso.as_bytes().get(4) == Some(&b'-')
+        && clean_iso.as_bytes().get(7) == Some(&b'-')
+    {
+        if let Ok(ts) = clean_iso.parse::<jiff::Timestamp>() {
+            return u64::try_from(ts.as_second()).ok();
+        }
+        if let Ok(date) = clean_iso[..10].parse::<jiff::civil::Date>()
+            && let Ok(ts) = date
+                .at(0, 0, 0, 0)
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .map(|z| z.timestamp())
+        {
+            return u64::try_from(ts.as_second()).ok();
+        }
+    }
+
+    // 2. Month-name date: `jan 5`, `january 5`, `jan 5, 2027`, `jan 5th`.
+    let mut parts = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '"' | '\''))
+        .filter(|s| !s.is_empty());
+    let month_tok = parts.next()?.trim_end_matches('.');
+    let month = parse_month_name(month_tok)?;
+    let day_raw = parts
+        .next()?
+        .trim_end_matches('.')
+        .trim_end_matches("st")
+        .trim_end_matches("nd")
+        .trim_end_matches("rd")
+        .trim_end_matches("th");
+    let day = day_raw.parse::<i8>().ok()?;
+    let explicit_year = parts.next().and_then(|tok| {
+        let digits = tok.trim_end_matches('.');
+        (digits.len() == 4 && digits.chars().all(|c| c.is_ascii_digit()))
+            .then(|| digits.parse::<i16>().ok())
+            .flatten()
+    });
+    let year = explicit_year.unwrap_or(now_date.year());
+    let mut date = jiff::civil::date(year, month, day);
+    if explicit_year.is_none() && date < now_date {
+        date = jiff::civil::date(year.saturating_add(1), month, day);
+    }
+    let ts = date
+        .at(0, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .ok()?
+        .timestamp();
+    u64::try_from(ts.as_second()).ok()
+}
+
+fn extract_retry_after_secs_at(lower: &str, now_unix: u64) -> Option<u64> {
+    const MAX_RELATIVE_TTL_SECS: u64 = 604_800;
+    const MIN_ABSOLUTE_TTL_SECS: u64 = 60;
+    const MAX_ABSOLUTE_TTL_SECS: u64 = 30 * 86_400;
+
     // Pattern 1: `retry-after: 120` or `retry after 120s` / `retry after 120 seconds`
     for marker in ["retry-after:", "retry-after ", "retry after "] {
         if let Some(idx) = lower.find(marker) {
@@ -1416,14 +1762,11 @@ fn extract_retry_after_secs(lower: &str) -> Option<u64> {
                 && val > 0
             {
                 let unit_rest = rest[digits.len()..].trim_start();
-                let mult = if unit_rest.starts_with('h') {
-                    3_600
-                } else if unit_rest.starts_with("min") || unit_rest.starts_with('m') {
-                    60
-                } else {
-                    1
-                };
-                return Some(val.saturating_mul(mult).min(604_800));
+                if unit_rest.starts_with("month") {
+                    continue;
+                }
+                let mult = parse_relative_duration_multiplier(unit_rest).unwrap_or(1);
+                return Some(val.saturating_mul(mult).min(MAX_RELATIVE_TTL_SECS));
             }
         }
     }
@@ -1436,20 +1779,41 @@ fn extract_retry_after_secs(lower: &str) -> Option<u64> {
                 && val > 0
             {
                 let unit_rest = rest[digits.len()..].trim_start();
-                let mult = if unit_rest.starts_with("hour") || unit_rest.starts_with('h') {
-                    3_600
-                } else if unit_rest.starts_with("min") || unit_rest.starts_with('m') {
-                    60
-                } else if unit_rest.starts_with("sec") || unit_rest.starts_with('s') {
-                    1
-                } else {
+                let Some(mult) = parse_relative_duration_multiplier(unit_rest) else {
                     continue;
                 };
-                return Some(val.saturating_mul(mult).min(604_800));
+                return Some(val.saturating_mul(mult).min(MAX_RELATIVE_TTL_SECS));
             }
         }
     }
+    // Pattern 3: absolute reset dates/timestamps (`until Jan 5`, `until 2026-01-05`, RFC-3339).
+    for marker in [
+        "until ",
+        "resets at ",
+        "reset at ",
+        "resets on ",
+        "reset on ",
+        "try again on ",
+        "try again after ",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find(marker) {
+            let abs_start = search_from + rel_idx + marker.len();
+            if let Some(target_unix) = parse_absolute_reset_epoch(&lower[abs_start..], now_unix)
+                && target_unix > now_unix
+            {
+                let delta = target_unix.saturating_sub(now_unix);
+                return Some(delta.clamp(MIN_ABSOLUTE_TTL_SECS, MAX_ABSOLUTE_TTL_SECS));
+            }
+            search_from = abs_start;
+        }
+    }
     None
+}
+
+fn extract_retry_after_secs(lower: &str) -> Option<u64> {
+    let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
+    extract_retry_after_secs_at(lower, now_unix)
 }
 
 fn has_shell_launcher_prefix(line_lower: &str) -> bool {
@@ -5052,8 +5416,13 @@ pub fn recommend_route_with_context(
             sources_status: cache.sources_status.clone(),
         };
     }
+    let normalized_cli_filter = req
+        .cli_filter
+        .as_deref()
+        .map(normalize_provider_cli)
+        .filter(|s| !s.is_empty());
     let is_antigravity = active_harness.as_deref() == Some("antigravity");
-    let use_catalog_pool = ctx.catalog_pool && req.cli_filter.is_none();
+    let use_catalog_pool = ctx.catalog_pool && normalized_cli_filter.is_none();
     let now_unix = u64::try_from(ctx.now_epoch_s.max(0)).unwrap_or(0);
     let normalized_provider_filter = req
         .provider_filter
@@ -5068,11 +5437,7 @@ pub fn recommend_route_with_context(
     let agy_allowed = cfg.allows_cli("agy") && cfg.allows_family("google");
     let agy_cooldown = ctx.health.and_then(|h| h.active_cooldown("agy", now_unix));
     let agy_filter_matches = provider_allows_agy
-        && (req.cli_filter.is_none()
-            || req
-                .cli_filter
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("agy")));
+        && (normalized_cli_filter.is_none() || normalized_cli_filter.as_deref() == Some("agy"));
     let agy_can_run = is_antigravity
         && !use_catalog_pool
         && agy_filter_matches
@@ -5137,23 +5502,19 @@ pub fn recommend_route_with_context(
     if !allow_system1_classifiers {
         candidates.retain(|c| !c.sources.iter().any(|s| s == "system1-decisions"));
     }
-    if let Some(ref cli_name) = req.cli_filter {
-        let target_cli = cli_name.trim().to_ascii_lowercase();
-        if !target_cli.is_empty() {
-            for c in &mut candidates {
-                c.available_via.retain(|opt| {
-                    opt.cli.eq_ignore_ascii_case(&target_cli)
-                        || (allow_system1_classifiers && opt.cli == "fireclick-decisions")
-                });
-            }
-            candidates.retain(|c| {
-                c.available_via
-                    .iter()
-                    .any(|opt| opt.cli.eq_ignore_ascii_case(&target_cli))
-                    || (allow_system1_classifiers
-                        && c.sources.iter().any(|s| s == "system1-decisions"))
+    if let Some(ref target_cli) = normalized_cli_filter {
+        for c in &mut candidates {
+            c.available_via.retain(|opt| {
+                opt.cli.eq_ignore_ascii_case(target_cli)
+                    || (allow_system1_classifiers && opt.cli == "fireclick-decisions")
             });
         }
+        candidates.retain(|c| {
+            c.available_via
+                .iter()
+                .any(|opt| opt.cli.eq_ignore_ascii_case(target_cli))
+                || (allow_system1_classifiers && c.sources.iter().any(|s| s == "system1-decisions"))
+        });
     }
     if let Some(ref target_prov) = normalized_provider_filter {
         candidates = filter_banded_candidates_by_provider(
@@ -5203,17 +5564,14 @@ pub fn recommend_route_with_context(
     let cooled_providers: Vec<String> = ctx.health.map_or_default(|h| {
         h.collect_cooled_providers_for_harness(
             active_harness.as_deref(),
-            req.cli_filter.as_deref(),
+            normalized_cli_filter.as_deref(),
             now_unix,
         )
     });
     if let Some(health) = ctx.health {
         let mut pruned_clis: BTreeMap<String, &ProviderCooldown> = BTreeMap::new();
-        let active_cli_for_or = req
-            .cli_filter
-            .as_deref()
-            .map(normalize_provider_cli)
-            .filter(|s| !s.is_empty())
+        let active_cli_for_or = normalized_cli_filter
+            .clone()
             .or_else(|| active_harness.as_deref().map(normalize_provider_cli));
         let global_openrouter_cd = health.active_cooldown("openrouter", now_unix);
         let scoped_openrouter_cd = active_cli_for_or
@@ -5223,7 +5581,8 @@ pub fn recommend_route_with_context(
         // explicitly filtered CLI / catalog-pool harness (`pi-roam`), without dropping healthy
         // sibling CLIs (e.g. `opencode`) that still have working OpenRouter credentials.
         let clear_catalog_openrouter_id = global_openrouter_cd.is_some()
-            || (scoped_openrouter_cd.is_some() && (req.cli_filter.is_some() || use_catalog_pool));
+            || (scoped_openrouter_cd.is_some()
+                && (normalized_cli_filter.is_some() || use_catalog_pool));
         for c in &mut candidates {
             c.available_via.retain(|opt| {
                 if let Some(cd) =
@@ -5308,7 +5667,7 @@ pub fn recommend_route_with_context(
     // Non-Antigravity harnesses (`codex`, `claude-code`, `pi`, `grok`) cannot launch `agy`
     // headlessly; unless `--cli agy` was explicitly requested, exclude `agy` so real headless CLIs
     // win instead of emitting a non-executable hint.
-    if !is_antigravity && active_harness.is_some() && req.cli_filter.is_none() {
+    if !is_antigravity && active_harness.is_some() && normalized_cli_filter.is_none() {
         for c in &mut candidates {
             c.available_via
                 .retain(|opt| !opt.cli.eq_ignore_ascii_case("agy"));
@@ -5323,7 +5682,7 @@ pub fn recommend_route_with_context(
     // (`codex`, `claude`, `grok`, `pi`) win first.
     if is_antigravity
         && matches!(effective_role, RoutingRole::Critic)
-        && req.cli_filter.is_none()
+        && normalized_cli_filter.is_none()
         && (current_is_google || current_family.is_none())
     {
         for c in &mut candidates {
@@ -5444,12 +5803,9 @@ pub fn recommend_route_with_context(
     // `auto_cheap_cap_per_1m = 0.0` never silently leaks into expensive cross-family models.
     // (In Pi / Pi Roam plugins, already-paid parents may still fall back to models <= 1.05x
     // parent cost, whereas $0-marginal subscription and unknown parents strictly obey the cap.)
-    let explicit_single_vendor_cli = req.cli_filter.as_deref().is_some_and(|c| {
-        matches!(
-            normalize_provider_cli(c).as_str(),
-            "claude" | "codex" | "grok" | "agy"
-        )
-    });
+    let explicit_single_vendor_cli = normalized_cli_filter
+        .as_deref()
+        .is_some_and(|c| matches!(c, "claude" | "codex" | "grok" | "agy"));
     let cap_gated_role_open_frontier = open_family_frontier
         && !req.any_family
         && normalized_provider_filter.is_none()
@@ -6390,113 +6746,143 @@ pub fn load_or_refresh_model_bands(
         return Ok((warm, true, false));
     }
 
-    // Cache miss or explicit `--refresh`: resolve AA key lazily now.
-    let aa_cmd = config.api_key_cmd_for("artificial-analysis");
-    let mut aa_resolve_err: Option<String> = None;
-    let aa_key = match resolve_secret("artificial-analysis", home, aa_cmd) {
-        Ok(Some(secret)) => Some(secret.into_inner()),
-        Ok(None) => env::var("AA_API_KEY").ok().filter(|s| !s.trim().is_empty()),
-        Err(e) => {
-            aa_resolve_err = Some(e.to_string());
-            env::var("AA_API_KEY").ok().filter(|s| !s.trim().is_empty())
+    // Acquire cross-process advisory lock before refreshing the cache to avoid thundering-herd
+    // network/CLI refreshes and torn cache writes. Double-check freshness after acquiring the lock.
+    with_model_bands_lock(home, || {
+        let now_s = jiff::Timestamp::now().as_second();
+        let existing_cache = read_validated_model_bands_cache(&cache_path);
+        if !force_refresh
+            && let Some(ref cached) = existing_cache
+            && is_cache_fresh(cached, &fingerprint, cfg.cache_ttl_secs, now_s)
+        {
+            let mut warm = cached.clone();
+            sanitize_cached_clis_for_live_env(&mut warm, cfg, &fast_clis, now_s);
+            return Ok((warm, true, false));
         }
-    };
 
-    // Perform full CLI model discovery + live external data fetch.
-    let (mut detected_clis, failed_probes) = discover_local_clis_with_failures(cfg, true);
-    preserve_prior_cli_models_on_probe_failure(
-        &mut detected_clis,
-        &failed_probes,
-        existing_cache.as_ref(),
-        now_s,
-    );
-    let mut merged: BTreeMap<String, MutableModelMerge> = BTreeMap::new();
-    let mut sources_status: BTreeMap<String, String> = BTreeMap::new();
-    let mut any_network_ok = false;
+        // Cache miss or explicit `--refresh`: resolve AA key lazily now.
+        let aa_cmd = config.api_key_cmd_for("artificial-analysis");
+        let mut aa_resolve_err: Option<String> = None;
+        let aa_key = match resolve_secret("artificial-analysis", home, aa_cmd) {
+            Ok(Some(secret)) => Some(secret.into_inner()),
+            Ok(None) => env::var("AA_API_KEY").ok().filter(|s| !s.trim().is_empty()),
+            Err(e) => {
+                aa_resolve_err = Some(e.to_string());
+                env::var("AA_API_KEY").ok().filter(|s| !s.trim().is_empty())
+            }
+        };
 
-    let client = fc_ai::build_http_client(
-        Duration::from_secs(10),
-        Duration::from_secs(FETCH_TIMEOUT_SECS),
-    );
+        // Perform full CLI model discovery + live external data fetch.
+        let (mut detected_clis, failed_probes) = discover_local_clis_with_failures(cfg, true);
+        preserve_prior_cli_models_on_probe_failure(
+            &mut detected_clis,
+            &failed_probes,
+            existing_cache.as_ref(),
+            now_s,
+        );
+        let mut merged: BTreeMap<String, MutableModelMerge> = BTreeMap::new();
+        let mut sources_status: BTreeMap<String, String> = BTreeMap::new();
+        let mut any_network_ok = false;
 
-    match fetch_openrouter_models(&client, &mut merged) {
-        Ok(n) => {
-            sources_status.insert("openrouter".to_string(), format!("ok ({n} models)"));
-            any_network_ok = true;
-        }
-        Err(e) => {
-            sources_status.insert("openrouter".to_string(), format!("error: {e}"));
-        }
-    }
+        let client = fc_ai::build_http_client(
+            Duration::from_secs(10),
+            Duration::from_secs(FETCH_TIMEOUT_SECS),
+        );
 
-    match fetch_epoch_benchmarks(&client, &mut merged) {
-        Ok(n) => {
-            sources_status.insert("epoch_ai".to_string(), format!("ok ({n} benchmark rows)"));
-            any_network_ok = true;
-        }
-        Err(e) => {
-            sources_status.insert("epoch_ai".to_string(), format!("error: {e}"));
-        }
-    }
-
-    if let Some(ref key) = aa_key {
-        match fetch_artificial_analysis(&client, key, &mut merged) {
+        match fetch_openrouter_models(&client, &mut merged) {
             Ok(n) => {
-                sources_status.insert(
-                    "artificial_analysis".to_string(),
-                    format!("ok ({n} models with speed/index)"),
-                );
+                sources_status.insert("openrouter".to_string(), format!("ok ({n} models)"));
                 any_network_ok = true;
             }
             Err(e) => {
-                sources_status.insert("artificial_analysis".to_string(), format!("error: {e}"));
+                sources_status.insert("openrouter".to_string(), format!("error: {e}"));
             }
         }
-    } else if let Some(err) = aa_resolve_err {
-        sources_status.insert(
-            "artificial_analysis".to_string(),
-            format!("secret error: {err}"),
-        );
-    } else {
-        sources_status.insert(
+
+        match fetch_epoch_benchmarks(&client, &mut merged) {
+            Ok(n) => {
+                sources_status.insert("epoch_ai".to_string(), format!("ok ({n} benchmark rows)"));
+                any_network_ok = true;
+            }
+            Err(e) => {
+                sources_status.insert("epoch_ai".to_string(), format!("error: {e}"));
+            }
+        }
+
+        if let Some(ref key) = aa_key {
+            match fetch_artificial_analysis(&client, key, &mut merged) {
+                Ok(n) => {
+                    sources_status.insert(
+                        "artificial_analysis".to_string(),
+                        format!("ok ({n} models with speed/index)"),
+                    );
+                    any_network_ok = true;
+                }
+                Err(e) => {
+                    sources_status.insert("artificial_analysis".to_string(), format!("error: {e}"));
+                }
+            }
+        } else if let Some(err) = aa_resolve_err {
+            sources_status.insert(
+                "artificial_analysis".to_string(),
+                format!("secret error: {err}"),
+            );
+        } else {
+            sources_status.insert(
             "artificial_analysis".to_string(),
             "unconfigured (optional free key: fireclick auth set artificial-analysis or [provider_api_key_cmds])".to_string(),
         );
-    }
+        }
 
-    if !any_network_ok && let Some(mut stale) = existing_cache {
-        // Apply the same live PATH intersection, preserved-origin expiry, and CLI allowlist
-        // sanitization as `load_cached_model_bands` on stale network fallback.
-        sanitize_cached_clis_for_live_env(&mut stale, cfg, &fast_clis, now_s);
-        stale.sources_status = sources_status;
-        return Ok((stale, false, true));
-    }
+        if !any_network_ok && let Some(mut stale) = existing_cache {
+            // Apply the same live PATH intersection, preserved-origin expiry, and CLI allowlist
+            // sanitization as `load_cached_model_bands` on stale network fallback.
+            sanitize_cached_clis_for_live_env(&mut stale, cfg, &fast_clis, now_s);
+            stale.sources_status = sources_status;
+            return Ok((stale, false, true));
+        }
 
-    let mut variants = materialize_variants(merged);
-    enrich_family_native_clis(&mut detected_clis, &variants);
-    inject_system1_decision_engines(config, home, &mut detected_clis, &mut variants);
+        let mut variants = materialize_variants(merged);
+        enrich_family_native_clis(&mut detected_clis, &variants);
+        inject_system1_decision_engines(config, home, &mut detected_clis, &mut variants);
 
-    let cache = ModelBandsCache {
-        schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
-        fetched_at_epoch_s: now_s,
-        cache_ttl_secs: cfg.cache_ttl_secs,
-        config_fingerprint: fingerprint,
-        sources_status,
-        detected_clis,
-        variants,
-    };
+        let cache = ModelBandsCache {
+            schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: now_s,
+            cache_ttl_secs: cfg.cache_ttl_secs,
+            config_fingerprint: fingerprint,
+            sources_status,
+            detected_clis,
+            variants,
+        };
 
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp_path = cache_path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if let Ok(serialized) = serde_json::to_string_pretty(&cache)
-        && fs::write(&tmp_path, serialized).is_ok()
-    {
-        let _ = fs::rename(&tmp_path, &cache_path);
-    }
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = MODEL_BANDS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            cache_path.with_extension(format!("json.tmp.{}.{nanos}.{seq}", std::process::id()));
+        if let Ok(serialized) = serde_json::to_string_pretty(&cache) {
+            let write_ok = fs::File::create(&tmp_path)
+                .and_then(|mut f| {
+                    f.write_all(serialized.as_bytes())?;
+                    f.sync_all()
+                })
+                .is_ok();
+            if write_ok {
+                if fs::rename(&tmp_path, &cache_path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
 
-    Ok((cache, false, false))
+        Ok((cache, false, false))
+    })
 }
 
 fn inject_system1_decision_engines(
@@ -13129,6 +13515,331 @@ mod tests {
         assert!(
             !candidate_within_auto_cheap_cap(&missing_max_dim, 0.25),
             "R2-L4: missing max_dimension_cost_per_1m must fail closed"
+        );
+    }
+
+    #[test]
+    fn cli_filter_aliases_normalize_antigravity_and_claude_code() {
+        let cfg = ModelRoutingConfig::default();
+        let cache = ModelBandsCache {
+            schema_version: MODEL_BANDS_CACHE_SCHEMA_VERSION,
+            fetched_at_epoch_s: 1_000,
+            cache_ttl_secs: 14_400,
+            config_fingerprint: "fp".to_string(),
+            sources_status: BTreeMap::new(),
+            detected_clis: vec![
+                DetectedCli {
+                    name: "claude".to_string(),
+                    binary_path: "/usr/local/bin/claude".to_string(),
+                    binary_mtime_secs: 1_000,
+                    allowed: true,
+                    discovery_source: "test".to_string(),
+                    models: vec![CliModelAccess {
+                        cli: "claude".to_string(),
+                        cli_model_id: "claude-opus-5-5".to_string(),
+                        canonical_key: "claude-opus-5-5".to_string(),
+                        supported_efforts: vec!["high".to_string()],
+                        provider_prefix: Some("anthropic".to_string()),
+                    }],
+                },
+                DetectedCli {
+                    name: "agy".to_string(),
+                    binary_path: "/usr/local/bin/agy".to_string(),
+                    binary_mtime_secs: 1_000,
+                    allowed: true,
+                    discovery_source: "test".to_string(),
+                    models: vec![CliModelAccess {
+                        cli: "agy".to_string(),
+                        cli_model_id: "gemini-4-neon".to_string(),
+                        canonical_key: "gemini-4-neon".to_string(),
+                        supported_efforts: vec!["high".to_string()],
+                        provider_prefix: Some("google".to_string()),
+                    }],
+                },
+            ],
+            variants: vec![
+                CatalogModelVariant {
+                    canonical_key: "claude-opus-5-5".to_string(),
+                    display_name: "Claude Opus 5.5".to_string(),
+                    family: "anthropic".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(80.0),
+                        general: Some(80.0),
+                        autonomy: Some(80.0),
+                        writing: Some(80.0),
+                    },
+                    speed_tok_s: Some(50.0),
+                    input_per_1m: Some(5.0),
+                    output_per_1m: Some(15.0),
+                    cache_read_per_1m: None,
+                    cache_write_per_1m: None,
+                    effective_cost_per_1m: Some(5.0),
+                    context_length: Some(200_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".to_string()],
+                    sources: vec!["test".to_string()],
+                    openrouter_id: None,
+                    supports_tools: Some(true),
+                },
+                CatalogModelVariant {
+                    canonical_key: "gemini-4-neon".to_string(),
+                    display_name: "Gemini 4 Neon".to_string(),
+                    family: "google".to_string(),
+                    effort: "high".to_string(),
+                    scores: AxisScores {
+                        coding: Some(82.0),
+                        general: Some(82.0),
+                        autonomy: Some(82.0),
+                        writing: Some(82.0),
+                    },
+                    speed_tok_s: Some(60.0),
+                    input_per_1m: Some(3.0),
+                    output_per_1m: Some(12.0),
+                    cache_read_per_1m: None,
+                    cache_write_per_1m: None,
+                    effective_cost_per_1m: Some(3.0),
+                    context_length: Some(1_000_000),
+                    created_epoch_s: None,
+                    supported_efforts: vec!["high".to_string()],
+                    sources: vec!["test".to_string()],
+                    openrouter_id: None,
+                    supports_tools: Some(true),
+                },
+            ],
+        };
+
+        let via_agy = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                cli_filter: Some("agy".to_string()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        let via_antigravity = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                cli_filter: Some("antigravity".to_string()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                active_harness: Some("antigravity"),
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(via_agy.cli, Some("agy".to_string()));
+        assert_eq!(via_antigravity.cli, via_agy.cli);
+        assert_eq!(
+            via_antigravity
+                .recommended
+                .as_ref()
+                .map(|r| (&r.canonical_key, &r.effort)),
+            via_agy
+                .recommended
+                .as_ref()
+                .map(|r| (&r.canonical_key, &r.effort))
+        );
+
+        let via_claude = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                cli_filter: Some("claude".to_string()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        let via_claude_code = recommend_route_with_context(
+            &cache,
+            &cfg,
+            &RouteRequest {
+                role: RoutingRole::Executor,
+                cli_filter: Some("claude-code".to_string()),
+                ..RouteRequest::default()
+            },
+            RouteContext {
+                now_epoch_s: 1_500,
+                ..RouteContext::default()
+            },
+        );
+        assert_eq!(via_claude.cli, Some("claude".to_string()));
+        assert_eq!(via_claude_code.cli, via_claude.cli);
+        assert_eq!(
+            via_claude_code
+                .recommended
+                .as_ref()
+                .map(|r| (&r.canonical_key, &r.effort)),
+            via_claude
+                .recommended
+                .as_ref()
+                .map(|r| (&r.canonical_key, &r.effort))
+        );
+    }
+
+    #[test]
+    fn quota_json_exhausted_snapshot_cools_until_reset_and_clears_after_expiry() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = FireclickHome::from_path(tmp.path());
+        fs::write(
+            quota_state_path(&home),
+            serde_json::to_string_pretty(&json!({
+                "defaultMaxWindowUtilization": 0.8,
+                "maxWindowUtilizationByKey": { "claude:primary": 0.8, "codex": 0.8, "grok": 0.01 },
+                "activeSubscriptions": { "claude": "primary" },
+                "snapshots": [
+                    {
+                        "provider": "codex",
+                        "subscriptionId": "sub-codex",
+                        "fiveHour": { "usedFraction": 1.0, "resetsAtEpochSec": 2_000 },
+                        "weekly": { "usedFraction": 0.83, "resetsAtEpochSec": 5_000 }
+                    },
+                    {
+                        "provider": "claude",
+                        "subscriptionId": "secondary",
+                        "fiveHour": { "usedFraction": 1.0, "resetsAtEpochSec": 9_000 }
+                    },
+                    {
+                        "provider": "grok",
+                        "fiveHour": { "usedFraction": 0.05, "resetsAtEpochSec": 3_000 }
+                    }
+                ]
+            }))
+            .expect("serialize"),
+        )
+        .expect("write quota.json");
+
+        let mut active_state = ProviderHealthState::default();
+        merge_quota_cooldowns_into_health(&mut active_state, &home, 1_500);
+        let codex_cd = active_state
+            .active_cooldown("codex", 1_500)
+            .expect("codex cooled");
+        assert_eq!(codex_cd.expires_at_unix, 5_000);
+        assert_eq!(codex_cd.reason, "quota");
+        assert!(
+            active_state.active_cooldown("claude", 1_500).is_none(),
+            "inactive claude subscription must be ignored"
+        );
+        assert!(
+            active_state.active_cooldown("grok", 1_500).is_some(),
+            "grok per-key cap 0.01 must cool at 0.05"
+        );
+
+        // After reset timestamp expires, cooldowns disappear cleanly.
+        assert!(active_state.active_cooldown("codex", 5_001).is_none());
+        let mut expired_state = ProviderHealthState::default();
+        merge_quota_cooldowns_into_health(&mut expired_state, &home, 5_001);
+        assert!(expired_state.active_cooldown("codex", 5_001).is_none());
+    }
+
+    #[test]
+    fn first_party_quota_cooldown_maps_to_direct_provider_but_not_openrouter() {
+        let mut state = ProviderHealthState::default();
+        for (cli, reason) in [
+            ("codex", "quota"),
+            ("claude", "billing"),
+            ("grok", "subscription"),
+        ] {
+            state.cooldowns.insert(
+                cli.to_string(),
+                ProviderCooldown {
+                    cli: cli.to_string(),
+                    reason: reason.to_string(),
+                    recorded_at_unix: 1_000,
+                    expires_at_unix: 5_000,
+                    detail: None,
+                },
+            );
+        }
+
+        assert!(
+            state
+                .active_launch_cooldown("pi", Some("openai-codex"), 1_500)
+                .is_some(),
+            "cooled codex must block pi openai-codex/* launches"
+        );
+        assert!(
+            state
+                .active_launch_cooldown("pi", Some("anthropic"), 1_500)
+                .is_some(),
+            "billing-cooled claude must block pi anthropic/* launches"
+        );
+        assert!(
+            state
+                .active_launch_cooldown("pi", Some("xai"), 1_500)
+                .is_some(),
+            "subscription-cooled grok must block pi xai/* launches"
+        );
+        assert!(
+            state
+                .active_launch_cooldown("pi", Some("openrouter"), 1_500)
+                .is_none(),
+            "first-party subscription cooldowns must NEVER block openrouter/*"
+        );
+
+        let cooled = state.collect_cooled_providers_for_harness(Some("pi"), None, 1_500);
+        assert!(cooled.contains(&"openai-codex".to_string()));
+        assert!(cooled.contains(&"anthropic".to_string()));
+        assert!(cooled.contains(&"xai".to_string()));
+        assert!(!cooled.contains(&"openrouter".to_string()));
+    }
+
+    #[test]
+    fn extract_retry_after_secs_fixes_months_and_parses_absolute_dates() {
+        let now_unix = jiff::civil::date(2026, 12, 20)
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .expect("utc")
+            .timestamp()
+            .as_second() as u64;
+
+        // "months" must never be misparsed as minutes!
+        assert_eq!(
+            extract_retry_after_secs_at("quota resets in 2 months", now_unix),
+            None
+        );
+        // Short "m" still works as minutes.
+        assert_eq!(
+            extract_retry_after_secs_at("resets in 30m.", now_unix),
+            Some(1_800)
+        );
+        // Bare time-of-day without date remains None.
+        assert_eq!(
+            extract_retry_after_secs_at("limit reached. please try again at 4:00 pm.", now_unix),
+            None
+        );
+        // "until jan 5" from Dec 20 rolls to Jan 5 of next year (16 days).
+        assert_eq!(
+            extract_retry_after_secs_at("usage limit hit until jan 5.", now_unix),
+            Some(16 * 86_400)
+        );
+        // Full month name with explicit ISO date.
+        assert_eq!(
+            extract_retry_after_secs_at("quota paused until 2026-12-25.", now_unix),
+            Some(5 * 86_400)
+        );
+        // Full RFC-3339 timestamp.
+        assert_eq!(
+            extract_retry_after_secs_at("resets at 2026-12-20t02:00:00z", now_unix),
+            Some(7_200)
+        );
+        // Far-future date clamps to 30 days.
+        assert_eq!(
+            extract_retry_after_secs_at("until 2028-01-01", now_unix),
+            Some(30 * 86_400)
         );
     }
 }

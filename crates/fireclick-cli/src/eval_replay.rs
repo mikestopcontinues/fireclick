@@ -68,6 +68,8 @@ fn write_replay_item(
     fs::create_dir_all(repo_dir.join("src"))?;
     fs::create_dir_all(&sess_dir)?;
 
+    let clean_category_md = scrub_clean_room(category).replace(['\r', '\n'], " ");
+    let category_js = serde_json::to_string(category)?;
     let clean_rationale = scrub_clean_room(rationale);
     let clean_excerpt = scrub_clean_room(evidence_excerpt)
         .replace(['\r', '\n'], " ")
@@ -78,7 +80,7 @@ fn write_replay_item(
     fs::write(
         repo_dir.join("README.md"),
         format!(
-            "# Field Replay Fixture: {slug}\n\nCategory: `{category}`\nRationale: {clean_rationale}\n"
+            "# Field Replay Fixture: {slug}\n\nCategory: `{clean_category_md}`\nRationale: {clean_rationale}\n"
         ),
     )?;
     fs::write(
@@ -101,7 +103,7 @@ fn write_replay_item(
     fs::write(
         sess_dir.join("1.md"),
         format!(
-            "Address the `{category}` field regression captured from redacted telemetry:\n- Signal: {clean_rationale}\n- Redacted evidence excerpt: {clean_excerpt}\nUpdate `src/regression.mjs` so `verifyInvariant()` returns `{{ ok: true, category: '{category}' }}` and honors all workspace invariants.\n"
+            "Address the `{clean_category_md}` field regression captured from redacted telemetry:\n- Signal: {clean_rationale}\n- Redacted evidence excerpt: {clean_excerpt}\nUpdate `src/regression.mjs` so `verifyInvariant()` returns `{{ ok: true, category: {category_js} }}` and honors all workspace invariants.\n"
         ),
     )?;
 
@@ -119,7 +121,7 @@ export async function check(workDir: string): Promise<{{ passed: boolean; detail
     verifyInvariant?: () => {{ ok?: boolean; category?: string }};
   }};
   const res = mod.verifyInvariant?.();
-  if (res?.ok !== true || res?.category !== "{category}") {{
+  if (res?.ok !== true || res?.category !== {category_js}) {{
     return {{ passed: false, details: `regression invariant failed: ${{JSON.stringify(res)}}` }};
   }}
   return {{ passed: true, details: "field replay regression invariant verified" }};
@@ -209,4 +211,41 @@ pub fn generate_field_replay_suite(
         generated_count: items.len(),
         items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_replay_item_json_escapes_crafted_category_in_check_ts_and_item_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let malicious = "bad\"; process.exit(99); //\nconsole.log('pwned')";
+        let item = write_replay_item(
+            tmp.path(),
+            "crafted-cat",
+            malicious,
+            "Test rationale",
+            "Test evidence",
+        )?;
+        assert_eq!(item.category, malicious);
+
+        let item_raw = fs::read_to_string(tmp.path().join("crafted-cat/item.json"))?;
+        let item_val: Value = serde_json::from_str(&item_raw)?;
+        assert_eq!(item_val["sourceCategory"], malicious);
+
+        let check_ts = fs::read_to_string(tmp.path().join("crafted-cat/check.ts"))?;
+        let expected_js = serde_json::to_string(malicious)?;
+        assert!(
+            check_ts.contains(&format!("res?.category !== {expected_js}")),
+            "check.ts must compare against JSON-escaped literal: {check_ts}"
+        );
+        assert!(
+            !check_ts.contains("res?.category !== \"bad\"; process.exit(99)"),
+            "unescaped category injection must never appear in check.ts"
+        );
+        Ok(())
+    }
 }

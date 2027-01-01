@@ -29,6 +29,7 @@ fn run_cli(
     cmd.current_dir(cwd)
         .args(args)
         .env("FIRECLICK_HOME", fc_home)
+        .env("HOME", fc_home)
         .env("FIRECLICK_DETERMINISTIC_AI", "1")
         .env_remove("FIRECLICK_SUBPROCESS")
         .env_remove("FABRIKIT_KB_SUBPROCESS")

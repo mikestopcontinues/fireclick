@@ -2931,6 +2931,8 @@ async function runSingleSession(opts: {
   };
 }
 
+let parityCheckImportSeq = 0;
+
 export async function gradeItemWorkspace(
   item: EvalItem,
   workDir: string,
@@ -2938,7 +2940,9 @@ export async function gradeItemWorkspace(
 ): Promise<CheckResult> {
   // First try direct ES module check(workDir, ctx) (native workflow items).
   try {
-    const mod = (await import(`${pathToFileURL(item.checkPath).href}?v=${String(Date.now())}`)) as {
+    const mod = (await import(
+      `${pathToFileURL(item.checkPath).href}?v=${String(++parityCheckImportSeq)}-${String(Date.now())}`
+    )) as {
       check?: (w: string, c?: CheckContext) => Promise<CheckResult> | CheckResult;
     };
     if (typeof mod.check === "function") {

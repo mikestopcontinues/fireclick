@@ -32,6 +32,48 @@ const REFRESH_TOKEN_TTL_SECS: i64 = 86_400 * 90;
 const AUTH_CODE_TTL_SECS: i64 = 180;
 const PENDING_FLOW_TTL_SECS: i64 = 600;
 const MAX_DYNAMIC_CLIENTS: usize = 128;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+const OAUTH_RATE_LIMIT_BURST: f64 = 60.0;
+const OAUTH_RATE_LIMIT_REFILL_PER_SEC: f64 = 0.5; // 30 req/min
+
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: std::time::Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: std::time::Instant::now(),
+        }
+    }
+
+    fn try_take(&mut self) -> Result<(), u64> {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            let needed = (1.0 - self.tokens).max(0.0);
+            let wait_secs = (needed / self.refill_per_sec).ceil();
+            Err(if wait_secs.is_finite() && wait_secs >= 1.0 {
+                let s = format!("{wait_secs:.0}");
+                s.parse::<u64>().unwrap_or(1)
+            } else {
+                1
+            })
+        }
+    }
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct ServeArgs {
@@ -136,9 +178,12 @@ pub struct OidcUpstreamConfig {
     pub userinfo_endpoint: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RemoteSessionState {
+    #[cfg_attr(not(test), allow(dead_code))]
     created_at: i64,
+    last_active_at: i64,
+    owner_token_hash: String,
     l0_brief_sent: bool,
 }
 
@@ -147,12 +192,37 @@ pub struct ServerState {
     runtime: Arc<Mutex<AppRuntime>>,
     oauth: Arc<Mutex<OAuthStore>>,
     mcp_sessions: Arc<Mutex<HashMap<String, RemoteSessionState>>>,
+    request_semaphore: Arc<tokio::sync::Semaphore>,
+    oauth_rate_limiter: Arc<Mutex<TokenBucket>>,
     public_base_url: String,
     oidc: Option<OidcUpstreamConfig>,
     static_bearer_sha256: Option<String>,
     space_enrollment_sha256: Option<String>,
     allowed_redirect_uris: Vec<String>,
     insecure_no_auth: bool,
+}
+
+impl ServerState {
+    fn check_oauth_rate_limit(&self) -> Result<(), Response> {
+        let res = self
+            .oauth_rate_limiter
+            .lock()
+            .map_or(Ok(()), |mut bucket| bucket.try_take());
+        match res {
+            Ok(()) => Ok(()),
+            Err(retry_after) => {
+                let mut resp = oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "slow_down",
+                    "OAuth endpoint rate limit exceeded; retry shortly",
+                );
+                if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                }
+                Err(resp)
+            }
+        }
+    }
 }
 
 struct OAuthStore {
@@ -184,6 +254,7 @@ struct AuthCodeRow {
 struct AuthGrant {
     scopes: String,
     is_admin: bool,
+    owner_token_hash: String,
 }
 
 impl AuthGrant {
@@ -333,6 +404,11 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
         runtime: Arc::new(Mutex::new(runtime)),
         oauth: Arc::new(Mutex::new(oauth_store)),
         mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+        request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        oauth_rate_limiter: Arc::new(Mutex::new(TokenBucket::new(
+            OAUTH_RATE_LIMIT_BURST,
+            OAUTH_RATE_LIMIT_REFILL_PER_SEC,
+        ))),
         public_base_url: public_base_url.clone(),
         oidc,
         static_bearer_sha256,
@@ -453,6 +529,9 @@ async fn handle_oauth_register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = state.check_oauth_rate_limit() {
+        return resp;
+    }
     let Ok(payload) = parse_json_bytes_rejecting_duplicate_keys(&body) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -505,6 +584,16 @@ async fn handle_oauth_register(
         .get("token_endpoint_auth_method")
         .and_then(Value::as_str)
         .unwrap_or("none");
+    if !matches!(
+        auth_method,
+        "client_secret_basic" | "client_secret_post" | "none"
+    ) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "unsupported token_endpoint_auth_method (allowed: none, client_secret_post, client_secret_basic)",
+        );
+    }
 
     let Ok(client_id) = random_token_url_safe(24) else {
         return oauth_error(
@@ -952,6 +1041,9 @@ async fn handle_oauth_token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = state.check_oauth_rate_limit() {
+        return resp;
+    }
     let params = parse_token_request_params(&headers, &body);
     let grant_type = params.get("grant_type").map_or("", String::as_str);
 
@@ -1206,6 +1298,12 @@ async fn handle_space_op(
         Ok(g) => g,
         Err(challenge) => return challenge,
     };
+    let Ok(_permit) = state.request_semaphore.try_acquire() else {
+        return json_no_store_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "Server overloaded; retry shortly" }),
+        );
+    };
 
     let started = std::time::Instant::now();
     let req: SpaceOpRequest = match parse_json_bytes_rejecting_duplicate_keys(&body)
@@ -1235,43 +1333,55 @@ async fn handle_space_op(
     );
 
     let rt_arc = Arc::clone(&state.runtime);
-    let dispatch_res = tokio::task::spawn_blocking(move || {
-        let Ok(mut rt) = rt_arc.lock() else {
-            return Err("runtime mutex poisoned".to_string());
-        };
-        // Reconcile any external human edits to workspace projection files before executing
-        // operations so server writes never overwrite live edits or resurrect withdrawals.
-        if let Err(err) = rt.sync_projection_on_open() {
-            return Ok(Err(err.to_string()));
-        }
-        if let Err(err) = authorize_op(
-            AccessProfile::SpaceAdapterRpc,
-            &req.op,
-            &rt.config.layers,
-            rt.docs_is_active(),
-        ) {
-            return Ok(Err(err.to_string()));
-        }
-        match execute_local_op(&mut rt, &exec_ctx, req.op) {
-            Ok(out) => Ok(Ok(out)),
-            Err(err) => Ok(Err(err.to_string())),
-        }
-    })
+    let dispatch_res = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let Ok(mut rt) = rt_arc.lock() else {
+                return Err("runtime mutex poisoned".to_string());
+            };
+            // Reconcile any external human edits to workspace projection files before executing
+            // operations so server writes never overwrite live edits or resurrect withdrawals.
+            if let Err(err) = rt.sync_projection_on_open() {
+                return Ok(Err(err.to_string()));
+            }
+            if let Err(err) = authorize_op(
+                AccessProfile::SpaceAdapterRpc,
+                &req.op,
+                &rt.config.layers,
+                rt.docs_is_active(),
+            ) {
+                return Ok(Err(err.to_string()));
+            }
+            match execute_local_op(&mut rt, &exec_ctx, req.op) {
+                Ok(out) => Ok(Ok(out)),
+                Err(err) => Ok(Err(err.to_string())),
+            }
+        }),
+    )
     .await;
 
     let elapsed_ms = started.elapsed().as_millis();
     match dispatch_res {
-        Ok(Ok(Ok(out))) => {
+        Ok(Ok(Ok(Ok(out)))) => {
             eprintln!(
                 "fireclick serve: space op={op_label} status=200 is_error=false duration_ms={elapsed_ms}"
             );
             json_no_store_response(StatusCode::OK, &json!({ "ok": true, "out": out }))
         }
-        Ok(Ok(Err(msg))) => {
+        Ok(Ok(Ok(Err(msg)))) => {
             eprintln!(
                 "fireclick serve: space op={op_label} status=200 is_error=true duration_ms={elapsed_ms}"
             );
             json_no_store_response(StatusCode::OK, &json!({ "ok": false, "error": msg }))
+        }
+        Err(_timeout) => {
+            eprintln!(
+                "fireclick serve: space op={op_label} status=504 is_error=true duration_ms={elapsed_ms}"
+            );
+            json_no_store_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                &json!({ "ok": false, "error": "Request timed out" }),
+            )
         }
         _ => {
             eprintln!(
@@ -1290,9 +1400,20 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
-        return challenge;
-    }
+    let grant = match authorize_request(&state, &headers, "mcp") {
+        Ok(g) => g,
+        Err(challenge) => return challenge,
+    };
+    let Ok(_permit) = state.request_semaphore.try_acquire() else {
+        return json_no_store_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32000, "message": "Server overloaded; retry shortly" }
+            }),
+        );
+    };
 
     let started = std::time::Instant::now();
     let parsed: Value = match parse_json_bytes_rejecting_duplicate_keys(&body) {
@@ -1327,14 +1448,15 @@ async fn handle_mcp_post(
     let mut session_header_to_set: Option<String> = None;
     if is_init {
         if let Ok(sid) = random_token_url_safe(18) {
+            let now = unix_now();
             if let Ok(mut map) = state.mcp_sessions.lock() {
                 if map.len() >= 1_024 {
-                    let cutoff = unix_now() - 86_400;
-                    map.retain(|_, st| st.created_at >= cutoff);
+                    let cutoff = now - 86_400;
+                    map.retain(|_, st| st.last_active_at >= cutoff);
                     while map.len() >= 1_024 {
                         let oldest_key = map
                             .iter()
-                            .min_by_key(|(_, st)| st.created_at)
+                            .min_by_key(|(_, st)| st.last_active_at)
                             .map(|(k, _)| k.clone());
                         if let Some(k) = oldest_key {
                             map.remove(&k);
@@ -1346,7 +1468,9 @@ async fn handle_mcp_post(
                 map.insert(
                     sid.clone(),
                     RemoteSessionState {
-                        created_at: unix_now(),
+                        created_at: now,
+                        last_active_at: now,
+                        owner_token_hash: grant.owner_token_hash.clone(),
                         l0_brief_sent: false,
                     },
                 );
@@ -1354,11 +1478,17 @@ async fn handle_mcp_post(
             session_header_to_set = Some(sid);
         }
     } else if let Some(existing_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        let known = state
-            .mcp_sessions
-            .lock()
-            .is_ok_and(|map| map.contains_key(existing_sid));
-        if !known {
+        let valid_owner = state.mcp_sessions.lock().is_ok_and(|mut map| {
+            let Some(st) = map.get_mut(existing_sid) else {
+                return false;
+            };
+            if st.owner_token_hash != grant.owner_token_hash {
+                return false;
+            }
+            st.last_active_at = unix_now();
+            true
+        });
+        if !valid_owner {
             let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
             eprintln!(
                 "fireclick serve: mcp method={rpc_method} status=404 is_error=true reason=unknown_session duration_ms={}",
@@ -1405,68 +1535,87 @@ async fn handle_mcp_post(
 
     let rt_arc = Arc::clone(&state.runtime);
     let sessions_arc = Arc::clone(&state.mcp_sessions);
-    let dispatch_res = tokio::task::spawn_blocking(move || {
-        let Ok(mut rt) = rt_arc.lock() else {
-            return Err("runtime mutex poisoned");
-        };
-        let mut resp = dispatch_consumer_mcp_payload(&mut rt, &parsed);
-        if let Some(sid) = brief_sid
-            && let Some(ref mut resp_val) = resp
-            && !rpc_response_has_error(Some(resp_val))
-        {
-            let already_sent = sessions_arc
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&sid).map(|st| st.l0_brief_sent))
-                .unwrap_or(true);
-            if !already_sent
-                && let Ok(brief) = rt.run_personal_chat_brief(300)
-                && !brief.trim().is_empty()
-                && let Some(content_arr) = resp_val
-                    .get_mut("result")
-                    .and_then(|r| r.get_mut("content"))
-                    .and_then(Value::as_array_mut)
+    let dispatch_res = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let Ok(mut rt) = rt_arc.lock() else {
+                return Err("runtime mutex poisoned");
+            };
+            let mut resp = dispatch_consumer_mcp_payload(&mut rt, &parsed);
+            if let Some(sid) = brief_sid
+                && let Some(ref mut resp_val) = resp
+                && !rpc_response_has_error(Some(resp_val))
             {
-                let should_insert = sessions_arc.lock().is_ok_and(|mut map| {
-                    let entry = map.entry(sid).or_insert(RemoteSessionState {
-                        created_at: unix_now(),
-                        l0_brief_sent: false,
+                let already_sent = sessions_arc
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&sid).map(|st| st.l0_brief_sent))
+                    .unwrap_or(true);
+                if !already_sent
+                    && let Ok(brief) = rt.run_personal_chat_brief(300)
+                    && !brief.trim().is_empty()
+                    && let Some(content_arr) = resp_val
+                        .get_mut("result")
+                        .and_then(|r| r.get_mut("content"))
+                        .and_then(Value::as_array_mut)
+                {
+                    let should_insert = sessions_arc.lock().is_ok_and(|mut map| {
+                        let Some(entry) = map.get_mut(&sid) else {
+                            return false;
+                        };
+                        if entry.l0_brief_sent {
+                            false
+                        } else {
+                            entry.l0_brief_sent = true;
+                            true
+                        }
                     });
-                    if entry.l0_brief_sent {
-                        false
-                    } else {
-                        entry.l0_brief_sent = true;
-                        true
+                    if should_insert {
+                        content_arr.insert(
+                            0,
+                            json!({
+                                "type": "text",
+                                "text": format!("[standing_brief]\n{}", brief.trim()),
+                            }),
+                        );
                     }
-                });
-                if should_insert {
-                    content_arr.insert(
-                        0,
-                        json!({
-                            "type": "text",
-                            "text": format!("[standing_brief]\n{}", brief.trim()),
-                        }),
-                    );
                 }
             }
-        }
-        Ok(resp)
-    })
+            Ok(resp)
+        }),
+    )
     .await;
 
-    let Ok(Ok(maybe_resp)) = dispatch_res else {
-        eprintln!(
-            "fireclick serve: mcp method={rpc_method} status=500 is_error=true duration_ms={}",
-            started.elapsed().as_millis()
-        );
-        return json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32603, "message": "Internal runtime error" }
-            }),
-        );
+    let maybe_resp = match dispatch_res {
+        Ok(Ok(Ok(r))) => r,
+        Err(_timeout) => {
+            eprintln!(
+                "fireclick serve: mcp method={rpc_method} status=504 is_error=true duration_ms={}",
+                started.elapsed().as_millis()
+            );
+            return json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32000, "message": "Request timed out" }
+                }),
+            );
+        }
+        _ => {
+            eprintln!(
+                "fireclick serve: mcp method={rpc_method} status=500 is_error=true duration_ms={}",
+                started.elapsed().as_millis()
+            );
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32603, "message": "Internal runtime error" }
+                }),
+            );
+        }
     };
 
     let is_err = rpc_response_has_error(maybe_resp.as_ref());
@@ -1504,13 +1653,21 @@ async fn handle_mcp_get(State(state): State<ServerState>, headers: HeaderMap) ->
 }
 
 async fn handle_mcp_delete(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
-        return challenge;
-    }
+    let grant = match authorize_request(&state, &headers, "mcp") {
+        Ok(g) => g,
+        Err(challenge) => return challenge,
+    };
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
         && let Ok(mut map) = state.mcp_sessions.lock()
     {
-        map.remove(sid);
+        if let Some(st) = map.get(sid) {
+            if st.owner_token_hash != grant.owner_token_hash {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            map.remove(sid);
+        } else {
+            return StatusCode::NOT_FOUND.into_response();
+        }
     }
     StatusCode::OK.into_response()
 }
@@ -1524,6 +1681,7 @@ fn authorize_request(
         return Ok(AuthGrant {
             scopes: "mcp space offline_access".to_string(),
             is_admin: true,
+            owner_token_hash: "insecure".to_string(),
         });
     }
 
@@ -1547,6 +1705,7 @@ fn authorize_request(
         return Ok(AuthGrant {
             scopes: "mcp space offline_access".to_string(),
             is_admin: true,
+            owner_token_hash: token_hash,
         });
     }
 
@@ -1556,6 +1715,7 @@ fn authorize_request(
         let grant = AuthGrant {
             scopes,
             is_admin: false,
+            owner_token_hash: token_hash,
         };
         if !grant.has_scope(required_scope) {
             return Err(forbidden_insufficient_scope(
@@ -2007,7 +2167,9 @@ impl OAuthStore {
                     "client_id mismatch",
                 ));
             }
-            if !redirect_uri.is_empty() && row.redirect_uri != redirect_uri {
+            if (!row.redirect_uri.is_empty() || !redirect_uri.is_empty())
+                && row.redirect_uri != redirect_uri
+            {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
@@ -2789,10 +2951,31 @@ fn extract_basic_auth_client(headers: &HeaderMap) -> (Option<String>, Option<Str
     let Some((id, sec)) = text.split_once(':') else {
         return (None, None);
     };
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
     let decode_part = |s: &str| -> String {
-        url::form_urlencoded::parse(format!("v={s}").as_bytes())
-            .next()
-            .map_or_else(|| s.to_string(), |(_, v)| v.into_owned())
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap_or_else(|_| s.to_string())
     };
     (Some(decode_part(id)), Some(decode_part(sec)))
 }
@@ -2990,6 +3173,11 @@ mod tests {
             runtime: Arc::new(Mutex::new(rt)),
             oauth: Arc::new(Mutex::new(oauth_store)),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_rate_limiter: Arc::new(Mutex::new(TokenBucket::new(
+                OAUTH_RATE_LIMIT_BURST,
+                OAUTH_RATE_LIMIT_REFILL_PER_SEC,
+            ))),
             public_base_url: public_base.clone(),
             oidc: Some(OidcUpstreamConfig {
                 issuer: format!("http://{oidc_addr}"),
@@ -3934,6 +4122,11 @@ mod tests {
             runtime: Arc::new(Mutex::new(rt)),
             oauth: Arc::new(Mutex::new(oauth_store)),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_rate_limiter: Arc::new(Mutex::new(TokenBucket::new(
+                OAUTH_RATE_LIMIT_BURST,
+                OAUTH_RATE_LIMIT_REFILL_PER_SEC,
+            ))),
             public_base_url: base.clone(),
             oidc: None,
             static_bearer_sha256: Some(sha256_hex(bearer.as_bytes())),
@@ -4016,5 +4209,260 @@ mod tests {
         assert_eq!(mcp_ok_json["result"], json!({}));
 
         Ok(())
+    }
+
+    #[test]
+    fn extract_basic_auth_preserves_literal_plus_and_decodes_percent() {
+        let mut headers = HeaderMap::new();
+        // client_id = "id+with+plus%2Fslash", client_secret = "sec+ret%3D1"
+        let encoded = BASE64_STD.encode("id+with+plus%2Fslash:sec+ret%3D1");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {encoded}")).expect("header"),
+        );
+        let (cid, sec) = extract_basic_auth_client(&headers);
+        assert_eq!(cid.as_deref(), Some("id+with+plus/slash"));
+        assert_eq!(sec.as_deref(), Some("sec+ret=1"));
+    }
+
+    #[test]
+    fn oauth_exchange_rejects_omitted_redirect_uri_when_authorize_included_one() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = OAuthStore::open(&tmp.path().join("oauth.db")).expect("open oauth store");
+        let now = unix_now();
+        store
+            .register_client(
+                "cid-1",
+                None,
+                &["https://example.com/cb".to_string()],
+                Some("Test client"),
+                false,
+                now,
+            )
+            .expect("register client");
+        let verifier = "v-test-verifier-123456789012345678901234567890";
+        let challenge = pkce_s256_challenge(verifier);
+        let code_hash = sha256_hex(b"code-1");
+        store
+            .insert_auth_code(
+                &code_hash,
+                "cid-1",
+                "https://example.com/cb",
+                &challenge,
+                "owner",
+                "mcp offline_access",
+                now + 60,
+            )
+            .expect("insert code");
+
+        let err = store
+            .exchange_auth_code_atomic(
+                &code_hash,
+                "cid-1",
+                None,
+                "",
+                verifier,
+                &sha256_hex(b"acc-1"),
+                &sha256_hex(b"ref-1"),
+                now,
+            )
+            .expect_err("omitting redirect_uri must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "invalid_grant");
+
+        let ok = store.exchange_auth_code_atomic(
+            &code_hash,
+            "cid-1",
+            None,
+            "https://example.com/cb",
+            verifier,
+            &sha256_hex(b"acc-2"),
+            &sha256_hex(b"ref-2"),
+            now,
+        );
+        assert!(ok.is_ok(), "matching redirect_uri must succeed: {ok:?}");
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_unsupported_auth_method_isolates_sessions_and_updates_lru()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let store = fc_core::KnowledgeStore::open_in_memory()?;
+        let sessions = fc_core::SessionArchive::open_in_memory()?;
+        let home = fc_core::FireclickHome::from_path(tmp.path());
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir)?;
+        let cfg = fc_core::ResolvedConfig::load_for_home(&ws_dir, &home, &|_| None)?;
+        let rt = AppRuntime {
+            home,
+            config: cfg,
+            store,
+            sessions,
+            embed_warning: None,
+            defer_projection_sync: true,
+            in_transaction: false,
+            suppress_global_memory: true,
+            skill_catalog_cache: Mutex::new(None),
+        };
+        let oauth_store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let now = unix_now();
+        let tok_a = "token-owner-a";
+        let tok_b = "token-owner-b";
+        let tok_a_hash = sha256_hex(tok_a.as_bytes());
+        let tok_b_hash = sha256_hex(tok_b.as_bytes());
+        oauth_store.insert_token_pair(
+            &tok_a_hash,
+            &sha256_hex(b"ref-a"),
+            "c-a",
+            "user-a",
+            "mcp offline_access",
+            now + 3600,
+            now + 36000,
+            now,
+        )?;
+        oauth_store.insert_token_pair(
+            &tok_b_hash,
+            &sha256_hex(b"ref-b"),
+            "c-b",
+            "user-b",
+            "mcp offline_access",
+            now + 3600,
+            now + 36000,
+            now,
+        )?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}");
+        let mcp_sessions = Arc::new(Mutex::new(HashMap::new()));
+        let state = ServerState {
+            runtime: Arc::new(Mutex::new(rt)),
+            oauth: Arc::new(Mutex::new(oauth_store)),
+            mcp_sessions: Arc::clone(&mcp_sessions),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_rate_limiter: Arc::new(Mutex::new(TokenBucket::new(
+                OAUTH_RATE_LIMIT_BURST,
+                OAUTH_RATE_LIMIT_REFILL_PER_SEC,
+            ))),
+            public_base_url: base.clone(),
+            oidc: None,
+            static_bearer_sha256: None,
+            space_enrollment_sha256: None,
+            allowed_redirect_uris: default_gemini_redirect_uris(),
+            insecure_no_auth: false,
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
+
+        // 1. Unsupported token_endpoint_auth_method rejected with 400.
+        let bad_dcr = http
+            .post(format!("{base}/oauth/register"))
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "redirect_uris": ["https://vertexaisearch.cloud.google.com/oauth-redirect"],
+                "token_endpoint_auth_method": "private_key_jwt"
+            }))
+            .send()
+            .await?;
+        assert_eq!(bad_dcr.status().as_u16(), 400);
+        let bad_dcr_json: Value = bad_dcr.json().await?;
+        assert_eq!(bad_dcr_json["error"], json!("invalid_client_metadata"));
+
+        // 2. Owner A initializes a session.
+        let init_resp = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
+            }))
+            .send()
+            .await?;
+        assert_eq!(init_resp.status().as_u16(), 200);
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("mcp-session-id header")
+            .to_string();
+
+        // 3. Cross-token POST and DELETE by owner B return 404 without removing owner A's session.
+        let cross_post = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_b}"))
+            .header("Content-Type", "application/json")
+            .header("mcp-session-id", &sid)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+            .send()
+            .await?;
+        assert_eq!(cross_post.status().as_u16(), 404);
+
+        let cross_del = http
+            .delete(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_b}"))
+            .header("mcp-session-id", &sid)
+            .send()
+            .await?;
+        assert_eq!(cross_del.status().as_u16(), 404);
+
+        // 4. Backdate created_at & last_active_at > 24h; owner A ping refreshes last_active_at!
+        {
+            let mut map = mcp_sessions.lock().expect("sessions lock");
+            let st = map.get_mut(&sid).expect("session present");
+            st.created_at = now - 90_000;
+            st.last_active_at = now - 90_000;
+        }
+        let own_ping = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .header("Content-Type", "application/json")
+            .header("mcp-session-id", &sid)
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }))
+            .send()
+            .await?;
+        assert_eq!(own_ping.status().as_u16(), 200);
+        {
+            let map = mcp_sessions.lock().expect("sessions lock");
+            let st = map.get(&sid).expect("session present");
+            assert!(
+                st.last_active_at >= now - 5,
+                "last_active_at must refresh on valid request"
+            );
+            assert_eq!(st.created_at, now - 90_000);
+        }
+
+        // 5. Owner A DELETE removes the session cleanly.
+        let own_del = http
+            .delete(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .header("mcp-session-id", &sid)
+            .send()
+            .await?;
+        assert_eq!(own_del.status().as_u16(), 200);
+        assert!(
+            !mcp_sessions
+                .lock()
+                .expect("sessions lock")
+                .contains_key(&sid)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn token_bucket_enforces_burst_and_returns_retry_after() {
+        let mut bucket = TokenBucket::new(2.0, 0.5);
+        assert!(bucket.try_take().is_ok());
+        assert!(bucket.try_take().is_ok());
+        let retry = bucket
+            .try_take()
+            .expect_err("3rd take must be rate-limited");
+        assert!(retry >= 1);
     }
 }

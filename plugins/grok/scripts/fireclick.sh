@@ -3,8 +3,8 @@ set -eu
 
 # Fast <2ms recursion guard for nested sidecar or Decision Engine subprocesses.
 if [ "${1:-}" = "hook" ]; then
-  case "${FIRECLICK_SUBPROCESS:-}${FABRIKIT_KB_SUBPROCESS:-}${FABRIKIT_PI_KB_SUBPROCESS:-}" in
-    *1*|*true*|*TRUE*|*yes*|*YES*) exit 0 ;;
+  case "${FIRECLICK_SUBPROCESS:-}" in
+    1|true|TRUE|yes|YES) exit 0 ;;
   esac
 fi
 
@@ -16,6 +16,7 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 PLUGIN_DIR="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 export FIRECLICK_PLUGIN_ROOT="${FIRECLICK_PLUGIN_ROOT:-$PLUGIN_DIR}"
 WORKSPACE_DIR="${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-$PWD}}"
+AS_HOME="${FIRECLICK_HOME:-${HOME:-}/.agents/fireclick}"
 
 if [ "${1:-}" = "hook" ] && [ -n "${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-}}" ] && [ -d "$WORKSPACE_DIR" ]; then
   cd -- "$WORKSPACE_DIR"
@@ -41,12 +42,25 @@ main_worktree_root() {
   printf '%s\n' "$parent"
 }
 
+is_fireclick_checkout() {
+  dir="$1"
+  [ -n "$dir" ] && [ -d "$dir" ] || return 1
+  abs="$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P || true)"
+  [ -n "$abs" ] || return 1
+  [ -f "${abs}/Cargo.toml" ] && [ -f "${abs}/crates/fireclick-cli/Cargo.toml" ]
+}
+
+plugin_in_local_checkout() {
+  is_fireclick_checkout "${PLUGIN_DIR}/../.." && return 0
+  is_fireclick_checkout "${PLUGIN_DIR}/../../.." && return 0
+  return 1
+}
+
 find_in_ancestors() {
   rel_bin="$1"
   for candidate in \
     "${PLUGIN_DIR}/../.." \
     "${PLUGIN_DIR}/../../.." \
-    "$WORKSPACE_DIR" \
     "${FIRECLICK_ROOT:-}"
   do
     [ -n "$candidate" ] || continue
@@ -59,7 +73,8 @@ find_in_ancestors() {
     fi
   done
 
-  for probe in "${PLUGIN_DIR}/../.." "${PLUGIN_DIR}/../../.." "$WORKSPACE_DIR"; do
+  for probe in "${PLUGIN_DIR}/../.." "${PLUGIN_DIR}/../../.." "${FIRECLICK_ROOT:-}"; do
+    [ -n "$probe" ] || continue
     main_root="$(main_worktree_root "$probe" || true)"
     if [ -n "$main_root" ] && [ -x "${main_root}/${rel_bin}" ]; then
       printf '%s\n' "${main_root}/${rel_bin}"
@@ -70,23 +85,24 @@ find_in_ancestors() {
   return 1
 }
 
-# 2. Local dev release binary (<ancestor>/target/release/fireclick).
-if BIN_PATH="$(find_in_ancestors "target/release/fireclick")"; then
-  exec "$BIN_PATH" "$@"
+# 2. Local dev binary ONLY when the plugin lives inside a FireClick source checkout
+#    or FIRECLICK_ROOT is explicitly configured. Globally staged plugins never execute
+#    binaries or build.rs from an untrusted opened workspace.
+if plugin_in_local_checkout || [ -n "${FIRECLICK_ROOT:-}" ]; then
+  if BIN_PATH="$(find_in_ancestors "target/release/fireclick")"; then
+    exec "$BIN_PATH" "$@"
+  fi
+  if BIN_PATH="$(find_in_ancestors "target/debug/fireclick")"; then
+    exec "$BIN_PATH" "$@"
+  fi
 fi
 
-# 3. Local dev debug binary (<ancestor>/target/debug/fireclick).
-if BIN_PATH="$(find_in_ancestors "target/debug/fireclick")"; then
-  exec "$BIN_PATH" "$@"
-fi
-
-# 4. Installed binary under ${FIRECLICK_HOME:-$HOME/.agents/fireclick}/bin/fireclick.
-AS_HOME="${FIRECLICK_HOME:-${HOME:-}/.agents/fireclick}"
+# 3. Installed binary under ${FIRECLICK_HOME:-$HOME/.agents/fireclick}/bin/fireclick.
 if [ -n "$AS_HOME" ] && [ -x "${AS_HOME}/bin/fireclick" ]; then
   exec "${AS_HOME}/bin/fireclick" "$@"
 fi
 
-# 5. Global binary on PATH.
+# 4. Global binary on PATH.
 if command -v fireclick >/dev/null 2>&1; then
   exec fireclick "$@"
 fi
@@ -95,22 +111,22 @@ find_source_checkout() {
   for candidate in \
     "${PLUGIN_DIR}/../.." \
     "${PLUGIN_DIR}/../../.." \
-    "$WORKSPACE_DIR" \
     "${FIRECLICK_ROOT:-}"
   do
     [ -n "$candidate" ] || continue
-    if [ -d "$candidate" ]; then
+    if is_fireclick_checkout "$candidate"; then
       abs="$(CDPATH='' cd -- "$candidate" 2>/dev/null && pwd -P || true)"
-      if [ -n "$abs" ] && [ -f "${abs}/Cargo.toml" ] && [ -f "${abs}/crates/fireclick-cli/Cargo.toml" ]; then
+      if [ -n "$abs" ]; then
         printf '%s\n' "$abs"
         return 0
       fi
     fi
   done
 
-  for probe in "${PLUGIN_DIR}/../.." "${PLUGIN_DIR}/../../.." "$WORKSPACE_DIR"; do
+  for probe in "${PLUGIN_DIR}/../.." "${PLUGIN_DIR}/../../.." "${FIRECLICK_ROOT:-}"; do
+    [ -n "$probe" ] || continue
     main_root="$(main_worktree_root "$probe" || true)"
-    if [ -n "$main_root" ] && [ -f "${main_root}/Cargo.toml" ] && [ -f "${main_root}/crates/fireclick-cli/Cargo.toml" ]; then
+    if is_fireclick_checkout "$main_root"; then
       printf '%s\n' "$main_root"
       return 0
     fi
@@ -132,6 +148,51 @@ verify_sha256() {
     return 1
   fi
   [ "$actual_hex" = "$expected_hex" ]
+}
+
+validate_release_archive() {
+  archive_path="$1"
+  asset_name="$2"
+
+  if ! listing="$(tar -tzf "$archive_path" 2>/dev/null)" || [ -z "$listing" ]; then
+    printf '%s\n' "fireclick: invalid release archive ${asset_name}; refusing to extract." >&2
+    return 1
+  fi
+  if ! verbose_listing="$(tar -tvzf "$archive_path" 2>/dev/null)" || [ -z "$verbose_listing" ]; then
+    printf '%s\n' "fireclick: could not inspect release archive ${asset_name}; refusing to extract." >&2
+    return 1
+  fi
+
+  invalid_entry=0
+  entry_count=0
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    entry_count=$((entry_count + 1))
+    case "$entry" in
+      /*|*../*|*/..|..) invalid_entry=1 ;;
+      fireclick|./fireclick) ;;
+      *) invalid_entry=1 ;;
+    esac
+  done <<EOF
+$listing
+EOF
+
+  while IFS= read -r vline; do
+    [ -n "$vline" ] || continue
+    case "$vline" in
+      l*|h*) invalid_entry=1 ;;
+      -*) ;;
+      *) invalid_entry=1 ;;
+    esac
+  done <<EOF
+$verbose_listing
+EOF
+
+  if [ "$invalid_entry" -ne 0 ] || [ "$entry_count" -ne 1 ]; then
+    printf '%s\n' "fireclick: unsafe archive entry in ${asset_name}; refusing to extract." >&2
+    return 1
+  fi
+  return 0
 }
 
 bootstrap_release_download() {
@@ -179,21 +240,32 @@ bootstrap_release_download() {
     return 1
   fi
 
+  if ! validate_release_archive "$archive" "$asset"; then
+    rm -rf "$stage_dir"
+    return 1
+  fi
+
   if ! tar -xzf "$archive" -C "$stage_dir" 2>/dev/null || [ ! -f "${stage_dir}/fireclick" ]; then
     rm -rf "$stage_dir"
     return 1
   fi
 
   mkdir -p "${AS_HOME}/bin"
-  tmp_bin="${AS_HOME}/bin/.fireclick.$$"
-  cp "${stage_dir}/fireclick" "$tmp_bin"
-  chmod 755 "$tmp_bin"
-  mv -f "$tmp_bin" "${AS_HOME}/bin/fireclick"
+  tmp_bin="$(mktemp "${AS_HOME}/bin/.fireclick.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$tmp_bin" ]; then
+    rm -rf "$stage_dir"
+    return 1
+  fi
+  if ! cp "${stage_dir}/fireclick" "$tmp_bin" || ! chmod 755 "$tmp_bin" || ! mv -f "$tmp_bin" "${AS_HOME}/bin/fireclick"; then
+    rm -f "$tmp_bin"
+    rm -rf "$stage_dir"
+    return 1
+  fi
   rm -rf "$stage_dir"
   return 0
 }
 
-# 6. Auto-bootstrapper (local cargo build first, then SHA-256-verified GitHub Release download).
+# 5. Auto-bootstrapper (local checkout cargo build first, then SHA-256-verified GitHub Release download).
 if [ "${FIRECLICK_NO_BOOTSTRAP:-0}" != "1" ]; then
   if SRC_ROOT="$(find_source_checkout)" && command -v cargo >/dev/null 2>&1; then
     if cargo build --release --quiet --manifest-path "${SRC_ROOT}/Cargo.toml" -p fireclick-cli >&2; then

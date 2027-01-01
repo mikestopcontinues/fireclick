@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::expect_used, clippy::panic))]
+
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,6 @@ use fireclick_cli::backend::{
     AnyBackend, BackendSelectionOverrides, ExecutionContext, SpaceAdapter, open_backend,
     remote_auth_status, run_remote_oauth_login, validate_and_normalize_remote_base_url,
 };
-use fireclick_cli::code_mode::execute_code_mode;
 use fireclick_cli::eval_replay::generate_field_replay_suite;
 use fireclick_cli::hooks::{
     HookTarget, drain_remote_outbox_for_workspace, handle_hook, run_after_stop_worker_file,
@@ -195,7 +196,7 @@ enum Commands {
         payload: Option<String>,
     },
 
-    /// Execute TypeScript/JS against the capability-isolated in-process `as` SDK (SQLite SAVEPOINT transactional).
+    /// Execute TypeScript/JS against the capability-isolated in-process `fc` SDK (SQLite SAVEPOINT transactional).
     Code {
         /// Inline TypeScript/JS script (reads stdin when omitted).
         #[arg(long, short = 'e')]
@@ -676,8 +677,6 @@ enum SessionsCommand {
     List {
         #[arg(long)]
         harness: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
@@ -1490,8 +1489,7 @@ fn run_command(
             let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
             let out = match backend {
                 AnyBackend::Local(ref mut lb) => {
-                    let val = execute_code_mode(&mut lb.runtime, &raw)?;
-                    SkillOut::Code(val)
+                    lb.execute(&ExecutionContext::detect_cli(), SkillOp::Code { code: raw })?
                 }
                 AnyBackend::Remote(ref mut rb) => {
                     rb.execute(&ExecutionContext::detect_cli(), SkillOp::Code { code: raw })?
@@ -2242,7 +2240,6 @@ fn run_sessions_command(
     match cmd {
         SessionsCommand::List {
             harness,
-            model,
             since,
             until,
             limit,
@@ -2253,7 +2250,7 @@ fn run_sessions_command(
             as_json,
             SkillOp::SessionsList {
                 harness,
-                model,
+                model: None,
                 since,
                 until,
                 limit,

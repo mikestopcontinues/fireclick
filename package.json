@@ -7,7 +7,7 @@
   "scripts": {
     "check": "vp check",
     "fmt": "vp fmt",
-    "test:evals": "node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts",
+    "test:evals": "node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts evals/pi-roam-plugin.test.ts",
     "release:check": "node scripts/release.ts --check"
   },
   "devDependencies": {

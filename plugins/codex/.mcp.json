@@ -3,7 +3,10 @@
     "fireclick": {
       "command": "./scripts/fireclick.sh",
       "args": ["mcp"],
-      "cwd": "."
+      "cwd": ".",
+      "env": {
+        "FIRECLICK_HARNESS": "codex"
+      }
     }
   }
 }

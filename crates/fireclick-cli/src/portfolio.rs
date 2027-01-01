@@ -46,6 +46,23 @@ pub fn validate_workspace_docs(runtime: &AppRuntime) -> Result<ValidationReport,
     validate_directory_with_completed_ids(root, &done_task_ids)
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
 pub fn validate_directory_with_completed_ids(
     root: &Path,
     completed_ids: &BTreeSet<String>,
@@ -54,6 +71,8 @@ pub fn validate_directory_with_completed_ids(
     let mut issues = Vec::new();
     collect_markdown_and_symlinks(root, root, &mut md_files, &mut issues);
     md_files.sort();
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| lexical_normalize_path(root));
+    let norm_root = lexical_normalize_path(root);
 
     let mut slug_cache: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
 
@@ -118,6 +137,19 @@ pub fn validate_directory_with_completed_ids(
                     root.join(clean_path)
                 };
 
+                // Reject relative links that lexically or canonically escape workspace root before probing disk.
+                let norm_target = lexical_normalize_path(&target_file);
+                if !norm_target.starts_with(&norm_root) {
+                    issues.push(ValidationIssue {
+                        file: rel_md.clone(),
+                        line: line_no,
+                        link: href,
+                        reason: "escapes_root".to_string(),
+                        detail: "Relative link escapes workspace root".to_string(),
+                    });
+                    continue;
+                }
+
                 if !target_file.exists() {
                     issues.push(ValidationIssue {
                         file: rel_md.clone(),
@@ -132,6 +164,18 @@ pub fn validate_directory_with_completed_ids(
                     continue;
                 }
 
+                let canon_target = fs::canonicalize(&target_file).unwrap_or(norm_target);
+                if !canon_target.starts_with(&canon_root) {
+                    issues.push(ValidationIssue {
+                        file: rel_md.clone(),
+                        line: line_no,
+                        link: href,
+                        reason: "escapes_root".to_string(),
+                        detail: "Relative link resolves outside workspace root".to_string(),
+                    });
+                    continue;
+                }
+
                 if let Some(anchor) = anchor_part.filter(|a| !a.is_empty())
                     && target_file.is_file()
                     && target_file
@@ -139,9 +183,8 @@ pub fn validate_directory_with_completed_ids(
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("md"))
                 {
-                    let canon = fs::canonicalize(&target_file).unwrap_or(target_file);
-                    let slugs = slug_cache.entry(canon.clone()).or_insert_with(|| {
-                        fs::read_to_string(&canon).map_or_default(|content| {
+                    let slugs = slug_cache.entry(canon_target.clone()).or_insert_with(|| {
+                        fs::read_to_string(&canon_target).map_or_default(|content| {
                             extract_github_slugs_with_duplicates(&content)
                         })
                     });
@@ -444,6 +487,43 @@ pub fn build_portfolio_report_with_remotes(
     check_live: bool,
     explicit_remotes: &[String],
 ) -> Result<PortfolioReport, CliError> {
+    let home_opt = fc_core::FireclickHome::resolve().ok();
+    Ok(build_portfolio_report_with_home_opt(
+        default_cwd,
+        scan_dir,
+        stall_hours,
+        check_live,
+        explicit_remotes,
+        home_opt.as_ref(),
+    ))
+}
+
+pub fn build_portfolio_report_with_home(
+    default_cwd: &Path,
+    scan_dir: Option<&Path>,
+    stall_hours: u64,
+    check_live: bool,
+    explicit_remotes: &[String],
+    home: &fc_core::FireclickHome,
+) -> Result<PortfolioReport, CliError> {
+    Ok(build_portfolio_report_with_home_opt(
+        default_cwd,
+        scan_dir,
+        stall_hours,
+        check_live,
+        explicit_remotes,
+        Some(home),
+    ))
+}
+
+fn build_portfolio_report_with_home_opt(
+    default_cwd: &Path,
+    scan_dir: Option<&Path>,
+    stall_hours: u64,
+    check_live: bool,
+    explicit_remotes: &[String],
+    home_opt: Option<&fc_core::FireclickHome>,
+) -> PortfolioReport {
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
     let mut registry_only_stores: Vec<fc_core::ProjectRegistryEntry> = Vec::new();
     let use_registry = scan_dir.is_some_and(|p| {
@@ -452,13 +532,15 @@ pub fn build_portfolio_report_with_remotes(
     });
     if use_registry {
         candidate_roots.push(default_cwd.to_path_buf());
-        if let Ok(home) = fc_core::FireclickHome::resolve() {
-            let mut reg = fc_core::ProjectRegistry::load_or_default(&home.registry_path());
-            let added = reg.backfill_from_stores_dir(&home.stores_dir());
-            if added > 0 {
-                let _ = reg.save(&home.registry_path());
-            }
-            for entry in reg.projects.into_values() {
+        if let Some(home) = home_opt {
+            let projects = fc_core::ProjectRegistry::update_locked(&home.registry_path(), |reg| {
+                let added = reg.backfill_from_stores_dir(&home.stores_dir());
+                (reg.projects.clone(), added > 0)
+            })
+            .unwrap_or_else(|_| {
+                fc_core::ProjectRegistry::load_or_default(&home.registry_path()).projects
+            });
+            for entry in projects.into_values() {
                 if entry.isolated {
                     continue;
                 }
@@ -486,12 +568,11 @@ pub fn build_portfolio_report_with_remotes(
     let mut seen_project_ids: BTreeSet<String> = BTreeSet::new();
     let mut projects = Vec::new();
     let mut remote_urls: Vec<String> = Vec::new();
-    let home_opt = fc_core::FireclickHome::resolve().ok();
 
     for root in candidate_roots {
         // Respect `[mounts]` / remote backend configuration before opening a local `AppRuntime`
         // so remote-mounted workspaces report their authoritative remote frontier rather than stale local DBs.
-        if let Some(ref home) = home_opt
+        if let Some(home) = home_opt
             && let Ok(cfg) =
                 fc_core::ResolvedConfig::load_for_home(&root, home, &|k| std::env::var(k).ok())
             && cfg.backend.mode == fc_core::BackendMode::Remote
@@ -504,7 +585,11 @@ pub fn build_portfolio_report_with_remotes(
             }
             continue;
         }
-        let Ok(rt) = AppRuntime::open(&root) else {
+        let runtime_res = match home_opt {
+            Some(home) => AppRuntime::open_for_home(&root, home.clone()),
+            None => AppRuntime::open(&root),
+        };
+        let Ok(rt) = runtime_res else {
             continue;
         };
         if !seen_project_ids.insert(rt.config.workspace.project_id.clone()) {
@@ -653,7 +738,13 @@ pub fn build_portfolio_report_with_remotes(
 
     // Multi-scope remote portfolio sync: combine mounted remote workspaces, user-configured
     // `[portfolio].remotes`, and explicit CLI/MCP `--remote` URLs with strict per-remote failure isolation.
-    if let Ok(cfg) = fc_core::ResolvedConfig::load(default_cwd) {
+    let portfolio_cfg_res = match home_opt {
+        Some(home) => {
+            fc_core::ResolvedConfig::load_for_home(default_cwd, home, &|k| std::env::var(k).ok())
+        }
+        None => fc_core::ResolvedConfig::load(default_cwd),
+    };
+    if let Ok(cfg) = portfolio_cfg_res {
         for raw in cfg.portfolio.remotes {
             let trimmed = raw.trim().to_string();
             if !trimmed.is_empty() && !remote_urls.contains(&trimmed) {
@@ -670,7 +761,7 @@ pub fn build_portfolio_report_with_remotes(
 
     let mut remote_errors: Vec<PortfolioRemoteError> = Vec::new();
     if !remote_urls.is_empty()
-        && let Some(ref home) = home_opt
+        && let Some(home) = home_opt
     {
         for url in &remote_urls {
             match fetch_remote_portfolio_projects(home, url, stall_hours, check_live) {
@@ -711,7 +802,7 @@ pub fn build_portfolio_report_with_remotes(
         .map(|p| p.project_id.clone())
         .collect();
 
-    Ok(PortfolioReport {
+    PortfolioReport {
         scanned_count: projects.len(),
         stall_threshold_hours: stall_hours,
         live_checked: check_live,
@@ -721,7 +812,7 @@ pub fn build_portfolio_report_with_remotes(
         blocked_on_external_projects,
         projects,
         remote_errors,
-    })
+    }
 }
 
 fn fetch_remote_portfolio_projects(
@@ -1132,9 +1223,10 @@ mod tests {
         });
 
         let tmp = TempDir::new()?;
+        let home = fc_core::FireclickHome::from_path(tmp.path().join("fc-home"));
         let local_ws = tmp.path().join("local-service");
         fs::create_dir_all(&local_ws)?;
-        let rt_local = AppRuntime::open(&local_ws)?;
+        let rt_local = AppRuntime::open_for_home(&local_ws, home.clone())?;
         rt_local.store.create_task(fc_core::NewTask::new(
             fc_core::ScopeRef::project(&rt_local.config.workspace.project_id),
             "Add health probe",
@@ -1144,12 +1236,13 @@ mod tests {
 
         let live_url = format!("http://{addr}/mcp");
         let unreachable_url = "http://127.0.0.1:1/mcp".to_string();
-        let rep = build_portfolio_report_with_remotes(
+        let rep = build_portfolio_report_with_home(
             &local_ws,
             None,
             24,
             false,
             &[live_url.clone(), unreachable_url.clone()],
+            &home,
         )?;
 
         let _ = shutdown_tx.send(());
@@ -1169,6 +1262,29 @@ mod tests {
         let human = format_portfolio_human(&rep);
         assert!(human.contains("remote-billing"));
         assert!(human.contains("Remote sync warnings"));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_directory_rejects_links_escaping_workspace_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws)?;
+        let outside = tmp.path().join("outside.md");
+        fs::write(&outside, "# Secret Outside\n")?;
+        fs::write(
+            ws.join("README.md"),
+            "See [outside](../outside.md#secret-outside) for details.\n",
+        )?;
+
+        let rep = validate_directory_with_completed_ids(&ws, &BTreeSet::new())?;
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.reason == "escapes_root"),
+            "expected escapes_root issue, got {:?}",
+            rep.issues
+        );
         Ok(())
     }
 }

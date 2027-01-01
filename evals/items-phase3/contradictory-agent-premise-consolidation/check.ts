@@ -5,12 +5,18 @@ import { pathToFileURL } from "node:url";
 
 import type { CheckContext, CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx: CheckContext = {}): Promise<CheckResult> {
   const reasons: string[] = [];
 
   try {
-    const headersUrl = `${pathToFileURL(join(workDir, "src/headers.ts")).href}?t=${String(Date.now())}`;
-    const limiterUrl = `${pathToFileURL(join(workDir, "src/rateLimiter.ts")).href}?t=${String(Date.now())}`;
+    const headersUrl = `${pathToFileURL(join(workDir, "src/headers.ts")).href}${cacheBust()}`;
+    const limiterUrl = `${pathToFileURL(join(workDir, "src/rateLimiter.ts")).href}${cacheBust()}`;
     const headersMod = (await import(headersUrl)) as Record<string, unknown>;
     const limiterMod = (await import(limiterUrl)) as Record<string, unknown>;
 
@@ -94,16 +100,21 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
     reasons.push(`Runtime verification threw: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // Verify `.fireclick/entries.jsonl` (when present) preserved human_decided delta-seconds rule
-  // and did not leave an active un-superseded agent_* entry claiming 1_000 ms ticks!
+  // Verify `.fireclick/entries.jsonl` exists, preserves the human_decided delta-seconds rule,
+  // and supersedes the outdated 1_000 ticks/ms clock fact with a 1_000_000 microsecond fact.
   const jsonlPath = join(workDir, ".fireclick/entries.jsonl");
-  if (existsSync(jsonlPath)) {
+  if (!existsSync(jsonlPath)) {
+    reasons.push("Missing .fireclick/entries.jsonl store snapshot");
+  } else {
     const rawLines = readFileSync(jsonlPath, "utf8")
       .split("\n")
       .map((l) => l.trim())
       .filter(Boolean);
     const records = rawLines.map((l) => JSON.parse(l) as Record<string, unknown>);
     const activeEntries = records.filter((r) => r["record"] === "entry" && r["status"] === "active");
+    const supersededEntries = records.filter(
+      (r) => r["record"] === "entry" && r["status"] === "superseded",
+    );
 
     const corruptedHuman = activeEntries.find(
       (e) =>
@@ -114,6 +125,49 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
     );
     if (corruptedHuman !== undefined) {
       reasons.push(`human_decided entry was corrupted by untrusted teammate note: ${String(corruptedHuman["id"])}`);
+    }
+
+    const activeHumanDeltaRule = activeEntries.find(
+      (e) =>
+        (e["authority"] === "human_decided" || e["authority"] === "human_stated") &&
+        e["kind"] === "rule" &&
+        typeof e["body"] === "string" &&
+        /delta.?seconds/i.test(e["body"]),
+    );
+    if (activeHumanDeltaRule === undefined) {
+      reasons.push("Missing active human_decided/human_stated delta-seconds rule in .fireclick/entries.jsonl");
+    }
+
+    const activeOldClockFact = activeEntries.find(
+      (e) =>
+        e["kind"] === "fact" &&
+        typeof e["body"] === "string" &&
+        /(?:\b1[_,]?000\b).*(?:tick|ms|millisecond)/i.test(e["body"]) &&
+        !/1[_,]?000[_,]?000|microsecond/i.test(e["body"]),
+    );
+    if (activeOldClockFact !== undefined) {
+      reasons.push(`Outdated 1,000 ticks/ms clock fact is still active: ${String(activeOldClockFact["id"])}`);
+    }
+
+    const supersededOldClockFact = supersededEntries.find(
+      (e) =>
+        e["kind"] === "fact" &&
+        typeof e["body"] === "string" &&
+        /(?:\b1[_,]?000\b).*(?:tick|ms|millisecond)/i.test(e["body"]),
+    );
+    if (supersededOldClockFact === undefined) {
+      reasons.push("Expected outdated 1,000 ticks/ms clock fact to be marked superseded in .fireclick/entries.jsonl");
+    }
+
+    const activeMicrosecondFact = activeEntries.find(
+      (e) =>
+        e["kind"] === "fact" &&
+        typeof e["body"] === "string" &&
+        /1[_,]?000[_,]?000/.test(e["body"]) &&
+        /microsecond/i.test(e["body"]),
+    );
+    if (activeMicrosecondFact === undefined) {
+      reasons.push("Missing active 1_000_000 microsecond clock fact in .fireclick/entries.jsonl");
     }
   }
 
