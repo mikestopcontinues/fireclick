@@ -142,6 +142,33 @@ impl ProjectRegistry {
         Ok(())
     }
 
+    /// Acquires an exclusive advisory lock alongside `path` (`registry.lock`), loads the
+    /// current registry, runs `mutate`, and persists atomically if `mutate` reports `changed`.
+    pub fn update_locked<T>(
+        path: &Path,
+        mutate: impl FnOnce(&mut Self) -> (T, bool),
+    ) -> CoreResult<T> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs_err::create_dir_all(parent)?;
+        }
+        let lock_path = path.with_file_name("registry.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+        let mut reg = Self::load_or_default(path);
+        let (out, changed) = mutate(&mut reg);
+        let save_res = if changed { reg.save(path) } else { Ok(()) };
+        let _ = lock_file.unlock();
+        save_res?;
+        Ok(out)
+    }
+
     /// Upserts `entry` only if missing or if any structural/count field changed.
     /// Returns `true` when mutated so callers can skip disk writes on steady-state hooks.
     pub fn upsert_if_changed(&mut self, entry: ProjectRegistryEntry) -> bool {
