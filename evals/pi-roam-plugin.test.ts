@@ -4464,11 +4464,11 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     const stopPayloads = recordedPayloads.slice(payloadsBeforeStop);
     assert.equal(stopPayloads.length, 3);
     assert.equal(stopPayloads[0]?.["generation_id"], "42");
-    assert.equal(stopPayloads[0]?.["event_id"], "pi-roam-run-end-42");
+    assert.equal(stopPayloads[0]?.["event_id"], "pi-roam-run-end-42-e100-100");
     assert.equal(stopPayloads[0]?.["archive_only"], true);
-    assert.equal(stopPayloads[1]?.["event_id"], "pi-roam-run-end-42-p1");
+    assert.equal(stopPayloads[1]?.["event_id"], "pi-roam-run-end-42-e101-101");
     assert.equal(stopPayloads[1]?.["archive_only"], true);
-    assert.equal(stopPayloads[2]?.["event_id"], "pi-roam-run-end-42-p2");
+    assert.equal(stopPayloads[2]?.["event_id"], "pi-roam-run-end-42-e102-102");
     assert.equal(stopPayloads[2]?.["archive_only"], undefined);
     assert.equal(stopPayloads[2]?.["last_assistant_message"], "a2-final");
 
@@ -4543,8 +4543,8 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
     );
 
     // 9. Retrying a continued task after partial batch failure MUST preserve its taskStartFloor
-    //    so batch 0 keeps its exact event_id and entries from earlier tasks are never re-archived!
-    let failEventOnce: string | null = "pi-roam-run-end-46-p1";
+    //    even after >64 other conversations commit in between!
+    let failEventOnce: string | null = "pi-roam-run-end-46-e102-102";
     const retryDispatched: Array<Record<string, unknown>> = [];
     const retryStarter: RoamMachineProcessStarter<undefined> = {
       start: async (_env, options) => {
@@ -4637,10 +4637,25 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         (b["messages"] as readonly { content?: unknown }[])[0]?.content,
       ]),
       [
-        ["pi-roam-run-end-46", "new-101"],
-        ["pi-roam-run-end-46-p1", [{ type: "text", text: "new-102" }]],
+        ["pi-roam-run-end-46-e101-101", "new-101"],
+        ["pi-roam-run-end-46-e102-102", [{ type: "text", text: "new-102" }]],
       ],
     );
+    // Commit 70 other conversations before retrying Task 46 to prove incomplete task floor is never evicted!
+    for (let otherConv = 100; otherConv < 170; otherConv += 1) {
+      await retryBridge.onRunEnd(
+        { kind: "answered", taskId: 900 + otherConv, first: 1, last: 1 },
+        {
+          conversationId: otherConv,
+          entries: async () => ({
+            items: [
+              { id: 1, kind: "pi.user", model: [{ role: "user", content: "other", timestamp: 1 }] },
+            ],
+          }),
+        },
+        undefined,
+      );
+    }
     retryDispatched.length = 0;
     await retryBridge.onRunEnd(
       { kind: "answered", taskId: 46, first: 100, last: 102 },
@@ -4653,10 +4668,10 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         (b["messages"] as readonly { content?: unknown }[])[0]?.content,
       ]),
       [
-        ["pi-roam-run-end-46", "new-101"],
-        ["pi-roam-run-end-46-p1", [{ type: "text", text: "new-102" }]],
+        ["pi-roam-run-end-46-e101-101", "new-101"],
+        ["pi-roam-run-end-46-e102-102", [{ type: "text", text: "new-102" }]],
       ],
-      "retrying a continued task must preserve its original taskStartFloor and event_ids",
+      "retrying a continued task must preserve its original taskStartFloor and entry-span event_ids even after >64 other conversations commit",
     );
   });
 

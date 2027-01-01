@@ -293,6 +293,7 @@ export interface RoamRunEndApiLike<
 const DEFAULT_BINARY_RELATIVE = "~/.agents/fireclick/bin/fireclick";
 const FALLBACK_BINARY_NAME = "fireclick";
 const MAX_TRACKED_CONVERSATIONS = 64;
+const MAX_TRACKED_WATERMARKS = 4_096;
 const MAX_CACHED_BRIEF_TURNS = 32;
 const MAX_STAGED_NOTICES = 128;
 const MAX_NOTICES_PER_CALL = 16;
@@ -1750,6 +1751,7 @@ export class FireclickRoamBridge<
   readonly #pendingSessionContext = new Map<string, string>();
   readonly #runEndTailByConversation = new Map<string, Promise<void>>();
   readonly #committedNumericEntryHighWater = new Map<string, CommittedEntryWatermark>();
+  readonly #incompleteTaskStartFloor = new Map<string, number | undefined>();
 
   constructor(runtime: RoamHookRuntime<TContext, TConversationId, TEnv, TModel>) {
     this.#runtime = runtime;
@@ -2664,12 +2666,15 @@ export class FireclickRoamBridge<
       const seenEntryIds = new Set<string>();
       const taskKey = normalizeRoamIdKey(end.taskId);
       const priorWatermark = getLruMap(this.#committedNumericEntryHighWater, convKey);
-      // Preserve each task's starting entry-ID floor verbatim across retries:
-      // - New/continued task (`lastTaskKey !== taskKey`) starts strictly above `priorWatermark.maxEntryId`.
-      // - Retry of the same task (`lastTaskKey === taskKey`) preserves `priorWatermark.taskStartFloor`
-      //   so batch boundaries and `event_id`s remain identical even when retrying a continued task!
-      const skipThroughNumericId =
-        priorWatermark === undefined
+      const taskFloorKey = `${convKey}:${taskKey}`;
+      // Preserve each task's starting entry-ID floor verbatim across retries, even if hundreds of
+      // other conversations commit in between:
+      // - Incomplete tasks pin their start floor in `#incompleteTaskStartFloor` until finalized.
+      // - Otherwise, a new/continued task starts strictly above `priorWatermark.maxEntryId`, while
+      //   retrying the latest completed/partial task preserves `priorWatermark.taskStartFloor`.
+      const skipThroughNumericId = this.#incompleteTaskStartFloor.has(taskFloorKey)
+        ? this.#incompleteTaskStartFloor.get(taskFloorKey)
+        : priorWatermark === undefined
           ? undefined
           : priorWatermark.lastTaskKey !== taskKey
             ? priorWatermark.maxEntryId
@@ -2684,6 +2689,7 @@ export class FireclickRoamBridge<
         | {
             readonly batchIndex: number;
             readonly messages: readonly FireclickTranscriptMessage[];
+            readonly minNumericEntryId: number | undefined;
             readonly maxNumericEntryId: number | undefined;
           }
         | undefined;
@@ -2694,7 +2700,10 @@ export class FireclickRoamBridge<
         return ack === "committed" || ack === "already_committed" || ack === "disabled";
       };
 
-      const recordCommittedWatermark = (maxNumericEntryId: number | undefined): void => {
+      const recordCommittedWatermark = (
+        maxNumericEntryId: number | undefined,
+        finalized: boolean,
+      ): void => {
         if (maxNumericEntryId === undefined) return;
         const existing = this.#committedNumericEntryHighWater.get(convKey);
         const nextMax =
@@ -2705,23 +2714,31 @@ export class FireclickRoamBridge<
           this.#committedNumericEntryHighWater,
           convKey,
           { maxEntryId: nextMax, lastTaskKey: taskKey, taskStartFloor: skipThroughNumericId },
-          MAX_TRACKED_CONVERSATIONS,
+          MAX_TRACKED_WATERMARKS,
         );
+        if (finalized) {
+          this.#incompleteTaskStartFloor.delete(taskFloorKey);
+        } else {
+          this.#incompleteTaskStartFloor.set(taskFloorKey, skipThroughNumericId);
+        }
       };
 
       const flushBatch = async (
         batch: {
           readonly batchIndex: number;
           readonly messages: readonly FireclickTranscriptMessage[];
+          readonly minNumericEntryId: number | undefined;
           readonly maxNumericEntryId: number | undefined;
         },
         lastAssistantMessage: string,
         archiveOnly: boolean,
       ): Promise<boolean> => {
         const eventId =
-          batch.batchIndex === 0
-            ? `pi-roam-run-end-${taskKey}`
-            : `pi-roam-run-end-${taskKey}-p${String(batch.batchIndex)}`;
+          batch.minNumericEntryId !== undefined && batch.maxNumericEntryId !== undefined
+            ? `pi-roam-run-end-${taskKey}-e${String(batch.minNumericEntryId)}-${String(batch.maxNumericEntryId)}`
+            : batch.batchIndex === 0
+              ? `pi-roam-run-end-${taskKey}`
+              : `pi-roam-run-end-${taskKey}-p${String(batch.batchIndex)}`;
         const res = await this.#invokeHookDetailed(
           api.conversationId,
           {
@@ -2740,7 +2757,7 @@ export class FireclickRoamBridge<
         );
         const acked = isDurableArchiveAck(res);
         if (acked) {
-          recordCommittedWatermark(batch.maxNumericEntryId);
+          recordCommittedWatermark(batch.maxNumericEntryId, !archiveOnly);
         }
         return acked;
       };
@@ -2760,6 +2777,7 @@ export class FireclickRoamBridge<
           );
           if (page.items.length > 0) {
             const freshItems: RoamEntryRecord<TEntryId>[] = [];
+            let batchMinNumericEntryId: number | undefined;
             let batchMaxNumericEntryId: number | undefined;
             for (const item of page.items) {
               const idKey = normalizeRoamIdKey(item.id);
@@ -2774,6 +2792,9 @@ export class FireclickRoamBridge<
                   continue;
                 }
                 maxSeenNumericEntryId = item.id;
+                if (batchMinNumericEntryId === undefined) {
+                  batchMinNumericEntryId = item.id;
+                }
                 batchMaxNumericEntryId = item.id;
               }
               if (idKey.length > 0) {
@@ -2799,6 +2820,7 @@ export class FireclickRoamBridge<
                 pendingBatch = {
                   batchIndex: batchCount,
                   messages: sanitized.messages,
+                  minNumericEntryId: batchMinNumericEntryId,
                   maxNumericEntryId: batchMaxNumericEntryId,
                 };
                 batchCount += 1;
