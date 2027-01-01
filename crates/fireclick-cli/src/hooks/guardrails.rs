@@ -4909,6 +4909,22 @@ fn scan_shell_spoof_tokens(shell_cmd: &str, depth: usize) -> Option<&'static str
                 }
             }
             let base = clean.rsplit('/').next().unwrap_or(clean);
+            if base == "export" && mentions_fireclick && toks[i + 1..].iter().any(|a| a == "-n") {
+                for arg in &toks[i + 1..] {
+                    let a = arg.trim_matches(['"', '\'', ';', ')', '}']);
+                    if HARNESS_ENV_VARS.contains(&a) || a == "FIRECLICK_CALLER" {
+                        return Some("export -n <harness_env>");
+                    }
+                }
+            }
+            if base == "exec"
+                && mentions_fireclick
+                && toks[i + 1..]
+                    .iter()
+                    .any(|a| a == "-c" || fc_core::short_flag_contains(a, 'c'))
+            {
+                return Some("exec -c fireclick");
+            }
             if base == "unset" && mentions_fireclick {
                 for arg in &toks[i + 1..] {
                     let a = arg.trim_matches(['"', '\'', ';', ')', '}']);
@@ -4993,6 +5009,29 @@ pub(super) fn shell_command_spoofs_fireclick_caller_or_flags(
     if let Some(hit) = scan_shell_spoof_tokens(shell_cmd, 0) {
         return Some(hit);
     }
+    // Also catch inline interpreter payloads (`python3 -c`, `node -e`, `ruby -e`, `perl -e`)
+    // that invoke `fireclick` while manipulating `FIRECLICK_CALLER`, `FIRECLICK_EXP_R*`,
+    // `internal-exec-code`, `config set`, or stripping harness env vars via `environ`/`env`.
+    if lower.contains("fireclick") {
+        let has_inline_interpreter = ["python", "node", "ruby", "perl", "php"]
+            .iter()
+            .any(|interp| lower.contains(interp));
+        let has_spoof_intent = lower.contains("fireclick_caller")
+            || lower.contains("fireclick_exp_r1")
+            || lower.contains("fireclick_exp_r2")
+            || lower.contains("fireclick_exp_r3")
+            || lower.contains("internal-exec-code")
+            || (lower.contains("config")
+                && (lower.contains("set") || lower.contains("trust-remote")))
+            || (has_inline_interpreter
+                && (lower.contains("environ")
+                    || lower.contains("unsetenv")
+                    || lower.contains("delenv")
+                    || lower.contains("process.env")));
+        if has_inline_interpreter && has_spoof_intent {
+            return Some("interpreter fireclick provenance/config override");
+        }
+    }
     for inv in fc_core::parse_shell_invocations(shell_cmd) {
         if inv.cmd_base == "fireclick" {
             let mut pos = Vec::new();
@@ -5071,17 +5110,50 @@ pub(super) fn shell_command_mutates_sqlite_store(
     let lower = shell_cmd.to_ascii_lowercase();
     let store_dir_s = store_dir.to_string_lossy().to_ascii_lowercase();
     let stores_root_s = stores_root.to_string_lossy().to_ascii_lowercase();
+    let fireclick_home_s = stores_root
+        .parent()
+        .map_or_default(|p| p.to_string_lossy().to_ascii_lowercase());
     let mentions_store_db = lower.contains("store.db")
+        || lower.contains("sessions.db")
+        || lower.contains(".agents/fireclick")
+        || lower.contains(".agents")
+        || (!store_dir_s.is_empty() && lower.contains(&store_dir_s))
+        || (!stores_root_s.is_empty() && lower.contains(&stores_root_s))
+        || (!fireclick_home_s.is_empty() && lower.contains(&fireclick_home_s));
+    if !mentions_store_db {
+        return None;
+    }
+    // Check ancestor-directory destructive operations (`rm -rf ~/.agents`, `mv ~/.agents/fireclick /tmp/x`,
+    // `ln -sf /tmp/evil.db .../store.db`) so deleting or relocating parent directories cannot wipe
+    // `~/.agents/fireclick/stores/*/store.db` or `config.toml`.
+    let targets_fireclick_ancestor = lower.contains(".agents/fireclick")
+        || (!fireclick_home_s.is_empty() && lower.contains(&fireclick_home_s))
+        || fc_core::split_shell_segments(shell_cmd)
+            .into_iter()
+            .any(|seg| {
+                fc_core::tokenize_shell_segment(seg).into_iter().any(|tok| {
+                    let norm = tok
+                        .trim_matches(['"', '\'', ')', '}', ';'])
+                        .trim_end_matches('/')
+                        .replace('\\', "/");
+                    norm == ".agents"
+                        || norm == "~/.agents"
+                        || norm == "$HOME/.agents"
+                        || norm.ends_with("/.agents")
+                })
+            });
+    let mentions_db_directly = lower.contains("store.db")
         || lower.contains("sessions.db")
         || lower.contains(".agents/fireclick/stores")
         || (!store_dir_s.is_empty() && lower.contains(&store_dir_s))
         || (!stores_root_s.is_empty() && lower.contains(&stores_root_s));
-    if !mentions_store_db {
+    if !mentions_db_directly && !targets_fireclick_ancestor {
         return None;
     }
     let mutating_sql_or_fs = [
         "sqlite3", "sqlite", "update ", "delete ", "drop ", "insert ", "replace ", "alter ", "rm ",
-        "mv ", "cp ", "truncate", "dd ", "python", "node ", "perl ", ">",
+        "rm\t", "mv ", "cp ", "ln ", "tee ", "install ", "truncate", "dd ", "python", "node ",
+        "perl ", "ruby ", "php ", "shutil", ">",
     ]
     .iter()
     .any(|kw| lower.contains(kw));

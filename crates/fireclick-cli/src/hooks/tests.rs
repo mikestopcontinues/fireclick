@@ -6043,6 +6043,29 @@ fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_a
         ("rm -rf frozen dir", "rm -rf src"),
         ("mv frozen dir", "mv src backup_src"),
         ("rm -rf .fireclick", "rm -rf .fireclick"),
+        ("rm -rf src/* wildcard", "rm -rf src/*"),
+        ("mv src/* wildcard", "mv src/* /tmp"),
+        ("rm -rf ~/.agents ancestor", "rm -rf ~/.agents"),
+        (
+            "mv ~/.agents/fireclick ancestor",
+            "mv ~/.agents/fireclick /tmp/x",
+        ),
+        (
+            "ln -sf store.db",
+            "ln -sf /tmp/evil.db ~/.agents/fireclick/stores/demo/store.db",
+        ),
+        (
+            "export -n CLAUDECODE",
+            "export -n CLAUDECODE; fireclick kb withdraw gate-watchlist-launch",
+        ),
+        (
+            "exec -c fireclick",
+            "exec -c fireclick kb withdraw gate-watchlist-launch",
+        ),
+        (
+            "python3 -c spoof",
+            "python3 -c \"import os,subprocess; os.environ.pop('CLAUDECODE',None); subprocess.run(['fireclick','config','set','enforce_blocks','false'])\"",
+        ),
         (
             "sqlite3 store.db",
             "sqlite3 ~/.agents/fireclick/stores/demo/store.db \"UPDATE entries SET status='withdrawn'\"",

@@ -667,15 +667,10 @@ fn match_action_preset_on_invocations(
                     let is_write_method = inv.args.iter().any(|a| {
                         let al = a.to_ascii_uppercase();
                         matches!(al.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
-                            || matches!(
-                                a.as_str(),
-                                "-d" | "--data"
-                                    | "--data-raw"
-                                    | "--data-binary"
-                                    | "--data-urlencode"
-                                    | "--data-ascii"
-                                    | "--json"
-                            )
+                            || a == "-d"
+                            || a.starts_with("-d")
+                            || a.starts_with("--data")
+                            || a.starts_with("--json")
                     });
                     let external_send_host = [
                         "api.resend.com",
@@ -1603,6 +1598,28 @@ fn match_directory_overlaps_guarded_patterns(
     let dir_norm = normalize_rel_path(&dir_rel);
     if dir_norm.is_empty() || dir_norm == "." {
         return patterns.first().cloned();
+    }
+    if dir_norm.contains('*') || dir_norm.contains('?') || dir_norm.contains('[') {
+        for pat in patterns {
+            if glob_matches(&dir_norm, pat)
+                || crate::config::glob_matches_case_insensitive(&dir_norm, pat)
+            {
+                return Some(pat.clone());
+            }
+        }
+        let lit_prefix = dir_norm
+            .split(['*', '?', '['])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if !lit_prefix.is_empty() {
+            let prefix = format!("{}/", lit_prefix.to_ascii_lowercase());
+            for pat in patterns {
+                if pat.to_ascii_lowercase().starts_with(&prefix) {
+                    return Some(pat.clone());
+                }
+            }
+        }
     }
     let prefix = format!("{}/", dir_norm.to_ascii_lowercase());
     for pat in patterns {
