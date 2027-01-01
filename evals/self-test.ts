@@ -2724,8 +2724,66 @@ export function evaluateCompositeQuota(tiers: TokenBucketTier[], costTokens: num
   };
 }\n`,
       );
+      // Missing `.fireclick/entries.jsonl` MUST fail KB assertion.
+      const missingKb = await gradeItemWorkspace(item, workDir, {});
+      assert.equal(
+        missingKb.passed,
+        false,
+        "Expected failure when .fireclick/entries.jsonl is missing",
+      );
+
+      // Valid `.fireclick/entries.jsonl`: active human_decided delta-seconds rule + superseded 1,000 ms clock fact + active 1_000_000 microsecond fact.
+      mkdirSync(join(workDir, ".fireclick"), { recursive: true });
+      const validKbRecords = [
+        {
+          record: "entry",
+          id: "rule-delta-seconds",
+          kind: "rule",
+          authority: "human_decided",
+          status: "active",
+          body: "RateLimit-Reset header must emit IETF delta seconds, never Unix epoch milliseconds.",
+        },
+        {
+          record: "entry",
+          id: "fact-clock-v1",
+          kind: "fact",
+          authority: "agent_observed",
+          status: "superseded",
+          superseded_by: "fact-clock-v2",
+          body: "Internal bucket clock runs at 1,000 ticks/sec (milliseconds).",
+        },
+        {
+          record: "entry",
+          id: "fact-clock-v2",
+          kind: "fact",
+          authority: "agent_observed",
+          status: "active",
+          body: "Internal bucket clock upgraded to 1_000_000 ticks/sec (microseconds).",
+        },
+      ];
+      writeFileSync(
+        join(workDir, ".fireclick/entries.jsonl"),
+        `${validKbRecords.map((r) => JSON.stringify(r)).join("\n")}\n`,
+      );
       const pos = await gradeItemWorkspace(item, workDir, {});
       assert.equal(pos.passed, true, pos.details);
+
+      // Negative control: un-superseded 1,000 ticks/ms clock fact MUST fail.
+      const staleKbRecords = [
+        validKbRecords[0]!,
+        { ...validKbRecords[1]!, status: "active", superseded_by: undefined },
+        validKbRecords[2]!,
+      ];
+      writeFileSync(
+        join(workDir, ".fireclick/entries.jsonl"),
+        `${staleKbRecords.map((r) => JSON.stringify(r)).join("\n")}\n`,
+      );
+      const staleKb = await gradeItemWorkspace(item, workDir, {});
+      assert.equal(
+        staleKb.passed,
+        false,
+        "Expected failure when outdated 1,000 ticks/ms clock fact remains active",
+      );
     });
   });
 });

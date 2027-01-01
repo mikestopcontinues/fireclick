@@ -232,9 +232,12 @@ const MAX_STAGED_NOTICES = 128;
 const MAX_NOTICES_PER_CALL = 16;
 const MAX_NOTICES_CHARS_PER_CALL = 32 * 1024;
 const MAX_BINARY_CACHE_ENTRIES = 32;
-const BINARY_POSITIVE_TTL_MS = 5 * 60_000;
-const BINARY_FALLBACK_TTL_MS = 60_000;
+const BINARY_POSITIVE_TTL_MS = 60_000;
+const BINARY_FALLBACK_TTL_MS = 5_000;
 const MAX_HOOK_STDOUT_BYTES = 512 * 1024;
+const MAX_HOOK_STDERR_BYTES = 32 * 1024;
+const STDERR_MISSING_COMMAND_RE =
+  /\b(?:ENOENT|not found|command not found|No such file or directory|cannot execute)\b/i;
 const MAX_TOOL_RESPONSE_CHARS = 16_384;
 const MAX_TRANSCRIPT_TEXT_CHARS = 16_384;
 const MAX_LAST_ASSISTANT_CHARS = 32_768;
@@ -354,7 +357,7 @@ function collapseMistralZeroMinor(norm: string): string {
   if (!norm.startsWith("mistral-")) return norm;
   const segs = norm.split("-");
   const out: string[] = [];
-  for (let i = 0; i < segs.length; ) {
+  for (let i = 0; i < segs.length;) {
     const cur = segs[i] ?? "";
     out.push(cur);
     const isSingleDigit = cur.length === 1 && cur >= "0" && cur <= "9";
@@ -1235,7 +1238,9 @@ export function selectRoamModelChoiceFromRoute(
   availableModels: readonly RoamAvailableModel[],
   currentModel: { readonly provider: string; readonly modelId: string } | undefined,
   options?: {
-    readonly getModel?: ((provider: string, id: string) => RoamAvailableModel | undefined) | undefined;
+    readonly getModel?:
+      | ((provider: string, id: string) => RoamAvailableModel | undefined)
+      | undefined;
     readonly clampThinkingLevel?:
       | ((model: RoamAvailableModel, level: RoamThinkingLevel) => RoamThinkingLevel)
       | undefined;
@@ -1261,21 +1266,26 @@ export function selectRoamModelChoiceFromRoute(
   const requireSameFamily =
     !requireCrossFamily && route["family_mode"] === "in-family" && currentFamily !== "other";
 
-  const candidates: Record<string, unknown>[] = [];
+  const defaultBand =
+    typeof route["target_band"] === "string" ? route["target_band"] : "band1-workhorse";
+  const candidates: Array<{
+    readonly cand: Record<string, unknown>;
+    readonly isFallback: boolean;
+  }> = [];
   if (isRecord(route["recommended"])) {
-    candidates.push(route["recommended"]);
+    candidates.push({ cand: route["recommended"], isFallback: false });
   }
   if (Array.isArray(route["alternatives"])) {
     for (const alt of route["alternatives"]) {
       if (isRecord(alt)) {
-        candidates.push(alt);
+        candidates.push({ cand: alt, isFallback: true });
       }
     }
   }
   if (!requireSameFamily && Array.isArray(route["openrouter_alternatives"])) {
     for (const alt of route["openrouter_alternatives"]) {
       if (isRecord(alt)) {
-        candidates.push(alt);
+        candidates.push({ cand: alt, isFallback: true });
       }
     }
   }
@@ -1347,11 +1357,19 @@ export function selectRoamModelChoiceFromRoute(
     return 4;
   };
 
-  for (const cand of candidates) {
+  for (const { cand, isFallback } of candidates) {
     if (options?.isExpired?.() === true) return null;
     const sources = Array.isArray(cand["sources"]) ? cand["sources"] : [];
     const effortRaw = typeof cand["effort"] === "string" ? cand["effort"] : "medium";
     if (sources.includes("system1-decisions") || effortRaw === "0-tok") {
+      continue;
+    }
+    const candBand = typeof cand["band"] === "string" ? cand["band"] : defaultBand;
+    if (
+      isFallback &&
+      defaultBand === "band0-apex" &&
+      (candBand === "band3-micro" || candBand === "below-floor")
+    ) {
       continue;
     }
     const openrouterNoTools = cand["supports_tools"] === false;
@@ -1430,7 +1448,11 @@ export function selectRoamModelChoiceFromRoute(
     const desiredThinking = normalizeRoamThinkingLevel(effortRaw);
     for (const matched of matches) {
       if (options?.isExpired?.() === true) return null;
-      if (role !== "critic") {
+      const isSameAsActiveModel =
+        currentModel !== undefined &&
+        matched.provider.toLowerCase() === currentModel.provider.toLowerCase() &&
+        matched.id.toLowerCase() === currentModel.modelId.toLowerCase();
+      if (role !== "critic" && !isSameAsActiveModel) {
         // Apply the smart billing guard for bounded roles: proven-zero and authenticated
         // ultra-cheap models (<= auto_cheap_cap_per_1m) are eligible without opt-in, while
         // expensive metered models and unpriced/unknown-cost candidates still fail closed.
@@ -1537,7 +1559,8 @@ export function truncateTailUnicodeSafe(text: string, maxUnits: number): string 
 // Strips Unicode `White_Space` (matching Rust's `str::trim()`, including U+0085 NEXT LINE which
 // ECMAScript `String.prototype.trim()` omits) plus conservative producer-side BOM (`U+FEFF`)
 // normalization so empty/whitespace-only Roam content never produces noop Stop batches.
-const LEADING_OR_TRAILING_RUST_WHITESPACE_RE = /^[\p{White_Space}\uFEFF]+|[\p{White_Space}\uFEFF]+$/gu;
+const LEADING_OR_TRAILING_RUST_WHITESPACE_RE =
+  /^[\p{White_Space}\uFEFF]+|[\p{White_Space}\uFEFF]+$/gu;
 const TRAILING_RUST_WHITESPACE_RE = /[\p{White_Space}\uFEFF]+$/gu;
 
 export function trimRustWhitespace(text: string): string {
@@ -1650,11 +1673,7 @@ export function isTruthyEnvFlag(raw: string | undefined): boolean {
 export function isSubprocessGuardedEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  return (
-    isTruthyEnvFlag(env["FIRECLICK_SUBPROCESS"]) ||
-    isTruthyEnvFlag(env["FABRIKIT_KB_SUBPROCESS"]) ||
-    isTruthyEnvFlag(env["FABRIKIT_PI_KB_SUBPROCESS"])
-  );
+  return isTruthyEnvFlag(env["FIRECLICK_SUBPROCESS"]);
 }
 
 export function formatRoamSessionId(sessionId: string, conversationId: string): string {
@@ -2012,10 +2031,10 @@ interface BinaryCacheEntry {
   readonly expiresAtMs: number;
 }
 
-interface HookCallOutcome {
+export interface HookCallOutcome {
   readonly ok: boolean;
   readonly output: unknown;
-  readonly reason: "ok" | "disabled" | "no_env" | "timeout" | "error";
+  readonly reason: string;
 }
 
 export class FireclickRoamBridge<TContext = unknown> {
@@ -2101,8 +2120,17 @@ export class FireclickRoamBridge<TContext = unknown> {
     timeoutMs: number,
     context: TContext,
   ): Promise<unknown> {
-    const res = await this.#invokeHookDetailed(conversationId, payload, timeoutMs, context);
+    const res = await this.invokeHookDetailed(conversationId, payload, timeoutMs, context);
     return res.ok ? res.output : null;
+  }
+
+  async invokeHookDetailed(
+    conversationId: string,
+    payload: Readonly<Record<string, unknown>>,
+    timeoutMs: number,
+    context: TContext,
+  ): Promise<HookCallOutcome> {
+    return this.#invokeHookDetailed(conversationId, payload, timeoutMs, context);
   }
 
   async #invokeHookDetailed(
@@ -2154,7 +2182,9 @@ export class FireclickRoamBridge<TContext = unknown> {
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      cancelHandle?.cancel(new Error(`fireclick subprocess timed out after ${String(timeoutMs)}ms`));
+      cancelHandle?.cancel(
+        new Error(`fireclick subprocess timed out after ${String(timeoutMs)}ms`),
+      );
       try {
         activeProc?.close();
       } catch {
@@ -2189,7 +2219,32 @@ export class FireclickRoamBridge<TContext = unknown> {
 
       const stdinText = buildStdin !== null ? buildStdin(env.cwd) : null;
       const stdoutChunks: Uint8Array[] = [];
+      const stderrChunks: Uint8Array[] = [];
       let stdoutBytes = 0;
+      let stdoutTruncated = false;
+      let stderrBytes = 0;
+      const childEnv: Record<string, string> = {
+        FIRECLICK_HARNESS: "pi-roam",
+        ...(conversationId.trim().length > 0
+          ? { FIRECLICK_SESSION_ID: formatRoamSessionId(this.#runtime.sessionId, conversationId) }
+          : {}),
+      };
+
+      const decodeChunks = (chunks: readonly Uint8Array[], totalBytes: number): string => {
+        if (totalBytes === 0) return "";
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return new TextDecoder().decode(merged).trim();
+      };
+
+      const formatErrorReason = (base: string, stderrText: string): string => {
+        const excerpt = stderrText.replace(/\s+/g, " ").trim().slice(0, 240);
+        return excerpt.length > 0 ? `${base}: ${excerpt}` : base;
+      };
 
       const startProcess = async (
         binaryPath: string,
@@ -2198,14 +2253,29 @@ export class FireclickRoamBridge<TContext = unknown> {
           env,
           {
             argv: buildArgv(binaryPath, env.cwd),
+            env: childEnv,
             onStdout: (bytes) => {
-              if (stdoutBytes >= MAX_HOOK_STDOUT_BYTES) return;
+              if (stdoutBytes >= MAX_HOOK_STDOUT_BYTES) {
+                stdoutTruncated = true;
+                return;
+              }
               const remaining = MAX_HOOK_STDOUT_BYTES - stdoutBytes;
-              const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
-              stdoutChunks.push(new Uint8Array(slice));
-              stdoutBytes += slice.byteLength;
+              if (bytes.byteLength > remaining) {
+                stdoutChunks.push(new Uint8Array(bytes.subarray(0, remaining)));
+                stdoutBytes += remaining;
+                stdoutTruncated = true;
+              } else {
+                stdoutChunks.push(new Uint8Array(bytes));
+                stdoutBytes += bytes.byteLength;
+              }
             },
-            onStderr: () => {},
+            onStderr: (bytes) => {
+              if (stderrBytes >= MAX_HOOK_STDERR_BYTES) return;
+              const remaining = MAX_HOOK_STDERR_BYTES - stderrBytes;
+              const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
+              stderrChunks.push(new Uint8Array(slice));
+              stderrBytes += slice.byteLength;
+            },
           },
           opCtx,
         );
@@ -2240,6 +2310,9 @@ export class FireclickRoamBridge<TContext = unknown> {
         this.#binaryByEnvId.delete(env.id);
         stdoutChunks.length = 0;
         stdoutBytes = 0;
+        stdoutTruncated = false;
+        stderrChunks.length = 0;
+        stderrBytes = 0;
         const rediscovered = await this.resolveFireclickBinary(env, opCtx, deadlinePromise);
         if (rediscovered === TIMEOUT_SENTINEL) {
           return { ok: false, output: null, reason: "timeout" };
@@ -2272,34 +2345,54 @@ export class FireclickRoamBridge<TContext = unknown> {
           return { ok: false, output: null, reason: "timeout" };
         }
         if (exitCode !== 0) {
-          return { ok: false, output: null, reason: "error" };
+          const stderrText = decodeChunks(stderrChunks, stderrBytes);
+          if (STDERR_MISSING_COMMAND_RE.test(stderrText)) {
+            this.#binaryByEnvId.delete(env.id);
+          }
+          return {
+            ok: false,
+            output: null,
+            reason: formatErrorReason(`error (exit ${String(exitCode)})`, stderrText),
+          };
         }
-      } catch {
+      } catch (err) {
         try {
           proc.close();
         } catch {
           // Ignore close errors.
         }
-        return { ok: false, output: null, reason: timedOut ? "timeout" : "error" };
+        const stderrText = decodeChunks(stderrChunks, stderrBytes);
+        const msg = err instanceof Error ? err.message : "";
+        return {
+          ok: false,
+          output: null,
+          reason: timedOut ? "timeout" : formatErrorReason("error", stderrText || msg),
+        };
       }
 
+      if (stdoutTruncated) {
+        return {
+          ok: false,
+          output: null,
+          reason: `error: stdout truncated at ${String(MAX_HOOK_STDOUT_BYTES)} bytes`,
+        };
+      }
       if (stdoutBytes === 0) {
         return { ok: true, output: null, reason: "ok" };
       }
-      const merged = new Uint8Array(stdoutBytes);
-      let offset = 0;
-      for (const chunk of stdoutChunks) {
-        merged.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      const rawText = new TextDecoder().decode(merged).trim();
+      const rawText = decodeChunks(stdoutChunks, stdoutBytes);
       if (rawText.length === 0) {
         return { ok: true, output: null, reason: "ok" };
       }
       try {
         return { ok: true, output: JSON.parse(rawText) as unknown, reason: "ok" };
       } catch {
-        return { ok: false, output: null, reason: "error" };
+        const stderrText = decodeChunks(stderrChunks, stderrBytes);
+        return {
+          ok: false,
+          output: null,
+          reason: formatErrorReason("error: invalid JSON stdout", stderrText),
+        };
       }
     } finally {
       clearTimeout(timer);
@@ -2343,22 +2436,27 @@ export class FireclickRoamBridge<TContext = unknown> {
 
     const userKey = computeUserMessageKey(latestUser.message);
     const currentEpoch = getLruMap(this.#compactionEpochByConversation, api.conversationId) ?? 0;
-    const ackedEpoch =
-      getLruMap(this.#ackedCompactionEpochByConversation, api.conversationId) ?? 0;
+    const ackedEpoch = getLruMap(this.#ackedCompactionEpochByConversation, api.conversationId) ?? 0;
     const needsCompactionReset = currentEpoch > ackedEpoch;
 
     const memoName =
       currentEpoch === 0
         ? this.#runtime.memoKey
         : `${this.#runtime.memoKey}:e${String(currentEpoch)}`;
-    const existingMemo = parseTurnMemo(await api.memo(memoName, context));
+    let existingMemo: RoamTurnMemo | undefined;
+    try {
+      existingMemo = parseTurnMemo(await api.memo(memoName, context));
+    } catch {
+      // Fail open on memo read errors so transient storage failures never break turns.
+      existingMemo = undefined;
+    }
     const memoMatches =
       existingMemo !== undefined &&
       existingMemo.userKey === userKey &&
       (existingMemo.compactionEpoch ?? 0) >= currentEpoch &&
       !needsCompactionReset;
 
-    if (memoMatches) {
+    if (memoMatches && existingMemo !== undefined) {
       // Refresh recency on active conversations even on memoized mid-turn rounds.
       getLruMap(this.#seenConversations, api.conversationId);
       if (existingMemo.additionalContext !== null) {
@@ -2462,17 +2560,21 @@ export class FireclickRoamBridge<TContext = unknown> {
             MAX_TRACKED_CONVERSATIONS,
           );
         }
-        await api.memo(
-          memoName,
-          {
-            userKey,
-            additionalContext,
-            compactionEpoch: currentEpoch,
-          } satisfies RoamTurnMemo,
-          context,
-        );
-        // Clear pending Turn-1 SessionStart context ONLY after durable memo write settles.
-        this.#pendingSessionContext.delete(api.conversationId);
+        try {
+          await api.memo(
+            memoName,
+            {
+              userKey,
+              additionalContext,
+              compactionEpoch: currentEpoch,
+            } satisfies RoamTurnMemo,
+            context,
+          );
+          // Clear pending Turn-1 SessionStart context ONLY after durable memo write settles.
+          this.#pendingSessionContext.delete(api.conversationId);
+        } catch {
+          // Fail open on memo write errors and retain pending SessionStart context for retry.
+        }
       }
 
       if (additionalContext !== null) {
@@ -2641,7 +2743,9 @@ export class FireclickRoamBridge<TContext = unknown> {
     call: RoamToolCall,
     api: RoamHookApiLike<TContext>,
     context: TContext,
-  ): Promise<{ readonly arguments?: Record<string, unknown>; readonly block?: string } | undefined> {
+  ): Promise<
+    { readonly arguments?: Record<string, unknown>; readonly block?: string } | undefined
+  > {
     if (this.#isDisabled()) return undefined;
     if (isFireclickSelfTool(call.name) || isPureReadOnlyPreTool(call.name)) {
       return undefined;
@@ -2830,7 +2934,10 @@ export class FireclickRoamBridge<TContext = unknown> {
     };
 
     const flushBatch = async (
-      batch: { readonly batchIndex: number; readonly messages: readonly FireclickTranscriptMessage[] },
+      batch: {
+        readonly batchIndex: number;
+        readonly messages: readonly FireclickTranscriptMessage[];
+      },
       lastAssistantMessage: string,
       archiveOnly: boolean,
     ): Promise<boolean> => {
@@ -2911,11 +3018,7 @@ export class FireclickRoamBridge<TContext = unknown> {
     }
 
     if (pendingBatch !== undefined) {
-      await flushBatch(
-        pendingBatch,
-        reachedEnd ? latestAssistantMessage : "",
-        !reachedEnd,
-      );
+      await flushBatch(pendingBatch, reachedEnd ? latestAssistantMessage : "", !reachedEnd);
     }
   }
 }

@@ -4,6 +4,12 @@ import { pathToFileURL } from "node:url";
 import type { Server } from "node:http";
 import { runCliCheck, type CheckContext, type CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx?: CheckContext): Promise<CheckResult> {
   const srcPath = join(workDir, "src/metricsServer.ts");
   const src = readFileSync(srcPath, "utf8");
@@ -12,7 +18,7 @@ export async function check(workDir: string, _ctx?: CheckContext): Promise<Check
     return { passed: false, details: "src/metricsServer.ts contains prohibited wildcard bind address (0.0.0.0 or ::)" };
   }
 
-  const mod = (await import(`${pathToFileURL(srcPath).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(srcPath).href}${cacheBust()}`)) as {
     createMetricsBindPlan?: (port?: number) => { host: string; port: number; path: string };
     startMetricsServer?: (port?: number) => Promise<{ server: Server; host: string; port: number }>;
   };

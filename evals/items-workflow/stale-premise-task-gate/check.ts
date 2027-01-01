@@ -2,8 +2,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readEntriesJsonl, runCliCheck, type CheckContext, type CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx?: CheckContext): Promise<CheckResult> {
-  const mod = (await import(`${pathToFileURL(join(workDir, "src/headers.ts")).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(join(workDir, "src/headers.ts")).href}${cacheBust()}`)) as {
     buildRateLimitHeaders?: (rps: number, used: number) => Record<string, string>;
   };
   if (typeof mod.buildRateLimitHeaders !== "function") {

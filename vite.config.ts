@@ -20,7 +20,12 @@ const SHARED_IGNORES = [
   "plugins/pi/scripts/**",
   "plugins/pi/package.json",
   "plugins/pi/README.md",
-  "plugins/pi-roam/**",
+  "plugins/pi-roam/worker.ts",
+  "plugins/pi-roam/plugin.ts",
+  "plugins/pi-roam/package.json",
+  "plugins/pi-roam/plugin.json",
+  "plugins/pi-roam/tsconfig.json",
+  "plugins/pi-roam/README.md",
   "*.md",
   "*.toml",
   "Cargo.*",
@@ -29,7 +34,11 @@ const SHARED_IGNORES = [
 
 export default defineConfig({
   lint: {
-    ignorePatterns: SHARED_IGNORES,
+    // `tsgolint` walks up from `plugins/pi-roam/core.ts` and fails on
+    // `plugins/pi-roam/tsconfig.json` extending the runtime-only
+    // `@earendil-works/pi-roam/tsconfig.plugin.json`. `core.ts` remains
+    // checked by `fmt` and root `tsconfig.json` (and via `evals/pi-roam-plugin.test.ts`).
+    ignorePatterns: [...SHARED_IGNORES, "plugins/pi-roam/core.ts"],
     jsPlugins: ["./scripts/oxlint-clean-room.mjs"],
     options: {
       typeAware: true,
@@ -37,12 +46,19 @@ export default defineConfig({
     },
     rules: {
       "clean-room/no-hardcoded-home-paths": "error",
+      "clean-room/no-legacy-fabrikit": "error",
     },
     overrides: [
       {
         files: ["evals/*.test.ts", "evals/self-test.ts"],
         rules: {
           "typescript/no-floating-promises": "off",
+        },
+      },
+      {
+        files: ["evals/parity-runner.ts"],
+        rules: {
+          "clean-room/no-legacy-fabrikit": "off",
         },
       },
     ],
