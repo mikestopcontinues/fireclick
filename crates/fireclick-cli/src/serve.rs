@@ -5265,6 +5265,11 @@ mod tests {
             &["http://127.0.0.1/callback".to_string()],
             true,
         )?;
+        // Backdate static client so it is the oldest row in oauth_clients across BOTH caps.
+        spoof_store.conn.execute(
+            "UPDATE oauth_clients SET created_at = ?1 WHERE client_id = 'real-static-client'",
+            params![stale - 10],
+        )?;
         for i in 0..MAX_DYNAMIC_CLIENTS {
             spoof_store
                 .register_client(
@@ -5294,7 +5299,43 @@ mod tests {
             spoof_store
                 .client_allows_redirect("real-static-client", "http://127.0.0.1/callback")?
                 .is_some(),
-            "server-installed static client (is_static=1) must never be evicted"
+            "server-installed static client (is_static=1) must never be evicted at dynamic cap"
+        );
+        let spoof_total: i64 =
+            spoof_store
+                .conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        let spoof_remaining = MAX_TOTAL_OAUTH_CLIENTS.saturating_sub(usize::try_from(spoof_total)?);
+        for i in 0..spoof_remaining {
+            spoof_store
+                .register_client(
+                    &format!("spoof-static-conf-{i}"),
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("static"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register spoof static conf")?;
+        }
+        assert!(
+            spoof_store
+                .register_client(
+                    "after-spoof-total-cap",
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("LegitConf"),
+                    false,
+                    now,
+                )
+                .is_ok(),
+            "stale confidential clients spoofing client_name='static' must evict at total cap"
+        );
+        assert!(
+            spoof_store
+                .client_allows_redirect("real-static-client", "http://127.0.0.1/callback")?
+                .is_some(),
+            "oldest server-installed static client (is_static=1) must never be evicted at total cap"
         );
         Ok(())
     }
