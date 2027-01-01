@@ -146,8 +146,12 @@ jobs:
           FIRECLICK_HOME: ${{ runner.temp }}/fireclick-verify-home
         run: cargo test --workspace
 
+      - name: Build fireclick binary for eval suites
+        run: cargo build -p fireclick-cli
+
       - name: Run evaluation & release bootstrap suites
         env:
+          FIRECLICK_BIN: ${{ github.workspace }}/target/debug/fireclick
           FIRECLICK_HOME: ${{ runner.temp }}/fireclick-eval-home
         run: node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts evals/pi-roam-plugin.test.ts
 

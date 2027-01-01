@@ -5,7 +5,17 @@
 //     in strict lockstep (`tag="${FIRECLICK_RELEASE_TAG:-vX.Y.Z}"` + byte-identical launcher invariant).
 //   - Supports `--dry-run`, `--check`, `--check-tag <vX.Y.Z>`, `--apply-only`, `--no-verify`, `--no-push`, and `--json`.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -49,6 +59,13 @@ export const SKILL_COPY_DIRS = [
   "plugins/grok/skills",
   "plugins/pi/skills",
   ".agents/plugins/fireclick/skills",
+] as const;
+
+export const SHARED_MODEL_KEY_SOURCE = "plugins/shared/model-keys.ts";
+
+export const SHARED_MODEL_KEY_COPIES = [
+  "plugins/pi/model-keys.ts",
+  "plugins/pi-roam/model-keys.ts",
 ] as const;
 
 export interface ReleaseSyncResult {
@@ -235,6 +252,114 @@ export function verifySkillsSync(repoRoot: string): void {
   }
 }
 
+export function verifySharedModelKeysSync(repoRoot: string): void {
+  const canonicalPath = join(repoRoot, SHARED_MODEL_KEY_SOURCE);
+  if (!existsSync(canonicalPath)) {
+    throw new Error(`Missing canonical shared model-keys source: ${SHARED_MODEL_KEY_SOURCE}`);
+  }
+  const canonicalBytes = readFileSync(canonicalPath);
+  for (const copyRel of SHARED_MODEL_KEY_COPIES) {
+    const copyPath = join(repoRoot, copyRel);
+    if (!existsSync(copyPath)) {
+      throw new Error(`Missing shared model-keys copy: ${copyRel}`);
+    }
+    const copyBytes = readFileSync(copyPath);
+    if (!canonicalBytes.equals(copyBytes)) {
+      throw new Error(`Shared model-keys drift detected: ${SHARED_MODEL_KEY_SOURCE} != ${copyRel}`);
+    }
+  }
+}
+
+function pruneEmptySubdirs(rootDir: string, currentDir = rootDir): void {
+  for (const entry of readdirSync(currentDir)) {
+    const abs = join(currentDir, entry);
+    if (statSync(abs).isDirectory()) {
+      pruneEmptySubdirs(rootDir, abs);
+    }
+  }
+  if (currentDir !== rootDir && readdirSync(currentDir).length === 0) {
+    rmdirSync(currentDir);
+  }
+}
+
+export function syncPluginAssets(repoRoot: string): {
+  skillsUpdated: string[];
+  launchersUpdated: string[];
+  sharedUpdated: string[];
+} {
+  const skillsUpdated: string[] = [];
+  const launchersUpdated: string[] = [];
+  const sharedUpdated: string[] = [];
+
+  // 1. Canonical skills/ -> all SKILL_COPY_DIRS (add/update + prune stale files/empty dirs).
+  const canonicalSkillsDir = join(repoRoot, "skills");
+  if (!existsSync(canonicalSkillsDir)) {
+    throw new Error("Missing canonical skills directory: skills");
+  }
+  const canonicalSkills = listFilesRecursive(canonicalSkillsDir);
+  const canonicalSkillSet = new Set(canonicalSkills);
+  for (const copyRel of SKILL_COPY_DIRS) {
+    const copyDir = join(repoRoot, copyRel);
+    mkdirSync(copyDir, { recursive: true });
+    for (const relFile of canonicalSkills) {
+      const srcBytes = readFileSync(join(canonicalSkillsDir, relFile));
+      const dstPath = join(copyDir, relFile);
+      const needsWrite = !existsSync(dstPath) || !srcBytes.equals(readFileSync(dstPath));
+      if (needsWrite) {
+        mkdirSync(dirname(dstPath), { recursive: true });
+        writeFileSync(dstPath, srcBytes);
+        skillsUpdated.push(`${copyRel}/${relFile}`);
+      }
+    }
+    for (const existingRel of listFilesRecursive(copyDir)) {
+      if (!canonicalSkillSet.has(existingRel)) {
+        rmSync(join(copyDir, existingRel));
+        skillsUpdated.push(`${copyRel}/${existingRel}`);
+      }
+    }
+    pruneEmptySubdirs(copyDir);
+  }
+
+  // 2. Canonical launcher LAUNCHER_SCRIPTS[0] -> all remaining LAUNCHER_SCRIPTS (chmod 0755).
+  const canonicalLauncherRel = LAUNCHER_SCRIPTS[0];
+  const canonicalLauncherPath = join(repoRoot, canonicalLauncherRel);
+  if (!existsSync(canonicalLauncherPath)) {
+    throw new Error(`Missing canonical launcher script: ${canonicalLauncherRel}`);
+  }
+  const canonicalLauncherBytes = readFileSync(canonicalLauncherPath);
+  for (const copyRel of LAUNCHER_SCRIPTS.slice(1)) {
+    const dstPath = join(repoRoot, copyRel);
+    const exists = existsSync(dstPath);
+    const bytesMatch = exists && canonicalLauncherBytes.equals(readFileSync(dstPath));
+    const isExec = exists && (statSync(dstPath).mode & 0o111) === 0o111;
+    if (!bytesMatch || !isExec) {
+      mkdirSync(dirname(dstPath), { recursive: true });
+      writeFileSync(dstPath, canonicalLauncherBytes);
+      chmodSync(dstPath, 0o755);
+      launchersUpdated.push(copyRel);
+    }
+  }
+
+  // 3. Canonical SHARED_MODEL_KEY_SOURCE -> all SHARED_MODEL_KEY_COPIES.
+  const canonicalModelKeysPath = join(repoRoot, SHARED_MODEL_KEY_SOURCE);
+  if (!existsSync(canonicalModelKeysPath)) {
+    throw new Error(`Missing canonical shared model-keys source: ${SHARED_MODEL_KEY_SOURCE}`);
+  }
+  const canonicalModelKeysBytes = readFileSync(canonicalModelKeysPath);
+  for (const copyRel of SHARED_MODEL_KEY_COPIES) {
+    const dstPath = join(repoRoot, copyRel);
+    const needsWrite =
+      !existsSync(dstPath) || !canonicalModelKeysBytes.equals(readFileSync(dstPath));
+    if (needsWrite) {
+      mkdirSync(dirname(dstPath), { recursive: true });
+      writeFileSync(dstPath, canonicalModelKeysBytes);
+      sharedUpdated.push(copyRel);
+    }
+  }
+
+  return { skillsUpdated, launchersUpdated, sharedUpdated };
+}
+
 function updateLauncherScriptText(text: string, nextVersion: string, relPath: string): string {
   const nextTag = `v${nextVersion}`;
   let replaced = false;
@@ -319,6 +444,10 @@ export function verifyRepoVersionConsistency(
 
   if (existsSync(join(repoRoot, "skills"))) {
     verifySkillsSync(repoRoot);
+  }
+
+  if (existsSync(join(repoRoot, SHARED_MODEL_KEY_SOURCE))) {
+    verifySharedModelKeysSync(repoRoot);
   }
 
   return { version, tag };
@@ -427,6 +556,7 @@ function runChecked(cmd: string, args: readonly string[], cwd: string): string {
 interface CliFlags {
   bumpSpec: string;
   dryRun: boolean;
+  syncAssets: boolean;
   checkOnly: boolean;
   checkTag?: string;
   applyOnly: boolean;
@@ -440,6 +570,7 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
   let bumpSpec = "patch";
   let bumpSet = false;
   let dryRun = false;
+  let syncAssets = false;
   let checkOnly = false;
   let checkTag: string | undefined;
   let applyOnly = false;
@@ -452,6 +583,8 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
     const arg = argv[i]!;
     if (arg === "--dry-run" || arg === "-n") {
       dryRun = true;
+    } else if (arg === "--sync") {
+      syncAssets = true;
     } else if (arg === "--check") {
       checkOnly = true;
     } else if (arg === "--check-tag") {
@@ -481,7 +614,8 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
           "",
           "Options:",
           "  --dry-run        Preview version bump and touched files without writing",
-          "  --check          Verify Cargo.toml, Cargo.lock, plugin manifests, and launchers match",
+          "  --sync           Sync canonical skills/, launcher script, and shared model-keys copies, then verify",
+          "  --check          Verify Cargo.toml, Cargo.lock, plugin manifests, launchers, skills, and shared model-keys match",
           "  --check-tag TAG  Verify all versioned files match TAG (e.g. v0.1.1)",
           "  --apply-only     Write synchronized version updates without git commit/tag/push",
           "  --no-verify       Skip local clippy/test suite pre-flight before committing",
@@ -505,6 +639,7 @@ function parseCliArgs(argv: readonly string[]): CliFlags {
   return {
     bumpSpec,
     dryRun,
+    syncAssets,
     checkOnly,
     checkTag,
     applyOnly,
@@ -525,13 +660,26 @@ function main(): void {
   const flags = parseCliArgs(process.argv.slice(2));
   const repoRoot = DEFAULT_REPO_ROOT;
 
+  if (flags.syncAssets) {
+    const synced = syncPluginAssets(repoRoot);
+    const checked = verifyRepoVersionConsistency(repoRoot, flags.checkTag);
+    if (flags.asJson) {
+      console.log(JSON.stringify({ ok: true, ...checked, ...synced }, null, 2));
+    } else {
+      console.log(
+        `Synced plugin assets (skills: ${String(synced.skillsUpdated.length)}, launchers: ${String(synced.launchersUpdated.length)}, shared: ${String(synced.sharedUpdated.length)}) and verified consistency at ${checked.version} (${checked.tag}).`,
+      );
+    }
+    return;
+  }
+
   if (flags.checkOnly) {
     const checked = verifyRepoVersionConsistency(repoRoot, flags.checkTag);
     if (flags.asJson) {
       console.log(JSON.stringify({ ok: true, ...checked }, null, 2));
     } else {
       console.log(
-        `Verified version consistency: ${checked.version} (${checked.tag}) across Cargo.toml, Cargo.lock, ${String(VERSIONED_PLUGIN_JSONS.length)} plugin manifests, and ${String(LAUNCHER_SCRIPTS.length)} launchers.`,
+        `Verified version consistency: ${checked.version} (${checked.tag}) across Cargo.toml, Cargo.lock, ${String(VERSIONED_PLUGIN_JSONS.length)} plugin manifests, ${String(LAUNCHER_SCRIPTS.length)} launchers, skills, and shared model-keys.`,
       );
     }
     return;

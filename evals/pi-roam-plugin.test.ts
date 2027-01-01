@@ -1584,7 +1584,11 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         undefined,
       );
       const replayRuns = observedLiveRuns.slice(runsBeforeReplay);
-      assert.equal(replayRuns.length, 3);
+      assert.equal(
+        replayRuns.length,
+        3,
+        `expected exactly 3 subprocess calls during replay: ${JSON.stringify(replayRuns)}`,
+      );
       assert.deepEqual(JSON.parse(replayRuns[0]?.stdout ?? "{}"), {
         fireclick_archive_ack: "already_committed",
       });

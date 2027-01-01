@@ -2,6 +2,19 @@
 // Kept strictly free of `@earendil-works/*` runtime imports so it can be typechecked, linted,
 // and tested directly with Vite+ / Node as well as loaded by Pi Roam's native TypeScript worker.
 import { createHash } from "node:crypto";
+import {
+  ENTERPRISE_MULTI_VENDOR_PROVIDERS,
+  MULTI_VENDOR_CLOUD_PROVIDERS,
+  applyCanonicalKeyAliases as applyRoamCanonicalKeyAliases,
+  canonicalizeBarePolicyPattern as canonicalizeRoamBarePolicyPattern,
+  inferModelFamily,
+  isExcludedOpenRouterVariant,
+  isStrictNonPreviewMatch,
+  normalizeModelKey,
+  normalizePreAliasModelKey,
+  normalizeStrictPreAliasKey as normalizeRoamStrictPreAliasKey,
+  stripReleaseChannelSuffix as stripRoamReleaseChannelSuffix,
+} from "./model-keys.ts";
 
 export interface RoamTextBlock {
   readonly type: "text";
@@ -287,34 +300,6 @@ const MUTATING_SUBAGENT_TOOLS = new Set<string>([
   "codemode",
 ]);
 
-const AGGREGATOR_PROVIDERS = new Set<string>([
-  "openrouter",
-  "vercel-ai-gateway",
-  "litellm",
-  "together",
-  "fireworks",
-  "amazon-bedrock",
-  "azure-openai-responses",
-  "github-copilot",
-]);
-
-const EFFORT_SUFFIXES = [
-  "_xhigh",
-  "_high",
-  "_medium",
-  "_low",
-  "_minimal",
-  "_max",
-  "_none",
-  "_unknown",
-  " (xhigh)",
-  " (high)",
-  " (medium)",
-  " (low)",
-  " (minimal)",
-  " (max)",
-] as const;
-
 export function isAutoRouteDisabledEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
@@ -343,482 +328,20 @@ export function normalizeRoamThinkingLevel(effort: string | undefined): RoamThin
   }
 }
 
-const ENTERPRISE_MULTI_VENDOR_PROVIDERS = new Set<string>([
-  "github-copilot",
-  "google-vertex",
-  "vertex",
-  "amazon-bedrock",
-  "bedrock",
-  "azure",
-  "azure-openai-responses",
-]);
-
-function collapseMistralZeroMinor(norm: string): string {
-  if (!norm.startsWith("mistral-")) return norm;
-  const segs = norm.split("-");
-  const out: string[] = [];
-  for (let i = 0; i < segs.length;) {
-    const cur = segs[i] ?? "";
-    out.push(cur);
-    const isSingleDigit = cur.length === 1 && cur >= "0" && cur <= "9";
-    const nextSeg = segs[i + 2];
-    const followedByNumericPatch = nextSeg !== undefined && /^[0-9]+$/.test(nextSeg);
-    if (isSingleDigit && segs[i + 1] === "0" && !followedByNumericPatch) {
-      i += 2;
-    } else {
-      i += 1;
-    }
-  }
-  return out.join("-");
-}
-
-const EXCLUDED_OPENROUTER_SUFFIXES = [
-  ":batch",
-  ":free",
-  ":tee",
-  ":nitro",
-  ":floor",
-  ":exacto",
-  ":extended",
-  ":online",
-  ":beta",
-] as const;
-
-const ROAM_BEDROCK_REGIONS = [
-  "us.",
-  "us-gov.",
-  "eu.",
-  "ap.",
-  "apac.",
-  "jp.",
-  "global.",
-  "ca.",
-  "sa.",
-  "me.",
-  "af.",
-] as const;
-const ROAM_BEDROCK_VENDORS = [
-  "anthropic.",
-  "amazon.",
-  "meta.",
-  "mistral.",
-  "deepseek.",
-  "cohere.",
-  "qwen.",
-  "openai.",
-  "google.",
-  "moonshot.",
-  "moonshotai.",
-  "z-ai.",
-  "minimax.",
-  "ai21.",
-  "writer.",
-  "nvidia.",
-] as const;
-
-function extractRoamBedrockVendorPrefix(rawTail: string): string | null {
-  let afterRegion = rawTail;
-  for (const reg of ROAM_BEDROCK_REGIONS) {
-    if (afterRegion.startsWith(reg)) {
-      afterRegion = afterRegion.slice(reg.length);
-      break;
-    }
-  }
-  for (const vendor of ROAM_BEDROCK_VENDORS) {
-    if (afterRegion.startsWith(vendor) && afterRegion.length > vendor.length) {
-      return vendor.slice(0, -1);
-    }
-  }
-  return null;
-}
-
-function roamBedrockVendorFamily(vendor: string): string | null {
-  switch (vendor) {
-    case "anthropic":
-      return "anthropic";
-    case "google":
-      return "google";
-    case "openai":
-      return "openai";
-    case "deepseek":
-      return "deepseek";
-    case "qwen":
-      return "qwen";
-    case "mistral":
-      return "mistral";
-    case "meta":
-      return "meta";
-    case "moonshot":
-    case "moonshotai":
-      return "moonshot";
-    case "z-ai":
-      return "zhipu";
-    default:
-      return null;
-  }
-}
-
-function canonicalizeRoamBarePolicyPattern(pattern: string): string {
-  const lower = pattern.trim().toLowerCase();
-  if (
-    lower.length === 0 ||
-    lower.includes("*") ||
-    lower.includes("?") ||
-    lower.includes("/") ||
-    lower.includes(":") ||
-    lower.includes("@") ||
-    lower.includes("_") ||
-    lower.includes("(") ||
-    extractRoamBedrockVendorPrefix(lower) !== null
-  ) {
-    return "";
-  }
-  const norm = lower.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return norm.length > 0 ? applyRoamCanonicalKeyAliases(norm) : "";
-}
-
 export function isExcludedRoamOpenRouterVariant(rawId: string): boolean {
-  const lower = rawId.trim().toLowerCase();
-  if (lower.length === 0) return true;
-  let inner = lower;
-  if (lower.startsWith("openrouter/")) {
-    const rest = lower.slice("openrouter/".length);
-    if (!rest.includes("/")) return true;
-    inner = rest;
-  }
-  if (inner.length === 0 || inner.startsWith("~") || inner.startsWith("openrouter/")) {
-    return true;
-  }
-  if (
-    inner === "auto" ||
-    inner === "auto-code" ||
-    inner === "auto-beta" ||
-    inner === "fusion" ||
-    inner === "pareto-code" ||
-    inner === "bodybuilder" ||
-    inner === "free"
-  ) {
-    return true;
-  }
-  return EXCLUDED_OPENROUTER_SUFFIXES.some((s) => inner.endsWith(s));
-}
-
-function stripRoamBedrockAndVertexDecorations(
-  rawTail: string,
-  hasBedrockColonVer: boolean,
-): string {
-  let s = rawTail;
-  const atIdx = s.lastIndexOf("@");
-  if (atIdx > 0) {
-    const atTail = s.slice(atIdx + 1);
-    if (/^[0-9]{6,8}$/.test(atTail)) {
-      s = s.slice(0, atIdx);
-    }
-  }
-  let isBedrock = hasBedrockColonVer;
-  let afterRegion = s;
-  for (const reg of ROAM_BEDROCK_REGIONS) {
-    if (afterRegion.startsWith(reg)) {
-      afterRegion = afterRegion.slice(reg.length);
-      break;
-    }
-  }
-  for (const vendor of ROAM_BEDROCK_VENDORS) {
-    if (afterRegion.startsWith(vendor) && afterRegion.length > vendor.length) {
-      s = afterRegion.slice(vendor.length);
-      isBedrock = true;
-      break;
-    }
-  }
-  if (isBedrock) {
-    const vMatch = /^(.*)-v[0-9]{1,3}$/.exec(s);
-    if (vMatch !== null && (vMatch[1] ?? "").length > 0) {
-      s = vMatch[1]!;
-    }
-    const dMatch = /^(.*)-[0-9]{8}$/.exec(s);
-    if (dMatch !== null && (dMatch[1] ?? "").length > 0) {
-      s = dMatch[1]!;
-    }
-  }
-  return s;
-}
-
-function normalizeRoamStrictPreAliasKey(raw: string): string {
-  let s = raw.trim().toLowerCase().replace(/^~+/, "");
-  const slashIdx = s.lastIndexOf("/");
-  if (slashIdx >= 0) {
-    s = s.slice(slashIdx + 1);
-  }
-  let hasBedrockColonVer = false;
-  const colonIdx = s.indexOf(":");
-  if (colonIdx >= 0) {
-    const colonTail = s.slice(colonIdx + 1);
-    if (/^[0-9]{1,3}$/.test(colonTail)) {
-      hasBedrockColonVer = true;
-    }
-    s = s.slice(0, colonIdx);
-  }
-  s = stripRoamBedrockAndVertexDecorations(s, hasBedrockColonVer);
-  for (const suffix of EFFORT_SUFFIXES) {
-    if (s.endsWith(suffix)) {
-      s = s.slice(0, s.length - suffix.length);
-      break;
-    }
-  }
-  return s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-}
-
-function stripRoamReleaseChannelSuffix(norm: string): string {
-  let out = norm;
-  for (const strip of ["-latest", "-preview"]) {
-    if (out.endsWith(strip)) {
-      out = out.slice(0, out.length - strip.length);
-    }
-  }
-  return out;
-}
-
-function applyRoamCanonicalKeyAliases(norm: string): string {
-  let out = norm;
-  if (out.startsWith("qwen-")) {
-    const rest = out.slice(5);
-    if (rest.length >= 2 && rest[0]! >= "0" && rest[0]! <= "9" && rest[1] === "-") {
-      out = `qwen${rest}`;
-    }
-  }
-  out = collapseMistralZeroMinor(out);
-  if (out.startsWith("tencent-hy")) {
-    out = out.slice("tencent-".length);
-  }
-  if (out === "amazon-ergo" || out === "amazon-ergo-1-0" || out === "ergo-1-0") {
-    out = "ergo";
-  }
-  return out;
+  return isExcludedOpenRouterVariant(rawId);
 }
 
 export function normalizeRoamPreAliasModelKey(raw: string): string {
-  return stripRoamReleaseChannelSuffix(normalizeRoamStrictPreAliasKey(raw));
+  return normalizePreAliasModelKey(raw);
 }
 
 export function normalizeRoamModelKey(raw: string): string {
-  return applyRoamCanonicalKeyAliases(normalizeRoamPreAliasModelKey(raw));
-}
-
-const MULTI_VENDOR_CLOUD_PROVIDERS = new Set<string>([
-  "google-vertex",
-  "vertex",
-  "agy",
-  "antigravity",
-  "openrouter",
-  "amazon-bedrock",
-  "bedrock",
-  "azure",
-  "azure-openai-responses",
-  "vercel-ai-gateway",
-  "litellm",
-  "together",
-  "fireworks",
-  "github-copilot",
-]);
-
-function startsWithRoamAliasToken(key: string, prefix: string): boolean {
-  if (!key.startsWith(prefix)) return false;
-  if (key.length === prefix.length) return true;
-  const next = key.charCodeAt(prefix.length);
-  return next === 45 || (next >= 48 && next <= 57); // '-' or '0'..'9'
-}
-
-function isEstablishedGoogleAliasKey(key: string): boolean {
-  return (
-    key === "pro" ||
-    key === "flash" ||
-    key === "flash-lite" ||
-    key === "flashlite" ||
-    startsWithRoamAliasToken(key, "gemini") ||
-    startsWithRoamAliasToken(key, "neon") ||
-    startsWithRoamAliasToken(key, "carbon") ||
-    startsWithRoamAliasToken(key, "helium") ||
-    startsWithRoamAliasToken(key, "hydrogen") ||
-    startsWithRoamAliasToken(key, "orchestrator")
-  );
-}
-
-function inferNonGoogleVendorFromKey(key: string): string | null {
-  if (key.startsWith("claude")) return "anthropic";
-  if (
-    key.startsWith("gpt-") ||
-    key.startsWith("o1") ||
-    key.startsWith("o3") ||
-    key.startsWith("o4") ||
-    key.startsWith("codex")
-  ) {
-    return "openai";
-  }
-  if (key.startsWith("grok")) return "xai";
-  if (key.startsWith("deepseek")) return "deepseek";
-  if (key.startsWith("qwen")) return "qwen";
-  if (key.startsWith("kimi")) return "moonshot";
-  if (
-    key.startsWith("mistral") ||
-    key.startsWith("ministral") ||
-    key.startsWith("mixtral") ||
-    key.startsWith("codestral")
-  ) {
-    return "mistral";
-  }
-  if (key.startsWith("llama") || key.startsWith("muse")) return "meta";
-  if (key.startsWith("glm")) return "zhipu";
-  return null;
-}
-
-function inferNonGoogleVendorInKey(key: string): string | null {
-  const direct = inferNonGoogleVendorFromKey(key);
-  if (direct !== null) return direct;
-  for (const seg of key.split("-")) {
-    switch (seg) {
-      case "claude":
-      case "anthropic":
-        return "anthropic";
-      case "gpt":
-      case "codex":
-      case "openai":
-      case "o1":
-      case "o3":
-      case "o4":
-        return "openai";
-      case "grok":
-      case "xai":
-        return "xai";
-      case "deepseek":
-        return "deepseek";
-      case "qwen":
-        return "qwen";
-      case "kimi":
-      case "moonshot":
-        return "moonshot";
-      case "mistral":
-      case "ministral":
-      case "mixtral":
-      case "codestral":
-        return "mistral";
-      case "meta":
-      case "llama":
-      case "muse":
-        return "meta";
-      case "glm":
-      case "zhipu":
-        return "zhipu";
-      default:
-        if (startsWithRoamAliasToken(seg, "llama")) return "meta";
-        if (startsWithRoamAliasToken(seg, "qwen")) return "qwen";
-        if (startsWithRoamAliasToken(seg, "grok")) return "xai";
-        if (startsWithRoamAliasToken(seg, "glm")) return "zhipu";
-        break;
-    }
-  }
-  return null;
-}
-
-function inferRoamModelLineageFromKey(rawModel: string): string | null {
-  const key = normalizeRoamModelKey(rawModel);
-  const directVendor = inferNonGoogleVendorFromKey(key);
-  let keyLineage: string | null;
-  if (directVendor !== null) {
-    keyLineage = directVendor;
-  } else if (key.startsWith("antigravity-") || key.startsWith("agy-")) {
-    const rest = key.startsWith("antigravity-") ? key.slice("antigravity-".length) : key.slice(4);
-    const restVendor = inferNonGoogleVendorInKey(rest);
-    if (restVendor !== null) {
-      keyLineage = restVendor;
-    } else {
-      keyLineage = isEstablishedGoogleAliasKey(rest) ? "google" : null;
-    }
-  } else if (isEstablishedGoogleAliasKey(key)) {
-    keyLineage = "google";
-  } else {
-    keyLineage = inferNonGoogleVendorInKey(key);
-  }
-  const cleanTail = rawModel.trim().toLowerCase().replace(/^~+/, "");
-  const slashIdx = cleanTail.lastIndexOf("/");
-  const tailAfterSlash = slashIdx >= 0 ? cleanTail.slice(slashIdx + 1) : cleanTail;
-  const bedrockVendor = extractRoamBedrockVendorPrefix(tailAfterSlash);
-  const vendorFam = bedrockVendor !== null ? roamBedrockVendorFamily(bedrockVendor) : null;
-  if (vendorFam !== null && keyLineage !== null) {
-    return vendorFam === keyLineage ? vendorFam : null;
-  }
-  return vendorFam ?? keyLineage;
-}
-
-function directProviderFamily(provider: string): string | null {
-  switch (provider) {
-    case "anthropic":
-      return "anthropic";
-    case "google":
-    case "google-ai-ultra":
-    case "google-gemini-cli":
-      return "google";
-    case "openai":
-    case "openai-codex":
-      return "openai";
-    case "x-ai":
-    case "xai":
-      return "xai";
-    case "deepseek":
-      return "deepseek";
-    case "qwen":
-    case "alibaba":
-      return "qwen";
-    case "mistralai":
-    case "mistral":
-      return "mistral";
-    case "meta-llama":
-    case "meta":
-      return "meta";
-    case "moonshotai":
-    case "moonshot":
-      return "moonshot";
-    case "z-ai":
-    case "zhipu":
-      return "zhipu";
-    default:
-      return null;
-  }
-}
-
-function inferRoamModelFamilySingle(rawFull: string): string {
-  const lower = rawFull.trim().toLowerCase();
-  const slashIdx = lower.indexOf("/");
-  if (slashIdx >= 0) {
-    const p = lower.slice(0, slashIdx).replace(/^~+/, "");
-    const tail = lower.slice(slashIdx + 1);
-    if (MULTI_VENDOR_CLOUD_PROVIDERS.has(p) || AGGREGATOR_PROVIDERS.has(p)) {
-      if (tail.includes("/")) return inferRoamModelFamilySingle(tail);
-      return inferRoamModelLineageFromKey(tail) ?? "other";
-    }
-    const provFam = directProviderFamily(p);
-    if (provFam !== null) {
-      if (tail.includes("/")) {
-        const nested = inferRoamModelFamilySingle(tail);
-        return nested === provFam ? provFam : "other";
-      }
-      const tailLineage = inferRoamModelLineageFromKey(tail);
-      if (tailLineage === null) return provFam;
-      // Conflicting direct provider vs recognizable model lineage (e.g. `google/claude-opus-5-6`
-      // or `deepseek/claude-opus-5-6`) is ambiguous — fail closed to `"other"`.
-      return tailLineage === provFam ? provFam : "other";
-    }
-    if (tail.includes("/")) return inferRoamModelFamilySingle(tail);
-    return inferRoamModelLineageFromKey(tail) ?? "other";
-  }
-  return inferRoamModelLineageFromKey(lower) ?? "other";
+  return normalizeModelKey(raw);
 }
 
 export function inferRoamModelFamily(providerOrFull: string, modelId?: string): string {
-  const left = providerOrFull.trim();
-  if (modelId === undefined) return inferRoamModelFamilySingle(left);
-  const right = modelId.trim();
-  if (left.length === 0) return inferRoamModelFamilySingle(right);
-  return inferRoamModelFamilySingle(`${left}/${right}`);
+  return inferModelFamily(providerOrFull, modelId);
 }
 
 function isReadOnlyRoamToolsAllowlist(rawTools: unknown): boolean {
@@ -1222,10 +745,6 @@ function parseRoamCooledProviders(route: Record<string, unknown>): ReadonlySet<s
   return out;
 }
 
-function isStrictNonPreviewMatch(rawModelId: string, canonicalKey: string): boolean {
-  return applyRoamCanonicalKeyAliases(normalizeRoamStrictPreAliasKey(rawModelId)) === canonicalKey;
-}
-
 /**
  * Intersects Fireclick's Pareto-ranked `[recommended, ...alternatives]` against Pi Roam's live
  * authenticated `availableModels`, enforcing concrete policy allow/deny rules, failing closed on
@@ -1345,7 +864,7 @@ export function selectRoamModelChoiceFromRoute(
     ) {
       return 0;
     }
-    if (!MULTI_VENDOR_CLOUD_PROVIDERS.has(low) && !AGGREGATOR_PROVIDERS.has(low)) {
+    if (!MULTI_VENDOR_CLOUD_PROVIDERS.has(low)) {
       return 1;
     }
     if (ENTERPRISE_MULTI_VENDOR_PROVIDERS.has(low)) {
