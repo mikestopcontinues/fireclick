@@ -6397,7 +6397,7 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
         &repo,
         &fc_home,
         &["hook", "claude"],
-        &[("FIRECLICK_EXP_W11_PEER_PRESENCE", "1")],
+        &[],
         Some(&peer_edit_payload),
     )?;
     assert_eq!(peer_res.code, 0, "stderr: {}", peer_res.stderr);
@@ -6412,7 +6412,7 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
         &repo,
         &fc_home,
         &["hook", "claude"],
-        &[("FIRECLICK_EXP_W11_PEER_PRESENCE", "1")],
+        &[],
         Some(&second_turn_payload),
     )?;
     assert_eq!(beta_brief.code, 0, "stderr: {}", beta_brief.stderr);
@@ -6435,7 +6435,7 @@ fn wave11_ambient_home_routing_compaction_capsule_and_peer_presence()
         &repo,
         &fc_home,
         &["hook", "claude"],
-        &[("FIRECLICK_EXP_W11_PEER_PRESENCE", "1")],
+        &[],
         Some(&beta_overlap_payload),
     )?;
     assert_eq!(beta_overlap.code, 0, "stderr: {}", beta_overlap.stderr);
@@ -6470,7 +6470,7 @@ fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_repl
         &repo,
         &fc_home,
         &["hook", "claude"],
-        &[("FIRECLICK_EXP_W12_CORRECTION_GATE", "1")],
+        &[],
         Some(&turn_payload),
     )?;
     assert_eq!(turn_out.code, 0, "stderr: {}", turn_out.stderr);
@@ -6510,10 +6510,7 @@ fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_repl
         &repo,
         &fc_home,
         &["hook", "claude"],
-        &[
-            ("FIRECLICK_EXP_W12_STOP_DECISION_CAPTURE", "1"),
-            ("FIRECLICK_LLM_MODE", "off"),
-        ],
+        &[("FIRECLICK_LLM_MODE", "off")],
         Some(&stop_payload),
     )?;
     assert_eq!(stop_out.code, 0, "stderr: {}", stop_out.stderr);
@@ -6571,7 +6568,7 @@ fn wave12_and_wave13_correction_capture_secretary_subagent_routing_and_eval_repl
         &repo,
         &fc_home,
         &["hook", "claude"],
-        &[("FIRECLICK_EXP_W13_SUBAGENT_ROUTE_HOOK", "1")],
+        &[],
         Some(&sub_payload),
     )?;
     assert_eq!(sub_out.code, 0, "stderr: {}", sub_out.stderr);
