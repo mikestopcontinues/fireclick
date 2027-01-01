@@ -1186,6 +1186,7 @@ async function runMcpFallbackCall(
 
 const SPILL_DIR_NAME = "as-pi-tool-spill";
 const SPILL_RETENTION_MS = 24 * 60 * 60 * 1000;
+const SPILL_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 function pruneOldSpillFiles(spillDir: string, nowMs = Date.now()): void {
   if (!existsSync(spillDir)) return;
@@ -1199,7 +1200,8 @@ function pruneOldSpillFiles(spillDir: string, nowMs = Date.now()): void {
     const fullPath = join(spillDir, name);
     try {
       const st = statSync(fullPath);
-      if (st.isFile() && nowMs - st.mtimeMs > SPILL_RETENTION_MS) {
+      const ageMs = nowMs - st.mtimeMs;
+      if (st.isFile() && ageMs >= 0 && ageMs > SPILL_RETENTION_MS) {
         unlinkSync(fullPath);
       }
     } catch {
@@ -1230,6 +1232,15 @@ function hasNonEmptyParam(params: Record<string, unknown>, ...keys: string[]): b
   return false;
 }
 
+function hasUnforwardedParam(params: Record<string, unknown>, ...allowedKeys: string[]): boolean {
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(params)) {
+    if (allowed.has(key)) continue;
+    if (hasNonEmptyParam(params, key)) return true;
+  }
+  return false;
+}
+
 export function buildCliArgsForTool(
   toolName: string,
   params: Record<string, unknown>,
@@ -1245,6 +1256,9 @@ export function buildCliArgsForTool(
       return ["mcp-call", "fc_search", JSON.stringify(params)];
 
     case "fc_task_context": {
+      if (hasUnforwardedParam(params, "id", "task_id", "taskId")) {
+        return null;
+      }
       const id = strParam(params, "id", "task_id", "taskId") ?? "";
       return ["task", "context", id, "--json"];
     }
@@ -1255,7 +1269,13 @@ export function buildCliArgsForTool(
       }
       const tid = strParam(params, "task_id", "taskId");
       if (tid !== undefined) {
+        if (hasUnforwardedParam(params, "task_id", "taskId")) {
+          return null;
+        }
         return ["task", "context", tid, "--json"];
+      }
+      if (hasUnforwardedParam(params, "stream", "orient", "include_orient")) {
+        return null;
       }
       const args = ["status", "--json"];
       const stream = strParam(params, "stream");
@@ -1310,7 +1330,10 @@ export function buildCliArgsForTool(
         return buildCliArgsForTool("fc_kb_brief", params);
       }
       if (mode === "check") {
-        return buildCliArgsForTool("fc_kb_check", params);
+        if (hasUnforwardedParam(params, "mode")) {
+          return null;
+        }
+        return ["kb", "check", "--json"];
       }
       const query = strParam(params, "query", "q") ?? "";
       const anchor = strParam(params, "anchor", "section");
@@ -1486,6 +1509,9 @@ export function buildCliArgsForTool(
     }
 
     case "fc_kb_check":
+      if (hasUnforwardedParam(params)) {
+        return null;
+      }
       return ["kb", "check", "--json"];
 
     case "fc_decide": {
@@ -1619,6 +1645,9 @@ export function buildCliArgsForTool(
     }
 
     case "fc_sessions_list": {
+      if (hasUnforwardedParam(params, "harness", "since", "until", "limit")) {
+        return null;
+      }
       const args = ["sessions", "list", "--json"];
       const harness = strParam(params, "harness");
       const since = strParam(params, "since");
@@ -1634,14 +1663,37 @@ export function buildCliArgsForTool(
     case "fc_sessions_search": {
       const mode = strParam(params, "mode")?.toLowerCase();
       if (mode === "list") {
-        return buildCliArgsForTool("fc_sessions_list", params);
+        const rest = { ...params };
+        delete rest["mode"];
+        return buildCliArgsForTool("fc_sessions_list", rest);
       }
       if (
         mode === "read" ||
         (strParam(params, "query", "q") === undefined &&
           strParam(params, "session_id", "sessionId") !== undefined)
       ) {
-        return buildCliArgsForTool("fc_sessions_read", params);
+        const rest = { ...params };
+        delete rest["mode"];
+        return buildCliArgsForTool("fc_sessions_read", rest);
+      }
+      if (mode !== undefined && mode !== "search" && mode !== "episodes") {
+        return null;
+      }
+      if (
+        hasUnforwardedParam(
+          params,
+          "mode",
+          "query",
+          "q",
+          "episodes_only",
+          "episodesOnly",
+          "unresolved_only",
+          "unresolvedOnly",
+          "harness",
+          "limit",
+        )
+      ) {
+        return null;
       }
       const query = strParam(params, "query", "q") ?? "";
       const args = ["sessions", "search", query, "--json"];
@@ -1659,6 +1711,20 @@ export function buildCliArgsForTool(
     }
 
     case "fc_sessions_read": {
+      if (
+        hasUnforwardedParam(
+          params,
+          "session_id",
+          "sessionId",
+          "id",
+          "from_seq",
+          "fromSeq",
+          "to_seq",
+          "toSeq",
+        )
+      ) {
+        return null;
+      }
       const sessionId = strParam(params, "session_id", "sessionId", "id") ?? "";
       const args = ["sessions", "read", sessionId, "--json"];
       const fromSeq = numParam(params, "from_seq", "fromSeq");
@@ -2670,7 +2736,8 @@ export function createFireclickPiExtension(
     };
     const seenFullReads = new Map<string, { sha8: string; lines: number; chars: number }>();
     const spillDir = join(tmpdir(), SPILL_DIR_NAME);
-    pruneOldSpillFiles(spillDir);
+    let lastSpillPruneMs = Date.now();
+    pruneOldSpillFiles(spillDir, lastSpillPruneMs);
     const w11AmbientRouteEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
     let inferredAmbientRepoRoot: string | null = null;
 
@@ -4125,6 +4192,11 @@ export function createFireclickPiExtension(
           if (lines.length <= minLines && blk.text.length <= 8_192) return blk;
           compressedAny = true;
           mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+          const nowMs = Date.now();
+          if (nowMs < lastSpillPruneMs || nowMs - lastSpillPruneMs >= SPILL_PRUNE_INTERVAL_MS) {
+            lastSpillPruneMs = nowMs;
+            pruneOldSpillFiles(spillDir, nowMs);
+          }
           const spillSuffix = randomBytes(6).toString("hex");
           const spillKey = uplevelPiContextEnabled
             ? `cas-${createHash("sha256").update(blk.text).digest("hex").slice(0, 12)}-${spillSuffix}`

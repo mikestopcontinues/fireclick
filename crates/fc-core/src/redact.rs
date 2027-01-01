@@ -41,7 +41,7 @@ static API_KEY_HEADER_PATTERN: LazyLock<Option<Regex>> =
 
 static URL_BASIC_AUTH_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)((?:https?|postgres(?:ql)?|mysql|mariadb|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)([^/\s:@]+):([^/\s@]+)@",
+        r"(?i)((?:https?|postgres(?:ql)?|mysql|mariadb|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)([^/\s:@]*):([^/\s@]+)@",
     )
     .ok()
 });
@@ -52,7 +52,7 @@ static URL_QUERY_SECRET_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 static ENV_ASSIGN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"\b([A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_ACCESS_KEY))(\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'"\r\n]+))"#,
+        r#"(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_ACCESS_KEY))(\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'"\r\n]+))"#,
     )
     .ok()
 });
@@ -143,11 +143,11 @@ fn may_contain_url_query_secret(s: &str) -> bool {
 
 fn may_contain_env_assign(s: &str) -> bool {
     s.contains('=')
-        && (s.contains("_API_KEY")
-            || s.contains("_SECRET")
-            || s.contains("_TOKEN")
-            || s.contains("_PASSWORD")
-            || s.contains("_ACCESS_KEY"))
+        && (contains_ascii_icase(s, b"_api_key")
+            || contains_ascii_icase(s, b"_secret")
+            || contains_ascii_icase(s, b"_token")
+            || contains_ascii_icase(s, b"_password")
+            || contains_ascii_icase(s, b"_access_key"))
 }
 
 fn may_contain_kv_secret(s: &str) -> bool {
@@ -297,8 +297,20 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
 
     if may_contain_url_basic_auth(&out)
         && let Some(re) = URL_BASIC_AUTH_PATTERN.as_ref()
+        && re.is_match(&out)
     {
-        out = apply_regex_cow(out, re, "${1}[REDACTED:URL_USER]:[REDACTED:URL_PASS]@");
+        out = match re.replace_all(&out, |caps: &Captures<'_>| {
+            let scheme = caps.get(1).map_or("", |m| m.as_str());
+            let user = caps.get(2).map_or("", |m| m.as_str());
+            if user.is_empty() {
+                format!("{scheme}:[REDACTED:URL_PASS]@")
+            } else {
+                format!("{scheme}[REDACTED:URL_USER]:[REDACTED:URL_PASS]@")
+            }
+        }) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(s) => Cow::Owned(s),
+        };
     }
 
     if may_contain_url_query_secret(&out)
@@ -553,5 +565,35 @@ mod tests {
 
         let clean = "postgres://db.internal:5432/app";
         assert!(matches!(redact_secrets_cow(clean), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn redacts_empty_username_url_auth_and_lowercase_env_keys() {
+        let redis = "redis://:secretpass@cache.internal:6379";
+        let redis_redacted = redact_secrets(redis);
+        assert_eq!(
+            redis_redacted,
+            "redis://:[REDACTED:URL_PASS]@cache.internal:6379"
+        );
+        assert_eq!(redact_secrets(&redis_redacted), redis_redacted);
+
+        let cases = [
+            ("db_password=hunter2", "db_password=[REDACTED:ENV_SECRET]"),
+            ("db_token=tok_abc12345", "db_token=[REDACTED:ENV_SECRET]"),
+            ("app_secret=s3cr3tval", "app_secret=[REDACTED:ENV_SECRET]"),
+            (
+                "aws_access_key=myaccesskey",
+                "aws_access_key=[REDACTED:ENV_SECRET]",
+            ),
+            ("my_api_key=key_val_99", "my_api_key=[REDACTED:ENV_SECRET]"),
+        ];
+        for (raw, expected) in cases {
+            let once = redact_secrets(raw);
+            assert_eq!(once, expected, "input={raw}");
+            assert_eq!(redact_secrets(&once), expected, "idempotency input={raw}");
+        }
+
+        let benign = "max_tokens=4096";
+        assert!(matches!(redact_secrets_cow(benign), Cow::Borrowed(_)));
     }
 }

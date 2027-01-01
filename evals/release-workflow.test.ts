@@ -390,8 +390,8 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
         "FIRECLICK_SUBPROCESS=10 must NOT match exact recursion guard",
       );
 
-      // Case-insensitive truthy flags for FIRECLICK_SUBPROCESS, FIRECLICK_OFFLINE, and FIRECLICK_NO_BOOTSTRAP.
-      for (const truthyVal of ["True", "YES", "on"]) {
+      // Case-insensitive and whitespace-trimmed truthy flags for FIRECLICK_SUBPROCESS, FIRECLICK_OFFLINE, and FIRECLICK_NO_BOOTSTRAP.
+      for (const truthyVal of ["True", "YES", "on", " 1 ", "\ttrue\t"]) {
         rmSync(hookMarker, { force: true });
         const guardCase = await spawnAsync(stagedLauncher, ["hook", "claude"], {
           cwd: tmp,
@@ -401,25 +401,27 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
         assert.equal(
           existsSync(hookMarker),
           false,
-          `FIRECLICK_SUBPROCESS=${truthyVal} must skip hook`,
+          `FIRECLICK_SUBPROCESS=${JSON.stringify(truthyVal)} must skip hook`,
         );
       }
 
-      const offlineRun = await spawnAsync(stagedLauncher, ["--version-json"], {
-        cwd: tmp,
-        env: {
-          HOME: fakeHome,
-          FIRECLICK_HOME: asHome,
-          FIRECLICK_OFFLINE: "true",
-          FIRECLICK_RELEASE_BASE_URL: "http://127.0.0.1:9",
-          PATH: "/usr/bin:/bin",
-        },
-      });
-      assert.notEqual(
-        offlineRun.status,
-        0,
-        "FIRECLICK_OFFLINE=true must skip release download and fail closed when unbuilt",
-      );
+      for (const offlineVal of ["true", " true "]) {
+        const offlineRun = await spawnAsync(stagedLauncher, ["--version-json"], {
+          cwd: tmp,
+          env: {
+            HOME: fakeHome,
+            FIRECLICK_HOME: asHome,
+            FIRECLICK_OFFLINE: offlineVal,
+            FIRECLICK_RELEASE_BASE_URL: "http://127.0.0.1:9",
+            PATH: "/usr/bin:/bin",
+          },
+        });
+        assert.notEqual(
+          offlineRun.status,
+          0,
+          `FIRECLICK_OFFLINE=${JSON.stringify(offlineVal)} must skip release download and fail closed when unbuilt`,
+        );
+      }
 
       const noBootstrapRun = await spawnAsync(stagedLauncher, ["--version-json"], {
         cwd: tmp,
