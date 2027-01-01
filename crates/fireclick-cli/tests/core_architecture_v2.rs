@@ -7237,3 +7237,143 @@ mode = "off"
     let _ = srv.wait();
     res
 }
+
+#[test]
+fn serve_space_code_kills_hung_js_subprocess_and_keeps_serving()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let ws = tmp.path().join("ws");
+    let fc_home_dir = tmp.path().join("home");
+    init_git_repo(&ws)?;
+    fs::create_dir_all(ws.join(".fireclick"))?;
+    fs::create_dir_all(&fc_home_dir)?;
+    fs::write(
+        ws.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\"]\n\n[embeddings]\nprovider = \"deterministic\"\n\n[llm]\nmode = \"off\"\n",
+    )?;
+    git_commit_all(&ws, "init sandbox ws")?;
+
+    let mut srv = Command::new(bin_path())
+        .current_dir(&ws)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "http://127.0.0.1:18801",
+            "--insecure-no-auth",
+        ])
+        .env("FIRECLICK_HOME", &fc_home_dir)
+        .env("HOME", &fc_home_dir)
+        .env("FIRECLICK_OFFLINE", "1")
+        .env("FIRECLICK_EMBED_PROVIDER", "deterministic")
+        .env("FIRECLICK_LLM_MODE", "off")
+        .env("FIRECLICK_NO_KEYCHAIN", "1")
+        .env("FIRECLICK_CODE_TIMEOUT_MS", "500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::BufRead as _;
+        let stderr = srv.stderr.take().ok_or("missing stderr")?;
+        let mut line = String::new();
+        let mut seen = String::new();
+        let mut br = std::io::BufReader::new(stderr);
+        let addr = loop {
+            line.clear();
+            if br.read_line(&mut line)? == 0 {
+                return Err(
+                    format!("serve exited before printing listen addr; stderr: {seen}").into(),
+                );
+            }
+            seen.push_str(&line);
+            if let Some(rest) = line.split("listening on http://").nth(1)
+                && let Some(a) = rest.split_whitespace().next()
+            {
+                break a.to_string();
+            }
+        };
+        let space_url = format!("http://{addr}/v1/space");
+        let mcp_url = format!("http://{addr}/mcp");
+        let client = fc_ai::build_http_client(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
+        );
+        fc_ai::block_on_io(async {
+            let started = std::time::Instant::now();
+            let attack = "const a = Array(5000).fill(0); a.forEach(() => a.forEach(() => a.forEach(() => 0)));";
+            let attack_resp = client
+                .post(&space_url)
+                .json(&json!({
+                    "op": { "op": "code", "code": attack }
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let elapsed = started.elapsed();
+            let attack_body: Value = attack_resp.json().await.map_err(|e| e.to_string())?;
+            assert_eq!(
+                attack_body["ok"],
+                json!(false),
+                "cubic forEach attack must fail cleanly: {attack_body}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "sandbox termination took too long: {elapsed:?} (body: {attack_body})"
+            );
+
+            // Server MUST immediately serve normal /v1/space fc_status and /mcp right after.
+            let status_resp = client
+                .post(&space_url)
+                .json(&json!({
+                    "op": {
+                        "op": "status",
+                        "stream": null,
+                        "orient": false,
+                        "task_id": null,
+                        "mode": null,
+                        "scan_dir": null,
+                        "stall_hours": null,
+                        "live": false,
+                        "all": false,
+                        "fix": false,
+                        "session_id": null,
+                        "remotes": []
+                    }
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status_body: Value = status_resp.json().await.map_err(|e| e.to_string())?;
+            assert_eq!(
+                status_body["ok"],
+                json!(true),
+                "/v1/space status must succeed immediately after sandbox kill: {status_body}"
+            );
+
+            let mcp_resp = client
+                .post(&mcp_url)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "ping"
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mcp_body: Value = mcp_resp.json().await.map_err(|e| e.to_string())?;
+            assert_eq!(
+                mcp_body["result"],
+                json!({}),
+                "/mcp ping must succeed immediately after sandbox kill: {mcp_body}"
+            );
+            Ok::<(), String>(())
+        })?;
+        Ok(())
+    })();
+
+    let _ = srv.kill();
+    let _ = srv.wait();
+    res
+}

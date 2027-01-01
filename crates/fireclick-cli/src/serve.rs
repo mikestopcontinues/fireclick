@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -125,25 +125,59 @@ impl KeyedRateLimiter {
     }
 }
 
-fn extract_caller_ip(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff
-            .split(',')
-            .next()
+struct OptionalPeerAddr(Option<SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+        )))
+    }
+}
+
+fn extract_caller_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let peer_ip = peer.map(|a| a.ip());
+    // Trust forwarding headers ONLY when the direct TCP peer is loopback (e.g. local Caddy/cloudflared).
+    if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            // Take the RIGHTMOST non-loopback IP appended by the trusted proxy,
+            // never the client-spoofable leftmost value.
+            let entries: Vec<&str> = xff
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(rightmost) = entries.iter().rev().find(|s| {
+                s.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| !ip.is_loopback())
+            }) {
+                return (*rightmost).chars().take(64).collect();
+            }
+            if let Some(last) = entries.last() {
+                return (*last).chars().take(64).collect();
+            }
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        return first.chars().take(64).collect();
+        {
+            return real_ip.chars().take(64).collect();
+        }
     }
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return real_ip.chars().take(64).collect();
-    }
-    "direct".to_string()
+    peer_ip.map_or_else(|| "direct".to_string(), |ip| ip.to_string())
 }
 
 fn rate_limit_exceeded_response(retry_after: u64) -> Response {
@@ -533,7 +567,7 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
         let listener = tokio::net::TcpListener::bind(bind_addr).await?;
         let local = listener.local_addr()?;
         eprintln!("fireclick serve listening on http://{local} (public: {public_base_url}/mcp)");
-        let app = build_router(state);
+        let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
@@ -634,10 +668,11 @@ async fn handle_auth_server_metadata(State(state): State<ServerState>) -> impl I
 
 async fn handle_oauth_register(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let caller_ip = extract_caller_ip(&headers);
+    let caller_ip = extract_caller_ip(&headers, peer);
     if let Err(resp) = state.check_register_rate_limit(&caller_ip) {
         return resp;
     }
@@ -813,10 +848,11 @@ async fn handle_oauth_register(
 
 async fn handle_oauth_authorize(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    let caller_ip = extract_caller_ip(&headers);
+    let caller_ip = extract_caller_ip(&headers, peer);
     if let Err(resp) = state.check_authorize_rate_limit(&caller_ip) {
         return resp;
     }
@@ -1032,8 +1068,14 @@ async fn handle_oauth_authorize(
 
 async fn handle_oauth_callback(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let caller_ip = extract_caller_ip(&headers, peer);
+    if let Err(resp) = state.check_authorize_rate_limit(&caller_ip) {
+        return resp;
+    }
     let Some(oidc) = state.oidc.clone() else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -1166,6 +1208,7 @@ async fn handle_oauth_callback(
 
 async fn handle_oauth_token(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1180,7 +1223,7 @@ async fn handle_oauth_token(
         .unwrap_or_default();
     let client_secret = params.get("client_secret").cloned().or(basic_client_secret);
 
-    let caller_ip = extract_caller_ip(&headers);
+    let caller_ip = extract_caller_ip(&headers, peer);
     let mut client_verified = false;
     let mut secret_invalid = false;
     // If client registered a secret via DCR, verify it in constant time.
@@ -1416,8 +1459,15 @@ async fn handle_space_info(State(state): State<ServerState>, headers: HeaderMap)
     if let Err(challenge) = authorize_request(&state, &headers, "space") {
         return challenge;
     }
+    let Ok(permit) = state.request_semaphore.clone().try_acquire_owned() else {
+        return json_no_store_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "Server overloaded; retry shortly" }),
+        );
+    };
     let rt_arc = Arc::clone(&state.runtime);
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let Ok(rt) = rt_arc.lock() else {
             return Err("runtime mutex poisoned".to_string());
         };
@@ -1431,6 +1481,138 @@ async fn handle_space_info(State(state): State<ServerState>, headers: HeaderMap)
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "ok": false, "error": "Internal runtime error" }),
         ),
+    }
+}
+
+fn should_run_code_in_subprocess() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    if stem == "fireclick" { Some(exe) } else { None }
+}
+
+fn run_code_in_subprocess(
+    exe: &Path,
+    ws_root: &Path,
+    exec_ctx: ExecutionContext,
+    code: &str,
+) -> Result<Result<crate::ops::SkillOut, String>, String> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    if code.len() > crate::code_mode::MAX_SCRIPT_BYTES {
+        return Ok(Err(format!(
+            "[fc_code_limit] Script size {} bytes exceeds {} byte limit",
+            code.len(),
+            crate::code_mode::MAX_SCRIPT_BYTES
+        )));
+    }
+    let timeout = crate::code_mode::effective_exec_timeout(!exec_ctx.allow_host_admin);
+    let caller_str = match exec_ctx.caller {
+        CallerOrigin::HumanOperator => "human_operator",
+        CallerOrigin::Agent => "agent",
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--cwd")
+        .arg(ws_root)
+        .arg("internal-exec-code")
+        .arg("--caller")
+        .arg(caller_str);
+    if exec_ctx.allow_host_admin {
+        cmd.arg("--admin");
+    }
+    if !exec_ctx.enforce_layer_gates {
+        cmd.arg("--no-layer-gates");
+    }
+    cmd.env("FIRECLICK_SUBPROCESS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn Code Mode sandbox process: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = code.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        });
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "sandbox process missing stdout".to_string())?;
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>();
+    let max_stdout = crate::code_mode::MAX_RESULT_BYTES * 2;
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout
+            .take(max_stdout as u64 + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(bytes)) => {
+            if bytes.len() > max_stdout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(Err(
+                    "[fc_code_limit] sandbox output exceeded size limit".to_string()
+                ));
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("failed to wait on sandbox process: {e}"))?;
+            if !status.success() {
+                return Ok(Err(
+                    "[fc_code] sandbox process terminated (timeout or resource limit)".to_string(),
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid JSON from sandbox process: {e}"))?;
+            if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                let out_val = parsed
+                    .get("out")
+                    .cloned()
+                    .ok_or_else(|| "sandbox response missing `out`".to_string())?;
+                let out: crate::ops::SkillOut = serde_json::from_value(out_val)
+                    .map_err(|e| format!("invalid SkillOut from sandbox process: {e}"))?;
+                Ok(Ok(out))
+            } else {
+                let msg = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("[fc_code] sandbox process error")
+                    .to_string();
+                Ok(Err(msg))
+            }
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("sandbox stdout read failed: {e}"))
+        }
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(Err(
+                "[fc_code] sandbox process terminated (timeout or resource limit)".to_string(),
+            ))
+        }
     }
 }
 
@@ -1497,6 +1679,16 @@ async fn handle_space_op(
                 rt.docs_is_active(),
             ) {
                 return Ok(Err(err.to_string()));
+            }
+            if let crate::ops::SkillOp::Code { ref code } = req.op
+                && let Some(exe) = should_run_code_in_subprocess()
+            {
+                let ws_root = rt.config.workspace.workspace_root.clone();
+                let outcome = run_code_in_subprocess(&exe, &ws_root, exec_ctx, code);
+                if matches!(outcome, Ok(Ok(_))) {
+                    let _ = rt.sync_projection_on_open();
+                }
+                return outcome;
             }
             match execute_local_op(&mut rt, &exec_ctx, req.op) {
                 Ok(out) => Ok(Ok(out)),
@@ -2048,16 +2240,53 @@ impl OAuthStore {
         if usize::try_from(total_count).unwrap_or(0) >= MAX_TOTAL_OAUTH_CLIENTS
             || (is_public && usize::try_from(public_count).unwrap_or(0) >= MAX_DYNAMIC_CLIENTS)
         {
-            // Evict ONLY stale unauthenticated public clients; never evict confidential or active clients.
+            // Never evict static clients or clients holding active unexpired tokens or auth codes.
+            // Reclaim stale unused public clients first when only the public cap is hit, and
+            // stale unused clients of BOTH types when the total client cap is reached so anonymous
+            // confidential registrations cannot permanently lock out registration.
             let stale_cutoff = now - PENDING_FLOW_TTL_SECS;
-            let _ = self.conn.execute(
-                "DELETE FROM oauth_clients WHERE client_id IN (
-                    SELECT client_id FROM oauth_clients
-                    WHERE client_secret_sha256 IS NULL AND created_at < ?1
-                    ORDER BY created_at ASC LIMIT 16
-                 )",
-                params![stale_cutoff],
-            );
+            if is_public && usize::try_from(public_count).unwrap_or(0) >= MAX_DYNAMIC_CLIENTS {
+                let _ = self.conn.execute(
+                    "DELETE FROM oauth_clients WHERE client_id IN (
+                        SELECT c.client_id FROM oauth_clients c
+                        WHERE c.client_secret_sha256 IS NULL
+                          AND COALESCE(c.client_name, '') != 'static'
+                          AND c.created_at < ?1
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_tokens t
+                              WHERE t.client_id = c.client_id AND t.expires_at > ?2
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_auth_codes a
+                              WHERE a.client_id = c.client_id AND a.expires_at > ?2
+                          )
+                        ORDER BY c.created_at ASC LIMIT 16
+                     )",
+                    params![stale_cutoff, now],
+                );
+            }
+            total_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+            if usize::try_from(total_count).unwrap_or(0) >= MAX_TOTAL_OAUTH_CLIENTS {
+                let _ = self.conn.execute(
+                    "DELETE FROM oauth_clients WHERE client_id IN (
+                        SELECT c.client_id FROM oauth_clients c
+                        WHERE COALESCE(c.client_name, '') != 'static'
+                          AND c.created_at < ?1
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_tokens t
+                              WHERE t.client_id = c.client_id AND t.expires_at > ?2
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_auth_codes a
+                              WHERE a.client_id = c.client_id AND a.expires_at > ?2
+                          )
+                        ORDER BY c.created_at ASC LIMIT 16
+                     )",
+                    params![stale_cutoff, now],
+                );
+            }
             total_count = self
                 .conn
                 .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
@@ -4362,7 +4591,11 @@ mod tests {
             insecure_no_auth: false,
         };
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
@@ -4591,7 +4824,11 @@ mod tests {
             insecure_no_auth: false,
         };
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
@@ -4832,7 +5069,11 @@ mod tests {
             insecure_no_auth: false,
         };
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
@@ -4872,5 +5113,129 @@ mod tests {
             "exhausting /oauth/register must NOT 429 /oauth/token refresh"
         );
         Ok(())
+    }
+
+    #[test]
+    fn oauth_eviction_protects_active_clients_and_reclaims_stale_confidential_clients()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let now = unix_now();
+        let stale = now - PENDING_FLOW_TTL_SECS - 120;
+        let secret_hash = sha256_hex(b"secret");
+
+        // Active old client holding a live unexpired token MUST survive eviction.
+        store
+            .register_client(
+                "active-old-pub",
+                None,
+                &["http://127.0.0.1/callback".to_string()],
+                Some("ActivePub"),
+                false,
+                stale,
+            )
+            .map_err(|_| "register active-old-pub")?;
+        store.insert_token_pair(
+            &sha256_hex(b"active-access"),
+            &sha256_hex(b"active-refresh"),
+            "active-old-pub",
+            "owner",
+            "mcp",
+            now + 3600,
+            now + 7200,
+            now,
+        )?;
+
+        // Fill public cap with stale unused clients, then register 10 more public clients.
+        for i in 1..MAX_DYNAMIC_CLIENTS {
+            store
+                .register_client(
+                    &format!("stale-pub-{i}"),
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("StalePub"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register stale pub")?;
+        }
+        for i in 0..10 {
+            store
+                .register_client(
+                    &format!("new-pub-{i}"),
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("NewPub"),
+                    false,
+                    now,
+                )
+                .map_err(|_| "register new pub")?;
+        }
+        assert!(
+            store
+                .client_allows_redirect("active-old-pub", "http://127.0.0.1/callback")?
+                .is_some(),
+            "active client with unexpired token must NEVER be evicted"
+        );
+
+        // Fill remaining total cap with stale unused confidential clients, then register one more.
+        let current_total: i64 =
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        let remaining = MAX_TOTAL_OAUTH_CLIENTS.saturating_sub(usize::try_from(current_total)?);
+        for i in 0..remaining {
+            store
+                .register_client(
+                    &format!("stale-conf-{i}"),
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("StaleConf"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register stale conf")?;
+        }
+        assert!(
+            store
+                .register_client(
+                    "fresh-conf-after-evict",
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("FreshConf"),
+                    false,
+                    now,
+                )
+                .is_ok(),
+            "stale unused confidential clients must be reclaimed so registration is never locked out"
+        );
+        assert!(
+            store
+                .client_allows_redirect("active-old-pub", "http://127.0.0.1/callback")?
+                .is_some(),
+            "active client must still survive confidential eviction wave"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_caller_ip_uses_rightmost_non_loopback_only_from_loopback_peer() {
+        let loopback: SocketAddr = "127.0.0.1:41234".parse().expect("addr");
+        let external: SocketAddr = "198.51.100.42:41234".parse().expect("addr");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+        assert_eq!(extract_caller_ip(&hdrs, Some(external)), "198.51.100.42");
+
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9, 127.0.0.1"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+        assert_eq!(extract_caller_ip(&hdrs, None), "direct");
     }
 }

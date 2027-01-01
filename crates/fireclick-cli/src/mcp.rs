@@ -1781,24 +1781,103 @@ pub fn invoke_mcp_tool_with_ctx(
     Err(CliError::Usage(format!("unknown MCP tool '{tool_name}'")))
 }
 
+const MAX_STDIO_HEADER_LINE_BYTES: usize = 16 * 1024;
+
+enum BoundedLineOutcome {
+    Eof,
+    Line(Vec<u8>),
+    Overflow { drained: bool },
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    is_shutdown: impl Fn() -> bool,
+) -> Result<BoundedLineOutcome, CliError> {
+    let mut buf = Vec::new();
+    loop {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            let mut drained_bytes = 0usize;
+            loop {
+                let chunk = match reader.fill_buf() {
+                    Ok(c) => c,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
+                        return Ok(BoundedLineOutcome::Eof);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if chunk.is_empty() {
+                    return Ok(BoundedLineOutcome::Overflow { drained: true });
+                }
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    return Ok(BoundedLineOutcome::Overflow { drained: true });
+                }
+                let len = chunk.len();
+                reader.consume(len);
+                drained_bytes = drained_bytes.saturating_add(len);
+                if drained_bytes > MAX_STDIO_DRAIN_BYTES {
+                    return Ok(BoundedLineOutcome::Overflow { drained: false });
+                }
+            }
+        }
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
+                return Ok(BoundedLineOutcome::Eof);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if chunk.is_empty() {
+            return if buf.is_empty() {
+                Ok(BoundedLineOutcome::Eof)
+            } else {
+                Ok(BoundedLineOutcome::Line(buf))
+            };
+        }
+        let scan_len = chunk.len().min(remaining);
+        if let Some(pos) = chunk[..scan_len].iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&chunk[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(BoundedLineOutcome::Line(buf));
+        }
+        buf.extend_from_slice(&chunk[..scan_len]);
+        reader.consume(scan_len);
+    }
+}
+
 fn read_rpc_message<R: BufRead>(
     reader: &mut R,
     shutdown: Option<&AtomicBool>,
 ) -> Result<RpcReadOutcome, CliError> {
     let is_shutdown = || shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst));
-    let mut line = String::new();
     loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
-                return Ok(RpcReadOutcome::Eof);
+        let raw_line = match read_bounded_line(reader, MAX_STDIO_CONTENT_LENGTH + 1, is_shutdown)? {
+            BoundedLineOutcome::Eof => return Ok(RpcReadOutcome::Eof),
+            BoundedLineOutcome::Overflow { drained } => {
+                return Ok(RpcReadOutcome::ParseError {
+                    message: format!(
+                        "MCP newline frame exceeds {MAX_STDIO_CONTENT_LENGTH} byte limit"
+                    ),
+                    framing: RpcFraming::Newline,
+                    fatal: !drained,
+                });
             }
-            Err(e) => return Err(e.into()),
+            BoundedLineOutcome::Line(bytes) => bytes,
         };
-        if n == 0 {
-            return Ok(RpcReadOutcome::Eof);
-        }
+        let line = match String::from_utf8(raw_line) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(RpcReadOutcome::ParseError {
+                    message: format!("MCP frame was not valid UTF-8: {e}"),
+                    framing: RpcFraming::Newline,
+                    fatal: false,
+                });
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if !line.ends_with('\n') && is_shutdown() {
@@ -1807,9 +1886,8 @@ fn read_rpc_message<R: BufRead>(
             continue;
         }
 
-        if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
+        if let Some((name, rest)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
         {
             if !line.ends_with('\n') && is_shutdown() {
                 return Ok(RpcReadOutcome::Eof);
@@ -1817,21 +1895,29 @@ fn read_rpc_message<R: BufRead>(
             let parsed_len = rest.trim().parse::<usize>();
 
             loop {
-                let mut hdr = String::new();
-                let hn = match reader.read_line(&mut hdr) {
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
-                        return Ok(RpcReadOutcome::Eof);
+                let hdr_bytes = match read_bounded_line(
+                    reader,
+                    MAX_STDIO_HEADER_LINE_BYTES,
+                    is_shutdown,
+                )? {
+                    BoundedLineOutcome::Eof => {
+                        if is_shutdown() {
+                            return Ok(RpcReadOutcome::Eof);
+                        }
+                        break;
                     }
-                    Err(e) => return Err(e.into()),
+                    BoundedLineOutcome::Overflow { drained } => {
+                        return Ok(RpcReadOutcome::ParseError {
+                            message: format!(
+                                "MCP header line exceeds {MAX_STDIO_HEADER_LINE_BYTES} byte limit"
+                            ),
+                            framing: RpcFraming::ContentLength,
+                            fatal: !drained,
+                        });
+                    }
+                    BoundedLineOutcome::Line(bytes) => bytes,
                 };
-                if hn == 0 {
-                    if is_shutdown() {
-                        return Ok(RpcReadOutcome::Eof);
-                    }
-                    break;
-                }
-                if hdr.trim().is_empty() {
+                if hdr_bytes.iter().all(u8::is_ascii_whitespace) {
                     break;
                 }
             }
@@ -2517,6 +2603,7 @@ mod tests {
         struct TriggerAfterFirstMsg<'a> {
             lines: Vec<&'static str>,
             idx: usize,
+            offset: usize,
             shutdown: &'a AtomicBool,
         }
         impl Read for TriggerAfterFirstMsg<'_> {
@@ -2526,19 +2613,23 @@ mod tests {
         }
         impl BufRead for TriggerAfterFirstMsg<'_> {
             fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-                Ok(&[])
-            }
-            fn consume(&mut self, _amt: usize) {}
-            fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
                 let Some(line) = self.lines.get(self.idx) else {
-                    return Ok(0);
+                    return Ok(&[]);
                 };
-                self.idx += 1;
-                buf.push_str(line);
-                if self.idx == 1 {
-                    self.shutdown.store(true, Ordering::SeqCst);
+                Ok(&line.as_bytes()[self.offset..])
+            }
+            fn consume(&mut self, amt: usize) {
+                let Some(line) = self.lines.get(self.idx) else {
+                    return;
+                };
+                self.offset += amt;
+                if self.offset >= line.len() {
+                    self.offset = 0;
+                    self.idx += 1;
+                    if self.idx == 1 {
+                        self.shutdown.store(true, Ordering::SeqCst);
+                    }
                 }
-                Ok(line.len())
             }
         }
 
@@ -2569,6 +2660,7 @@ mod tests {
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
             ],
             idx: 0,
+            offset: 0,
             shutdown: &shutdown,
         };
         let mut out_buf: Vec<u8> = Vec::new();
@@ -2907,6 +2999,66 @@ mod tests {
         let bad_hdr_str = String::from_utf8(bad_hdr_out)?;
         assert!(bad_hdr_str.contains("-32700"), "got: {bad_hdr_str}");
         assert!(bad_hdr_str.contains("invalid MCP Content-Length"));
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_mixed_case_content_length_and_bounded_newline_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("home"));
+        let mut rt = AppRuntime::open_for_home(tmp.path(), fc_home)?;
+
+        // 1. Mixed-case Content-length header must be recognized as Content-Length framing.
+        let ping = r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#;
+        let framed = format!("Content-length: {}\r\n\r\n{ping}", ping.len());
+        let mut reader = BufReader::new(framed.as_bytes());
+        let mut out_buf = Vec::new();
+        let mut state = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(&mut state, &mut reader, &mut out_buf, None)?;
+        let out_str = String::from_utf8(out_buf)?;
+        assert!(
+            out_str.starts_with("Content-Length: "),
+            "expected Content-Length response for mixed-case header, got: {out_str}"
+        );
+        assert!(out_str.contains("\"id\":11"), "got: {out_str}");
+
+        // 2. Oversized newline frame + invalid UTF-8 newline frame emit -32700 and keep serving.
+        let mut input = Vec::new();
+        input.extend(std::iter::repeat_n(b'a', MAX_STDIO_CONTENT_LENGTH + 32));
+        input.push(b'\n');
+        input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ping\"}\n");
+        let mut reader2 = BufReader::new(input.as_slice());
+        let mut out_buf2 = Vec::new();
+        let mut state2 = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(&mut state2, &mut reader2, &mut out_buf2, None)?;
+        let lines: Vec<Value> = String::from_utf8(out_buf2)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected 3 newline responses, got: {lines:?}"
+        );
+        assert_eq!(lines[0]["error"]["code"], json!(-32700));
+        assert!(
+            lines[0]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exceeds")
+        );
+        assert_eq!(lines[1]["error"]["code"], json!(-32700));
+        assert!(
+            lines[1]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("UTF-8")
+        );
+        assert_eq!(lines[2]["id"], json!(12));
+        assert_eq!(lines[2]["result"], json!({}));
         Ok(())
     }
 }

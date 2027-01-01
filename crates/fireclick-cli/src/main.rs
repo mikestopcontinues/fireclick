@@ -214,6 +214,20 @@ enum Commands {
         args_json: String,
     },
 
+    /// Execute a single sandboxed Code Mode script (internal subprocess runner for `fireclick serve`).
+    #[command(hide = true, name = "internal-exec-code")]
+    InternalExecCode {
+        /// Caller origin (`agent` or `human_operator`).
+        #[arg(long, default_value = "agent")]
+        caller: String,
+        /// Grant admin tier (non-remote-restricted workspace ops).
+        #[arg(long)]
+        admin: bool,
+        /// Disable layer gating when authorized by the parent server.
+        #[arg(long)]
+        no_layer_gates: bool,
+    },
+
     /// View, initialize, or update user/repository configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -1506,6 +1520,72 @@ fn run_command(
             let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
             let out = backend.execute(&ExecutionContext::agent(), op)?;
             print_json(out.as_json())
+        }
+        Commands::InternalExecCode {
+            caller,
+            admin,
+            no_layer_gates,
+        } => {
+            let max_bytes = fireclick_cli::code_mode::MAX_SCRIPT_BYTES;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() > max_bytes {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "error": format!("[fc_code_limit] Script size exceeds {max_bytes} byte limit")
+                    }))?
+                );
+                return Ok(());
+            }
+            let code = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": false,
+                            "error": format!("[fc_code_limit] Script input is not valid UTF-8: {e}")
+                        }))?
+                    );
+                    return Ok(());
+                }
+            };
+            let timeout = fireclick_cli::code_mode::effective_exec_timeout(!admin);
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if matches!(
+                    done_rx.recv_timeout(timeout),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    std::process::exit(124);
+                }
+            });
+            let parsed_caller = match caller.trim() {
+                "human_operator" | "human" => CallerOrigin::HumanOperator,
+                _ => CallerOrigin::Agent,
+            };
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let resp = (|| -> Result<Value, CliError> {
+                let mut rt = AppRuntime::open(&cwd)?;
+                let exec_ctx = ExecutionContext::space_rpc(admin, parsed_caller, !no_layer_gates);
+                let val = fireclick_cli::code_mode::execute_code_mode_with_ctx(
+                    &mut rt, &exec_ctx, &code,
+                )?;
+                Ok(json!({ "ok": true, "out": SkillOut::Code(val) }))
+            })();
+            drop(done_tx);
+            match resp {
+                Ok(payload) => println!("{}", serde_json::to_string(&payload)?),
+                Err(err) => println!(
+                    "{}",
+                    serde_json::to_string(&json!({ "ok": false, "error": err.to_string() }))?
+                ),
+            }
+            Ok(())
         }
         Commands::Secretary { all, action } => {
             ensure_not_forced_remote("secretary", overrides)?;

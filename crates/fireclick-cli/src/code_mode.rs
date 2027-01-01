@@ -23,17 +23,31 @@ use crate::backend::ExecutionContext;
 use crate::mcp::invoke_mcp_tool_with_ctx;
 use crate::runtime::{AppRuntime, CliError};
 
-const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 5_000;
+const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
 const DEFAULT_RECURSION_LIMIT: usize = 48;
 const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
 const MAX_MICROTASK_JOBS: usize = 1_024;
 const MAX_TOTAL_TICKS: u64 = 25_000;
 const MAX_JS_ALLOC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HOST_CALLS: usize = 512;
-const MAX_SCRIPT_BYTES: usize = 128 * 1024;
-const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
+pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const EXEC_TIMEOUT_REMOTE: Duration = Duration::from_secs(15);
 const EXEC_TIMEOUT_LOCAL: Duration = Duration::from_secs(30);
+
+pub fn effective_exec_timeout(is_remote: bool) -> Duration {
+    if let Ok(raw) = std::env::var("FIRECLICK_CODE_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms >= 1
+    {
+        return Duration::from_millis(ms.min(300_000));
+    }
+    if is_remote {
+        EXEC_TIMEOUT_REMOTE
+    } else {
+        EXEC_TIMEOUT_LOCAL
+    }
+}
 
 struct BoundedJobExecutor {
     promise_jobs: RefCell<VecDeque<PromiseJob>>,
@@ -446,11 +460,7 @@ impl<'a> RuntimeLeaseGuard<'a> {
             live.suppress_global_memory = true;
         }
         let deadline = Instant::now()
-            + if ctx.single_workspace_only || !ctx.allow_host_admin {
-                EXEC_TIMEOUT_REMOTE
-            } else {
-                EXEC_TIMEOUT_LOCAL
-            };
+            + effective_exec_timeout(ctx.single_workspace_only || !ctx.allow_host_admin);
         let prev_ctx = ACTIVE_CODE_CTX.with(|cell| cell.replace(ctx));
         ACTIVE_CODE_STATE.with(|cell| {
             *cell.borrow_mut() = Some(ActiveCodeState {
@@ -1149,6 +1159,94 @@ fn install_js_memory_guard(context: &mut Context) -> JsResult<()> {
   const __defProp = Object.defineProperty;
   const __setProto = Object.setPrototypeOf;
 
+  // Disable dynamic code compilation so scripts cannot bypass tick/alloc instrumentation.
+  const __makeDisabled = function(name) {
+    return function() {
+      throw new EvalError("[fc_code_limit] " + name + " is disabled in Code Mode sandbox");
+    };
+  };
+  const __disabledEval = __makeDisabled("eval");
+  __defProp(globalThis, "eval", {
+    value: __disabledEval,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  const __disabledFn = __makeDisabled("Function");
+  const __fnProto = Function.prototype;
+  const __asyncFnProto = Object.getPrototypeOf(async function() {});
+  const __genFnProto = Object.getPrototypeOf(function*() {});
+  const __asyncGenFnProto = Object.getPrototypeOf(async function*() {});
+  __defProp(globalThis, "Function", {
+    value: __disabledFn,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  for (const proto of [__fnProto, __asyncFnProto, __genFnProto, __asyncGenFnProto]) {
+    if (proto !== null && (typeof proto === "object" || typeof proto === "function")) {
+      __defProp(proto, "constructor", {
+        value: __disabledFn,
+        writable: false,
+        enumerable: false,
+        configurable: false
+      });
+    }
+  }
+  const __strPadStart = String.prototype.padStart;
+  if (typeof __strPadStart === "function") {
+    __defProp(String.prototype, "padStart", {
+      value: function padStart(targetLength, padString) {
+        const s = String(this);
+        const n = __floor(Number(targetLength));
+        if (__isFinite(n) && n > s.length) {
+          __alloc(n * 2);
+        }
+        return __strPadStart.call(this, targetLength, padString);
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+  const __strPadEnd = String.prototype.padEnd;
+  if (typeof __strPadEnd === "function") {
+    __defProp(String.prototype, "padEnd", {
+      value: function padEnd(targetLength, padString) {
+        const s = String(this);
+        const n = __floor(Number(targetLength));
+        if (__isFinite(n) && n > s.length) {
+          __alloc(n * 2);
+        }
+        return __strPadEnd.call(this, targetLength, padString);
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+  const __arrFrom = Array.from;
+  if (typeof __arrFrom === "function") {
+    __defProp(Array, "from", {
+      value: function from(src, mapFn, thisArg) {
+        if (src !== null && typeof src === "object") {
+          const len = Number(src.length);
+          if (__isFinite(len) && len > 0) {
+            __alloc(len * 8);
+          }
+        } else if (typeof src === "string" && src.length > 0) {
+          __alloc(src.length * 8);
+        }
+        if (arguments.length === 1) return __arrFrom.call(this, src);
+        if (arguments.length === 2) return __arrFrom.call(this, src, mapFn);
+        return __arrFrom.call(this, src, mapFn, thisArg);
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+
   const __strRepeat = String.prototype.repeat;
   __defProp(String.prototype, "repeat", {
     value: function repeat(count) {
@@ -1258,6 +1356,12 @@ fn install_js_memory_guard(context: &mut Context) -> JsResult<()> {
     }
     __setProto(GuardedArrayBuffer, __NativeAB);
     GuardedArrayBuffer.prototype = __NativeAB.prototype;
+    __defProp(__NativeAB.prototype, "constructor", {
+      value: GuardedArrayBuffer,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
     __defProp(globalThis, "ArrayBuffer", {
       value: GuardedArrayBuffer,
       writable: false,
@@ -1297,6 +1401,12 @@ fn install_js_memory_guard(context: &mut Context) -> JsResult<()> {
     };
     __setProto(GuardedTA, NativeTA);
     GuardedTA.prototype = NativeTA.prototype;
+    __defProp(NativeTA.prototype, "constructor", {
+      value: GuardedTA,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
     if (typeof NativeTA.from === "function") {
       const __nativeFrom = NativeTA.from.bind(NativeTA);
       __defProp(GuardedTA, "from", {
@@ -2386,9 +2496,13 @@ fn call_bridged_stdio_mcp(
             "method": method,
             "params": params,
         });
-        let _ = writeln!(stdin, "{init_msg}");
-        let _ = writeln!(stdin, "{req_msg}");
-        let _ = stdin.flush();
+        // Write on a helper thread so a bridged server that never drains stdin cannot block
+        // before the timed stdout read loop kills the child on timeout.
+        std::thread::spawn(move || {
+            let _ = writeln!(stdin, "{init_msg}");
+            let _ = writeln!(stdin, "{req_msg}");
+            let _ = stdin.flush();
+        });
     }
 
     let mut target_result: Option<Value> = None;
@@ -6411,6 +6525,45 @@ rl.on("line", (line) => {
         .expect_err("oversize Uint8Array must abort")
         .to_string();
         assert!(ta_err.contains("memory budget exceeded"), "got: {ta_err}");
+
+        // 3b. Dynamic code constructors, padStart/padEnd, Array.from, and prototype.constructor are blocked.
+        for (attack, expected) in [
+            ("eval('while(1){}');", "disabled"),
+            ("new Function('while(1){}')();", "disabled"),
+            ("(function(){}).constructor('while(1){}')();", "disabled"),
+            (
+                "(async function(){}).constructor('while(1){}')();",
+                "disabled",
+            ),
+            ("(function*(){}).constructor('while(1){}')();", "disabled"),
+            ("return 'x'.padEnd(1e9);", "memory budget exceeded"),
+            ("return 'x'.padStart(1e9);", "memory budget exceeded"),
+            (
+                "return Array.from({ length: 1e9 });",
+                "memory budget exceeded",
+            ),
+            (
+                "return new Uint8Array.prototype.constructor(1e9);",
+                "memory budget exceeded",
+            ),
+            (
+                "return new (Object.getPrototypeOf(new Uint8Array(0)).constructor)(1e9);",
+                "memory budget exceeded",
+            ),
+        ] {
+            let err = execute_code_mode(&mut rt, attack)
+                .expect_err(&format!("attack must abort: {attack}"))
+                .to_string();
+            assert!(
+                err.contains(expected),
+                "attack `{attack}` expected `{expected}`, got: {err}"
+            );
+        }
+
+        // 3c. Joining 6,000 small elements succeeds under restored DEFAULT_LOOP_ITERATION_LIMIT.
+        let joined = execute_code_mode(&mut rt, "return Array(6000).fill('a').join('').length;")
+            .expect("joining 6000 small elements must succeed");
+        assert_eq!(joined["result"], json!(6000));
 
         // 4. Normal JS with arrow object literals, default object params, templates, and regex still works.
         let ok = execute_code_mode(
