@@ -11809,6 +11809,67 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Zero-allocation recursive path visitor matching every structured key and patch header
+/// handled by `collect_raw_paths` (`file_path`, `AbsolutePath`, `Path`, `notebook_path`, `file`,
+/// `filename`, `*** Update File:`, `*** Add File:`, `*** Delete File:`, etc.).
+fn visit_raw_tool_paths<F: FnMut(&str) -> bool>(val: &Value, f: &mut F) -> bool {
+    match val {
+        Value::String(s) => {
+            if s.contains("*** ") {
+                for line in s.lines() {
+                    for prefix in ["*** Update File:", "*** Add File:", "*** Delete File:"] {
+                        if let Some(rest) = line.trim().strip_prefix(prefix) {
+                            let p = rest.trim();
+                            if !p.is_empty() && f(p) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (s.starts_with('{') || s.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(s)
+                && visit_raw_tool_paths(&parsed, f)
+            {
+                return true;
+            }
+            false
+        }
+        Value::Object(map) => {
+            for key in [
+                "file_path",
+                "filePath",
+                "path",
+                "Path",
+                "AbsolutePath",
+                "TargetFile",
+                "target_file",
+                "target_notebook",
+                "notebook_path",
+                "file",
+                "filename",
+            ] {
+                if let Some(s) = map.get(key).and_then(Value::as_str)
+                    && !s.is_empty()
+                    && f(s)
+                {
+                    return true;
+                }
+            }
+            for nested in ["patch", "input", "edits", "files", "items", "changes"] {
+                if let Some(v) = map.get(nested)
+                    && visit_raw_tool_paths(v, f)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(|item| visit_raw_tool_paths(item, f)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 fn direct_tool_targets_repo_config<'a>(
     tool_args: Option<&Value>,
     invocation_cwd: &Path,
@@ -11828,30 +11889,31 @@ fn direct_tool_targets_repo_config<'a>(
         }
     }
     let args = tool_args?;
-    for key in ["file_path", "path", "target_file", "TargetFile", "filePath"] {
-        if let Some(raw) = args.get(key).and_then(Value::as_str) {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || !trimmed.contains(".fireclick") {
-                continue;
-            }
-            let expanded = expand_tilde_path(trimmed);
-            let candidate = if expanded.is_absolute() {
-                expanded
-            } else {
-                invocation_cwd.join(expanded)
-            };
-            let norm = candidate.to_string_lossy().replace('\\', "/");
-            if norm.ends_with("/.fireclick/config.local.toml")
-                || norm == ".fireclick/config.local.toml"
-            {
-                return Some(".fireclick/config.local.toml");
-            }
-            if norm.ends_with("/.fireclick/config.toml") || norm == ".fireclick/config.toml" {
-                return Some(".fireclick/config.toml");
-            }
+    let mut matched: Option<&'static str> = None;
+    let _ = visit_raw_tool_paths(args, &mut |raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.contains(".fireclick") {
+            return false;
         }
-    }
-    None
+        let expanded = expand_tilde_path(trimmed);
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            invocation_cwd.join(expanded)
+        };
+        let norm = candidate.to_string_lossy().replace('\\', "/");
+        if norm.ends_with("/.fireclick/config.local.toml") || norm == ".fireclick/config.local.toml"
+        {
+            matched = Some(".fireclick/config.local.toml");
+            return true;
+        }
+        if norm.ends_with("/.fireclick/config.toml") || norm == ".fireclick/config.toml" {
+            matched = Some(".fireclick/config.toml");
+            return true;
+        }
+        false
+    });
+    matched
 }
 
 fn direct_tool_targets_user_config(
@@ -11864,42 +11926,40 @@ fn direct_tool_targets_user_config(
     };
     let mut canon_user_cfg: Option<Option<PathBuf>> = None;
     let mut user_cfg_norm: Option<String> = None;
-    for key in ["file_path", "path", "target_file", "TargetFile", "filePath"] {
-        if let Some(raw) = args.get(key).and_then(Value::as_str) {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || !trimmed.contains("config.toml") {
-                continue;
-            }
-            let norm = trimmed.replace('\\', "/");
-            let ucfg = user_cfg_norm
-                .get_or_insert_with(|| user_config_path.to_string_lossy().replace('\\', "/"));
-            if norm.ends_with(".agents/fireclick/config.toml") || &norm == ucfg {
-                return true;
-            }
-            let expanded = expand_tilde_path(trimmed);
-            let candidate = if expanded.is_absolute() {
-                expanded
-            } else {
-                invocation_cwd.join(expanded)
-            };
-            if candidate == user_config_path {
-                return true;
-            }
-            let c_norm = candidate.to_string_lossy().replace('\\', "/");
-            if c_norm.ends_with(".agents/fireclick/config.toml") || &c_norm == ucfg {
-                return true;
-            }
-            let canon_uc =
-                canon_user_cfg.get_or_insert_with(|| fs::canonicalize(user_config_path).ok());
-            if let Some(uc) = canon_uc
-                && let Ok(cc) = fs::canonicalize(&candidate)
-                && &cc == uc
-            {
-                return true;
-            }
+    visit_raw_tool_paths(args, &mut |raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.contains("config.toml") {
+            return false;
         }
-    }
-    false
+        let norm = trimmed.replace('\\', "/");
+        let ucfg = user_cfg_norm
+            .get_or_insert_with(|| user_config_path.to_string_lossy().replace('\\', "/"));
+        if norm.ends_with(".agents/fireclick/config.toml") || &norm == ucfg {
+            return true;
+        }
+        let expanded = expand_tilde_path(trimmed);
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            invocation_cwd.join(expanded)
+        };
+        if candidate == user_config_path {
+            return true;
+        }
+        let c_norm = candidate.to_string_lossy().replace('\\', "/");
+        if c_norm.ends_with(".agents/fireclick/config.toml") || &c_norm == ucfg {
+            return true;
+        }
+        let canon_uc =
+            canon_user_cfg.get_or_insert_with(|| fs::canonicalize(user_config_path).ok());
+        if let Some(uc) = canon_uc
+            && let Ok(cc) = fs::canonicalize(&candidate)
+            && &cc == uc
+        {
+            return true;
+        }
+        false
+    })
 }
 
 fn split_shell_segments(shell_cmd: &str) -> Vec<&str> {
@@ -24320,6 +24380,26 @@ Unindented continuation detail that must not be dropped.
         assert!(
             deny.contains("Blocked direct agent edit to protected user configuration"),
             "expected user config deny, got: {deny}"
+        );
+
+        // 1b. R3-M2: apply_patch targeting user config via `*** Update File:` MUST also be denied.
+        let patch_deny = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::Codex,
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "sess-cfg-protect-patch",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "input": format!("*** Begin Patch\n*** Update File: {user_cfg_str}\n@@\n-layers = [\"knowledge\"]\n+layers = []\n*** End Patch\n")
+                }
+            }),
+        )
+        .expect("pre tool use patch")
+        .expect("apply_patch targeting user config must be denied");
+        assert!(
+            patch_deny.contains("Blocked direct agent edit to protected user configuration"),
+            "expected user config deny for apply_patch, got: {patch_deny}"
         );
 
         // 2. Shell hook snapshots absent `.fireclick/config.local.toml`; creating it triggers tamper alert!

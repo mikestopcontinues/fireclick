@@ -146,26 +146,35 @@ where
     }
 }
 
+fn parse_xff_ip(raw: &str) -> Option<std::net::IpAddr> {
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = raw.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    None
+}
+
 fn extract_caller_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     let peer_ip = peer.map(|a| a.ip());
     // Trust forwarding headers ONLY when the direct TCP peer is loopback (e.g. local Caddy/cloudflared).
     if peer_ip.is_some_and(|ip| ip.is_loopback()) {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // Take the RIGHTMOST non-loopback IP appended by the trusted proxy,
-            // never the client-spoofable leftmost value.
-            let entries: Vec<&str> = xff
+            // Walk from the RIGHTMOST proxy-appended entry only, skipping trusted loopback proxy
+            // hops and stopping immediately at any unparseable entry so a malformed rightmost
+            // entry can never fall back left onto a client-spoofed address.
+            for entry in xff
                 .split(',')
+                .rev()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .collect();
-            if let Some(rightmost) = entries.iter().rev().find(|s| {
-                s.parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| !ip.is_loopback())
-            }) {
-                return (*rightmost).chars().take(64).collect();
-            }
-            if let Some(last) = entries.last() {
-                return (*last).chars().take(64).collect();
+            {
+                match parse_xff_ip(entry) {
+                    Some(ip) if ip.is_loopback() => {}
+                    Some(ip) => return ip.to_string(),
+                    None => break,
+                }
             }
         }
         if let Some(real_ip) = headers
@@ -173,8 +182,9 @@ fn extract_caller_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .and_then(parse_xff_ip)
         {
-            return real_ip.chars().take(64).collect();
+            return real_ip.to_string();
         }
     }
     peer_ip.map_or_else(|| "direct".to_string(), |ip| ip.to_string())
@@ -1493,6 +1503,7 @@ fn should_run_code_in_subprocess() -> Option<PathBuf> {
 fn run_code_in_subprocess(
     exe: &Path,
     ws_root: &Path,
+    grant_is_admin: bool,
     exec_ctx: ExecutionContext,
     code: &str,
 ) -> Result<Result<crate::ops::SkillOut, String>, String> {
@@ -1507,7 +1518,7 @@ fn run_code_in_subprocess(
             crate::code_mode::MAX_SCRIPT_BYTES
         )));
     }
-    let timeout = crate::code_mode::effective_exec_timeout(!exec_ctx.allow_host_admin);
+    let timeout = crate::code_mode::effective_exec_timeout(!grant_is_admin);
     let caller_str = match exec_ctx.caller {
         CallerOrigin::HumanOperator => "human_operator",
         CallerOrigin::Agent => "agent",
@@ -1518,7 +1529,7 @@ fn run_code_in_subprocess(
         .arg("internal-exec-code")
         .arg("--caller")
         .arg(caller_str);
-    if exec_ctx.allow_host_admin {
+    if grant_is_admin {
         cmd.arg("--admin");
     }
     if !exec_ctx.enforce_layer_gates {
@@ -1684,7 +1695,8 @@ async fn handle_space_op(
                 && let Some(exe) = should_run_code_in_subprocess()
             {
                 let ws_root = rt.config.workspace.workspace_root.clone();
-                let outcome = run_code_in_subprocess(&exe, &ws_root, exec_ctx, code);
+                let outcome =
+                    run_code_in_subprocess(&exe, &ws_root, grant.is_admin, exec_ctx, code);
                 if matches!(outcome, Ok(Ok(_))) {
                     let _ = rt.sync_projection_on_open();
                 }
@@ -2151,6 +2163,7 @@ impl OAuthStore {
                  redirect_uris_json TEXT NOT NULL,
                  client_name TEXT,
                  allow_space_scope INTEGER NOT NULL DEFAULT 0,
+                 is_static INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS oauth_pending_flows (
@@ -2185,6 +2198,7 @@ impl OAuthStore {
         )
         .map_err(fc_core::CoreError::from)?;
         ensure_allow_space_scope_column(&conn).map_err(fc_core::CoreError::from)?;
+        ensure_is_static_column(&conn).map_err(fc_core::CoreError::from)?;
         for table in ["oauth_pending_flows", "oauth_auth_codes", "oauth_tokens"] {
             ensure_scopes_column(&conn, table).map_err(fc_core::CoreError::from)?;
         }
@@ -2206,12 +2220,13 @@ impl OAuthStore {
         );
         self.conn
             .execute(
-                "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, created_at)
-                 VALUES (?1, ?2, ?3, 'static', ?4, ?5)
+                "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, is_static, created_at)
+                 VALUES (?1, ?2, ?3, 'static', ?4, 1, ?5)
                  ON CONFLICT(client_id) DO UPDATE SET
                    client_secret_sha256 = excluded.client_secret_sha256,
                    redirect_uris_json = excluded.redirect_uris_json,
-                   allow_space_scope = excluded.allow_space_scope",
+                   allow_space_scope = excluded.allow_space_scope,
+                   is_static = 1",
                 params![client_id, secret_sha256, uris_json, allow_space, unix_now()],
             )
             .map_err(fc_core::CoreError::from)?;
@@ -2250,7 +2265,7 @@ impl OAuthStore {
                     "DELETE FROM oauth_clients WHERE client_id IN (
                         SELECT c.client_id FROM oauth_clients c
                         WHERE c.client_secret_sha256 IS NULL
-                          AND COALESCE(c.client_name, '') != 'static'
+                          AND c.is_static = 0
                           AND c.created_at < ?1
                           AND NOT EXISTS (
                               SELECT 1 FROM oauth_tokens t
@@ -2272,7 +2287,7 @@ impl OAuthStore {
                 let _ = self.conn.execute(
                     "DELETE FROM oauth_clients WHERE client_id IN (
                         SELECT c.client_id FROM oauth_clients c
-                        WHERE COALESCE(c.client_name, '') != 'static'
+                        WHERE c.is_static = 0
                           AND c.created_at < ?1
                           AND NOT EXISTS (
                               SELECT 1 FROM oauth_tokens t
@@ -2306,8 +2321,8 @@ impl OAuthStore {
         let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".to_string());
         let allow_space_i64: i64 = i64::from(allow_space_scope);
         self.conn.execute(
-            "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, is_static, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
             params![client_id, secret_sha256, uris_json, client_name, allow_space_i64, now],
         )?;
         Ok(())
@@ -2930,6 +2945,26 @@ fn ensure_allow_space_scope_column(conn: &Connection) -> Result<(), DbError> {
     if !has_col {
         conn.execute(
             "ALTER TABLE oauth_clients ADD COLUMN allow_space_scope INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_is_static_column(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(oauth_clients)")?;
+    let mut has_col = false;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col_name: String = row.get(1)?;
+        if col_name == "is_static" {
+            has_col = true;
+            break;
+        }
+    }
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE oauth_clients ADD COLUMN is_static INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -5215,6 +5250,52 @@ mod tests {
                 .is_some(),
             "active client must still survive confidential eviction wave"
         );
+        // R3-H1: A dynamic client spoofing client_name="static" MUST still be evictable,
+        // whereas a server-installed static client (is_static = 1) MUST survive eviction!
+        store.upsert_static_client(
+            "real-static-client",
+            &secret_hash,
+            &["http://127.0.0.1/callback".to_string()],
+            true,
+        )?;
+        let spoof_store = OAuthStore::open(&tmp.path().join("oauth-spoof.db"))?;
+        spoof_store.upsert_static_client(
+            "real-static-client",
+            &secret_hash,
+            &["http://127.0.0.1/callback".to_string()],
+            true,
+        )?;
+        for i in 0..MAX_DYNAMIC_CLIENTS {
+            spoof_store
+                .register_client(
+                    &format!("spoof-static-pub-{i}"),
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("static"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register spoof static pub")?;
+        }
+        assert!(
+            spoof_store
+                .register_client(
+                    "after-spoof-static",
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("Legit"),
+                    false,
+                    now,
+                )
+                .is_ok(),
+            "dynamic clients spoofing client_name='static' must still evict via is_static=0"
+        );
+        assert!(
+            spoof_store
+                .client_allows_redirect("real-static-client", "http://127.0.0.1/callback")?
+                .is_some(),
+            "server-installed static client (is_static=1) must never be evicted"
+        );
         Ok(())
     }
 
@@ -5236,6 +5317,19 @@ mod tests {
             HeaderValue::from_static("1.2.3.4, 203.0.113.9, 127.0.0.1"),
         );
         assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+
+        // R3-L1: An unparseable rightmost entry must NOT fall back left to a spoofed client IP,
+        // while a valid ip:port proxy entry parses cleanly.
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9:54321"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, not-an-ip"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "127.0.0.1");
         assert_eq!(extract_caller_ip(&hdrs, None), "direct");
     }
 }
