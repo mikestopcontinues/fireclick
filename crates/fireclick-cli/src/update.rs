@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -22,6 +22,8 @@ pub const PLUGINS_ARCHIVE_ASSET: &str = "fireclick-plugins.tar.gz";
 
 const MAX_BINARY_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PLUGINS_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TAR_ENTRIES: usize = 4_096;
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SIDECAR_BYTES: usize = 4096;
 const MAX_API_JSON_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1167,6 +1169,7 @@ fn mcp_process_matches_host_verified(
 #[derive(Debug, Clone)]
 struct CapturedMcpProcess {
     pid: u32,
+    exe: PathBuf,
     argv: Vec<String>,
 }
 
@@ -1196,7 +1199,7 @@ fn inspect_mcp_processes_for_host_captured(paths: &HostPaths) -> Vec<CapturedMcp
         };
         let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         if mcp_process_matches_host_verified(&argv_refs, Some(&exe), paths) {
-            out.push(CapturedMcpProcess { pid, argv });
+            out.push(CapturedMcpProcess { pid, exe, argv });
         }
     }
     out
@@ -1438,71 +1441,171 @@ fn download_verified_asset(
     Ok(asset_bytes)
 }
 
-fn validate_tar_entries(archive_path: &Path) -> Result<(), CliError> {
-    let listing = Command::new("tar")
-        .args(["-tzf"])
-        .arg(archive_path)
-        .output()
-        .map_err(|e| CliError::Usage(format!("failed to invoke `tar -tzf`: {e}")))?;
-    if !listing.status.success() {
-        return Err(CliError::Usage(format!(
-            "corrupt tar archive '{}': {}",
-            archive_path.display(),
-            String::from_utf8_lossy(&listing.stderr).trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&listing.stdout);
+fn extract_tar_gz_safe(archive_bytes: &[u8], stage_dir: &Path) -> Result<(), CliError> {
+    extract_tar_gz_safe_with_limits(
+        archive_bytes,
+        stage_dir,
+        MAX_TAR_ENTRIES,
+        MAX_DECOMPRESSED_ARCHIVE_BYTES,
+    )
+}
+
+fn extract_tar_gz_safe_with_limits(
+    archive_bytes: &[u8],
+    stage_dir: &Path,
+    max_entries: usize,
+    max_decompressed_bytes: u64,
+) -> Result<(), CliError> {
+    fs::create_dir_all(stage_dir)?;
+    let canon_stage = fs::canonicalize(stage_dir)?;
+
+    let gz = flate2::read::GzDecoder::new(io::Cursor::new(archive_bytes));
+    // Hard-cap total decompressed stream bytes from gzip to defeat compression bombs before RAM/disk exhaustion.
+    let limited_gz = gz.take(max_decompressed_bytes.saturating_add(1));
+    let mut archive = tar::Archive::new(limited_gz);
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_mtime(false);
+    archive.set_unpack_xattrs(false);
+
+    let entries = archive
+        .entries()
+        .map_err(|e| CliError::Usage(format!("corrupt tar.gz archive: {e}")))?;
+
     let mut entry_count = 0usize;
-    for raw_line in text.lines() {
-        let entry = raw_line.trim();
-        if entry.is_empty() {
-            continue;
-        }
+    let mut total_bytes = 0u64;
+
+    for raw_entry in entries {
+        let entry =
+            raw_entry.map_err(|e| CliError::Usage(format!("corrupt tar.gz archive entry: {e}")))?;
         entry_count += 1;
-        if entry.contains('\0') {
+        if entry_count > max_entries {
+            return Err(CliError::Usage(format!(
+                "refusing tar archive exceeding maximum entry limit ({max_entries})"
+            )));
+        }
+
+        let entry_type = entry.header().entry_type();
+        if !matches!(
+            entry_type,
+            tar::EntryType::Regular | tar::EntryType::Directory
+        ) {
+            return Err(CliError::Usage(format!(
+                "refusing tar archive containing disallowed entry type {entry_type:?}"
+            )));
+        }
+
+        let path_bytes = entry.path_bytes();
+        if path_bytes.contains(&0) {
             return Err(CliError::Usage(
                 "refusing tar archive containing NUL byte in path".into(),
             ));
         }
-        let p = Path::new(entry);
-        for comp in p.components() {
-            if matches!(
-                comp,
-                Component::RootDir | Component::Prefix(_) | Component::ParentDir
-            ) {
+
+        let entry_path = entry
+            .path()
+            .map_err(|e| CliError::Usage(format!("invalid tar entry path: {e}")))?
+            .into_owned();
+        let mut clean_rel = PathBuf::new();
+        for comp in entry_path.components() {
+            match comp {
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                    return Err(CliError::Usage(format!(
+                        "refusing tar archive with unsafe path entry '{}'",
+                        entry_path.display()
+                    )));
+                }
+                Component::CurDir => {}
+                Component::Normal(part) => clean_rel.push(part),
+            }
+        }
+
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        let dest = stage_dir.join(&clean_rel);
+        if entry_type == tar::EntryType::Directory {
+            fs::create_dir_all(&dest)?;
+            let canon_dest = fs::canonicalize(&dest)?;
+            if !canon_dest.starts_with(&canon_stage) {
                 return Err(CliError::Usage(format!(
-                    "refusing tar archive with unsafe path entry '{entry}'"
+                    "refusing tar directory escaping stage dir: '{}'",
+                    clean_rel.display()
                 )));
+            }
+            continue;
+        }
+
+        let declared_size = entry
+            .header()
+            .size()
+            .map_err(|e| CliError::Usage(format!("invalid tar entry size: {e}")))?;
+        if total_bytes
+            .checked_add(declared_size)
+            .is_none_or(|sum| sum > max_decompressed_bytes)
+        {
+            return Err(CliError::Usage(format!(
+                "refusing tar archive exceeding maximum decompressed size ({max_decompressed_bytes} bytes)"
+            )));
+        }
+
+        let parent = dest.parent().ok_or_else(|| {
+            CliError::Usage(format!(
+                "tar entry '{}' has no parent directory",
+                clean_rel.display()
+            ))
+        })?;
+        fs::create_dir_all(parent)?;
+        let canon_parent = fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(&canon_stage) {
+            return Err(CliError::Usage(format!(
+                "refusing tar entry escaping stage dir: '{}'",
+                clean_rel.display()
+            )));
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::Usage(format!(
+                "refusing to overwrite symlink in stage dir: '{}'",
+                clean_rel.display()
+            )));
+        }
+
+        let remaining = max_decompressed_bytes.saturating_sub(total_bytes);
+        #[cfg(unix)]
+        let entry_mode = entry.header().mode().ok();
+        let mut out_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dest)?;
+        let copied = io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)?;
+        total_bytes = total_bytes.saturating_add(copied);
+        if total_bytes > max_decompressed_bytes {
+            drop(out_file);
+            let _ = fs::remove_file(&dest);
+            return Err(CliError::Usage(format!(
+                "refusing tar archive exceeding maximum decompressed size ({max_decompressed_bytes} bytes)"
+            )));
+        }
+        out_file.flush()?;
+        drop(out_file);
+
+        #[cfg(unix)]
+        if let Some(mode) = entry_mode {
+            use std::os::unix::fs::PermissionsExt;
+            // Strip setuid/setgid/sticky bits while preserving standard rwx bits.
+            let safe_mode = mode & 0o777;
+            if safe_mode != 0 {
+                fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode))?;
             }
         }
     }
-    if entry_count == 0 {
-        return Err(CliError::Usage(format!(
-            "refusing empty tar archive '{}'",
-            archive_path.display()
-        )));
-    }
-    Ok(())
-}
 
-fn extract_tar_gz_safe(archive_bytes: &[u8], stage_dir: &Path) -> Result<(), CliError> {
-    fs::create_dir_all(stage_dir)?;
-    let archive_path = stage_dir.join(".archive.tar.gz");
-    fs::write(&archive_path, archive_bytes)?;
-    validate_tar_entries(&archive_path)?;
-    let out = Command::new("tar")
-        .args(["-xzf"])
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(stage_dir)
-        .output()
-        .map_err(|e| CliError::Usage(format!("failed to invoke `tar -xzf`: {e}")))?;
-    let _ = fs::remove_file(&archive_path);
-    if !out.status.success() {
-        return Err(CliError::Usage(format!(
-            "failed to extract archive: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+    if entry_count == 0 {
+        return Err(CliError::Usage("refusing empty tar archive".into()));
     }
     Ok(())
 }
@@ -1567,13 +1670,25 @@ fn install_binary_atomically(src_bin: &Path, dest_bin: &Path) -> Result<(), CliE
         fs::create_dir_all(parent)?;
     }
     let tmp_dest = dest_bin.with_file_name(format!("fireclick.new.{}", std::process::id()));
-    fs::copy(src_bin, &tmp_dest)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
+    let copy_res = (|| -> Result<(), CliError> {
+        fs::copy(src_bin, &tmp_dest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
+        }
+        let f = fs::File::open(&tmp_dest)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(err);
     }
-    fs::rename(&tmp_dest, dest_bin)?;
+    if let Err(err) = fs::rename(&tmp_dest, dest_bin) {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -2048,22 +2163,29 @@ fn reconcile_pi(paths: &HostPaths, plugin_root: &Path) -> Result<UpdateActionRes
     })
 }
 
-struct TempDirCleanup(PathBuf);
+struct TempDirCleanup {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl TempDirCleanup {
     fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for TempDirCleanup {
     fn drop(&mut self) {
-        if self.0.exists() {
-            let _ = fs::remove_dir_all(&self.0);
+        if self.armed && self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
@@ -2102,13 +2224,17 @@ enum PreparedPlugins {
 
 fn recycle_captured_mcp_processes(procs: &[CapturedMcpProcess]) -> usize {
     let mut signaled = 0usize;
+    let kill_bin = if cfg!(unix) { "/bin/kill" } else { "kill" };
     for proc_info in procs {
         // Guard against PID reuse between pre-replacement capture and SIGTERM delivery using
-        // exact native NUL-delimited argv comparison (never flattened ps display text).
+        // both kernel executable path and exact native NUL-delimited argv comparison.
+        if verified_process_exe(proc_info.pid).as_deref() != Some(proc_info.exe.as_path()) {
+            continue;
+        }
         if verified_process_argv(proc_info.pid).as_deref() != Some(proc_info.argv.as_slice()) {
             continue;
         }
-        let status = Command::new("kill")
+        let status = Command::new(kill_bin)
             .args(["-TERM", &proc_info.pid.to_string()])
             .status();
         if status.is_ok_and(|s| s.success()) {
@@ -2462,8 +2588,12 @@ pub fn run_update(paths: &HostPaths, opts: &UpdateOptions) -> Result<UpdateRepor
             });
             plugins_updated = true;
         }
-        PreparedPlugins::Ready { stage_dir, detail } => {
+        PreparedPlugins::Ready {
+            mut stage_dir,
+            detail,
+        } => {
             swap_directory_atomically(stage_dir.path(), &staged_dir)?;
+            stage_dir.disarm();
             plugins_updated = true;
             actions.push(UpdateActionResult {
                 target: "plugins".to_string(),
@@ -3150,6 +3280,126 @@ mod tests {
         assert!(
             !stage_dir.exists(),
             "TempDirCleanup must remove binary snapshot directory on drop"
+        );
+    }
+
+    fn build_gz_tar(
+        build_entries: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>),
+    ) -> Vec<u8> {
+        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        build_entries(&mut builder);
+        let enc = builder.into_inner().expect("finish tar");
+        enc.finish().expect("finish gz")
+    }
+
+    #[test]
+    fn extract_tar_gz_safe_accepts_valid_archive_and_strips_suid_bits() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let archive = build_gz_tar(|b| {
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_cksum();
+            b.append_data(&mut dir_hdr, "sub", io::empty())
+                .expect("dir");
+
+            let body = b"#!/bin/sh\necho ok\n";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(body.len() as u64);
+            file_hdr.set_mode(0o4755);
+            file_hdr.set_cksum();
+            b.append_data(&mut file_hdr, "sub/fireclick", &body[..])
+                .expect("file");
+        });
+
+        let out = tmp.path().join("stage");
+        extract_tar_gz_safe(&archive, &out).expect("valid tar should extract");
+        let extracted = out.join("sub/fireclick");
+        assert!(extracted.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&extracted).expect("meta").permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o755, "setuid bit must be stripped");
+        }
+    }
+
+    #[test]
+    fn extract_tar_gz_safe_rejects_symlinks_traversal_empty_and_oversized() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Symlink entry must be rejected.
+        let sym_tar = build_gz_tar(|b| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_cksum();
+            b.append_link(&mut hdr, "evil-link", "/etc/passwd")
+                .expect("symlink");
+        });
+        assert!(
+            extract_tar_gz_safe(&sym_tar, &tmp.path().join("s1")).is_err(),
+            "symlink tar entry must be rejected"
+        );
+
+        // 2. Hardlink entry must be rejected.
+        let hard_tar = build_gz_tar(|b| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_cksum();
+            b.append_link(&mut hdr, "hard-link", "other")
+                .expect("hardlink");
+        });
+        assert!(
+            extract_tar_gz_safe(&hard_tar, &tmp.path().join("s2")).is_err(),
+            "hardlink tar entry must be rejected"
+        );
+
+        // 3. Parent directory traversal must be rejected (build raw header bypassing Builder::append check).
+        let trav_tar = build_gz_tar(|b| {
+            let body = b"pwned";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(body.len() as u64);
+            let path_bytes = b"../escape.txt";
+            hdr.as_gnu_mut().expect("gnu").name[..path_bytes.len()].copy_from_slice(path_bytes);
+            hdr.set_cksum();
+            let raw_hdr = hdr.as_bytes().to_vec();
+            let inner = b.get_mut();
+            inner.write_all(&raw_hdr).expect("hdr");
+            let mut padded = vec![0u8; 512];
+            padded[..body.len()].copy_from_slice(body);
+            inner.write_all(&padded).expect("body");
+        });
+        assert!(
+            extract_tar_gz_safe(&trav_tar, &tmp.path().join("s3")).is_err(),
+            "../ traversal entry must be rejected"
+        );
+
+        // 4. Empty archive must be rejected.
+        let empty_tar = build_gz_tar(|_| {});
+        assert!(
+            extract_tar_gz_safe(&empty_tar, &tmp.path().join("s4")).is_err(),
+            "empty tar archive must be rejected"
+        );
+
+        // 5. Decompressed byte cap must be enforced cleanly.
+        let big_tar = build_gz_tar(|b| {
+            let body = vec![b'A'; 2048];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(body.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "big.bin", &body[..]).expect("big");
+        });
+        assert!(
+            extract_tar_gz_safe_with_limits(&big_tar, &tmp.path().join("s5"), 16, 1024).is_err(),
+            "archive exceeding decompressed byte limit must be rejected"
         );
     }
 }

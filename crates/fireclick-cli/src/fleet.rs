@@ -543,8 +543,23 @@ pub fn build_peer_launch_argv(
             }
             argv
         }
-        "claude" => {
+        "claude" | "claude-code" | "claudecode" => {
             let mut argv = vec!["claude".to_string()];
+            if !model_arg.is_empty() {
+                argv.push("--model".to_string());
+                argv.push(model_arg.to_string());
+            }
+            if !effort.is_empty() {
+                argv.push("--effort".to_string());
+                argv.push(effort.to_string());
+            }
+            if !prompt.trim().is_empty() {
+                argv.push(prompt.to_string());
+            }
+            argv
+        }
+        "agy" | "antigravity" => {
+            let mut argv = vec!["agy".to_string()];
             if !model_arg.is_empty() {
                 argv.push("--model".to_string());
                 argv.push(model_arg.to_string());
@@ -606,18 +621,68 @@ pub fn build_peer_launch_argv(
     }
 }
 
-fn find_binary_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+fn find_binary_in_search_path(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in env::split_paths(path_var) {
         let cand = dir.join(name);
-        if cand.is_file() {
-            return Some(cand);
+        if !cand.is_file() {
+            continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let Ok(meta) = fs::metadata(&cand) else {
+                continue;
+            };
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(cand);
     }
     None
 }
 
-fn ensure_peer_worktree(cwd: &Path, peer_id: &str) -> Result<PathBuf, CliError> {
+fn find_binary_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    find_binary_in_search_path(name, &path_var)
+}
+
+struct PeerWorktree {
+    path: PathBuf,
+    repo_root: PathBuf,
+    branch: String,
+    created: bool,
+    created_branch: bool,
+}
+
+fn cleanup_peer_worktree(repo_root: &Path, wt_dir: &Path, branch_to_delete: Option<&str>) {
+    let _ = Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "worktree",
+            "remove",
+            "--force",
+            &wt_dir.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Some(branch) = branch_to_delete {
+        let _ = Command::new("git")
+            .args(["-C", &repo_root.to_string_lossy(), "branch", "-D", branch])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy(), "worktree", "prune"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn ensure_peer_worktree(cwd: &Path, peer_id: &str) -> Result<PeerWorktree, CliError> {
     let top_out = Command::new("git")
         .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
         .stdout(Stdio::piped())
@@ -636,10 +701,22 @@ fn ensure_peer_worktree(cwd: &Path, peer_id: &str) -> Result<PathBuf, CliError> 
         .unwrap_or("repo");
     let parent = repo_root.parent().unwrap_or(&repo_root);
     let wt_dir = parent.join(format!("{repo_name}-{peer_id}"));
-    if wt_dir.is_dir() {
-        return Ok(wt_dir);
-    }
     let branch = format!("fleet/{peer_id}");
+    if wt_dir.exists() {
+        if wt_dir.join(".git").exists() {
+            return Ok(PeerWorktree {
+                path: wt_dir,
+                repo_root,
+                branch,
+                created: false,
+                created_branch: false,
+            });
+        }
+        return Err(CliError::Usage(format!(
+            "worktree path '{}' exists without a .git marker; remove or rename it before spawning '{peer_id}'",
+            wt_dir.display()
+        )));
+    }
     let add_out = Command::new("git")
         .args([
             "-C",
@@ -673,8 +750,21 @@ fn ensure_peer_worktree(cwd: &Path, peer_id: &str) -> Result<PathBuf, CliError> 
                 String::from_utf8_lossy(&add_existing.stderr).trim()
             )));
         }
+        return Ok(PeerWorktree {
+            path: wt_dir,
+            repo_root,
+            branch,
+            created: true,
+            created_branch: false,
+        });
     }
-    Ok(wt_dir)
+    Ok(PeerWorktree {
+        path: wt_dir,
+        repo_root,
+        branch,
+        created: true,
+        created_branch: true,
+    })
 }
 
 fn apply_fleet_route_recommendation(
@@ -801,10 +891,13 @@ pub fn spawn_peer(
         }
     }
 
-    let (effective_cwd, worktree_str) = if input.worktree && !input.dry_run {
-        let wt = ensure_peer_worktree(&input.cwd, &peer_id)?;
-        let wt_s = wt.display().to_string();
-        (wt, wt_s)
+    let created_wt = if input.worktree && !input.dry_run {
+        Some(ensure_peer_worktree(&input.cwd, &peer_id)?)
+    } else {
+        None
+    };
+    let (effective_cwd, worktree_str) = if let Some(ref wt) = created_wt {
+        (wt.path.clone(), wt.path.display().to_string())
     } else {
         (input.cwd.clone(), String::new())
     };
@@ -820,7 +913,7 @@ pub fn spawn_peer(
     let mut rex_window_id = String::new();
     let mut rex_block_id = String::new();
     let mut launched_via = "dry-run".to_string();
-    let mut rex_warning: Option<String> = None;
+    let rex_warning: Option<String> = None;
 
     if !input.dry_run
         && !input.no_rex
@@ -885,23 +978,33 @@ pub fn spawn_peer(
                 };
             }
             Ok(out) => {
-                rex_warning = Some(format!(
+                if let Some(ref wt) = created_wt
+                    && wt.created
+                {
+                    let branch_del = wt.created_branch.then_some(wt.branch.as_str());
+                    cleanup_peer_worktree(&wt.repo_root, &wt.path, branch_del);
+                }
+                return Err(CliError::Usage(format!(
                     "rex spawn returned status {:?}: {}",
                     out.status.code(),
                     String::from_utf8_lossy(&out.stderr).trim()
-                ));
-                launched_via = "registered-only".to_string();
+                )));
             }
             Err(e) => {
-                rex_warning = Some(format!("failed to execute rex: {e}"));
-                launched_via = "registered-only".to_string();
+                if let Some(ref wt) = created_wt
+                    && wt.created
+                {
+                    let branch_del = wt.created_branch.then_some(wt.branch.as_str());
+                    cleanup_peer_worktree(&wt.repo_root, &wt.path, branch_del);
+                }
+                return Err(CliError::Usage(format!("failed to execute rex: {e}")));
             }
         }
     } else if !input.dry_run {
         launched_via = "registered-only".to_string();
     }
 
-    let peer = store.register_peer(&RegisterPeerInput {
+    let peer = match store.register_peer(&RegisterPeerInput {
         peer_id: peer_id.clone(),
         role: if input.role.trim().is_empty() {
             "orchestrator".to_string()
@@ -923,7 +1026,18 @@ pub fn spawn_peer(
             "starting".to_string()
         },
         last_summary: format!("Spawned via {launched_via}"),
-    })?;
+    }) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(ref wt) = created_wt
+                && wt.created
+            {
+                let branch_del = wt.created_branch.then_some(wt.branch.as_str());
+                cleanup_peer_worktree(&wt.repo_root, &wt.path, branch_del);
+            }
+            return Err(err);
+        }
+    };
 
     let msg = store.post_message(&input.director_id, &peer_id, "assign", &input.prompt)?;
     let _ = store.post_message(
@@ -1009,6 +1123,7 @@ pub fn kill_peer(
     let existing = store.get_peer(peer_id)?;
     let mut rex_closed = false;
     let mut worktree_removed = false;
+    let mut branch_removed = false;
 
     if let Some(ref peer) = existing {
         let _ = store.mark_killed(&peer.peer_id, reason)?;
@@ -1027,12 +1142,53 @@ pub fn kill_peer(
         }
         if remove_worktree && !peer.worktree.is_empty() {
             let wt_path = Path::new(&peer.worktree);
-            if wt_path.is_dir()
-                && let Ok(st) = Command::new("git")
-                    .args(["worktree", "remove", "--force", &peer.worktree])
-                    .status()
-            {
-                worktree_removed = st.success();
+            if wt_path.is_dir() {
+                let common_git_dir = Command::new("git")
+                    .args([
+                        "-C",
+                        &peer.worktree,
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-common-dir",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+                let st = if let Some(ref gd) = common_git_dir {
+                    Command::new("git")
+                        .arg("--git-dir")
+                        .arg(gd)
+                        .args(["worktree", "remove", "--force", &peer.worktree])
+                        .status()
+                } else {
+                    Command::new("git")
+                        .args(["worktree", "remove", "--force", &peer.worktree])
+                        .status()
+                };
+                if st.is_ok_and(|s| s.success()) {
+                    worktree_removed = true;
+                }
+                if let Some(ref gd) = common_git_dir {
+                    let _ = Command::new("git")
+                        .arg("--git-dir")
+                        .arg(gd)
+                        .args(["worktree", "prune"])
+                        .status();
+                    let fleet_branch = format!("fleet/{}", peer.peer_id);
+                    if let Ok(bst) = Command::new("git")
+                        .arg("--git-dir")
+                        .arg(gd)
+                        .args(["branch", "-D", &fleet_branch])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                    {
+                        branch_removed = bst.success();
+                    }
+                }
             }
         }
     }
@@ -1043,6 +1199,7 @@ pub fn kill_peer(
         "status": "killed",
         "rex_closed": rex_closed,
         "worktree_removed": worktree_removed,
+        "branch_removed": branch_removed,
     }))
 }
 
@@ -1228,6 +1385,50 @@ mod tests {
                 "Audit OAuth"
             ]
         );
+        let claude_alias =
+            build_peer_launch_argv("claude-code", "claude-sonnet-5-6", "high", "p1", "Review");
+        assert_eq!(
+            claude_alias,
+            vec![
+                "claude",
+                "--model",
+                "claude-sonnet-5-6",
+                "--effort",
+                "high",
+                "Review"
+            ]
+        );
+        let agy_alias =
+            build_peer_launch_argv("antigravity", "gemini-4-neon", "medium", "p2", "Analyze");
+        assert_eq!(
+            agy_alias,
+            vec![
+                "agy",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "medium",
+                "Analyze"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_binary_in_path_skips_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir");
+        let non_exec = bin_dir.join("fc-dummy-tool");
+        fs::write(&non_exec, "#!/bin/sh\necho hi\n").expect("write");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let missed = find_binary_in_search_path("fc-dummy-tool", bin_dir.as_os_str());
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let found = find_binary_in_search_path("fc-dummy-tool", bin_dir.as_os_str());
+        assert!(missed.is_none(), "non-executable file must be skipped");
+        assert_eq!(found, Some(non_exec));
     }
 
     #[test]
