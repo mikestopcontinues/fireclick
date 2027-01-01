@@ -2250,7 +2250,6 @@ fn run_sessions_command(
             as_json,
             SkillOp::SessionsList {
                 harness,
-                model: None,
                 since,
                 until,
                 limit,

@@ -1343,12 +1343,10 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     case "fc_sessions_list": {
       const args = ["sessions", "list", "--json"];
       const harness = strParam(params, "harness");
-      const model = strParam(params, "model");
       const since = strParam(params, "since");
       const until = strParam(params, "until");
       const limit = numParam(params, "limit");
       if (harness !== undefined) args.push("--harness", harness);
-      if (model !== undefined) args.push("--model", model);
       if (since !== undefined) args.push("--since", since);
       if (until !== undefined) args.push("--until", until);
       if (limit !== undefined) args.push("--limit", String(Math.trunc(limit)));

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-struct SecretPatterns {
+struct CoreTokenPatterns {
     pem_block: Regex,
     pem_unclosed: Regex,
     openrouter: Regex,
@@ -13,16 +13,10 @@ struct SecretPatterns {
     xai: Regex,
     aws: Regex,
     sk_api: Regex,
-    auth_header: Regex,
-    api_key_header: Regex,
-    url_basic_auth: Regex,
-    url_query_secret: Regex,
-    env_assign: Regex,
-    kv_secret_assign: Regex,
 }
 
-static PATTERNS: LazyLock<Option<SecretPatterns>> = LazyLock::new(|| {
-    Some(SecretPatterns {
+static CORE_TOKEN_PATTERNS: LazyLock<Option<CoreTokenPatterns>> = LazyLock::new(|| {
+    Some(CoreTokenPatterns {
         pem_block: Regex::new(
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         )
@@ -35,24 +29,110 @@ static PATTERNS: LazyLock<Option<SecretPatterns>> = LazyLock::new(|| {
         xai: Regex::new(r"xai-[A-Za-z0-9_\-]{16,}").ok()?,
         aws: Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").ok()?,
         sk_api: Regex::new(r"sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}").ok()?,
-        auth_header: Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{16,}").ok()?,
-        api_key_header: Regex::new(r#"(?i)\b(x-goog-api-key|x-api-key)(\s*:\s*)([^\s"',;\}]+)"#)
-            .ok()?,
-        url_basic_auth: Regex::new(r"(https?://)([^/\s:@]+):([^/\s@]+)@").ok()?,
-        url_query_secret: Regex::new(
-            r#"(?i)([?&](?:key|api_key|apikey|token|access_token|secret)=)([^&\s"'<>]+)"#,
-        )
-        .ok()?,
-        env_assign: Regex::new(
-            r#"\b([A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_TOKEN))(\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'"\r\n]+))"#,
-        )
-        .ok()?,
-        kv_secret_assign: Regex::new(
-            r#"(?i)(?:("(?:api_key|apikey|api-key|secret|access_token|client_secret|password)"|\b(?:api_key|apikey|password|client_secret))(\s*[:=]\s*)(?:(\[REDACTED:[A-Z0-9_]+\])|"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'",\}\]\r\n]+)))"#,
-        )
-        .ok()?,
     })
 });
+
+static AUTH_HEADER_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\b([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc])\s+[A-Za-z0-9._\-+/=]{16,}").ok()
+});
+
+static API_KEY_HEADER_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)\b(x-goog-api-key|x-api-key)(\s*:\s*)([^\s"',;\}]+)"#).ok());
+
+static URL_BASIC_AUTH_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(https?://)([^/\s:@]+):([^/\s@]+)@").ok());
+
+static URL_QUERY_SECRET_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([?&](?:key|api_key|apikey|token|access_token|secret)=)([^&\s"'<>]+)"#).ok()
+});
+
+static ENV_ASSIGN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"\b([A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_TOKEN))(\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'"\r\n]+))"#,
+    )
+    .ok()
+});
+
+static KV_SECRET_ASSIGN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:("(?:api_key|apikey|api-key|secret|access_token|client_secret|password)"|\b(?:api_key|apikey|password|client_secret))(\s*[:=]\s*)(?:(\[REDACTED:[A-Z0-9_]+\])|"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s#'",\}\]\r\n]+)))"#,
+    )
+    .ok()
+});
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let bytes = haystack.as_bytes();
+    if needle_lower.is_empty() || bytes.len() < needle_lower.len() {
+        return false;
+    }
+    bytes
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn contains_slug_bounded_prefix(haystack: &str, prefix: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(prefix) {
+        let idx = offset + rel;
+        let prev_is_slug = idx > 0 && is_slug_neighbor_char(char::from(bytes[idx - 1]));
+        if !prev_is_slug {
+            return true;
+        }
+        offset = idx + prefix.len();
+    }
+    false
+}
+
+fn may_contain_prefixed_token(s: &str) -> bool {
+    s.contains("-----BEGIN")
+        || contains_slug_bounded_prefix(s, "sk-")
+        || contains_slug_bounded_prefix(s, "AIza")
+        || contains_slug_bounded_prefix(s, "ghp_")
+        || contains_slug_bounded_prefix(s, "gho_")
+        || contains_slug_bounded_prefix(s, "ghu_")
+        || contains_slug_bounded_prefix(s, "ghs_")
+        || contains_slug_bounded_prefix(s, "ghr_")
+        || contains_slug_bounded_prefix(s, "github_pat_")
+        || contains_slug_bounded_prefix(s, "xai-")
+        || contains_slug_bounded_prefix(s, "AKIA")
+        || contains_slug_bounded_prefix(s, "ASIA")
+}
+
+fn may_contain_auth_header(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.windows(6).any(|w| {
+        w.eq_ignore_ascii_case(b"bearer")
+            || (w[..5].eq_ignore_ascii_case(b"basic") && w[5].is_ascii_whitespace())
+    })
+}
+
+fn may_contain_api_key_header(s: &str) -> bool {
+    s.contains(':')
+        && (contains_ascii_icase(s, b"x-api-key") || contains_ascii_icase(s, b"x-goog-api-key"))
+}
+
+fn may_contain_url_basic_auth(s: &str) -> bool {
+    s.contains("://") && s.contains('@')
+}
+
+fn may_contain_url_query_secret(s: &str) -> bool {
+    (s.contains('?') || s.contains('&')) && s.contains('=')
+}
+
+fn may_contain_env_assign(s: &str) -> bool {
+    s.contains('=') && (s.contains("_API_KEY") || s.contains("_SECRET") || s.contains("_TOKEN"))
+}
+
+fn may_contain_kv_secret(s: &str) -> bool {
+    (s.contains(':') || s.contains('='))
+        && (contains_ascii_icase(s, b"api_key")
+            || contains_ascii_icase(s, b"apikey")
+            || contains_ascii_icase(s, b"api-key")
+            || contains_ascii_icase(s, b"secret")
+            || contains_ascii_icase(s, b"access_token")
+            || contains_ascii_icase(s, b"password"))
+}
 
 const fn is_slug_neighbor_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
@@ -135,115 +215,148 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
     if input.is_empty() {
         return Cow::Borrowed("");
     }
-    let Some(p) = PATTERNS.as_ref() else {
-        return Cow::Borrowed(input);
-    };
 
-    let out = Cow::Borrowed(input);
-    let out = apply_regex_cow(out, &p.pem_block, "[REDACTED:PRIVATE_KEY]");
-    let out = apply_regex_cow(out, &p.pem_unclosed, "[REDACTED:PRIVATE_KEY]");
-    let out = replace_slug_bounded(out, &p.openrouter, "[REDACTED:OPENROUTER_KEY]", |_| true);
-    let out = replace_slug_bounded(out, &p.google_api, "[REDACTED:GOOGLE_API_KEY]", |_| true);
-    let out = replace_slug_bounded(out, &p.github_classic, "[REDACTED:GITHUB_TOKEN]", |_| true);
-    let out = replace_slug_bounded(out, &p.github_pat, "[REDACTED:GITHUB_TOKEN]", |_| true);
-    let out = replace_slug_bounded(out, &p.xai, "[REDACTED:XAI_KEY]", is_plausible_xai_secret);
-    let out = apply_regex_cow(out, &p.aws, "[REDACTED:AWS_KEY]");
-    let out = replace_slug_bounded(out, &p.sk_api, "[REDACTED:API_KEY]", is_plausible_sk_secret);
-    let out = match p.auth_header.replace_all(&out, |caps: &Captures<'_>| {
-        let scheme = caps.get(1).map_or("Bearer", |m| m.as_str());
-        if scheme.eq_ignore_ascii_case("basic") {
-            format!("{scheme} [REDACTED:BASIC_AUTH]")
-        } else {
-            format!("{scheme} [REDACTED:BEARER_TOKEN]")
-        }
-    }) {
-        Cow::Borrowed(_) => out,
-        Cow::Owned(s) => Cow::Owned(s),
-    };
-    let out = match p.api_key_header.replace_all(&out, |caps: &Captures<'_>| {
-        let hdr = caps.get(1).map_or("", |m| m.as_str());
-        let sep = caps.get(2).map_or(": ", |m| m.as_str());
-        let val = caps.get(3).map_or("", |m| m.as_str());
-        if val.starts_with("[REDACTED:") && val.ends_with(']') {
-            format!("{hdr}{sep}{val}")
-        } else {
-            format!("{hdr}{sep}[REDACTED:API_KEY_HEADER]")
-        }
-    }) {
-        Cow::Borrowed(_) => out,
-        Cow::Owned(s) => Cow::Owned(s),
-    };
-    let out = apply_regex_cow(
-        out,
-        &p.url_basic_auth,
-        "${1}[REDACTED:URL_USER]:[REDACTED:URL_PASS]@",
-    );
-    let out = match p.url_query_secret.replace_all(&out, |caps: &Captures<'_>| {
-        let prefix = caps.get(1).map_or("", |m| m.as_str());
-        let val = caps.get(2).map_or("", |m| m.as_str());
-        if val.starts_with("[REDACTED:") && val.ends_with(']') {
-            format!("{prefix}{val}")
-        } else {
-            format!("{prefix}[REDACTED:QUERY_SECRET]")
-        }
-    }) {
-        Cow::Borrowed(_) => out,
-        Cow::Owned(s) => Cow::Owned(s),
-    };
+    let mut out = Cow::Borrowed(input);
 
-    let out = match p.env_assign.replace_all(&out, |caps: &Captures<'_>| {
-        let key = caps.get(1).map_or("", |m| m.as_str());
-        let eq = caps.get(2).map_or("=", |m| m.as_str());
-        let val = caps
-            .get(3)
-            .or_else(|| caps.get(4))
-            .or_else(|| caps.get(5))
-            .map_or("", |m| m.as_str());
-
-        if val.is_empty() || val.starts_with('$') {
-            caps.get(0).map_or("", |m| m.as_str()).to_string()
-        } else if val.starts_with("[REDACTED:") && val.ends_with(']') {
-            format!("{key}{eq}{val}")
-        } else {
-            format!("{key}{eq}[REDACTED:ENV_SECRET]")
-        }
-    }) {
-        Cow::Borrowed(_) => out,
-        Cow::Owned(s) => Cow::Owned(s),
-    };
-
-    match p.kv_secret_assign.replace_all(&out, |caps: &Captures<'_>| {
-        if caps.get(3).is_some() {
-            return caps.get(0).map_or("", |m| m.as_str()).to_string();
-        }
-        let key = caps.get(1).map_or("", |m| m.as_str());
-        let sep = caps.get(2).map_or("=", |m| m.as_str());
-        let val = caps
-            .get(4)
-            .or_else(|| caps.get(5))
-            .or_else(|| caps.get(6))
-            .map_or("", |m| m.as_str());
-
-        if val.is_empty()
-            || val.starts_with('$')
-            || matches!(
-                val,
-                "true" | "false" | "null" | "None" | "none" | "env" | "keychain"
-            )
-            || (val.starts_with("[REDACTED:") && val.ends_with(']'))
-        {
-            caps.get(0).map_or("", |m| m.as_str()).to_string()
-        } else if caps.get(4).is_some() {
-            format!(r#"{key}{sep}"[REDACTED:SECRET]""#)
-        } else if caps.get(5).is_some() {
-            format!("{key}{sep}'[REDACTED:SECRET]'")
-        } else {
-            format!("{key}{sep}[REDACTED:SECRET]")
-        }
-    }) {
-        Cow::Borrowed(_) => out,
-        Cow::Owned(s) => Cow::Owned(s),
+    if may_contain_prefixed_token(&out)
+        && let Some(p) = CORE_TOKEN_PATTERNS.as_ref()
+    {
+        out = apply_regex_cow(out, &p.pem_block, "[REDACTED:PRIVATE_KEY]");
+        out = apply_regex_cow(out, &p.pem_unclosed, "[REDACTED:PRIVATE_KEY]");
+        out = replace_slug_bounded(out, &p.openrouter, "[REDACTED:OPENROUTER_KEY]", |_| true);
+        out = replace_slug_bounded(out, &p.google_api, "[REDACTED:GOOGLE_API_KEY]", |_| true);
+        out = replace_slug_bounded(out, &p.github_classic, "[REDACTED:GITHUB_TOKEN]", |_| true);
+        out = replace_slug_bounded(out, &p.github_pat, "[REDACTED:GITHUB_TOKEN]", |_| true);
+        out = replace_slug_bounded(out, &p.xai, "[REDACTED:XAI_KEY]", is_plausible_xai_secret);
+        out = apply_regex_cow(out, &p.aws, "[REDACTED:AWS_KEY]");
+        out = replace_slug_bounded(out, &p.sk_api, "[REDACTED:API_KEY]", is_plausible_sk_secret);
     }
+
+    if may_contain_auth_header(&out)
+        && let Some(re) = AUTH_HEADER_PATTERN.as_ref()
+        && re.is_match(&out)
+    {
+        out = match re.replace_all(&out, |caps: &Captures<'_>| {
+            let scheme = caps.get(1).map_or("Bearer", |m| m.as_str());
+            if scheme.eq_ignore_ascii_case("basic") {
+                format!("{scheme} [REDACTED:BASIC_AUTH]")
+            } else {
+                format!("{scheme} [REDACTED:BEARER_TOKEN]")
+            }
+        }) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+    }
+
+    if may_contain_api_key_header(&out)
+        && let Some(re) = API_KEY_HEADER_PATTERN.as_ref()
+        && re.is_match(&out)
+    {
+        out = match re.replace_all(&out, |caps: &Captures<'_>| {
+            let hdr = caps.get(1).map_or("", |m| m.as_str());
+            let sep = caps.get(2).map_or(": ", |m| m.as_str());
+            let val = caps.get(3).map_or("", |m| m.as_str());
+            if val.starts_with("[REDACTED:") && val.ends_with(']') {
+                format!("{hdr}{sep}{val}")
+            } else {
+                format!("{hdr}{sep}[REDACTED:API_KEY_HEADER]")
+            }
+        }) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+    }
+
+    if may_contain_url_basic_auth(&out)
+        && let Some(re) = URL_BASIC_AUTH_PATTERN.as_ref()
+    {
+        out = apply_regex_cow(out, re, "${1}[REDACTED:URL_USER]:[REDACTED:URL_PASS]@");
+    }
+
+    if may_contain_url_query_secret(&out)
+        && let Some(re) = URL_QUERY_SECRET_PATTERN.as_ref()
+        && re.is_match(&out)
+    {
+        out = match re.replace_all(&out, |caps: &Captures<'_>| {
+            let prefix = caps.get(1).map_or("", |m| m.as_str());
+            let val = caps.get(2).map_or("", |m| m.as_str());
+            if val.starts_with("[REDACTED:") && val.ends_with(']') {
+                format!("{prefix}{val}")
+            } else {
+                format!("{prefix}[REDACTED:QUERY_SECRET]")
+            }
+        }) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+    }
+
+    if may_contain_env_assign(&out)
+        && let Some(re) = ENV_ASSIGN_PATTERN.as_ref()
+        && re.is_match(&out)
+    {
+        out = match re.replace_all(&out, |caps: &Captures<'_>| {
+            let key = caps.get(1).map_or("", |m| m.as_str());
+            let eq = caps.get(2).map_or("=", |m| m.as_str());
+            let val = caps
+                .get(3)
+                .or_else(|| caps.get(4))
+                .or_else(|| caps.get(5))
+                .map_or("", |m| m.as_str());
+
+            if val.is_empty() || val.starts_with('$') {
+                caps.get(0).map_or("", |m| m.as_str()).to_string()
+            } else if val.starts_with("[REDACTED:") && val.ends_with(']') {
+                format!("{key}{eq}{val}")
+            } else {
+                format!("{key}{eq}[REDACTED:ENV_SECRET]")
+            }
+        }) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+    }
+
+    if may_contain_kv_secret(&out)
+        && let Some(re) = KV_SECRET_ASSIGN_PATTERN.as_ref()
+        && re.is_match(&out)
+    {
+        out = match re.replace_all(&out, |caps: &Captures<'_>| {
+            if caps.get(3).is_some() {
+                return caps.get(0).map_or("", |m| m.as_str()).to_string();
+            }
+            let key = caps.get(1).map_or("", |m| m.as_str());
+            let sep = caps.get(2).map_or("=", |m| m.as_str());
+            let val = caps
+                .get(4)
+                .or_else(|| caps.get(5))
+                .or_else(|| caps.get(6))
+                .map_or("", |m| m.as_str());
+
+            if val.is_empty()
+                || val.starts_with('$')
+                || matches!(
+                    val,
+                    "true" | "false" | "null" | "None" | "none" | "env" | "keychain"
+                )
+                || (val.starts_with("[REDACTED:") && val.ends_with(']'))
+            {
+                caps.get(0).map_or("", |m| m.as_str()).to_string()
+            } else if caps.get(4).is_some() {
+                format!(r#"{key}{sep}"[REDACTED:SECRET]""#)
+            } else if caps.get(5).is_some() {
+                format!("{key}{sep}'[REDACTED:SECRET]'")
+            } else {
+                format!("{key}{sep}[REDACTED:SECRET]")
+            }
+        }) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+    }
+
+    out
 }
 
 /// Deterministically redacts secret tokens, private keys, and `.env`-style secret assignments.

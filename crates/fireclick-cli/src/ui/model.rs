@@ -984,7 +984,6 @@ impl InspectorSource for RemoteInspectorSource {
                 &ctx,
                 SkillOp::SessionsList {
                     harness: None,
-                    model: None,
                     since: None,
                     until: None,
                     limit: 100,

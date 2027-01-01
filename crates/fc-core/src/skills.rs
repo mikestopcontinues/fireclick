@@ -954,8 +954,9 @@ impl SkillCatalogStore {
         let now = next_timestamp_rfc3339();
 
         for item in &scanned {
-            if let Some((fp, src, root, _hash, name_lower)) =
-                existing_meta.get(&item.canonical_path)
+            if !force_watermark
+                && let Some((fp, src, root, _hash, name_lower)) =
+                    existing_meta.get(&item.canonical_path)
                 && fp == &item.stat_fingerprint
                 && src == item.source_kind.as_str()
                 && root == &item.catalog_root

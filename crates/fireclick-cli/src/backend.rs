@@ -1910,7 +1910,6 @@ fn execute_local_op_inner(
 
         SkillOp::SessionsList {
             harness,
-            model: _,
             since,
             until,
             limit,

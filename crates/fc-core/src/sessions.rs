@@ -3626,6 +3626,11 @@ fn classify_turn_episode(
     let strict_gate = uplevel_signal_gate_active();
     if trimmed.is_empty()
         || trimmed.contains("<SYSTEM_MESSAGE>")
+        || trimmed.contains("[fc_l2_episode]")
+        || trimmed.contains("[fc_guardrail]")
+        || trimmed.contains("[fc_anchor_drift]")
+        || trimmed.contains("# Knowledge Brief")
+        || trimmed.contains("## Post-Compaction Hot-Resume Capsule")
         || trimmed.contains("\"isError\":false")
         || trimmed.contains("\"isError\": false")
         || (strict_gate
@@ -4577,5 +4582,23 @@ mod tests {
         );
         assert_eq!(eps[0].session_id, "sess-historical");
         Ok(())
+    }
+
+    #[test]
+    fn classify_turn_episode_ignores_injected_fireclick_notices() {
+        let echo = "[fc_l2_episode] Prior unresolved failure on `main.rs` (@ s1#t3): Error: boom";
+        assert!(
+            classify_turn_episode("tool", Some("grep"), echo, false).is_none(),
+            "injected [fc_l2_episode] reminders must never recurse into new failure episodes"
+        );
+        let guard = "[fc_guardrail] Blocked edit: Error: violation";
+        assert!(classify_turn_episode("assistant", None, guard, false).is_none());
+        let drift = "[fc_anchor_drift] Entry drifted: Error: mismatch";
+        assert!(classify_turn_episode("assistant", None, drift, false).is_none());
+        assert!(
+            classify_turn_episode("tool", Some("bash"), "Error: real build failure", false)
+                .is_some(),
+            "positive control: genuine tool failure must still classify as an episode"
+        );
     }
 }
