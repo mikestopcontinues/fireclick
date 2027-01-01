@@ -8672,11 +8672,12 @@ impl AppRuntime {
         heading: Option<&str>,
         max_chars: Option<usize>,
     ) -> Result<DocsNoteView, CliError> {
-        let view = self.store.read_docs_note(
+        let view = self.store.read_docs_note_with_excludes(
             &self.config.workspace.workspace_root,
             rel_path,
             heading,
             max_chars,
+            &self.config.docs.exclude_dirs,
         )?;
         Ok(view)
     }

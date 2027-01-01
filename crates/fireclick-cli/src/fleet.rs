@@ -510,7 +510,11 @@ fn row_to_message(row: &DbRow) -> DbResult<FleetMessage> {
 }
 
 pub fn sanitize_peer_id(raw: &str) -> Result<String, CliError> {
-    let slug = sanitize_slug(raw.trim());
+    let trimmed = raw.trim();
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err(CliError::Usage(format!("invalid peer identifier '{raw}'")));
+    }
+    let slug = sanitize_slug(trimmed);
     if slug.is_empty() {
         return Err(CliError::Usage(format!("invalid peer identifier '{raw}'")));
     }
@@ -913,7 +917,41 @@ pub fn spawn_peer(
     let mut rex_window_id = String::new();
     let mut rex_block_id = String::new();
     let mut launched_via = "dry-run".to_string();
-    let rex_warning: Option<String> = None;
+    let mut rex_warning: Option<String> = None;
+    let role_value = if input.role.trim().is_empty() {
+        "orchestrator".to_string()
+    } else {
+        input.role.clone()
+    };
+
+    // Register peer in SQLite BEFORE launching Rex so failures before launch roll back cleanly
+    // and an already-running Rex agent's worktree is never deleted out from under it.
+    let mut peer = match store.register_peer(&RegisterPeerInput {
+        peer_id: peer_id.clone(),
+        role: role_value.clone(),
+        harness: desired_harness.clone(),
+        model: chosen_model.clone(),
+        effort: chosen_effort.clone(),
+        cwd: effective_cwd.display().to_string(),
+        worktree: worktree_str.clone(),
+        rex_session_id: String::new(),
+        rex_window_id: String::new(),
+        rex_block_id: String::new(),
+        director_id: input.director_id.clone(),
+        status: "starting".to_string(),
+        last_summary: "Spawning peer".to_string(),
+    }) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(ref wt) = created_wt
+                && wt.created
+            {
+                let branch_del = wt.created_branch.then_some(wt.branch.as_str());
+                cleanup_peer_worktree(&wt.repo_root, &wt.path, branch_del);
+            }
+            return Err(err);
+        }
+    };
 
     if !input.dry_run
         && !input.no_rex
@@ -978,6 +1016,7 @@ pub fn spawn_peer(
                 };
             }
             Ok(out) => {
+                let _ = store.mark_killed(&peer_id, "rex launch failed");
                 if let Some(ref wt) = created_wt
                     && wt.created
                 {
@@ -991,6 +1030,7 @@ pub fn spawn_peer(
                 )));
             }
             Err(e) => {
+                let _ = store.mark_killed(&peer_id, "rex execution failed");
                 if let Some(ref wt) = created_wt
                     && wt.created
                 {
@@ -1004,40 +1044,39 @@ pub fn spawn_peer(
         launched_via = "registered-only".to_string();
     }
 
-    let peer = match store.register_peer(&RegisterPeerInput {
+    let final_status = if launched_via.starts_with("rex-") {
+        "working".to_string()
+    } else {
+        "starting".to_string()
+    };
+    let final_summary = format!("Spawned via {launched_via}");
+    match store.register_peer(&RegisterPeerInput {
         peer_id: peer_id.clone(),
-        role: if input.role.trim().is_empty() {
-            "orchestrator".to_string()
-        } else {
-            input.role.clone()
-        },
+        role: role_value,
         harness: desired_harness,
         model: chosen_model,
         effort: chosen_effort,
         cwd: effective_cwd.display().to_string(),
         worktree: worktree_str,
         rex_session_id: String::new(),
-        rex_window_id,
-        rex_block_id,
+        rex_window_id: rex_window_id.clone(),
+        rex_block_id: rex_block_id.clone(),
         director_id: input.director_id.clone(),
-        status: if launched_via.starts_with("rex-") {
-            "working".to_string()
-        } else {
-            "starting".to_string()
-        },
-        last_summary: format!("Spawned via {launched_via}"),
+        status: final_status.clone(),
+        last_summary: final_summary.clone(),
     }) {
-        Ok(p) => p,
+        Ok(updated) => peer = updated,
         Err(err) => {
-            if let Some(ref wt) = created_wt
-                && wt.created
-            {
-                let branch_del = wt.created_branch.then_some(wt.branch.as_str());
-                cleanup_peer_worktree(&wt.repo_root, &wt.path, branch_del);
-            }
-            return Err(err);
+            // Never delete a running agent's worktree after Rex has already started.
+            peer.rex_window_id = rex_window_id;
+            peer.rex_block_id = rex_block_id;
+            peer.status = final_status;
+            peer.last_summary = final_summary;
+            rex_warning = Some(format!(
+                "peer launched via {launched_via}, but post-launch registry update failed: {err}"
+            ));
         }
-    };
+    }
 
     let msg = store.post_message(&input.director_id, &peer_id, "assign", &input.prompt)?;
     let _ = store.post_message(
@@ -1124,6 +1163,7 @@ pub fn kill_peer(
     let mut rex_closed = false;
     let mut worktree_removed = false;
     let mut branch_removed = false;
+    let mut branch_warning: Option<String> = None;
 
     if let Some(ref peer) = existing {
         let _ = store.mark_killed(&peer.peer_id, reason)?;
@@ -1178,15 +1218,28 @@ pub fn kill_peer(
                         .args(["worktree", "prune"])
                         .status();
                     let fleet_branch = format!("fleet/{}", peer.peer_id);
-                    if let Ok(bst) = Command::new("git")
+                    match Command::new("git")
                         .arg("--git-dir")
                         .arg(gd)
-                        .args(["branch", "-D", &fleet_branch])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
+                        .args(["branch", "-d", &fleet_branch])
+                        .output()
                     {
-                        branch_removed = bst.success();
+                        Ok(bout) if bout.status.success() => {
+                            branch_removed = true;
+                        }
+                        Ok(bout) => {
+                            let stderr = String::from_utf8_lossy(&bout.stderr).trim().to_string();
+                            if !stderr.is_empty() && !stderr.contains("not found") {
+                                branch_warning = Some(format!(
+                                    "kept branch '{fleet_branch}' because safe delete (`git branch -d`) refused: {stderr}"
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            branch_warning = Some(format!(
+                                "could not run `git branch -d {fleet_branch}`: {err}"
+                            ));
+                        }
                     }
                 }
             }
@@ -1200,6 +1253,7 @@ pub fn kill_peer(
         "rex_closed": rex_closed,
         "worktree_removed": worktree_removed,
         "branch_removed": branch_removed,
+        "branch_warning": branch_warning,
     }))
 }
 
@@ -1536,5 +1590,124 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(chosen_model.is_empty());
+    }
+
+    #[test]
+    fn sanitize_peer_id_rejects_empty_and_punctuation_only_inputs() {
+        for bad in ["", "   ", "---", "!!!", "@#$%"] {
+            assert!(
+                sanitize_peer_id(bad).is_err(),
+                "expected Err for invalid peer id '{bad}'"
+            );
+        }
+        assert_eq!(
+            sanitize_peer_id("Auth Refactor 2").expect("valid"),
+            "auth-refactor-2"
+        );
+    }
+
+    #[test]
+    fn kill_peer_preserves_unmerged_branch_and_deletes_merged_branch() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fc_home = FireclickHome::from_path(tmp.path().join("fc-home"));
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("git command");
+            assert!(st.success(), "git {args:?} failed in {}", cwd.display());
+        };
+
+        run_git(&repo, &["init", "-b", "master"]);
+        fs::write(repo.join("README.md"), "base\n").expect("write readme");
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        let store = FleetStore::open(&fc_home).expect("open store");
+
+        // Case 1: unmerged commit must be preserved with a branch_warning.
+        let unmerged_wt = ensure_peer_worktree(&repo, "unmerged-peer").expect("create wt");
+        fs::write(unmerged_wt.path.join("work.txt"), "important\n").expect("write work");
+        run_git(&unmerged_wt.path, &["add", "work.txt"]);
+        run_git(&unmerged_wt.path, &["commit", "-m", "unmerged work"]);
+        store
+            .register_peer(&RegisterPeerInput {
+                peer_id: "unmerged-peer".to_string(),
+                role: "worker".to_string(),
+                harness: "pi".to_string(),
+                model: String::new(),
+                effort: String::new(),
+                cwd: unmerged_wt.path.display().to_string(),
+                worktree: unmerged_wt.path.display().to_string(),
+                rex_session_id: String::new(),
+                rex_window_id: String::new(),
+                rex_block_id: String::new(),
+                director_id: "director".to_string(),
+                status: "working".to_string(),
+                last_summary: "working".to_string(),
+            })
+            .expect("register unmerged peer");
+
+        let res_unmerged =
+            kill_peer(&fc_home, "unmerged-peer", "done", true).expect("kill unmerged peer");
+        assert_eq!(res_unmerged["worktree_removed"], true);
+        assert_eq!(res_unmerged["branch_removed"], false);
+        assert!(
+            res_unmerged["branch_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("fleet/unmerged-peer")),
+            "expected branch_warning, got: {res_unmerged}"
+        );
+        let branch_exists = Command::new("git")
+            .args([
+                "-C",
+                &repo.to_string_lossy(),
+                "rev-parse",
+                "--verify",
+                "fleet/unmerged-peer",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("rev-parse")
+            .success();
+        assert!(branch_exists, "unmerged branch must remain intact");
+
+        // Case 2: merged branch is safely deleted cleanly with no warning.
+        let merged_wt = ensure_peer_worktree(&repo, "merged-peer").expect("create merged wt");
+        store
+            .register_peer(&RegisterPeerInput {
+                peer_id: "merged-peer".to_string(),
+                role: "worker".to_string(),
+                harness: "pi".to_string(),
+                model: String::new(),
+                effort: String::new(),
+                cwd: merged_wt.path.display().to_string(),
+                worktree: merged_wt.path.display().to_string(),
+                rex_session_id: String::new(),
+                rex_window_id: String::new(),
+                rex_block_id: String::new(),
+                director_id: "director".to_string(),
+                status: "working".to_string(),
+                last_summary: "working".to_string(),
+            })
+            .expect("register merged peer");
+
+        let res_merged =
+            kill_peer(&fc_home, "merged-peer", "done", true).expect("kill merged peer");
+        assert_eq!(res_merged["worktree_removed"], true);
+        assert_eq!(res_merged["branch_removed"], true);
+        assert!(res_merged["branch_warning"].is_null());
     }
 }

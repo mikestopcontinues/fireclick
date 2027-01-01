@@ -266,6 +266,38 @@ fn is_safe_doc_slug(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn read_file_no_symlinks_under(root: &Path, candidate: &Path) -> Option<String> {
+    let rel = candidate.strip_prefix(root).ok()?;
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let mut walk = canonical_root.clone();
+    for comp in rel.components() {
+        walk.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&walk)
+            && meta.file_type().is_symlink()
+        {
+            return None;
+        }
+    }
+    let canonical_target = fs::canonicalize(candidate).ok()?;
+    if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
+        return None;
+    }
+    fs::read_to_string(&canonical_target).ok()
+}
+
+fn read_non_builtin_reference_safe(
+    workspace_root: &Path,
+    dir: &Path,
+    candidate: &Path,
+) -> Option<String> {
+    let raw = if candidate.starts_with(workspace_root) {
+        read_file_no_symlinks_under(workspace_root, candidate)?
+    } else {
+        read_file_no_symlinks_under(dir, candidate)?
+    };
+    Some(fc_core::redact_secrets_cow(&raw).into_owned())
+}
+
 fn load_reference_doc_raw_with_override(
     rt: &AppRuntime,
     doc_slug: &str,
@@ -283,9 +315,7 @@ fn load_reference_doc_raw_with_override(
     // 1. Explicit `FIRECLICK_REFERENCES_DIR` override takes highest priority.
     if let Some(dir) = explicit_override_dir {
         let candidate = dir.join(format!("{normalized}.md"));
-        if candidate.is_file()
-            && let Ok(raw) = fs::read_to_string(&candidate)
-        {
+        if let Some(raw) = read_file_no_symlinks_under(dir, &candidate) {
             return Some(raw);
         }
     }
@@ -298,27 +328,20 @@ fn load_reference_doc_raw_with_override(
         return Some(body.to_string());
     }
 
+    let ws_root = &rt.config.workspace.workspace_root;
+
     // 3. Fallback plugin/workspace reference directories for non-builtin slugs only.
     for dir in fallback_reference_dirs(rt) {
         let candidate = dir.join(format!("{normalized}.md"));
-        if candidate.is_file()
-            && let Ok(raw) = fs::read_to_string(&candidate)
-        {
+        if let Some(raw) = read_non_builtin_reference_safe(ws_root, &dir, &candidate) {
             return Some(raw);
         }
     }
 
     // 4. Also allow workspace `docs/<slug>.md` or `docs/research/<slug>.md` `#anchor` lookup!
     for sub in ["docs", "docs/research"] {
-        let candidate: PathBuf = rt
-            .config
-            .workspace
-            .workspace_root
-            .join(sub)
-            .join(format!("{normalized}.md"));
-        if candidate.is_file()
-            && let Ok(raw) = fs::read_to_string(&candidate)
-        {
+        let candidate: PathBuf = ws_root.join(sub).join(format!("{normalized}.md"));
+        if let Some(raw) = read_non_builtin_reference_safe(ws_root, ws_root, &candidate) {
             return Some(raw);
         }
     }
@@ -334,13 +357,14 @@ fn load_reference_doc_raw(rt: &AppRuntime, doc_slug: &str) -> Option<String> {
 pub fn list_reference_catalog(rt: &AppRuntime) -> Vec<Value> {
     let mut seen = std::collections::BTreeSet::new();
     let mut docs: Vec<(String, String)> = Vec::new();
+    let ws_root = &rt.config.workspace.workspace_root;
 
     if let Some(dir) = explicit_references_override_dir()
         && let Ok(rd) = fs::read_dir(&dir)
     {
         for ent in rd.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("md") || !p.is_file() {
+            if p.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
@@ -348,7 +372,7 @@ pub fn list_reference_catalog(rt: &AppRuntime) -> Vec<Value> {
             };
             if is_safe_doc_slug(stem)
                 && seen.insert(stem.to_string())
-                && let Ok(raw) = fs::read_to_string(&p)
+                && let Some(raw) = read_file_no_symlinks_under(&dir, &p)
             {
                 docs.push((stem.to_string(), raw));
             }
@@ -365,7 +389,7 @@ pub fn list_reference_catalog(rt: &AppRuntime) -> Vec<Value> {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("md") || !p.is_file() {
+                if p.extension().and_then(|e| e.to_str()) != Some("md") {
                     continue;
                 }
                 let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
@@ -373,7 +397,7 @@ pub fn list_reference_catalog(rt: &AppRuntime) -> Vec<Value> {
                 };
                 if is_safe_doc_slug(stem)
                     && seen.insert(stem.to_string())
-                    && let Ok(raw) = fs::read_to_string(&p)
+                    && let Some(raw) = read_non_builtin_reference_safe(ws_root, &dir, &p)
                 {
                     docs.push((stem.to_string(), raw));
                 }
@@ -973,5 +997,84 @@ Other text.
             load_reference_doc_raw_with_override(&rt, "model-routing", Some(&override_dir))
                 .expect("load explicit override");
         assert!(overridden.contains("EXPLICIT OVERRIDE CONTENT"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_references_reject_symlinks_and_redact_secrets() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fc_home_dir = tmp.path().join("fc-home");
+        let ws_root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside.md");
+        fs::create_dir_all(ws_root.join("references")).expect("mkdir ws refs");
+        fs::create_dir_all(ws_root.join("docs")).expect("mkdir ws docs");
+        fs::write(&outside, "# Secret\nOUTSIDE SECRET DATA\n").expect("write outside");
+
+        let fake_secret = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+        symlink(&outside, ws_root.join("references/secret.md")).expect("symlink ref");
+        symlink(&outside, ws_root.join("docs/doc-secret.md")).expect("symlink doc");
+        fs::write(
+            ws_root.join("references/with-secret.md"),
+            format!("# Ref\ntoken={fake_secret}\n"),
+        )
+        .expect("write ref with secret");
+        fs::write(
+            ws_root.join("docs/doc-with-secret.md"),
+            format!("# Doc\napi_key={fake_secret}\n"),
+        )
+        .expect("write doc with secret");
+
+        let home = fc_core::FireclickHome::from_path(&fc_home_dir);
+        let mut cfg = fc_core::ResolvedConfig::load_for_home(&ws_root, &home, &|_| None)
+            .expect("load config");
+        cfg.embeddings.provider = "deterministic".to_string();
+        let rt = AppRuntime::open_from_resolved_config(home, cfg).expect("open runtime");
+
+        assert!(
+            load_reference_doc_raw_with_override(&rt, "secret", None).is_none(),
+            "symlinked workspace references/secret.md must be rejected"
+        );
+        assert!(
+            load_reference_doc_raw_with_override(&rt, "doc-secret", None).is_none(),
+            "symlinked workspace docs/doc-secret.md must be rejected"
+        );
+
+        let ref_doc = load_reference_doc_raw_with_override(&rt, "with-secret", None)
+            .expect("load ref with secret");
+        assert!(
+            !ref_doc.contains(&fake_secret),
+            "workspace ref must redact embedded secrets: {ref_doc}"
+        );
+        let docs_doc = load_reference_doc_raw_with_override(&rt, "doc-with-secret", None)
+            .expect("load doc with secret");
+        assert!(
+            !docs_doc.contains(&fake_secret),
+            "workspace doc must redact embedded secrets: {docs_doc}"
+        );
+
+        // Symlinked workspace references/ directory must also be rejected.
+        let ws2 = tmp.path().join("ws2");
+        let ext_refs = tmp.path().join("ext-refs");
+        fs::create_dir_all(&ws2).expect("mkdir ws2");
+        fs::create_dir_all(&ext_refs).expect("mkdir ext-refs");
+        fs::write(ext_refs.join("escaped.md"), "# Escaped\nNOPE\n").expect("write escaped");
+        symlink(&ext_refs, ws2.join("references")).expect("symlink refs dir");
+        let mut cfg2 = fc_core::ResolvedConfig::load_for_home(
+            &ws2,
+            &fc_core::FireclickHome::from_path(tmp.path().join("fc-home-2")),
+            &|_| None,
+        )
+        .expect("load cfg2");
+        cfg2.embeddings.provider = "deterministic".to_string();
+        let rt2 = AppRuntime::open_from_resolved_config(
+            fc_core::FireclickHome::from_path(tmp.path().join("fc-home-2")),
+            cfg2,
+        )
+        .expect("open rt2");
+        assert!(
+            load_reference_doc_raw_with_override(&rt2, "escaped", None).is_none(),
+            "symlinked workspace references/ directory must be rejected"
+        );
     }
 }

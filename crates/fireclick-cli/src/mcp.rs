@@ -1131,6 +1131,20 @@ fn attach_local_cwd_property(tools: &mut [Value]) {
     }
 }
 
+const MAX_STDIO_CONTENT_LENGTH: usize = 4 * 1024 * 1024;
+const MAX_STDIO_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+enum RpcReadOutcome {
+    Eof,
+    Message(String, RpcFraming),
+    ParseError {
+        message: String,
+        framing: RpcFraming,
+        fatal: bool,
+    },
+}
+
 fn serve_mcp_stream_with_state_and_shutdown<R: BufRead, W: Write>(
     state: &mut McpSessionState<'_>,
     reader: &mut R,
@@ -1139,8 +1153,28 @@ fn serve_mcp_stream_with_state_and_shutdown<R: BufRead, W: Write>(
 ) -> Result<(), CliError> {
     let is_shutdown = || shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst));
     while !is_shutdown() {
-        let Some((msg_str, framing)) = read_rpc_message(reader, shutdown)? else {
-            break;
+        let (msg_str, framing) = match read_rpc_message(reader, shutdown)? {
+            RpcReadOutcome::Eof => break,
+            RpcReadOutcome::Message(s, f) => (s, f),
+            RpcReadOutcome::ParseError {
+                message,
+                framing,
+                fatal,
+            } => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {message}"),
+                    }
+                });
+                write_rpc_message(writer, &err_resp, framing)?;
+                if fatal {
+                    break;
+                }
+                continue;
+            }
         };
         let parsed: Value = match fc_core::parse_json_value_rejecting_duplicate_keys(&msg_str) {
             Ok(v) => v,
@@ -1750,7 +1784,7 @@ pub fn invoke_mcp_tool_with_ctx(
 fn read_rpc_message<R: BufRead>(
     reader: &mut R,
     shutdown: Option<&AtomicBool>,
-) -> Result<Option<(String, RpcFraming)>, CliError> {
+) -> Result<RpcReadOutcome, CliError> {
     let is_shutdown = || shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst));
     let mut line = String::new();
     loop {
@@ -1758,17 +1792,17 @@ fn read_rpc_message<R: BufRead>(
         let n = match reader.read_line(&mut line) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
-                return Ok(None);
+                return Ok(RpcReadOutcome::Eof);
             }
             Err(e) => return Err(e.into()),
         };
         if n == 0 {
-            return Ok(None);
+            return Ok(RpcReadOutcome::Eof);
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if !line.ends_with('\n') && is_shutdown() {
-                return Ok(None);
+                return Ok(RpcReadOutcome::Eof);
             }
             continue;
         }
@@ -1778,31 +1812,67 @@ fn read_rpc_message<R: BufRead>(
             .or_else(|| trimmed.strip_prefix("content-length:"))
         {
             if !line.ends_with('\n') && is_shutdown() {
-                return Ok(None);
+                return Ok(RpcReadOutcome::Eof);
             }
-            let content_len = rest
-                .trim()
-                .parse::<usize>()
-                .map_err(|e| CliError::Usage(format!("invalid MCP Content-Length header: {e}")))?;
+            let parsed_len = rest.trim().parse::<usize>();
 
             loop {
                 let mut hdr = String::new();
                 let hn = match reader.read_line(&mut hdr) {
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() => {
-                        return Ok(None);
+                        return Ok(RpcReadOutcome::Eof);
                     }
                     Err(e) => return Err(e.into()),
                 };
                 if hn == 0 {
                     if is_shutdown() {
-                        return Ok(None);
+                        return Ok(RpcReadOutcome::Eof);
                     }
                     break;
                 }
                 if hdr.trim().is_empty() {
                     break;
                 }
+            }
+
+            let content_len = match parsed_len {
+                Ok(n) => n,
+                Err(e) => {
+                    return Ok(RpcReadOutcome::ParseError {
+                        message: format!("invalid MCP Content-Length header: {e}"),
+                        framing: RpcFraming::ContentLength,
+                        fatal: true,
+                    });
+                }
+            };
+
+            if content_len > MAX_STDIO_CONTENT_LENGTH {
+                let fatal = content_len > MAX_STDIO_DRAIN_BYTES;
+                if !fatal {
+                    let mut remaining = content_len;
+                    let mut scratch = [0u8; 8192];
+                    while remaining > 0 {
+                        let to_read = remaining.min(scratch.len());
+                        match reader.read(&mut scratch[..to_read]) {
+                            Ok(0) => break,
+                            Ok(n) => remaining -= n,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::Interrupted && is_shutdown() =>
+                            {
+                                return Ok(RpcReadOutcome::Eof);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                return Ok(RpcReadOutcome::ParseError {
+                    message: format!(
+                        "MCP Content-Length ({content_len} bytes) exceeds {MAX_STDIO_CONTENT_LENGTH} byte limit"
+                    ),
+                    framing: RpcFraming::ContentLength,
+                    fatal,
+                });
             }
 
             let mut body = vec![0u8; content_len];
@@ -1814,22 +1884,33 @@ fn read_rpc_message<R: BufRead>(
                         std::io::ErrorKind::Interrupted | std::io::ErrorKind::UnexpectedEof
                     ) && is_shutdown() =>
                 {
-                    return Ok(None);
+                    return Ok(RpcReadOutcome::Eof);
                 }
                 Err(e) => return Err(e.into()),
             }
-            let text = String::from_utf8(body)
-                .map_err(|e| CliError::Usage(format!("MCP payload was not valid UTF-8: {e}")))?;
-            return Ok(Some((text, RpcFraming::ContentLength)));
+            let text = match String::from_utf8(body) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(RpcReadOutcome::ParseError {
+                        message: format!("MCP payload was not valid UTF-8: {e}"),
+                        framing: RpcFraming::ContentLength,
+                        fatal: false,
+                    });
+                }
+            };
+            return Ok(RpcReadOutcome::Message(text, RpcFraming::ContentLength));
         }
 
         // If SIGTERM interrupted a partial newline-delimited frame before `\n`, exit cleanly
         // rather than emitting a spurious `-32700 Parse error` during shutdown.
         if !line.ends_with('\n') && is_shutdown() {
-            return Ok(None);
+            return Ok(RpcReadOutcome::Eof);
         }
 
-        return Ok(Some((trimmed.to_string(), RpcFraming::Newline)));
+        return Ok(RpcReadOutcome::Message(
+            trimmed.to_string(),
+            RpcFraming::Newline,
+        ));
     }
 }
 
@@ -2754,6 +2835,78 @@ mod tests {
             rt.store.get_task("task-dup")?.is_none(),
             "rejected duplicate-key fc_batch call must not mutate the store"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stdio_content_length_oversize_and_invalid_utf8_emit_parse_error_and_keep_serving()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("home"));
+        let mut rt = AppRuntime::open_for_home(tmp.path(), fc_home)?;
+
+        // Frame 1: invalid UTF-8 Content-Length payload -> -32700 Parse error, server stays alive.
+        let bad_utf8: &[u8] = &[0xff, 0xfe, 0xfd];
+        let mut input = Vec::new();
+        input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", bad_utf8.len()).as_bytes());
+        input.extend_from_slice(bad_utf8);
+
+        // Frame 2: oversize Content-Length (just over 4 MiB) with matching body drained -> -32700, server stays alive.
+        let over_len = MAX_STDIO_CONTENT_LENGTH + 16;
+        input.extend_from_slice(format!("Content-Length: {over_len}\r\n\r\n").as_bytes());
+        input.extend(std::iter::repeat_n(b' ', over_len));
+
+        // Frame 3: valid ping right after MUST succeed!
+        let ping = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        input.extend_from_slice(format!("Content-Length: {}\r\n\r\n{ping}", ping.len()).as_bytes());
+
+        let mut reader = BufReader::new(input.as_slice());
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut state = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(&mut state, &mut reader, &mut out_buf, None)?;
+
+        let out_str = String::from_utf8(out_buf)?;
+        let mut msgs = Vec::new();
+        let mut rest = out_str.as_str();
+        while let Some(after_hdr) = rest.strip_prefix("Content-Length: ") {
+            let (len_s, body_start) = after_hdr
+                .split_once("\r\n\r\n")
+                .ok_or("missing header terminator")?;
+            let n: usize = len_s.parse()?;
+            msgs.push(serde_json::from_str::<Value>(&body_start[..n])?);
+            rest = &body_start[n..];
+        }
+        assert_eq!(msgs.len(), 3, "expected 3 framed responses, got: {out_str}");
+        assert_eq!(msgs[0]["error"]["code"], json!(-32700));
+        assert!(
+            msgs[0]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("UTF-8")
+        );
+        assert_eq!(msgs[1]["error"]["code"], json!(-32700));
+        assert!(
+            msgs[1]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exceeds")
+        );
+        assert_eq!(msgs[2]["id"], json!(7));
+        assert_eq!(msgs[2]["result"], json!({}));
+
+        // Invalid Content-Length header integer emits -32700 and terminates cleanly instead of Err.
+        let mut bad_hdr_reader = BufReader::new("Content-Length: notanumber\r\n\r\n".as_bytes());
+        let mut bad_hdr_out: Vec<u8> = Vec::new();
+        let mut state2 = McpSessionState::new_borrowed(&mut rt);
+        serve_mcp_stream_with_state_and_shutdown(
+            &mut state2,
+            &mut bad_hdr_reader,
+            &mut bad_hdr_out,
+            None,
+        )?;
+        let bad_hdr_str = String::from_utf8(bad_hdr_out)?;
+        assert!(bad_hdr_str.contains("-32700"), "got: {bad_hdr_str}");
+        assert!(bad_hdr_str.contains("invalid MCP Content-Length"));
         Ok(())
     }
 }

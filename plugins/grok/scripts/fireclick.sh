@@ -1,11 +1,16 @@
 #!/bin/sh
 set -eu
 
-# Fast <2ms recursion guard for nested sidecar or Decision Engine subprocesses.
-if [ "${1:-}" = "hook" ]; then
-  case "${FIRECLICK_SUBPROCESS:-}" in
-    1|true|TRUE|yes|YES) exit 0 ;;
+is_truthy() {
+  case "${1:-}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) return 0 ;;
+    *) return 1 ;;
   esac
+}
+
+# Fast <2ms recursion guard for nested sidecar or Decision Engine subprocesses.
+if [ "${1:-}" = "hook" ] && is_truthy "${FIRECLICK_SUBPROCESS:-}"; then
+  exit 0
 fi
 
 # Ensure Homebrew, Cargo, and local user bins are visible even when launched from GUI apps.
@@ -196,7 +201,7 @@ EOF
 }
 
 bootstrap_release_download() {
-  [ "${FIRECLICK_OFFLINE:-0}" != "1" ] || return 1
+  ! is_truthy "${FIRECLICK_OFFLINE:-0}" || return 1
   [ -n "$AS_HOME" ] || return 1
   command -v curl >/dev/null 2>&1 || return 1
   command -v tar >/dev/null 2>&1 || return 1
@@ -266,7 +271,7 @@ bootstrap_release_download() {
 }
 
 # 5. Auto-bootstrapper (local checkout cargo build first, then SHA-256-verified GitHub Release download).
-if [ "${FIRECLICK_NO_BOOTSTRAP:-0}" != "1" ]; then
+if ! is_truthy "${FIRECLICK_NO_BOOTSTRAP:-0}"; then
   if SRC_ROOT="$(find_source_checkout)" && command -v cargo >/dev/null 2>&1; then
     if cargo build --release --quiet --manifest-path "${SRC_ROOT}/Cargo.toml" -p fireclick-cli >&2; then
       if [ -x "${SRC_ROOT}/target/release/fireclick" ]; then

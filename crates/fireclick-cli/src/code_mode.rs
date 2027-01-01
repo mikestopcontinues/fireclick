@@ -23,10 +23,12 @@ use crate::backend::ExecutionContext;
 use crate::mcp::invoke_mcp_tool_with_ctx;
 use crate::runtime::{AppRuntime, CliError};
 
-const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
-const DEFAULT_RECURSION_LIMIT: usize = 128;
+const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 5_000;
+const DEFAULT_RECURSION_LIMIT: usize = 48;
 const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
 const MAX_MICROTASK_JOBS: usize = 1_024;
+const MAX_TOTAL_TICKS: u64 = 25_000;
+const MAX_JS_ALLOC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HOST_CALLS: usize = 512;
 const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
@@ -394,6 +396,8 @@ struct ActiveCodeState {
     mutated: bool,
     restricted_server_taint: Option<String>,
     host_calls: usize,
+    ticks: u64,
+    alloc_bytes: usize,
     deadline: Instant,
 }
 
@@ -455,6 +459,8 @@ impl<'a> RuntimeLeaseGuard<'a> {
                 mutated: false,
                 restricted_server_taint: None,
                 host_calls: 0,
+                ticks: 0,
+                alloc_bytes: 0,
                 deadline,
             });
         });
@@ -680,8 +686,19 @@ fn run_prepared_code_in_savepoint(
         context.set_runtime_limits(limits);
 
         install_capability_globals(&mut context).map_err(|e| format_js_error(&e, &mut context))?;
+        install_js_memory_guard(&mut context).map_err(|e| format_js_error(&e, &mut context))?;
 
-        let wrapped = wrap_async_harness(prepared);
+        let body = auto_return_trailing_expression(prepared);
+        let instrumented_body = instrument_js_ticks(&body)?;
+        let wrapped = format!(
+            "var __as_res = undefined;\n\
+             var __as_err = undefined;\n\
+             var __as_rejected = false;\n\
+             (async () => {{\n{instrumented_body}\n}})().then(\n\
+               function(v) {{ __as_res = v; }},\n\
+               function(e) {{ __as_rejected = true; __as_err = e; }}\n\
+             );\n"
+        );
         context
             .eval(Source::from_bytes(wrapped.as_bytes()))
             .map_err(|e| format_js_error(&e, &mut context))?;
@@ -889,6 +906,33 @@ fn bind_fn(
 }
 
 fn install_capability_globals(context: &mut Context) -> JsResult<()> {
+    // 0. Native hidden step-counter and memory-budget host hooks (non-writable, non-configurable).
+    let global = context.global_object();
+    for (name, ptr) in [
+        (
+            "__fc_tick",
+            host_fc_tick as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+        (
+            "__fc_alloc",
+            host_fc_alloc as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+    ] {
+        let func = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(ptr))
+            .name(name)
+            .build();
+        global.define_property_or_throw(
+            js_string!(name),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(func)
+                .writable(false)
+                .enumerable(false)
+                .configurable(false)
+                .build(),
+            context,
+        )?;
+    }
+
     // 1. Safe `console.log / warn / error` capturing into result `logs` (never writes to MCP stdio stdout!).
     let console_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&console_obj, "log", host_console_log, context)?;
@@ -1031,6 +1075,513 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     )?;
 
     Ok(())
+}
+
+fn host_fc_tick(_: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        if Instant::now() >= st.deadline {
+            return Some(
+                "[fc_code_timeout] Code Mode execution exceeded wall-clock deadline".to_string(),
+            );
+        }
+        st.ticks = st.ticks.saturating_add(1);
+        if st.ticks > MAX_TOTAL_TICKS {
+            return Some(format!(
+                "[fc_code_limit] Code Mode step limit exceeded (max {MAX_TOTAL_TICKS})"
+            ));
+        }
+        None
+    });
+    if let Some(msg) = err {
+        return Err(JsNativeError::range().with_message(msg).into());
+    }
+    Ok(JsValue::undefined())
+}
+
+fn host_fc_alloc(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let raw = args.get_or_undefined(0);
+    let requested_f = raw.to_number(context)?;
+    if !requested_f.is_finite() || requested_f < 0.0 {
+        return Err(JsNativeError::range()
+            .with_message("[fc_code_limit] Invalid allocation byte count")
+            .into());
+    }
+    let requested = if requested_f >= MAX_JS_ALLOC_BYTES as f64 + 1.0 {
+        MAX_JS_ALLOC_BYTES.saturating_add(1)
+    } else {
+        // Safe non-negative finite bound checked above.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            requested_f as usize
+        }
+    };
+    let err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let next = st.alloc_bytes.checked_add(requested);
+        match next {
+            Some(total) if total <= MAX_JS_ALLOC_BYTES => {
+                st.alloc_bytes = total;
+                None
+            }
+            _ => Some(format!(
+                "[fc_code_limit] Code Mode memory budget exceeded (max {MAX_JS_ALLOC_BYTES} bytes)"
+            )),
+        }
+    });
+    if let Some(msg) = err {
+        return Err(JsNativeError::range().with_message(msg).into());
+    }
+    Ok(JsValue::undefined())
+}
+
+fn install_js_memory_guard(context: &mut Context) -> JsResult<()> {
+    let preamble = r#"(function() {
+  const __alloc = globalThis.__fc_alloc;
+  const __tick = globalThis.__fc_tick;
+  const __max = Math.max;
+  const __min = Math.min;
+  const __floor = Math.floor;
+  const __isFinite = Number.isFinite;
+  const __isArray = Array.isArray;
+  const __defProp = Object.defineProperty;
+  const __setProto = Object.setPrototypeOf;
+
+  const __strRepeat = String.prototype.repeat;
+  __defProp(String.prototype, "repeat", {
+    value: function repeat(count) {
+      const s = String(this);
+      const n = __floor(Number(count));
+      if (__isFinite(n) && n > 0 && s.length > 0) {
+        __alloc(s.length * n * 2);
+      }
+      return __strRepeat.call(this, count);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrJoin = Array.prototype.join;
+  __defProp(Array.prototype, "join", {
+    value: function join(sep) {
+      const len = Number(this.length) || 0;
+      const sepLen = sep === undefined ? 1 : String(sep).length;
+      let est = len > 1 ? (len - 1) * sepLen * 2 : 0;
+      for (let i = 0; i < len; i++) {
+        __tick();
+        const el = this[i];
+        est += typeof el === "string" ? el.length * 2 : 8;
+        if (est > 16777216) { __alloc(est); }
+      }
+      if (est > 0) { __alloc(est); }
+      return __arrJoin.call(this, sep);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrFill = Array.prototype.fill;
+  __defProp(Array.prototype, "fill", {
+    value: function fill(value, start, end) {
+      const len = Number(this.length) || 0;
+      let s = start === undefined ? 0 : __floor(Number(start));
+      let e = end === undefined ? len : __floor(Number(end));
+      if (s < 0) s = __max(len + s, 0); else s = __min(s, len);
+      if (e < 0) e = __max(len + e, 0); else e = __min(e, len);
+      const count = __max(0, e - s);
+      if (count > 0) {
+        const per = typeof value === "string" ? (value.length * 2 + 8) : 8;
+        __alloc(count * per);
+      }
+      return __arrFill.call(this, value, start, end);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrConcat = Array.prototype.concat;
+  __defProp(Array.prototype, "concat", {
+    value: function concat() {
+      let est = (Number(this.length) || 0) * 8;
+      for (let i = 0; i < arguments.length; i++) {
+        const arg = arguments[i];
+        if (__isArray(arg)) {
+          est += arg.length * 8;
+        } else if (typeof arg === "string") {
+          est += arg.length * 2 + 8;
+        } else {
+          est += 8;
+        }
+      }
+      if (est > 0) { __alloc(est); }
+      return __arrConcat.apply(this, arguments);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrPush = Array.prototype.push;
+  __defProp(Array.prototype, "push", {
+    value: function push() {
+      let est = arguments.length * 8;
+      for (let i = 0; i < arguments.length; i++) {
+        const arg = arguments[i];
+        if (typeof arg === "string") {
+          est += arg.length * 2;
+        }
+      }
+      if (est > 0) { __alloc(est); }
+      return __arrPush.apply(this, arguments);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __NativeAB = globalThis.ArrayBuffer;
+  if (typeof __NativeAB === "function") {
+    function GuardedArrayBuffer(len) {
+      if (!new.target) {
+        throw new TypeError("Constructor ArrayBuffer requires 'new'");
+      }
+      const n = Number(len);
+      if (__isFinite(n) && n > 0) {
+        __alloc(n);
+      }
+      return new __NativeAB(len);
+    }
+    __setProto(GuardedArrayBuffer, __NativeAB);
+    GuardedArrayBuffer.prototype = __NativeAB.prototype;
+    __defProp(globalThis, "ArrayBuffer", {
+      value: GuardedArrayBuffer,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+
+  const typedNames = [
+    "Int8Array", "Uint8Array", "Uint8ClampedArray",
+    "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"
+  ];
+  for (let i = 0; i < typedNames.length; i++) {
+    const name = typedNames[i];
+    const NativeTA = globalThis[name];
+    if (typeof NativeTA !== "function") continue;
+    const bpe = Number(NativeTA.BYTES_PER_ELEMENT) || 1;
+    const GuardedTA = function(a, b, c) {
+      if (!new.target) {
+        throw new TypeError("Constructor " + name + " requires 'new'");
+      }
+      if (typeof a === "number") {
+        if (__isFinite(a) && a > 0) {
+          __alloc(a * bpe);
+        }
+      } else if (a !== null && typeof a === "object" && !(a instanceof __NativeAB)) {
+        const len = Number(a.length);
+        if (__isFinite(len) && len > 0) {
+          __alloc(len * bpe);
+        }
+      }
+      if (arguments.length === 0) return new NativeTA();
+      if (arguments.length === 1) return new NativeTA(a);
+      if (arguments.length === 2) return new NativeTA(a, b);
+      return new NativeTA(a, b, c);
+    };
+    __setProto(GuardedTA, NativeTA);
+    GuardedTA.prototype = NativeTA.prototype;
+    if (typeof NativeTA.from === "function") {
+      const __nativeFrom = NativeTA.from.bind(NativeTA);
+      __defProp(GuardedTA, "from", {
+        value: function from(src, mapFn, thisArg) {
+          if (src !== null && typeof src === "object") {
+            const len = Number(src.length);
+            if (__isFinite(len) && len > 0) {
+              __alloc(len * bpe);
+            }
+          }
+          if (arguments.length === 1) return __nativeFrom(src);
+          if (arguments.length === 2) return __nativeFrom(src, mapFn);
+          return __nativeFrom(src, mapFn, thisArg);
+        },
+        writable: false,
+        enumerable: false,
+        configurable: false
+      });
+    }
+    __defProp(globalThis, name, {
+      value: GuardedTA,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+})();"#;
+    context.eval(Source::from_bytes(preamble.as_bytes()))?;
+    Ok(())
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// String/comment/template/regex-aware instrumentation pass that injects `__fc_tick();`
+/// immediately after the opening `{` of loops (`for (...) {`, `while (...) {`, `do {`)
+/// and function/arrow bodies (`function ...(...) {`, `=> {`), and rejects attempts to
+/// lexically shadow `__fc_tick` or `__fc_alloc`.
+fn instrument_js_ticks(script: &str) -> Result<String, String> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut out = String::with_capacity(script.len() + 64);
+    let mut i = 0usize;
+    let mut template_brace_stack: Vec<usize> = Vec::new();
+    let mut in_template = false;
+
+    // Loop / function header state machine:
+    // - `wait_for_paren_before_tick`: true after `for`, `while`, or `function` until `(` opens.
+    // - `header_paren_depth`: >0 while inside the `(...)` header of `for`/`while`/`function`.
+    // - `pending_tick_brace`: true after `do`, `=>`, or closing `)` of `for`/`while`/`function`.
+    let mut wait_for_paren_before_tick = false;
+    let mut header_paren_depth: usize = 0;
+    let mut pending_tick_brace = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        if in_template {
+            if ch == '\\' && i + 1 < chars.len() {
+                out.push(ch);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '`' {
+                out.push(ch);
+                in_template = false;
+                i += 1;
+                continue;
+            }
+            if ch == '$' && chars.get(i + 1) == Some(&'{') {
+                out.push('$');
+                out.push('{');
+                template_brace_stack.push(0);
+                in_template = false;
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Single- or double-quoted strings.
+        if ch == '\'' || ch == '"' {
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            let quote = ch;
+            out.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let sc = chars[i];
+                out.push(sc);
+                i += 1;
+                if sc == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if sc == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Template literal start.
+        if ch == '`' {
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            out.push(ch);
+            in_template = true;
+            i += 1;
+            continue;
+        }
+
+        // Line comment.
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment.
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            out.push('/');
+            out.push('*');
+            i += 2;
+            while i < chars.len() {
+                let bc = chars[i];
+                out.push(bc);
+                i += 1;
+                if bc == '*' && chars.get(i) == Some(&'/') {
+                    out.push('/');
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Regex literal `/pattern/flags`.
+        if ch == '/'
+            && let Some(regex_end) = try_consume_js_regex_literal(&chars, i)
+        {
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            for &rc in &chars[i..regex_end] {
+                out.push(rc);
+            }
+            i = regex_end;
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Track nested braces inside template `${...}` interpolations.
+        if ch == '{' {
+            if let Some(top) = template_brace_stack.last_mut() {
+                *top += 1;
+            }
+            out.push('{');
+            if header_paren_depth == 0 && pending_tick_brace {
+                out.push_str(" __fc_tick(); ");
+                pending_tick_brace = false;
+            }
+            wait_for_paren_before_tick = false;
+            i += 1;
+            continue;
+        }
+
+        if ch == '}' {
+            if let Some(top) = template_brace_stack.last_mut() {
+                if *top == 0 {
+                    template_brace_stack.pop();
+                    out.push('}');
+                    in_template = true;
+                    pending_tick_brace = false;
+                    wait_for_paren_before_tick = false;
+                    i += 1;
+                    continue;
+                }
+                *top -= 1;
+            }
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            out.push('}');
+            i += 1;
+            continue;
+        }
+
+        // Track header parentheses for `for (...)`, `while (...)`, `function ...(...)`.
+        if ch == '(' {
+            if header_paren_depth > 0 {
+                header_paren_depth += 1;
+            } else if wait_for_paren_before_tick {
+                wait_for_paren_before_tick = false;
+                header_paren_depth = 1;
+            } else {
+                pending_tick_brace = false;
+            }
+            out.push('(');
+            i += 1;
+            continue;
+        }
+
+        if ch == ')' {
+            if header_paren_depth > 0 {
+                header_paren_depth -= 1;
+                if header_paren_depth == 0 {
+                    pending_tick_brace = true;
+                }
+            } else {
+                pending_tick_brace = false;
+            }
+            out.push(')');
+            i += 1;
+            continue;
+        }
+
+        // Arrow token `=>` arms tick injection for the following `{` (cleared if not `{`).
+        if ch == '=' && chars.get(i + 1) == Some(&'>') && header_paren_depth == 0 {
+            out.push('=');
+            out.push('>');
+            pending_tick_brace = true;
+            wait_for_paren_before_tick = false;
+            i += 2;
+            continue;
+        }
+
+        // Identifiers and keywords.
+        if is_ident_char(ch) {
+            let start = i;
+            while i < chars.len() && is_ident_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let prev_is_dot = chars[..start]
+                .iter()
+                .rev()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| *c == '.');
+
+            if !prev_is_dot && (word == "__fc_tick" || word == "__fc_alloc") {
+                return Err(format!(
+                    "[fc_code_limit] Identifier `{word}` is reserved by the Code Mode sandbox"
+                ));
+            }
+
+            if !prev_is_dot && header_paren_depth == 0 {
+                match word.as_str() {
+                    "for" | "while" | "function" => {
+                        wait_for_paren_before_tick = true;
+                        pending_tick_brace = false;
+                    }
+                    "do" => {
+                        pending_tick_brace = true;
+                        wait_for_paren_before_tick = false;
+                    }
+                    _ => {
+                        // Allow optional function name / `*` between `function` and `(`.
+                        pending_tick_brace = false;
+                    }
+                }
+            }
+            out.push_str(&word);
+            continue;
+        }
+
+        // Generator `function* (...) {` keeps `wait_for_paren_before_tick` armed across `*`.
+        if ch != '*' {
+            wait_for_paren_before_tick = false;
+        }
+        pending_tick_brace = false;
+        out.push(ch);
+        i += 1;
+    }
+
+    Ok(out)
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -1773,9 +2324,17 @@ fn call_bridged_stdio_mcp(
     server_cfg: &Value,
     method: &str,
     params: &Value,
+    deadline: Instant,
 ) -> Result<Value, CliError> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    if Instant::now() >= deadline {
+        return Err(CliError::Usage(format!(
+            "[fc_code_timeout] bridged MCP timed out before invoking '{method}'"
+        )));
+    }
 
     let cmd_str = server_cfg
         .get("command")
@@ -1834,8 +2393,35 @@ fn call_bridged_stdio_mcp(
 
     let mut target_result: Option<Value> = None;
     if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().take(64).flatten() {
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().take(64).flatten() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliError::Usage(format!(
+                    "[fc_code_timeout] bridged MCP '{cmd_str}' timed out waiting for '{method}'"
+                )));
+            }
+            let line = match rx.recv_timeout(remaining) {
+                Ok(l) => l,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CliError::Usage(format!(
+                        "[fc_code_timeout] bridged MCP '{cmd_str}' timed out waiting for '{method}'"
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             let trimmed = line.trim();
             if !trimmed.starts_with('{') {
                 continue;
@@ -1882,11 +2468,13 @@ fn load_bridged_mcp_tools_cached(rt: &AppRuntime, filter_server: Option<&str>) -
             "bridged-mcp-{}.json",
             fc_core::sanitize_slug(srv_name)
         ));
+        let discovery_deadline = Instant::now() + Duration::from_secs(5);
         let tools_arr: Vec<Value> = if let Ok(raw) = std::fs::read_to_string(&cache_file)
             && let Ok(cached) = serde_json::from_str::<Vec<Value>>(&raw)
         {
             cached
-        } else if let Ok(res) = call_bridged_stdio_mcp(srv_cfg, "tools/list", &json!({}))
+        } else if let Ok(res) =
+            call_bridged_stdio_mcp(srv_cfg, "tools/list", &json!({}), discovery_deadline)
             && let Some(arr) = res.get("tools").and_then(Value::as_array)
         {
             let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
@@ -2150,6 +2738,11 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         .or_else(|| call_opts.get("restricted"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let call_deadline = ACTIVE_CODE_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or_else(|| Instant::now() + EXEC_TIMEOUT_LOCAL, |st| st.deadline)
+    });
     let cross_server_err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
         let mut borrow = cell.borrow_mut();
         let st = borrow.as_mut()?;
@@ -2204,7 +2797,6 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
                 ToString::to_string,
             );
         let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
-        let _ = ledger.recover_crashed_intents();
 
         if let Some(ref token) = fence {
             rt.store
@@ -2231,6 +2823,7 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             srv_cfg,
             "tools/call",
             &json!({ "name": tool, "arguments": call_args }),
+            call_deadline,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -2500,6 +3093,11 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
     }
 
     let has_fence = parsed_specs.iter().any(|s| s.fence.is_some());
+    let batch_deadline = ACTIVE_CODE_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or_else(|| Instant::now() + EXEC_TIMEOUT_LOCAL, |st| st.deadline)
+    });
     with_runtime_call(has_fence, context, |rt| {
         let servers = rt.bridged_mcp_servers_config();
         let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
@@ -2594,6 +3192,7 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                             &call.srv_cfg,
                             "tools/call",
                             &json!({ "name": call.tool, "arguments": call.call_args }),
+                            batch_deadline,
                         )
                         .map(parse_mcp_call_result)
                         .map_err(|e| e.to_string());
@@ -5733,5 +6332,133 @@ rl.on("line", (line) => {
         .expect_err("classify must require Workflow layer")
         .to_string();
         assert!(wf_cls_err.contains("Layer 'workflow' is disabled"));
+    }
+
+    #[test]
+    fn code_mode_blocks_nested_function_loop_dos_and_js_oom_and_bridged_timeout() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("home"));
+        let mut rt = AppRuntime::open_for_home(tmp.path(), fc_home).expect("open rt");
+
+        // 1. Opus nested-function loop DoS MUST terminate fast (<1s) with [fc_code_limit].
+        let t0 = Instant::now();
+        let dos_err = execute_code_mode(
+            &mut rt,
+            "function c(){ for(let i=0;i<2000;i++){} } function b(){ for(let i=0;i<2000;i++) c(); } function a(){ for(let i=0;i<2000;i++) b(); } return a();",
+        )
+        .expect_err("nested loop DoS must abort")
+        .to_string();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "nested loop DoS took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            dos_err.contains("[fc_code_limit]"),
+            "unexpected nested DoS error: {dos_err}"
+        );
+
+        // 2. Muse OOM attack via String.prototype.repeat + Array.prototype.push MUST abort fast (<2s)
+        //    (either via Boa's loop iteration limit inside native `repeat(100000)` or via `__fc_alloc`).
+        let t1 = Instant::now();
+        let oom_err = execute_code_mode(
+            &mut rt,
+            r#"const a = []; for (let i = 0; i < 25000; i++) a.push("x".repeat(100000)); return a.length;"#,
+        )
+        .expect_err("OOM repeat+push attack must abort")
+        .to_string();
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "OOM attack took too long: {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            oom_err.contains("memory budget exceeded") || oom_err.contains("RuntimeLimitError"),
+            "unexpected OOM error: {oom_err}"
+        );
+
+        // 2b. Cumulative `__fc_alloc` guard fires on repeated smaller `repeat(1000)` allocations.
+        let t1b = Instant::now();
+        let cum_oom_err = execute_code_mode(
+            &mut rt,
+            r#"const a = []; for (let i = 0; i < 5000; i++) a.push("xxxxxxxx".repeat(1000)); return a.length;"#,
+        )
+        .expect_err("cumulative OOM attack must hit memory budget")
+        .to_string();
+        assert!(
+            t1b.elapsed() < Duration::from_secs(5),
+            "cumulative OOM attack took too long: {:?}",
+            t1b.elapsed()
+        );
+        assert!(
+            cum_oom_err.contains("memory budget exceeded"),
+            "expected memory budget error, got: {cum_oom_err}"
+        );
+
+        // 3. TypedArray / ArrayBuffer allocation guard.
+        let ab_err = execute_code_mode(
+            &mut rt,
+            "const b = new ArrayBuffer(32 * 1024 * 1024); return b.byteLength;",
+        )
+        .expect_err("oversize ArrayBuffer must abort")
+        .to_string();
+        assert!(ab_err.contains("memory budget exceeded"), "got: {ab_err}");
+
+        let ta_err = execute_code_mode(
+            &mut rt,
+            "const b = new Uint8Array(32 * 1024 * 1024); return b.length;",
+        )
+        .expect_err("oversize Uint8Array must abort")
+        .to_string();
+        assert!(ta_err.contains("memory budget exceeded"), "got: {ta_err}");
+
+        // 4. Normal JS with arrow object literals, default object params, templates, and regex still works.
+        let ok = execute_code_mode(
+            &mut rt,
+            r#"
+            const make = (x = { v: 1 }) => ({ y: x.v + 1 });
+            const arr = [1, 2, 3].concat([4]);
+            arr.push(5);
+            const r = /for\s*\(/.test("for (let i=0;i<1;i++){}");
+            const s = `${make().y}-${arr.join(",")}-${r}`;
+            return { s, ok: new Uint8Array([1, 2, 3]).length };
+            "#,
+        )
+        .expect("normal JS must succeed under instrumentation");
+        assert_eq!(ok["result"]["s"], json!("2-1,2,3,4,5-true"));
+        assert_eq!(ok["result"]["ok"], json!(3));
+
+        // 5. Reserved sandbox hooks cannot be shadowed/redeclared.
+        let shadow_err = execute_code_mode(&mut rt, "const __fc_tick = () => {}; return 1;")
+            .expect_err("shadowing __fc_tick must be rejected")
+            .to_string();
+        assert!(shadow_err.contains("reserved"), "got: {shadow_err}");
+
+        // 6. Bridged stdio MCP read timeout kills hung child (`sleep 30`) cleanly in <1s.
+        #[cfg(unix)]
+        {
+            let srv_cfg = json!({
+                "command": "sh",
+                "args": ["-c", "sleep 30"]
+            });
+            let t2 = Instant::now();
+            let err = call_bridged_stdio_mcp(
+                &srv_cfg,
+                "tools/call",
+                &json!({"name": "slow", "arguments": {}}),
+                Instant::now() + Duration::from_millis(200),
+            )
+            .expect_err("hung bridged MCP must time out")
+            .to_string();
+            assert!(
+                t2.elapsed() < Duration::from_secs(2),
+                "timeout kill took too long: {:?}",
+                t2.elapsed()
+            );
+            assert!(
+                err.contains("[fc_code_timeout]"),
+                "expected timeout error, got: {err}"
+            );
+        }
     }
 }

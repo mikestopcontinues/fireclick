@@ -2,7 +2,15 @@
 // Uses only node:child_process, node:crypto, node:path, node:os, and node:fs.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -1176,7 +1184,56 @@ async function runMcpFallbackCall(
   );
 }
 
-function buildCliArgsForTool(toolName: string, params: Record<string, unknown>): string[] | null {
+const SPILL_DIR_NAME = "as-pi-tool-spill";
+const SPILL_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+function pruneOldSpillFiles(spillDir: string, nowMs = Date.now()): void {
+  if (!existsSync(spillDir)) return;
+  let entries: string[];
+  try {
+    entries = readdirSync(spillDir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const fullPath = join(spillDir, name);
+    try {
+      const st = statSync(fullPath);
+      if (st.isFile() && nowMs - st.mtimeMs > SPILL_RETENTION_MS) {
+        unlinkSync(fullPath);
+      }
+    } catch {
+      // Ignore concurrent deletion or inaccessible spill entries.
+    }
+  }
+}
+
+function hasNonEmptyParam(params: Record<string, unknown>, ...keys: string[]): boolean {
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
+    const val = params[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === "string") {
+      if (val.trim().length > 0) return true;
+      continue;
+    }
+    if (Array.isArray(val)) {
+      if (val.length > 0) return true;
+      continue;
+    }
+    if (typeof val === "number") {
+      if (Number.isFinite(val)) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function buildCliArgsForTool(
+  toolName: string,
+  params: Record<string, unknown>,
+): string[] | null {
   switch (toolName) {
     case "fc_doctor":
       return ["doctor", "--json"];
@@ -1208,6 +1265,35 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_brief": {
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "kind",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "uses",
+          "authority",
+        )
+      ) {
+        return null;
+      }
       const args = ["kb", "brief", "--json"];
       const query = strParam(params, "query", "prompt");
       const file = strParam(params, "file", "file_path", "filePath");
@@ -1229,9 +1315,66 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
       const query = strParam(params, "query", "q") ?? "";
       const anchor = strParam(params, "anchor", "section");
       if (mode === "ref" || mode === "reference" || query.trimStart().startsWith("ref:")) {
+        if (
+          hasNonEmptyParam(
+            params,
+            "files",
+            "role",
+            "task_id",
+            "taskId",
+            "lens",
+            "stream",
+            "holder",
+            "tags",
+            "tag",
+            "rerank",
+            "include_drifted",
+            "includeDrifted",
+            "new_id",
+            "newId",
+            "kind",
+            "rule_effect",
+            "ruleEffect",
+            "freeze_paths",
+            "freezePaths",
+            "links",
+            "uses",
+            "authority",
+          )
+        ) {
+          return null;
+        }
         const args = ["kb", "ref", query || "index", "--json"];
         if (anchor !== undefined) args.push("--anchor", anchor);
         return args;
+      }
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "uses",
+          "authority",
+        )
+      ) {
+        return null;
       }
       const args = ["kb", "query", query, "--json"];
       const kind = strParam(params, "kind");
@@ -1246,6 +1389,27 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_record": {
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "links",
+          "uses",
+        )
+      ) {
+        return null;
+      }
       const args = ["kb", "record", "--json"];
       const kind = strParam(params, "kind") ?? "fact";
       const title = strParam(params, "title") ?? "";
@@ -1279,6 +1443,34 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_supersede": {
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "kind",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "uses",
+        )
+      ) {
+        return null;
+      }
       const targetId = strParam(params, "id", "target_id", "targetId", "supersedes") ?? "";
       const title = strParam(params, "title") ?? "";
       const body = strParam(params, "body", "content") ?? "";
@@ -1301,9 +1493,67 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
         strParam(params, "action", "op") ??
         (strParam(params, "answer", "choice") !== undefined ? "answer" : "open");
       if (action === "list") {
+        if (
+          hasNonEmptyParam(
+            params,
+            "files",
+            "role",
+            "task_id",
+            "taskId",
+            "lens",
+            "stream",
+            "holder",
+            "tags",
+            "tag",
+            "rerank",
+            "include_drifted",
+            "includeDrifted",
+            "new_id",
+            "newId",
+            "kind",
+            "rule_effect",
+            "ruleEffect",
+            "freeze_paths",
+            "freezePaths",
+            "links",
+            "uses",
+            "authority",
+          )
+        ) {
+          return null;
+        }
         return ["decide", "list", "--json"];
       }
       if (action === "answer") {
+        if (
+          hasNonEmptyParam(
+            params,
+            "files",
+            "role",
+            "task_id",
+            "taskId",
+            "lens",
+            "stream",
+            "holder",
+            "tags",
+            "tag",
+            "rerank",
+            "include_drifted",
+            "includeDrifted",
+            "new_id",
+            "newId",
+            "kind",
+            "rule_effect",
+            "ruleEffect",
+            "freeze_paths",
+            "freezePaths",
+            "links",
+            "uses",
+            "authority",
+          )
+        ) {
+          return null;
+        }
         const id = strParam(params, "id", "decision_id", "decisionId") ?? "";
         const answer = strParam(params, "answer", "choice", "body") ?? "";
         const args = ["decide", "answer", id, "--answer", answer, "--json"];
@@ -1321,6 +1571,34 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
         action === "rejection"
       ) {
         return ["mcp-call", "fc_decide", JSON.stringify(params)];
+      }
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "kind",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "authority",
+        )
+      ) {
+        return null;
       }
       const args = ["decide", "open", "--title", title, "--body", body, "--json"];
       const recommended = strParam(params, "recommended", "recommendation");
@@ -2391,7 +2669,8 @@ export function createFireclickPiExtension(
       setBoundedLru(toolCallEffectiveCwds, toolCallId, effCwd);
     };
     const seenFullReads = new Map<string, { sha8: string; lines: number; chars: number }>();
-    const sessionSpillFiles = new Set<string>();
+    const spillDir = join(tmpdir(), SPILL_DIR_NAME);
+    pruneOldSpillFiles(spillDir);
     const w11AmbientRouteEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
     let inferredAmbientRepoRoot: string | null = null;
 
@@ -3845,7 +4124,6 @@ export function createFireclickPiExtension(
           const lines = blk.text.split("\n");
           if (lines.length <= minLines && blk.text.length <= 8_192) return blk;
           compressedAny = true;
-          const spillDir = join(tmpdir(), "as-pi-tool-spill");
           mkdirSync(spillDir, { recursive: true, mode: 0o700 });
           const spillSuffix = randomBytes(6).toString("hex");
           const spillKey = uplevelPiContextEnabled
@@ -3853,7 +4131,6 @@ export function createFireclickPiExtension(
             : `${event.toolCallId.replace(/[^a-zA-Z0-9_-]/g, "_")}-${spillSuffix}`;
           const spillPath = join(spillDir, `${spillKey}.txt`);
           writeFileSync(spillPath, blk.text, { mode: 0o600 });
-          sessionSpillFiles.add(spillPath);
           const head = lines.slice(0, sliceCount).join("\n");
           const errLines = lines
             .slice(sliceCount, -sliceCount)
@@ -3886,14 +4163,6 @@ export function createFireclickPiExtension(
     pi.on("agent_end", async (event, ctx) => {
       toolCallEffectiveCwds.clear();
       stagedToolNotices.clear();
-      for (const spillPath of sessionSpillFiles) {
-        try {
-          unlinkSync(spillPath);
-        } catch {
-          // Ignore missing or already-removed spill files.
-        }
-      }
-      sessionSpillFiles.clear();
       if (!directorModeActive && managedPeerId === undefined) {
         stopFleetPoller();
       }
