@@ -435,17 +435,19 @@ pub(super) fn inspect_pi(paths: &HostPaths, expected_version: &str) -> HarnessHe
     };
 
     let pkg_dir = PathBuf::from(&pkg_path_str);
-    if !pkg_dir.join("index.ts").is_file() {
-        return HarnessHealth {
-            harness: HarnessKind::Pi,
-            detected: true,
-            installed: false,
-            installed_version: None,
-            expected_version: expected_version.to_string(),
-            source_path: Some(pkg_path_str),
-            status: HarnessStatus::Missing,
-            detail: format!("Pi package missing index.ts at {}", pkg_dir.display()),
-        };
+    for required in ["index.ts", "model-keys.ts"] {
+        if !pkg_dir.join(required).is_file() {
+            return HarnessHealth {
+                harness: HarnessKind::Pi,
+                detected: true,
+                installed: false,
+                installed_version: None,
+                expected_version: expected_version.to_string(),
+                source_path: Some(pkg_path_str),
+                status: HarnessStatus::Missing,
+                detail: format!("Pi package missing {required} at {}", pkg_dir.display()),
+            };
+        }
     }
 
     let ver = read_json_version(&pkg_dir.join("package.json"));
@@ -755,12 +757,14 @@ pub(super) fn reconcile_pi(
     plugin_root: &Path,
 ) -> Result<UpdateActionResult, CliError> {
     let pi_src = plugin_root.join("plugins/pi");
-    if !pi_src.join("index.ts").is_file() {
-        return Ok(UpdateActionResult {
-            target: "pi".to_string(),
-            status: "failed".to_string(),
-            detail: format!("Pi plugin missing index.ts at {}", pi_src.display()),
-        });
+    for required in ["index.ts", "model-keys.ts"] {
+        if !pi_src.join(required).is_file() {
+            return Ok(UpdateActionResult {
+                target: "pi".to_string(),
+                status: "failed".to_string(),
+                detail: format!("Pi plugin missing {required} at {}", pi_src.display()),
+            });
+        }
     }
     let pi_src_str = pi_src.display().to_string();
     let settings_path = paths.home_dir.join(".pi/agent/settings.json");

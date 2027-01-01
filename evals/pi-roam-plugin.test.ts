@@ -1522,10 +1522,18 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         { id: "p3", kind: "pi.user", model: [{ role: "user", content: "turn-03", timestamp: 3 }] },
       ];
       const sessionsDbPath = findSessionsDb();
-      const origMode = statSync(sessionsDbPath).mode;
+      const origModes = new Map<string, number>();
+      for (const suffix of ["", "-wal", "-shm"]) {
+        try {
+          origModes.set(suffix, statSync(`${sessionsDbPath}${suffix}`).mode);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      const fallbackMode = origModes.get("") ?? 0o644;
       const setSessionsDbReadOnly = (readOnly: boolean): void => {
-        const mode = readOnly ? 0o444 : origMode;
         for (const suffix of ["", "-wal", "-shm"]) {
+          const mode = readOnly ? 0o444 : (origModes.get(suffix) ?? fallbackMode);
           try {
             chmodSync(`${sessionsDbPath}${suffix}`, mode);
           } catch (err) {

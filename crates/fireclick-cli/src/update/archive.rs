@@ -74,6 +74,15 @@ pub(super) const STAGED_PLUGIN_MANIFESTS: [&str; 7] = [
     "plugins/pi-roam/plugin.json",
 ];
 
+pub(super) const STAGED_PLUGIN_REQUIRED_FILES: &[&str] = &[
+    "plugins/pi/index.ts",
+    "plugins/pi/model-keys.ts",
+    "plugins/pi-roam/plugin.ts",
+    "plugins/pi-roam/core.ts",
+    "plugins/pi-roam/model-keys.ts",
+    "plugins/pi-roam/worker.ts",
+];
+
 pub(super) fn read_staged_plugins_version(plugins_dir: &Path) -> Option<String> {
     let mut expected: Option<String> = None;
     for rel in STAGED_PLUGIN_MANIFESTS {
@@ -82,6 +91,11 @@ pub(super) fn read_staged_plugins_version(plugins_dir: &Path) -> Option<String> 
             Some(first) if first != &ver => return None,
             None => expected = Some(ver),
             Some(_) => {}
+        }
+    }
+    for rel in STAGED_PLUGIN_REQUIRED_FILES {
+        if !plugins_dir.join(rel).is_file() {
+            return None;
         }
     }
     expected
@@ -102,6 +116,13 @@ pub(super) fn validate_staged_plugin_bundle(
         if ver != expected_version {
             return Err(CliError::Usage(format!(
                 "{source_desc} manifest `{rel}` version v{ver} does not match expected v{expected_version}"
+            )));
+        }
+    }
+    for rel in STAGED_PLUGIN_REQUIRED_FILES {
+        if !stage_dir.join(rel).is_file() {
+            return Err(CliError::Usage(format!(
+                "{source_desc} missing required runtime plugin file `{rel}`"
             )));
         }
     }

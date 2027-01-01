@@ -15,6 +15,7 @@ mod catalog;
 mod commands;
 mod failure_detect;
 mod model_key;
+mod policy;
 mod provider_health;
 mod recommend;
 #[cfg(test)]
@@ -34,16 +35,16 @@ pub use self::model_key::{
     infer_model_family, is_excluded_openrouter_variant, normalize_model_key,
     normalize_model_key_and_effort, normalize_pre_alias_model_key,
 };
+pub use self::policy::{build_cli_command, normalize_pi_thinking_level};
 pub use self::provider_health::{
     PROVIDER_HEALTH_SCHEMA_VERSION, ProviderCooldown, ProviderHealthState, clear_provider_failure,
     default_cooldown_ttl_secs, load_provider_health, load_provider_health_checked,
     provider_health_lock_path, provider_health_status_json, record_provider_failure,
 };
 pub use self::recommend::{
-    build_cli_command, build_critic_cli_command, build_critic_cli_command_for_harness,
-    classify_prompt_for_routing, derive_route_from_signals, filter_banded_candidates_by_provider,
-    harness_camp_for_active, normalize_pi_thinking_level, recommend_route,
-    recommend_route_with_context, recommend_route_with_health,
+    build_critic_cli_command, build_critic_cli_command_for_harness, classify_prompt_for_routing,
+    derive_route_from_signals, filter_banded_candidates_by_provider, harness_camp_for_active,
+    recommend_route, recommend_route_with_context, recommend_route_with_health,
 };
 
 use self::catalog::candidate_within_auto_cheap_cap;
@@ -51,11 +52,12 @@ use self::model_key::{
     apply_canonical_key_aliases, canonicalize_bare_policy_pattern,
     normalize_strict_pre_alias_model_key_and_effort, strip_release_channel_suffix,
 };
-use self::provider_health::canonicalize_cooldown_provider;
-use self::recommend::{
-    cfg_allows_catalog_variant, cfg_allows_launch_access, cli_priority_for_family, cost_speed_rank,
-    provider_priority_for_launch,
+use self::policy::{
+    cfg_allows_catalog_variant, cfg_allows_launch_access, cfg_allows_openrouter_catalog_id,
+    cli_priority_for_family, provider_priority_for_launch,
 };
+use self::provider_health::canonicalize_cooldown_provider;
+use self::recommend::cost_speed_rank;
 
 #[cfg(test)]
 use self::catalog::{
@@ -68,10 +70,7 @@ use self::failure_detect::{extract_retry_after_secs_at, parse_absolute_reset_epo
 #[cfg(test)]
 use self::provider_health::canonicalize_cooldown_key;
 #[cfg(test)]
-use self::recommend::{
-    antigravity_subagent_spec, cfg_allows_antigravity_native_model,
-    cfg_allows_openrouter_catalog_id,
-};
+use self::recommend::{antigravity_subagent_spec, cfg_allows_antigravity_native_model};
 
 pub const MODEL_BANDS_CACHE_SCHEMA_VERSION: u32 = 3;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";

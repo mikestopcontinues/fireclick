@@ -1685,10 +1685,17 @@ fn stop_validation_gate_rejects_research_pass_for_code_diff() {
             .expect("db stat")
             .permissions()
             .mode();
+        let orig_wal_mode = fs::metadata(&wal_path).ok().map(|m| m.permissions().mode());
+        let orig_shm_mode = fs::metadata(&shm_path).ok().map(|m| m.permissions().mode());
         let set_wal_ro = |ro: bool| {
-            let mode = if ro { 0o444 } else { orig_mode };
-            for p in [&db_path, &wal_path, &shm_path] {
+            let targets = [
+                (&db_path, orig_mode),
+                (&wal_path, orig_wal_mode.unwrap_or(0o644)),
+                (&shm_path, orig_shm_mode.unwrap_or(0o644)),
+            ];
+            for (p, saved_mode) in targets {
                 if p.exists() {
+                    let mode = if ro { 0o444 } else { saved_mode };
                     fs::set_permissions(p, fs::Permissions::from_mode(mode))
                         .expect("chmod sessions db/wal/shm");
                 }
@@ -5584,51 +5591,128 @@ fn apply_patch_move_to_and_cmd_key_are_blocked_by_config_guards() {
         cmd_deny.contains("protected") && cmd_deny.contains(".fireclick/config.toml"),
         "expected repo config deny for cmd key patch, got: {cmd_deny}"
     );
+
+    // 3. Nested `edits` array and nested object `cmd` must be collected identically by `collect_raw_paths`.
+    let nested_edits = json!({
+        "edits": [{ "file_path": ".fireclick/config.toml" }],
+        "cmd": { "patch": "*** Move to: src/moved.rs\n" }
+    });
+    let mut collected_nested = Vec::new();
+    collect_raw_paths(&nested_edits, &mut collected_nested);
+    assert!(
+        collected_nested
+            .iter()
+            .any(|p| p == ".fireclick/config.toml")
+            && collected_nested.iter().any(|p| p == "src/moved.rs"),
+        "unified collect_raw_paths must match visit_raw_tool_paths on edits/cmd objects: {collected_nested:?}"
+    );
+
+    // 4. `format_turns_excerpt` measures Unicode scalar chars rather than UTF-8 bytes so multi-byte turns
+    //    do not prematurely truncate subsequent turns.
+    let cjk_turn = "漢".repeat(4_000); // 4,000 chars (12,000 UTF-8 bytes)
+    let excerpt = format_turns_excerpt(
+        &[
+            TurnInput {
+                role: "user".to_string(),
+                content: cjk_turn,
+                tool_name: None,
+                file_paths: Vec::new(),
+                signal_class: "work".to_string(),
+                timestamp: None,
+            },
+            TurnInput {
+                role: "assistant".to_string(),
+                content: "SECOND_TURN_PRESERVED".to_string(),
+                tool_name: None,
+                file_paths: Vec::new(),
+                signal_class: "work".to_string(),
+                timestamp: None,
+            },
+        ],
+        12_000,
+    );
+    assert!(
+        excerpt.contains("SECOND_TURN_PRESERVED"),
+        "4000-char CJK turn must not exhaust 12000-char budget via UTF-8 byte length"
+    );
 }
 
 #[test]
 fn no_bg_workers_env_suppresses_detached_stop_and_outbox_spawns() {
-    let store_dir = std::env::var_os("FIRECLICK_TEST_NO_BG_STORE");
-    if let Some(dir) = store_dir {
-        let store_path = PathBuf::from(dir);
-        let job = StopWorkerJob {
-            cwd: store_path.clone(),
-            session_id: "sess-no-bg-child".to_string(),
-            from_turn: 0,
-            to_turn: 0,
-            transcript_excerpt: "hello".to_string(),
-            harness: Some("claude-code".to_string()),
-            title: None,
-            remote_turns: Vec::new(),
-            destination_url: None,
-            delivery_id: None,
-            seq: 0,
-        };
-        spawn_detached_stop_worker(&store_path, &job);
-        spawn_detached_remote_outbox_drain(&store_path);
-        let entries: Vec<_> = fs::read_dir(&store_path)
-            .expect("read store_dir")
-            .flatten()
-            .collect();
-        assert!(
-            entries.is_empty(),
-            "FIRECLICK_NO_BG_WORKERS=1 must prevent writing pending-stop-*.json, found: {entries:?}"
-        );
+    let mode = std::env::var("FIRECLICK_TEST_NO_BG_MODE").ok();
+    if let Some(m) = mode {
+        match m.as_str() {
+            "unguarded" => {
+                assert!(
+                    should_spawn_detached_worker(),
+                    "positive control: unguarded process must allow detached background workers"
+                );
+            }
+            "subprocess" => {
+                assert!(
+                    !should_spawn_detached_worker(),
+                    "FIRECLICK_SUBPROCESS=1 must suppress both stop and remote-outbox workers"
+                );
+            }
+            "no_bg" => {
+                assert!(
+                    !should_spawn_detached_worker(),
+                    "FIRECLICK_NO_BG_WORKERS=1 must suppress both stop and remote-outbox workers"
+                );
+                let store_path =
+                    PathBuf::from(std::env::var_os("FIRECLICK_TEST_NO_BG_STORE").expect("dir"));
+                let job = StopWorkerJob {
+                    cwd: store_path.clone(),
+                    session_id: "sess-no-bg-child".to_string(),
+                    from_turn: 0,
+                    to_turn: 0,
+                    transcript_excerpt: "hello".to_string(),
+                    harness: Some("claude-code".to_string()),
+                    title: None,
+                    remote_turns: Vec::new(),
+                    destination_url: None,
+                    delivery_id: None,
+                    seq: 0,
+                };
+                spawn_detached_stop_worker(&store_path, &job);
+                spawn_detached_remote_outbox_drain(&store_path);
+                let entries: Vec<_> = fs::read_dir(&store_path)
+                    .expect("read store_dir")
+                    .flatten()
+                    .collect();
+                assert!(
+                    entries.is_empty(),
+                    "FIRECLICK_NO_BG_WORKERS=1 must prevent writing pending-stop-*.json, found: {entries:?}"
+                );
+            }
+            other => panic!("unexpected test mode: {other}"),
+        }
         return;
     }
 
-    // Parent spawns an isolated child process with FIRECLICK_NO_BG_WORKERS=1 (no unsafe set_var).
+    // Parent spawns isolated child processes exercising positive + negative controls (no unsafe set_var).
     let tmp = tempfile::tempdir().expect("tempdir");
     let exe = std::env::current_exe().expect("current_exe");
-    let status = std::process::Command::new(exe)
-        .arg("--exact")
-        .arg("hooks::tests::no_bg_workers_env_suppresses_detached_stop_and_outbox_spawns")
-        .arg("--nocapture")
-        .env("FIRECLICK_NO_BG_WORKERS", "1")
-        .env("FIRECLICK_TEST_NO_BG_STORE", tmp.path())
-        .status()
-        .expect("spawn child test");
-    assert!(status.success(), "child test failed with status: {status}");
+    let run_mode = |m: &str, extra_env: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--exact")
+            .arg("hooks::tests::no_bg_workers_env_suppresses_detached_stop_and_outbox_spawns")
+            .arg("--nocapture")
+            .env_remove("FIRECLICK_NO_BG_WORKERS")
+            .env_remove("FIRECLICK_SUBPROCESS")
+            .env_remove("FABRIKIT_KB_SUBPROCESS")
+            .env_remove("FABRIKIT_PI_KB_SUBPROCESS")
+            .env("FIRECLICK_TEST_NO_BG_MODE", m)
+            .env("FIRECLICK_TEST_NO_BG_STORE", tmp.path());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let status = cmd.status().expect("spawn child test");
+        assert!(status.success(), "child test mode={m} failed: {status}");
+    };
+    run_mode("unguarded", &[]);
+    run_mode("subprocess", &[("FIRECLICK_SUBPROCESS", "1")]);
+    run_mode("no_bg", &[("FIRECLICK_NO_BG_WORKERS", "1")]);
     let leftovers: Vec<_> = fs::read_dir(tmp.path())
         .expect("read tempdir")
         .flatten()

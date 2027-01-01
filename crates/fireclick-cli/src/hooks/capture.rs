@@ -2128,6 +2128,7 @@ pub(super) fn strip_injected_system_blocks(content: &str) -> String {
 
 pub(super) fn format_turns_excerpt(turns: &[TurnInput], max_chars: usize) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for t in turns {
         if t.tool_name.is_some() || matches!(t.role.as_str(), "tool" | "tool_result" | "system") {
             continue;
@@ -2137,14 +2138,16 @@ pub(super) fn format_turns_excerpt(turns: &[TurnInput], max_chars: usize) -> Str
             continue;
         }
         let line = format!("[{}]: {}\n\n", t.role, cleaned);
-        if out.len() + line.len() > max_chars {
-            let remaining = max_chars.saturating_sub(out.len());
+        let line_chars = line.chars().count();
+        if out_chars.saturating_add(line_chars) > max_chars {
+            let remaining = max_chars.saturating_sub(out_chars);
             if remaining > 32 {
                 out.push_str(&truncate_chars_safe(&line, remaining));
             }
             break;
         }
         out.push_str(&line);
+        out_chars = out_chars.saturating_add(line_chars);
     }
     out
 }

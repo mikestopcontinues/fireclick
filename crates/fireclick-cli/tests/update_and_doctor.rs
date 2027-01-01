@@ -101,6 +101,11 @@ fn seed_plugin_tree(root: &Path, version: &str) {
     )
     .expect("write");
     fs::write(
+        root.join("plugins/pi/model-keys.ts"),
+        "export const MODEL_KEYS_OK = true;\n",
+    )
+    .expect("write");
+    fs::write(
         root.join("plugins/pi-roam/package.json"),
         json!({"name": "fireclick-pi-roam", "version": version}).to_string(),
     )
@@ -110,6 +115,13 @@ fn seed_plugin_tree(root: &Path, version: &str) {
         json!({"name": "fireclick.harness", "version": version}).to_string(),
     )
     .expect("write");
+    for rel in ["plugin.ts", "core.ts", "model-keys.ts", "worker.ts"] {
+        fs::write(
+            root.join("plugins/pi-roam").join(rel),
+            "export const ROAM_FILE_OK = true;\n",
+        )
+        .expect("write");
+    }
 }
 
 struct MockHttpServer {
@@ -1397,5 +1409,102 @@ fn update_validates_plugins_before_binary_swap_and_recycles_only_matching_mcp_pr
     assert!(
         proc_b_mcp.0.try_wait().expect("try_wait b_mcp").is_none(),
         "unrelated installation B MCP process pid={pid_b_mcp} should remain running"
+    );
+}
+
+#[test]
+fn missing_required_model_keys_fails_health_and_repairs_on_from_repo_update() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    seed_plugin_tree(&repo, "0.8.0");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.8.0\"\n",
+    )
+    .expect("write Cargo.toml");
+    write_executable_script(
+        &repo.join("target/release/fireclick"),
+        "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.8.0\"}'\n",
+    );
+
+    let home = tmp.path().join("home");
+    let fc_home = home.join(".agents/fireclick");
+    fs::create_dir_all(home.join(".pi/agent")).expect("mkdir");
+    fs::write(home.join(".pi/agent/settings.json"), r#"{"packages":[]}"#).expect("write");
+
+    let paths = HostPaths {
+        home_dir: home,
+        fireclick_home: fc_home.clone(),
+        path_env: "/usr/bin:/bin".to_string(),
+    };
+
+    // 1. Initial install stages everything cleanly and reports Pi + staged bundle healthy.
+    let rep = run_update(
+        &paths,
+        &UpdateOptions {
+            harnesses: vec![HarnessKind::Pi],
+            from_repo: Some(repo.clone()),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("initial install");
+    assert_eq!(rep.health.staged_plugins_version.as_deref(), Some("0.8.0"));
+    assert_eq!(
+        rep.health
+            .harnesses
+            .iter()
+            .find(|h| h.harness == HarnessKind::Pi)
+            .expect("pi")
+            .status,
+        HarnessStatus::Ok
+    );
+
+    // 2. Delete staged `plugins/pi/model-keys.ts`: both staged bundle health and Pi health must fail closed!
+    let staged_pi_keys = fc_home.join("plugins/plugins/pi/model-keys.ts");
+    assert!(staged_pi_keys.is_file());
+    fs::remove_file(&staged_pi_keys).expect("remove pi model-keys.ts");
+
+    let degraded = inspect_host_health(&paths, "0.8.0", false, None);
+    assert_eq!(
+        degraded.staged_plugins_version, None,
+        "staged bundle missing plugins/pi/model-keys.ts must not report healthy version"
+    );
+    let degraded_pi = degraded
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessKind::Pi)
+        .expect("pi");
+    assert_eq!(degraded_pi.status, HarnessStatus::Missing);
+    assert!(
+        degraded_pi.detail.contains("model-keys.ts"),
+        "expected model-keys.ts diagnostic, got: {}",
+        degraded_pi.detail
+    );
+
+    // 3. Re-running `run_update --from-repo` must detect degraded staging and repair it cleanly.
+    let repaired = run_update(
+        &paths,
+        &UpdateOptions {
+            harnesses: vec![HarnessKind::Pi],
+            from_repo: Some(repo),
+            ..UpdateOptions::default()
+        },
+    )
+    .expect("repair update");
+    assert!(repaired.plugins_updated);
+    assert!(staged_pi_keys.is_file());
+    assert_eq!(
+        repaired.health.staged_plugins_version.as_deref(),
+        Some("0.8.0")
+    );
+    assert_eq!(
+        repaired
+            .health
+            .harnesses
+            .iter()
+            .find(|h| h.harness == HarnessKind::Pi)
+            .expect("pi")
+            .status,
+        HarnessStatus::Ok
     );
 }

@@ -13,6 +13,22 @@ use super::{
     short_sha256_hex,
 };
 
+/// Clips `s` to at most `max_bytes` UTF-8 bytes without ever splitting a multi-byte scalar.
+fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
 impl AppRuntime {
     pub fn upsert_task_command(&self, input: TaskUpsertParams) -> Result<TaskRecord, CliError> {
         let mut req_links = Vec::new();
@@ -539,9 +555,10 @@ impl AppRuntime {
         Ok(())
     }
 
-    /// Shared validation PASS eligibility predicate used by both task-closure gates and
-    /// `validation_status_json` so `research` passes can never satisfy a `code` closure gate.
-    pub(super) fn is_eligible_validation_pass(
+    /// Shared validation PASS eligibility predicate used by task-closure gates,
+    /// `validation_status_json`, and `Stop` hook validation gates so `research` passes can never
+    /// satisfy a `code` gate and character counts stay Unicode-scalar consistent.
+    pub(crate) fn is_eligible_validation_pass(
         run: &ValidationRun,
         expected_kind: ValidationKind,
     ) -> bool {
@@ -549,8 +566,8 @@ impl AppRuntime {
             && run.verdict == ValidationVerdict::Pass
             && run.critical_count == 0
             && run.high_count == 0
-            && run.data_check_evidence.trim().len() >= 12
-            && run.systemic_root_cause.trim().len() >= 12
+            && run.data_check_evidence.trim().chars().count() >= 12
+            && run.systemic_root_cause.trim().chars().count() >= 12
     }
 
     pub(super) fn latest_code_validation_for_diff(
@@ -714,7 +731,7 @@ impl AppRuntime {
 
         let is_placeholder = |s: &str| {
             let trimmed = s.trim();
-            trimmed.len() < 12
+            trimmed.chars().count() < 12
                 || matches!(
                     trimmed.to_ascii_lowercase().as_str(),
                     "ok" | "none" | "n/a" | "pass" | "passed" | "checked" | "verified" | "good"
@@ -789,7 +806,7 @@ impl AppRuntime {
                     .and_then(Value::as_str)
                     .map_or("", str::trim)
                     .to_string();
-                if reason.len() < 8
+                if reason.chars().count() < 8
                     || matches!(
                         reason.to_ascii_lowercase().as_str(),
                         "ok" | "none" | "n/a" | "fixed" | "declined" | "checked" | "verified"
@@ -1656,7 +1673,8 @@ impl AppRuntime {
         let mut file_snippets = Vec::new();
         let mut total_bytes = 0usize;
         for rel in candidate_files.into_iter().take(4) {
-            if total_bytes >= 9_216 {
+            let remaining_bytes = 9_216usize.saturating_sub(total_bytes);
+            if remaining_bytes == 0 {
                 break;
             }
             if let Some(raw) =
@@ -1674,9 +1692,9 @@ impl AppRuntime {
                     }));
                     continue;
                 }
-                let snippet: String = raw.chars().take(3_072).collect();
+                let snippet = clip_utf8_bytes(&raw, 3_072usize.min(remaining_bytes)).to_string();
                 let truncated = raw.len() > snippet.len();
-                total_bytes += snippet.len();
+                total_bytes = total_bytes.saturating_add(snippet.len());
                 if exp_r2_consensus_enabled() && !truncated {
                     shown_digests.insert(rel.clone(), digest.clone());
                     shown_dirty = true;
@@ -1858,7 +1876,8 @@ impl AppRuntime {
                 .unwrap_or_default();
             let mut total_rb_bytes = 0usize;
             for raw_rel in paths.iter().take(4) {
-                if total_rb_bytes >= 9_216 {
+                let remaining_bytes = 9_216usize.saturating_sub(total_rb_bytes);
+                if remaining_bytes == 0 {
                     break;
                 }
                 let rel = normalize_rel_path(raw_rel);
@@ -1874,9 +1893,10 @@ impl AppRuntime {
                         .map(|(idx, line)| format!("{}: {line}", idx + 1))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    let clipped: String = numbered.chars().take(3_072).collect();
+                    let clipped =
+                        clip_utf8_bytes(&numbered, 3_072usize.min(remaining_bytes)).to_string();
                     let truncated = total_lines > 180 || numbered.len() > clipped.len();
-                    total_rb_bytes += clipped.len();
+                    total_rb_bytes = total_rb_bytes.saturating_add(clipped.len());
                     if exp_r2_consensus_enabled() && !truncated {
                         shown_digests.insert(rel.clone(), digest.clone());
                     }

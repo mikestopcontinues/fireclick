@@ -1,14 +1,16 @@
 use super::{
-    AppRuntime, BTreeSet, CliError, Command, HookEventKind, HookTarget, Layer, Link, LinkRelation,
-    LlmMode, MultiWorkspaceContext, NewSession, Path, STOP_EXCERPT_MAX_CHARS, SessionHookState,
-    Stdio, StopWorkerJob, TargetKind, TurnInput, Value, append_remote_sync_error_log,
-    capture_needs_you_decisions_from_reply_atomic, drain_remote_outbox_for_cfg, env,
-    env_flag_truthy, extract_inline_stop_generation_id, format_turns_excerpt, fs, glob_matches,
-    is_antigravity_subagent_transcript, is_ephemeral_subagent_stop, is_non_project_ambient_dir,
-    is_remote_stop_push_allowed, is_subprocess_guarded, json, knowledge_v2_default_enabled,
-    neutral_allow_output, normalize_rel_path, prune_stale_hook_states, record_inline_stop_commit,
-    resolve_inline_stop_new_turns, session_state_tag, should_extract_turn,
-    spawn_detached_remote_outbox_drain, truncate_chars_safe,
+    AppRuntime, ArchiveAckOutcome, BTreeSet, CliError, Command, HookTarget, Layer, Link,
+    LinkRelation, LlmMode, MultiWorkspaceContext, NewSession, Path, STOP_EXCERPT_MAX_CHARS,
+    SessionHookState, Stdio, StopWorkerJob, TargetKind, TurnInput, Value,
+    append_remote_sync_error_log, capture_needs_you_decisions_from_reply_atomic,
+    classify_transcript_ingest_outcome, detach_background_process_group,
+    drain_remote_outbox_for_cfg, env, env_flag_truthy, extract_inline_stop_generation_id,
+    format_turns_excerpt, fs, glob_matches, is_antigravity_subagent_transcript,
+    is_ephemeral_subagent_stop, is_non_project_ambient_dir, is_remote_stop_push_allowed, json,
+    knowledge_v2_default_enabled, normalize_rel_path, prune_stale_hook_states,
+    record_inline_stop_commit, resolve_inline_stop_new_turns, session_state_tag,
+    should_extract_turn, should_spawn_detached_worker, spawn_detached_remote_outbox_drain,
+    stop_output_with_ack, truncate_chars_safe,
 };
 
 pub(super) fn handle_stop(
@@ -30,59 +32,6 @@ pub(super) fn handle_stop(
         skip_l1_extract,
         crate::runtime::exp_p15_validation_gate_enabled(),
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ArchiveAckOutcome {
-    Committed,
-    AlreadyCommitted,
-    NoopEmpty,
-    Disabled,
-    Failed,
-}
-
-/// Maps an incremental transcript read result to `(handled_by_transcript, archive_outcome)`
-/// using durable record consumption rather than raw `bytes_read`, so an incomplete trailing UTF-8
-/// or JSONL write NEVER receives a false `already_committed` acknowledgment.
-pub(super) fn classify_transcript_ingest_outcome(
-    res: &fc_core::IncrementalIngestResult,
-) -> (bool, Option<ArchiveAckOutcome>) {
-    if res.had_incomplete_tail {
-        return (true, Some(ArchiveAckOutcome::Failed));
-    }
-    if !res.ingested_turns.is_empty() {
-        return (true, Some(ArchiveAckOutcome::Committed));
-    }
-    if res.cursor.turn_seq > 0 || res.consumed_bytes > 0 {
-        return (true, Some(ArchiveAckOutcome::AlreadyCommitted));
-    }
-    (false, None)
-}
-
-/// Composes durable archival status orthogonally with any computed Stop validation/drain block
-/// so an archive failure NEVER discards an already-computed policy block or its nudge reason.
-pub(super) fn stop_output_with_ack(
-    target: HookTarget,
-    require_archive_ack: bool,
-    outcome: ArchiveAckOutcome,
-    block_output: Option<String>,
-) -> Option<String> {
-    if !require_archive_ack {
-        return block_output.or_else(|| neutral_allow_output(target, HookEventKind::Stop));
-    }
-    if let Some(block_json) = block_output {
-        if let Ok(mut parsed) = serde_json::from_str::<Value>(&block_json)
-            && let Some(obj) = parsed.as_object_mut()
-        {
-            obj.insert(
-                "fireclick_archive_ack".to_string(),
-                Value::String(outcome.as_str().to_string()),
-            );
-            return Some(parsed.to_string());
-        }
-        return Some(block_json);
-    }
-    Some(json!({ "fireclick_archive_ack": outcome.as_str() }).to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,12 +115,7 @@ pub(super) fn handle_stop_inner(
                 .ok()
                 .flatten()
                 .is_some_and(|r| {
-                    r.kind == fc_core::ValidationKind::Code
-                        && r.verdict == fc_core::ValidationVerdict::Pass
-                        && r.critical_count == 0
-                        && r.high_count == 0
-                        && r.data_check_evidence.trim().len() >= 12
-                        && r.systemic_root_cause.trim().len() >= 12
+                    AppRuntime::is_eligible_validation_pass(&r, fc_core::ValidationKind::Code)
                 });
             if !passed {
                 state.validation_gate_nudges = state.validation_gate_nudges.saturating_add(1);
@@ -991,17 +935,8 @@ pub fn execute_stop_job(runtime: &mut AppRuntime, job: &StopWorkerJob) -> Result
     Ok(())
 }
 
-#[cfg(unix)]
-pub(super) fn detach_background_process_group(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
-}
-
-#[cfg(not(unix))]
-pub(super) fn detach_background_process_group(_cmd: &mut Command) {}
-
 pub(super) fn spawn_detached_stop_worker(store_dir: &Path, job: &StopWorkerJob) {
-    if is_subprocess_guarded() || env_flag_truthy("FIRECLICK_NO_BG_WORKERS") {
+    if !should_spawn_detached_worker() {
         return;
     }
     let _ = fs::create_dir_all(store_dir);

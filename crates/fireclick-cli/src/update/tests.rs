@@ -113,6 +113,11 @@ fn update_skips_binary_reinstall_and_mcp_recycle_when_sha256_identical_or_plugin
         "export default () => {};\n",
     )
     .expect("write pi index");
+    for rel in archive::STAGED_PLUGIN_REQUIRED_FILES {
+        let p = repo.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(&p, "export const OK = true;\n").expect("write required file");
+    }
 
     let bin_body = "#!/bin/sh\necho '{\"name\":\"fireclick\",\"version\":\"0.8.0\"}'\n";
     let repo_bin = repo.join("target/release/fireclick");
@@ -250,6 +255,18 @@ fn read_staged_plugins_version_requires_all_five_matching_manifests() {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(&path, r#"{"name":"fireclick","version":"0.9.2"}"#).expect("write");
     }
+    for rel in archive::STAGED_PLUGIN_REQUIRED_FILES {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, "export const OK = true;\n").expect("write required runtime file");
+    }
+    assert_eq!(read_staged_plugins_version(root).as_deref(), Some("0.9.2"));
+
+    // Missing required runtime module (`model-keys.ts`) invalidates staged bundle.
+    let roam_keys = root.join("plugins/pi-roam/model-keys.ts");
+    fs::remove_file(&roam_keys).expect("remove pi-roam model-keys.ts");
+    assert_eq!(read_staged_plugins_version(root), None);
+    fs::write(&roam_keys, "export const OK = true;\n").expect("restore pi-roam model-keys.ts");
     assert_eq!(read_staged_plugins_version(root).as_deref(), Some("0.9.2"));
 
     // Version skew on a single manifest invalidates the whole staged bundle.

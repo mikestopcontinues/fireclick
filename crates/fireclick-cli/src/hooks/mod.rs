@@ -66,10 +66,7 @@ use self::remote_bridge::{
     extract_remote_kb_brief, handle_trusted_remote_hook, is_remote_stop_push_allowed,
     mark_foreign_on_other_remote_roots, spawn_detached_remote_outbox_drain,
 };
-use self::stop_worker::{
-    ArchiveAckOutcome, classify_transcript_ingest_outcome, detach_background_process_group,
-    handle_stop, stop_output_with_ack,
-};
+use self::stop_worker::handle_stop;
 
 pub use self::remote_bridge::drain_remote_outbox_for_workspace;
 pub use self::stop_worker::{execute_stop_job, run_after_stop_worker_file};
@@ -3382,6 +3379,15 @@ fn handle_turn_or_session_start(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArchiveAckOutcome {
+    Committed,
+    AlreadyCommitted,
+    NoopEmpty,
+    Disabled,
+    Failed,
+}
+
 impl ArchiveAckOutcome {
     fn as_str(self) -> &'static str {
         match self {
@@ -3393,6 +3399,65 @@ impl ArchiveAckOutcome {
         }
     }
 }
+
+/// Maps an incremental transcript read result to `(handled_by_transcript, archive_outcome)`
+/// using durable record consumption rather than raw `bytes_read`, so an incomplete trailing UTF-8
+/// or JSONL write NEVER receives a false `already_committed` acknowledgment.
+pub(super) fn classify_transcript_ingest_outcome(
+    res: &fc_core::IncrementalIngestResult,
+) -> (bool, Option<ArchiveAckOutcome>) {
+    if res.had_incomplete_tail {
+        return (true, Some(ArchiveAckOutcome::Failed));
+    }
+    if !res.ingested_turns.is_empty() {
+        return (true, Some(ArchiveAckOutcome::Committed));
+    }
+    if res.cursor.turn_seq > 0 || res.consumed_bytes > 0 {
+        return (true, Some(ArchiveAckOutcome::AlreadyCommitted));
+    }
+    (false, None)
+}
+
+/// Composes durable archival status orthogonally with any computed Stop validation/drain block
+/// so an archive failure NEVER discards an already-computed policy block or its nudge reason.
+pub(super) fn stop_output_with_ack(
+    target: HookTarget,
+    require_archive_ack: bool,
+    outcome: ArchiveAckOutcome,
+    block_output: Option<String>,
+) -> Option<String> {
+    if !require_archive_ack {
+        return block_output.or_else(|| neutral_allow_output(target, HookEventKind::Stop));
+    }
+    if let Some(block_json) = block_output {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&block_json)
+            && let Some(obj) = parsed.as_object_mut()
+        {
+            obj.insert(
+                "fireclick_archive_ack".to_string(),
+                Value::String(outcome.as_str().to_string()),
+            );
+            return Some(parsed.to_string());
+        }
+        return Some(block_json);
+    }
+    Some(json!({ "fireclick_archive_ack": outcome.as_str() }).to_string())
+}
+
+/// Shared fail-closed gate for detached background hook workers (`--after-stop` and
+/// `--drain-remote-outbox`), preventing nested recursion and respecting `FIRECLICK_NO_BG_WORKERS`.
+pub(super) fn should_spawn_detached_worker() -> bool {
+    !is_subprocess_guarded() && !env_flag_truthy("FIRECLICK_NO_BG_WORKERS")
+}
+
+#[cfg(unix)]
+pub(super) fn detach_background_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+pub(super) fn detach_background_process_group(_cmd: &mut Command) {}
 
 fn classify_hook_event(payload: &Value) -> (HookEventKind, String) {
     let raw = payload

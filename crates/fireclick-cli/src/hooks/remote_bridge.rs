@@ -7,21 +7,20 @@ use super::{
     collect_antigravity_transcript_evidence, collect_shared_checkpoint_obligations,
     delta_l0_enabled, detach_background_process_group, detect_new_antigravity_checkpoint_with_lens,
     direct_tool_targets_repo_config, direct_tool_targets_user_config, drain_grok_brief_committed,
-    env, env_flag_truthy, extract_brief_entry_key, extract_explicit_exec_cwd,
-    extract_inline_stop_generation_id, extract_prompt_text, extract_shell_command_if_shell_tool,
-    extract_tool_args, extract_tool_name, format_context_output, format_deny_output,
-    format_pre_tool_advisory_output, fs, has_foreign_flag, has_pending_compaction,
-    inspect_file_exists, inspect_multi_workspace_session_activity_ext,
-    inspect_tool_workspace_paths, is_compaction_or_resume_event, is_mutating_file_tool,
-    is_subprocess_guarded, mark_foreign_flag, mark_sibling_taint_flag, mark_touched_flag,
-    neutral_allow_output, payload_transcript_path, prune_stale_hook_states,
-    prune_stale_staged_skills_by_epoch, reconcile_session_compaction,
+    env, extract_brief_entry_key, extract_explicit_exec_cwd, extract_inline_stop_generation_id,
+    extract_prompt_text, extract_shell_command_if_shell_tool, extract_tool_args, extract_tool_name,
+    format_context_output, format_deny_output, format_pre_tool_advisory_output, fs,
+    has_foreign_flag, has_pending_compaction, inspect_file_exists,
+    inspect_multi_workspace_session_activity_ext, inspect_tool_workspace_paths,
+    is_compaction_or_resume_event, is_mutating_file_tool, mark_foreign_flag,
+    mark_sibling_taint_flag, mark_touched_flag, neutral_allow_output, payload_transcript_path,
+    prune_stale_hook_states, prune_stale_staged_skills_by_epoch, reconcile_session_compaction,
     reconcile_stateless_early_return_compaction, reconcile_tool_event_transcript_compaction,
     record_inline_stop_commit, reset_session_brief_state_on_compaction,
     resolve_current_skill_epoch, resolve_inline_stop_new_turns, resolve_physical_workspace_root,
     resolve_sibling_worktree_paths, resolve_validated_manual_skill_reads, rule_matches_path,
-    shell_command_mutates_fireclick_config, snapshot_fireclick_config_hashes, stop_output_with_ack,
-    truncate_chars_safe,
+    shell_command_mutates_fireclick_config, should_spawn_detached_worker,
+    snapshot_fireclick_config_hashes, stop_output_with_ack, truncate_chars_safe,
 };
 
 pub(super) fn extract_remote_brief_alerts_digest(rb_text: &str) -> String {
@@ -1255,7 +1254,7 @@ pub(super) fn append_remote_sync_error_log(store_dir: &Path, message: &str) {
 /// `remote_l2_outbox`. Spawning is purely an optimization: durable rows stay safely committed in
 /// SQLite even if process lookup or spawning fails (R3-H10, R2-M9).
 pub(super) fn spawn_detached_remote_outbox_drain(workspace_root: &Path) {
-    if is_subprocess_guarded() || env_flag_truthy("FIRECLICK_NO_BG_WORKERS") {
+    if !should_spawn_detached_worker() {
         return;
     }
     let Ok(exe) = env::current_exe() else {

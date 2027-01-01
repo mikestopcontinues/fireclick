@@ -4573,62 +4573,10 @@ pub(super) fn relativize_to_workspace_checked(
 }
 
 pub(super) fn collect_raw_paths(val: &Value, out: &mut Vec<String>) {
-    match val {
-        Value::String(s) => {
-            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
-                collect_raw_paths(&parsed, out);
-            }
-            for line in s.lines() {
-                for prefix in [
-                    "*** Update File:",
-                    "*** Add File:",
-                    "*** Delete File:",
-                    "*** Move to:",
-                ] {
-                    if let Some(rest) = line.trim().strip_prefix(prefix) {
-                        let p = rest.trim();
-                        if !p.is_empty() {
-                            out.push(p.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        Value::Object(map) => {
-            for key in [
-                "file_path",
-                "filePath",
-                "path",
-                "Path",
-                "AbsolutePath",
-                "TargetFile",
-                "target_file",
-                "target_notebook",
-                "notebook_path",
-                "file",
-                "filename",
-            ] {
-                // R7-H5 + R8-H1: Preserve EVERY non-empty structured filesystem path byte-for-byte
-                // (including trailing-space and whitespace-only Unix filenames like `" "`)!
-                if let Some(s) = map.get(key).and_then(Value::as_str)
-                    && !s.is_empty()
-                {
-                    out.push(s.to_string());
-                }
-            }
-            for patch_key in ["patch", "cmd", "input"] {
-                if let Some(s) = map.get(patch_key).and_then(Value::as_str) {
-                    collect_raw_paths(&Value::String(s.to_string()), out);
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                collect_raw_paths(item, out);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
+    let _ = visit_raw_tool_paths(val, &mut |p| {
+        out.push(p.to_string());
+        false
+    });
 }
 
 pub(super) fn rule_matches_path(entry: &Entry, rel_path: &str) -> bool {
