@@ -691,11 +691,7 @@ pub fn compute_workspace_diff_fingerprint(repo_root: &Path) -> WorkspaceDiffFing
     }
 
     let digest = hasher.finalize();
-    let mut diff_sha = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut diff_sha, "{b:02x}");
-    }
+    let diff_sha = crate::util::encode_hex_lower(&digest[..8]);
 
     let changed_source_files: Vec<String> = changed_files
         .iter()

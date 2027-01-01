@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::util::{sha256_hex_bytes as sha256_hex, truncate_chars_plain as truncate_chars};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::db::{DbConn as Connection, DbRow, OptionalRowExt as _};
 use crate::error::CoreResult;
@@ -189,23 +189,6 @@ struct ScannedSkillEntry {
     mtime_nanos: i64,
     file_size: i64,
     stat_fingerprint: String,
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    s.chars().take(max_chars).collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn system_time_parts(ts: Option<SystemTime>) -> (i64, i64) {

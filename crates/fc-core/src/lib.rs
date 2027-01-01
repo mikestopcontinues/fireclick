@@ -1,3 +1,4 @@
+// Workspace [workspace.lints.clippy] denies unwrap_used, dbg_macro, todo, unimplemented, and unused_must_use.
 #![cfg_attr(not(test), deny(clippy::expect_used, clippy::panic))]
 
 pub mod anchors;
@@ -17,6 +18,7 @@ pub mod skills;
 pub mod store;
 pub mod tasks;
 pub mod types;
+pub mod util;
 
 pub use anchors::{
     DriftCheckResult, check_anchor_drift, compute_workspace_diff_fingerprint, current_head_sha,

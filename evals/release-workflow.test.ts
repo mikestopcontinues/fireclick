@@ -26,10 +26,15 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   LAUNCHER_SCRIPTS,
+  SHARED_MODEL_KEY_COPIES,
+  SHARED_MODEL_KEY_SOURCE,
+  SKILL_COPY_DIRS,
   VERSIONED_PLUGIN_JSONS,
   resolveNextSemVer,
+  syncPluginAssets,
   syncRepoVersion,
   verifyRepoVersionConsistency,
+  verifySharedModelKeysSync,
   verifySkillsSync,
 } from "../scripts/release.ts";
 
@@ -304,6 +309,15 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
         mkdirSync(dirname(dst), { recursive: true });
         cpSync(join(REPO_ROOT, rel), dst);
       }
+      cpSync(join(REPO_ROOT, "skills"), join(tmp, "skills"), { recursive: true });
+      for (const copyRel of SKILL_COPY_DIRS) {
+        cpSync(join(REPO_ROOT, copyRel), join(tmp, copyRel), { recursive: true });
+      }
+      for (const rel of [SHARED_MODEL_KEY_SOURCE, ...SHARED_MODEL_KEY_COPIES]) {
+        const dst = join(tmp, rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(REPO_ROOT, rel), dst);
+      }
 
       const start = verifyRepoVersionConsistency(tmp);
       const patchRes = syncRepoVersion(tmp, undefined, { verifyCargoLocked: false });
@@ -458,10 +472,16 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
         "Cargo.lock",
         ...VERSIONED_PLUGIN_JSONS,
         ...LAUNCHER_SCRIPTS,
+        SHARED_MODEL_KEY_SOURCE,
+        ...SHARED_MODEL_KEY_COPIES,
       ]) {
         const dst = join(jsonSandbox, rel);
         mkdirSync(dirname(dst), { recursive: true });
         cpSync(join(REPO_ROOT, rel), dst);
+      }
+      cpSync(join(REPO_ROOT, "skills"), join(jsonSandbox, "skills"), { recursive: true });
+      for (const copyRel of SKILL_COPY_DIRS) {
+        cpSync(join(REPO_ROOT, copyRel), join(jsonSandbox, copyRel), { recursive: true });
       }
       const piPkgPath = join(jsonSandbox, "plugins/pi/package.json");
       const piPkg = JSON.parse(readFileSync(piPkgPath, "utf8")) as Record<string, unknown>;
@@ -694,6 +714,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         "plugin.json",
         "plugin.ts",
         "core.ts",
+        "model-keys.ts",
         "worker.ts",
         "tsconfig.json",
         "README.md",
@@ -904,5 +925,191 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
       });
       rmSync(sandbox, { recursive: true, force: true });
     }
+  });
+});
+
+describe("syncPluginAssets & shared model-keys drift detection", () => {
+  it("repairs drifted, missing, and stale plugin assets and fails closed on model-keys drift", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "as-sync-assets-"));
+    try {
+      const versionedFiles = [
+        "Cargo.toml",
+        "Cargo.lock",
+        ...VERSIONED_PLUGIN_JSONS,
+        ...LAUNCHER_SCRIPTS,
+      ];
+      for (const rel of versionedFiles) {
+        const dst = join(tmp, rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(REPO_ROOT, rel), dst);
+      }
+      cpSync(join(REPO_ROOT, "skills"), join(tmp, "skills"), { recursive: true });
+      for (const copyRel of SKILL_COPY_DIRS) {
+        cpSync(join(REPO_ROOT, copyRel), join(tmp, copyRel), { recursive: true });
+      }
+      for (const rel of [SHARED_MODEL_KEY_SOURCE, ...SHARED_MODEL_KEY_COPIES]) {
+        const dst = join(tmp, rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(REPO_ROOT, rel), dst);
+      }
+
+      // Baseline passes strict check.
+      verifySharedModelKeysSync(tmp);
+      verifyRepoVersionConsistency(tmp);
+
+      // Drift 1: plugins/pi/model-keys.ts content drift -> rejected.
+      const piModelKeysPath = join(tmp, "plugins/pi/model-keys.ts");
+      const canonicalModelKeys = readFileSync(join(tmp, SHARED_MODEL_KEY_SOURCE));
+      writeFileSync(piModelKeysPath, "// drifted\n", "utf8");
+      assert.throws(() => verifyRepoVersionConsistency(tmp), /Shared model-keys drift/);
+
+      // Drift 2: plugins/pi-roam/model-keys.ts missing -> rejected.
+      writeFileSync(piModelKeysPath, canonicalModelKeys);
+      const roamModelKeysPath = join(tmp, "plugins/pi-roam/model-keys.ts");
+      rmSync(roamModelKeysPath);
+      assert.throws(() => verifySharedModelKeysSync(tmp), /Missing shared model-keys copy/);
+      // Re-apply pi drift so syncPluginAssets repairs both copies in one pass.
+      writeFileSync(piModelKeysPath, "// drifted\n", "utf8");
+
+      // Drift 3: skill changed, skill missing, and extra stale skill file + empty dir.
+      writeFileSync(join(tmp, "plugins/pi/skills/grind/SKILL.md"), "drifted\n", "utf8");
+      rmSync(join(tmp, "plugins/codex/skills/grind/SKILL.md"));
+      const staleDir = join(tmp, "plugins/grok/skills/obsolete-skill");
+      mkdirSync(staleDir, { recursive: true });
+      writeFileSync(join(staleDir, "SKILL.md"), "stale\n", "utf8");
+      const emptyStaleDir = join(tmp, "plugins/claude-code/skills/empty-stale");
+      mkdirSync(emptyStaleDir, { recursive: true });
+
+      // Drift 4: launcher content drift + non-executable bit.
+      const driftedLauncher = join(tmp, LAUNCHER_SCRIPTS[2]);
+      writeFileSync(driftedLauncher, "#!/bin/sh\necho drifted\n", "utf8");
+      chmodSync(driftedLauncher, 0o644);
+
+      const firstSync = syncPluginAssets(tmp);
+      assert.deepEqual(firstSync.sharedUpdated.sort(), [...SHARED_MODEL_KEY_COPIES].sort());
+      assert.deepEqual(firstSync.launchersUpdated, [LAUNCHER_SCRIPTS[2]]);
+      assert.ok(firstSync.skillsUpdated.includes("plugins/pi/skills/grind/SKILL.md"));
+      assert.ok(firstSync.skillsUpdated.includes("plugins/codex/skills/grind/SKILL.md"));
+      assert.ok(firstSync.skillsUpdated.includes("plugins/grok/skills/obsolete-skill/SKILL.md"));
+      assert.equal(existsSync(staleDir), false, "Stale skill directory must be pruned");
+      assert.equal(existsSync(emptyStaleDir), false, "Empty stale skill directory must be pruned");
+      assert.ok(isExecutable(driftedLauncher), "Synced launcher must be executable");
+
+      // Consistency check passes after repair and a second sync is a clean no-op.
+      verifyRepoVersionConsistency(tmp);
+      const secondSync = syncPluginAssets(tmp);
+      assert.deepEqual(secondSync, {
+        skillsUpdated: [],
+        launchersUpdated: [],
+        sharedUpdated: [],
+      });
+
+      // Fail-closed checks: deleting canonical shared source or skills/ MUST fail check.
+      const savedModelKeys = readFileSync(join(tmp, SHARED_MODEL_KEY_SOURCE));
+      rmSync(join(tmp, SHARED_MODEL_KEY_SOURCE));
+      assert.throws(() => verifyRepoVersionConsistency(tmp), /Missing canonical shared model-keys/);
+      writeFileSync(join(tmp, SHARED_MODEL_KEY_SOURCE), savedModelKeys);
+
+      // Fail-closed check: non-executable launcher MUST fail verifyRepoVersionConsistency.
+      if (process.platform !== "win32") {
+        chmodSync(join(tmp, LAUNCHER_SCRIPTS[0]), 0o644);
+        assert.throws(() => verifyRepoVersionConsistency(tmp), /not executable/);
+        const execRepair = syncPluginAssets(tmp);
+        assert.deepEqual(execRepair.launchersUpdated, [LAUNCHER_SCRIPTS[0]]);
+        assert.ok(isExecutable(join(tmp, LAUNCHER_SCRIPTS[0])));
+      }
+
+      // Dry-run plan mode MUST NOT mutate drifted files, permissions, or stale files.
+      writeFileSync(piModelKeysPath, "// dry-run-drift\n", "utf8");
+      const dryStaleFile = join(tmp, "plugins/grok/skills/dry-run-extra.md");
+      writeFileSync(dryStaleFile, "keep-me\n", "utf8");
+      if (process.platform !== "win32") {
+        chmodSync(driftedLauncher, 0o644);
+      }
+      const dryPlan = syncPluginAssets(tmp, { dryRun: true });
+      assert.equal(dryPlan.dryRun, true);
+      assert.deepEqual(dryPlan.sharedUpdated, ["plugins/pi/model-keys.ts"]);
+      assert.ok(dryPlan.skillsUpdated.includes("plugins/grok/skills/dry-run-extra.md"));
+      if (process.platform !== "win32") {
+        assert.deepEqual(dryPlan.launchersUpdated, [LAUNCHER_SCRIPTS[2]]);
+        assert.equal(isExecutable(driftedLauncher), false, "dry-run must not chmod launcher");
+      }
+      assert.equal(
+        readFileSync(piModelKeysPath, "utf8"),
+        "// dry-run-drift\n",
+        "dry-run must not overwrite drifted file",
+      );
+      assert.equal(existsSync(dryStaleFile), true, "dry-run must not delete stale file");
+
+      // Repair cleanly before testing empty-skills and symlink refusal.
+      syncPluginAssets(tmp);
+      verifyRepoVersionConsistency(tmp);
+
+      // Empty canonical skills/ MUST fail closed without pruning existing copies.
+      rmSync(join(tmp, "skills"), { recursive: true, force: true });
+      mkdirSync(join(tmp, "skills"), { recursive: true });
+      assert.throws(() => syncPluginAssets(tmp), /unexpectedly empty/);
+      assert.ok(
+        existsSync(join(tmp, "plugins/pi/skills/grind/SKILL.md")),
+        "empty skills/ refusal must not prune existing copies",
+      );
+      cpSync(join(REPO_ROOT, "skills"), join(tmp, "skills"), { recursive: true });
+
+      // Symlink refusal: symlink inside managed destination MUST be rejected without write-through.
+      if (process.platform !== "win32") {
+        const outsideTarget = join(tmp, "outside-secret.txt");
+        writeFileSync(outsideTarget, "ORIGINAL_OUTSIDE", "utf8");
+        rmSync(piModelKeysPath);
+        const linkRes = spawnSync("ln", ["-s", outsideTarget, piModelKeysPath], {
+          encoding: "utf8",
+        });
+        assert.equal(linkRes.status, 0, linkRes.stderr);
+        assert.throws(() => syncPluginAssets(tmp), /Refusing to follow symlink/);
+        assert.equal(
+          readFileSync(outsideTarget, "utf8"),
+          "ORIGINAL_OUTSIDE",
+          "symlink target outside repo must never be overwritten",
+        );
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces CLI --sync --dry-run read-only safety and rejects conflicting CLI flags", () => {
+    const dryRunRes = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, "scripts/release.ts"), "--sync", "--dry-run", "--json"],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    assert.equal(dryRunRes.status, 0, `--sync --dry-run failed: ${dryRunRes.stderr}`);
+    const parsed = JSON.parse(dryRunRes.stdout) as {
+      ok?: boolean;
+      dryRun?: boolean;
+      skillsUpdated?: string[];
+      launchersUpdated?: string[];
+      sharedUpdated?: string[];
+    };
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.dryRun, true);
+    assert.deepEqual(parsed.skillsUpdated, []);
+    assert.deepEqual(parsed.launchersUpdated, []);
+    assert.deepEqual(parsed.sharedUpdated, []);
+
+    const badCombo1 = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, "scripts/release.ts"), "--sync", "--check"],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    assert.notEqual(badCombo1.status, 0, "--sync --check must fail closed");
+    assert.match(badCombo1.stderr, /Incompatible options/);
+
+    const badCombo2 = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, "scripts/release.ts"), "--check", "--dry-run"],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    );
+    assert.notEqual(badCombo2.status, 0, "--check --dry-run must fail closed");
+    assert.match(badCombo2.stderr, /Incompatible options/);
   });
 });

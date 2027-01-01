@@ -1522,15 +1522,33 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         { id: "p3", kind: "pi.user", model: [{ role: "user", content: "turn-03", timestamp: 3 }] },
       ];
       const sessionsDbPath = findSessionsDb();
-      const origMode = statSync(sessionsDbPath).mode;
+      const origModes = new Map<string, number>();
+      for (const suffix of ["", "-wal", "-shm"]) {
+        try {
+          origModes.set(suffix, statSync(`${sessionsDbPath}${suffix}`).mode);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      const fallbackMode = origModes.get("") ?? 0o644;
+      const setSessionsDbReadOnly = (readOnly: boolean): void => {
+        for (const suffix of ["", "-wal", "-shm"]) {
+          const mode = readOnly ? 0o444 : (origModes.get(suffix) ?? fallbackMode);
+          try {
+            chmodSync(`${sessionsDbPath}${suffix}`, mode);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+        }
+      };
       let toggleReadOnlyBeforePage2 = true;
       const threePageApi: RoamRunEndApiLike<undefined> = {
         conversationId: "conv-ordered",
         entries: async (_query, _limit, cursor) => {
           const idx = cursor !== undefined ? Number(cursor) : 0;
-          // After page 1 has been committed, make `sessions.db` read-only right before page 2 flushes!
+          // After page 1 has been committed, make `sessions.db` (+ WAL sidecars) read-only right before page 2 flushes!
           if (toggleReadOnlyBeforePage2 && idx === 2) {
-            chmodSync(sessionsDbPath, 0o444);
+            setSessionsDbReadOnly(true);
           }
           return {
             items: orderedEntries.slice(idx, idx + 1),
@@ -1548,7 +1566,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           undefined,
         );
       } finally {
-        chmodSync(sessionsDbPath, origMode);
+        setSessionsDbReadOnly(false);
       }
       const failPhaseRuns = observedLiveRuns.slice(runsBeforeDbFail);
       assert.equal(
@@ -1584,7 +1602,11 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         undefined,
       );
       const replayRuns = observedLiveRuns.slice(runsBeforeReplay);
-      assert.equal(replayRuns.length, 3);
+      assert.equal(
+        replayRuns.length,
+        3,
+        `expected exactly 3 subprocess calls during replay: ${JSON.stringify(replayRuns)}`,
+      );
       assert.deepEqual(JSON.parse(replayRuns[0]?.stdout ?? "{}"), {
         fireclick_archive_ack: "already_committed",
       });

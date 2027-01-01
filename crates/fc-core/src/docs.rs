@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::util::{
+    sha256_hex_bytes, split_yaml_frontmatter, truncate_chars_ellipsis as truncate_chars,
+    truncate_chars_exact,
+};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::config::{
     DocsConfig, paths_overlap_dir, sanitize_docs_dir_prefix, sanitize_docs_rel_path, sanitize_slug,
@@ -1183,25 +1186,6 @@ fn parse_markdown_doc(rel_path: &str, raw: &str) -> ParsedMarkdownDoc {
     }
 }
 
-fn split_yaml_frontmatter(raw: &str) -> (Option<&str>, &str) {
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let after_open = if let Some(rest) = stripped.strip_prefix("---\n") {
-        rest
-    } else if let Some(rest) = stripped.strip_prefix("---\r\n") {
-        rest
-    } else {
-        return (None, stripped);
-    };
-
-    if let Some(idx) = after_open.find("\n---\n") {
-        return (Some(&after_open[..idx]), &after_open[idx + 5..]);
-    }
-    if let Some(idx) = after_open.find("\n---\r\n") {
-        return (Some(&after_open[..idx]), &after_open[idx + 6..]);
-    }
-    (None, stripped)
-}
-
 fn parse_frontmatter_tags(fm: &str) -> Vec<String> {
     let mut tags = Vec::new();
     let mut in_tags_list = false;
@@ -1411,33 +1395,6 @@ fn extract_heading_section(markdown: &str, target_heading: &str) -> Option<Strin
     }
 
     capturing_level.map(|_| collected.join("\n").trim().to_string())
-}
-
-fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn truncate_chars_exact(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let slice = truncate_chars_exact(s, max_chars.saturating_sub(1));
-    format!("{slice}…")
 }
 
 #[cfg(test)]
