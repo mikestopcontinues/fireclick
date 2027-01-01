@@ -26,10 +26,15 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   LAUNCHER_SCRIPTS,
+  SHARED_MODEL_KEY_COPIES,
+  SHARED_MODEL_KEY_SOURCE,
+  SKILL_COPY_DIRS,
   VERSIONED_PLUGIN_JSONS,
   resolveNextSemVer,
+  syncPluginAssets,
   syncRepoVersion,
   verifyRepoVersionConsistency,
+  verifySharedModelKeysSync,
   verifySkillsSync,
 } from "../scripts/release.ts";
 
@@ -694,6 +699,7 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         "plugin.json",
         "plugin.ts",
         "core.ts",
+        "model-keys.ts",
         "worker.ts",
         "tsconfig.json",
         "README.md",
@@ -903,6 +909,87 @@ describe("end-to-end release packaging, SHA256SUMS, and HTTP launcher bootstrap"
         server.close(() => resolveClose());
       });
       rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("syncPluginAssets & shared model-keys drift detection", () => {
+  it("repairs drifted, missing, and stale plugin assets and fails closed on model-keys drift", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "as-sync-assets-"));
+    try {
+      const versionedFiles = [
+        "Cargo.toml",
+        "Cargo.lock",
+        ...VERSIONED_PLUGIN_JSONS,
+        ...LAUNCHER_SCRIPTS,
+      ];
+      for (const rel of versionedFiles) {
+        const dst = join(tmp, rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(REPO_ROOT, rel), dst);
+      }
+      cpSync(join(REPO_ROOT, "skills"), join(tmp, "skills"), { recursive: true });
+      for (const copyRel of SKILL_COPY_DIRS) {
+        cpSync(join(REPO_ROOT, copyRel), join(tmp, copyRel), { recursive: true });
+      }
+      for (const rel of [SHARED_MODEL_KEY_SOURCE, ...SHARED_MODEL_KEY_COPIES]) {
+        const dst = join(tmp, rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(REPO_ROOT, rel), dst);
+      }
+
+      // Baseline passes strict check.
+      verifySharedModelKeysSync(tmp);
+      verifyRepoVersionConsistency(tmp);
+
+      // Drift 1: plugins/pi/model-keys.ts content drift -> rejected.
+      const piModelKeysPath = join(tmp, "plugins/pi/model-keys.ts");
+      const canonicalModelKeys = readFileSync(join(tmp, SHARED_MODEL_KEY_SOURCE));
+      writeFileSync(piModelKeysPath, "// drifted\n", "utf8");
+      assert.throws(() => verifyRepoVersionConsistency(tmp), /Shared model-keys drift/);
+
+      // Drift 2: plugins/pi-roam/model-keys.ts missing -> rejected.
+      writeFileSync(piModelKeysPath, canonicalModelKeys);
+      const roamModelKeysPath = join(tmp, "plugins/pi-roam/model-keys.ts");
+      rmSync(roamModelKeysPath);
+      assert.throws(() => verifySharedModelKeysSync(tmp), /Missing shared model-keys copy/);
+      // Re-apply pi drift so syncPluginAssets repairs both copies in one pass.
+      writeFileSync(piModelKeysPath, "// drifted\n", "utf8");
+
+      // Drift 3: skill changed, skill missing, and extra stale skill file + empty dir.
+      writeFileSync(join(tmp, "plugins/pi/skills/grind/SKILL.md"), "drifted\n", "utf8");
+      rmSync(join(tmp, "plugins/codex/skills/grind/SKILL.md"));
+      const staleDir = join(tmp, "plugins/grok/skills/obsolete-skill");
+      mkdirSync(staleDir, { recursive: true });
+      writeFileSync(join(staleDir, "SKILL.md"), "stale\n", "utf8");
+      const emptyStaleDir = join(tmp, "plugins/claude-code/skills/empty-stale");
+      mkdirSync(emptyStaleDir, { recursive: true });
+
+      // Drift 4: launcher content drift + non-executable bit.
+      const driftedLauncher = join(tmp, LAUNCHER_SCRIPTS[2]);
+      writeFileSync(driftedLauncher, "#!/bin/sh\necho drifted\n", "utf8");
+      chmodSync(driftedLauncher, 0o644);
+
+      const firstSync = syncPluginAssets(tmp);
+      assert.deepEqual(firstSync.sharedUpdated.sort(), [...SHARED_MODEL_KEY_COPIES].sort());
+      assert.deepEqual(firstSync.launchersUpdated, [LAUNCHER_SCRIPTS[2]]);
+      assert.ok(firstSync.skillsUpdated.includes("plugins/pi/skills/grind/SKILL.md"));
+      assert.ok(firstSync.skillsUpdated.includes("plugins/codex/skills/grind/SKILL.md"));
+      assert.ok(firstSync.skillsUpdated.includes("plugins/grok/skills/obsolete-skill/SKILL.md"));
+      assert.equal(existsSync(staleDir), false, "Stale skill directory must be pruned");
+      assert.equal(existsSync(emptyStaleDir), false, "Empty stale skill directory must be pruned");
+      assert.ok(isExecutable(driftedLauncher), "Synced launcher must be executable");
+
+      // Consistency check passes after repair and a second sync is a clean no-op.
+      verifyRepoVersionConsistency(tmp);
+      const secondSync = syncPluginAssets(tmp);
+      assert.deepEqual(secondSync, {
+        skillsUpdated: [],
+        launchersUpdated: [],
+        sharedUpdated: [],
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
