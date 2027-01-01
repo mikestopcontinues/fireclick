@@ -588,6 +588,10 @@ exit 2
       writeFileSync(staleSpill, "old spill payload\n", { mode: 0o600 });
       const oldSec = (Date.now() - 25 * 60 * 60 * 1000) / 1000;
       utimesSync(staleSpill, oldSec, oldSec);
+      const futureSpill = join(spillDir, "future-test.txt");
+      writeFileSync(futureSpill, "future", "utf8");
+      const futureSec = Math.floor(Date.now() / 1000) + 3600;
+      utimesSync(futureSpill, futureSec, futureSec);
       createFireclickPiExtension({
         launcherPath: mockLauncher,
         cwd: sandbox,
@@ -602,10 +606,38 @@ exit 2
         "spill file older than 24h must be pruned on init",
       );
       assert.equal(existsSync(spillPath), true, "fresh spill file must survive init pruning");
+      assert.equal(
+        existsSync(futureSpill),
+        true,
+        "spill file with future mtime must survive init pruning",
+      );
       rmSync(spillPath, { force: true });
+      rmSync(futureSpill, { force: true });
 
       // Direct-CLI shortcuts must return null (routing via MCP fallback) when unforwarded fields are passed.
       for (const [toolName, args] of [
+        ["fc_status", { fix: true }],
+        ["fc_status", { friction: true }],
+        ["fc_status", { stale: true }],
+        ["fc_status", { scope: "project" }],
+        ["fc_status", { kind: "rule" }],
+        ["fc_status", { limit: 10 }],
+        ["fc_status", { task_id: "t1", stream: "core" }],
+        ["fc_status", { task_id: "t1", orient: true }],
+        ["fc_status", { task_id: "t1", fix: true }],
+        ["fc_status", { task_id: "t1", friction: true }],
+        ["fc_task_context", { id: "t1", stream: "core" }],
+        ["fc_kb_check", { scope: "project" }],
+        ["fc_kb_check", { fix: true }],
+        ["fc_kb_query", { mode: "check", scope: "project" }],
+        ["fc_sessions_list", { access_scope: "user" }],
+        ["fc_sessions_list", { model: "claude" }],
+        ["fc_sessions_search", { query: "foo", sort_by: "newest" }],
+        ["fc_sessions_search", { query: "foo", caller_session_id: "s0" }],
+        ["fc_sessions_search", { query: "foo", session_id: "s1" }],
+        ["fc_sessions_search", { mode: "list", access_scope: "user" }],
+        ["fc_sessions_search", { mode: "read", session_id: "s1", caller_session_id: "s0" }],
+        ["fc_sessions_read", { session_id: "s1", model: "gpt" }],
         ["fc_kb_brief", { files: ["src/a.ts"] }],
         ["fc_kb_brief", { role: "critic" }],
         ["fc_kb_query", { query: "foo", rerank: true }],
@@ -624,6 +656,36 @@ exit 2
           `${toolName} with unforwarded field ${JSON.stringify(args)} must return null for MCP fallback`,
         );
       }
+      assert.deepEqual(buildCliArgsForTool("fc_kb_check", {}), ["kb", "check", "--json"]);
+      assert.deepEqual(buildCliArgsForTool("fc_kb_query", { mode: "check" }), [
+        "kb",
+        "check",
+        "--json",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_status", { stream: "core", orient: true }), [
+        "status",
+        "--json",
+        "--stream",
+        "core",
+        "--orient",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_status", { task_id: "t1" }), [
+        "task",
+        "context",
+        "t1",
+        "--json",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_sessions_search", { mode: "list", harness: "pi" }), [
+        "sessions",
+        "list",
+        "--json",
+        "--harness",
+        "pi",
+      ]);
+      assert.deepEqual(
+        buildCliArgsForTool("fc_sessions_search", { mode: "read", session_id: "s1", from_seq: 2 }),
+        ["sessions", "read", "s1", "--json", "--from-seq", "2"],
+      );
       assert.deepEqual(buildCliArgsForTool("fc_kb_brief", { query: "foo", max_tokens: 400 }), [
         "kb",
         "brief",

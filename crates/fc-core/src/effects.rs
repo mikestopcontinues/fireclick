@@ -207,7 +207,54 @@ impl ExternalEffectLedger {
         Ok(())
     }
 
-    /// Promotes any stale `Pending` intents from other (crashed) PIDs to `Unknown`
+    fn with_locked<T>(&self, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs_err::create_dir_all(parent)?;
+        }
+        let lock_path = self.path.with_file_name("effects.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+        let res = f();
+        let _ = lock_file.unlock();
+        res
+    }
+
+    fn recover_crashed_intents_in_map(
+        records: &mut BTreeMap<String, ExternalEffectRecord>,
+        current_pid: u32,
+    ) -> Vec<ExternalEffectRecord> {
+        let mut recovered = Vec::new();
+        let now = next_timestamp_rfc3339();
+        for rec in records.values_mut() {
+            if rec.outcome != ExternalEffectOutcome::Pending {
+                continue;
+            }
+            let origin_alive = match rec.pid {
+                Some(pid) if pid == current_pid => true,
+                Some(pid) => is_pid_alive(pid),
+                None => false,
+            };
+            if !origin_alive {
+                rec.outcome = ExternalEffectOutcome::Unknown;
+                rec.detail = Some(format!(
+                    "interrupted_in_flight_intent (origin pid {:?} not live; active pid {current_pid})",
+                    rec.pid
+                ));
+                rec.updated_at.clone_from(&now);
+                recovered.push(rec.clone());
+            }
+        }
+        recovered
+    }
+
+    /// Promotes any stale `Pending` intents from dead (crashed) PIDs to `Unknown`
     /// so mid-flight crashes leave deterministic `outcome = "unknown"` records.
     pub fn recover_crashed_intents(&self) -> CoreResult<Vec<ExternalEffectRecord>> {
         self.recover_crashed_intents_for_pid(std::process::id())
@@ -217,24 +264,14 @@ impl ExternalEffectLedger {
         &self,
         current_pid: u32,
     ) -> CoreResult<Vec<ExternalEffectRecord>> {
-        let mut records = self.load_records()?;
-        let mut recovered = Vec::new();
-        let now = next_timestamp_rfc3339();
-        for rec in records.values_mut() {
-            if rec.outcome == ExternalEffectOutcome::Pending && rec.pid != Some(current_pid) {
-                rec.outcome = ExternalEffectOutcome::Unknown;
-                rec.detail = Some(format!(
-                    "interrupted_in_flight_intent (origin pid {:?} != active pid {current_pid})",
-                    rec.pid
-                ));
-                rec.updated_at.clone_from(&now);
-                recovered.push(rec.clone());
+        self.with_locked(|| {
+            let mut records = self.load_records()?;
+            let recovered = Self::recover_crashed_intents_in_map(&mut records, current_pid);
+            if !recovered.is_empty() {
+                self.save_records_atomic(&records)?;
             }
-        }
-        if !recovered.is_empty() {
-            self.save_records_atomic(&records)?;
-        }
-        Ok(recovered)
+            Ok(recovered)
+        })
     }
 
     /// Checks whether `operation_id` is blocked by an existing `Committed`, `Unknown`, or `Pending`
@@ -245,68 +282,80 @@ impl ExternalEffectLedger {
         intent: NewExternalEffectIntent,
         allow_replay: bool,
     ) -> CoreResult<ExternalEffectRecord> {
-        let _ = self.recover_crashed_intents()?;
-        let mut records = self.load_records()?;
+        self.with_locked(|| {
+            let mut records = self.load_records()?;
+            let recovered =
+                Self::recover_crashed_intents_in_map(&mut records, std::process::id());
+            let mut dirty = !recovered.is_empty();
 
-        if !allow_replay
-            && let Some(prev) = records.get(&intent.operation_id)
-            && prev.outcome.blocks_blind_replay()
-        {
-            let hint = match prev.outcome {
-                ExternalEffectOutcome::Unknown => {
-                    "Mid-flight crash or ambiguous transport failure left outcome='unknown'. Inspect remote state via readback and call `fc.mcp.reconcile(operation_id, 'committed'|'failed')` or pass `{ allow_replay: true }` after idempotency verification."
+            if !allow_replay
+                && let Some(prev) = records.get(&intent.operation_id)
+                && prev.outcome.blocks_blind_replay()
+            {
+                if dirty {
+                    self.save_records_atomic(&records)?;
                 }
-                ExternalEffectOutcome::Pending => {
-                    "Another call with the same operation_id is currently in-flight (`outcome='pending'`)."
-                }
-                ExternalEffectOutcome::Committed => {
-                    "Already committed outside SQLite rollback boundary (`outcome='committed'`). Reconcile via readback or pass `{ allow_replay: true }` if intentional."
-                }
-                ExternalEffectOutcome::Failed => "",
+                let hint = match prev.outcome {
+                    ExternalEffectOutcome::Unknown => {
+                        "Mid-flight crash or ambiguous transport failure left outcome='unknown'. Inspect remote state via readback and call `fc.mcp.reconcile(operation_id, 'committed'|'failed')` or pass `{ allow_replay: true }` after idempotency verification."
+                    }
+                    ExternalEffectOutcome::Pending => {
+                        "Another call with the same operation_id is currently in-flight (`outcome='pending'`)."
+                    }
+                    ExternalEffectOutcome::Committed => {
+                        "Already committed outside SQLite rollback boundary (`outcome='committed'`). Reconcile via readback or pass `{ allow_replay: true }` if intentional."
+                    }
+                    ExternalEffectOutcome::Failed => "",
+                };
+                return Err(CoreError::InvalidArgument(format!(
+                    "[fc_effect_barrier] Refused replaying non-idempotent external MCP mutation '{}.{}' (operation_id='{}'): prior_outcome={}. {hint}",
+                    intent.server,
+                    intent.tool,
+                    intent.operation_id,
+                    prev.outcome.as_str()
+                )));
+            }
+
+            let now = next_timestamp_rfc3339();
+            let rec = ExternalEffectRecord {
+                operation_id: intent.operation_id.clone(),
+                server: intent.server,
+                tool: intent.tool,
+                outcome: ExternalEffectOutcome::Pending,
+                writer: intent.fence.as_ref().map(|f| redact_secrets(&f.writer)),
+                lease_id: intent.fence.as_ref().map(|f| f.lease_id.clone()),
+                lease_epoch: intent.fence.as_ref().map(|f| f.lease_epoch),
+                op_seq: intent.fence.as_ref().map(|f| f.op_seq),
+                pid: Some(std::process::id()),
+                verified_readback: false,
+                readback_tool: None,
+                detail: None,
+                started_at: now.clone(),
+                updated_at: now,
             };
-            return Err(CoreError::InvalidArgument(format!(
-                "[fc_effect_barrier] Refused replaying non-idempotent external MCP mutation '{}.{}' (operation_id='{}'): prior_outcome={}. {hint}",
-                intent.server,
-                intent.tool,
-                intent.operation_id,
-                prev.outcome.as_str()
-            )));
-        }
-
-        let now = next_timestamp_rfc3339();
-        let rec = ExternalEffectRecord {
-            operation_id: intent.operation_id.clone(),
-            server: intent.server,
-            tool: intent.tool,
-            outcome: ExternalEffectOutcome::Pending,
-            writer: intent.fence.as_ref().map(|f| redact_secrets(&f.writer)),
-            lease_id: intent.fence.as_ref().map(|f| f.lease_id.clone()),
-            lease_epoch: intent.fence.as_ref().map(|f| f.lease_epoch),
-            op_seq: intent.fence.as_ref().map(|f| f.op_seq),
-            pid: Some(std::process::id()),
-            verified_readback: false,
-            readback_tool: None,
-            detail: None,
-            started_at: now.clone(),
-            updated_at: now,
-        };
-        records.insert(intent.operation_id, rec.clone());
-        self.save_records_atomic(&records)?;
-        Ok(rec)
+            records.insert(intent.operation_id, rec.clone());
+            dirty = true;
+            if dirty {
+                self.save_records_atomic(&records)?;
+            }
+            Ok(rec)
+        })
     }
 
     /// Atomically transitions a pre-dispatch `Pending` intent to `Committed`.
     pub fn mark_committed(&self, operation_id: &str) -> CoreResult<Option<ExternalEffectRecord>> {
-        let mut records = self.load_records()?;
-        let Some(rec) = records.get_mut(operation_id) else {
-            return Ok(None);
-        };
-        rec.outcome = ExternalEffectOutcome::Committed;
-        rec.detail = None;
-        rec.updated_at = next_timestamp_rfc3339();
-        let cloned = rec.clone();
-        self.save_records_atomic(&records)?;
-        Ok(Some(cloned))
+        self.with_locked(|| {
+            let mut records = self.load_records()?;
+            let Some(rec) = records.get_mut(operation_id) else {
+                return Ok(None);
+            };
+            rec.outcome = ExternalEffectOutcome::Committed;
+            rec.detail = None;
+            rec.updated_at = next_timestamp_rfc3339();
+            let cloned = rec.clone();
+            self.save_records_atomic(&records)?;
+            Ok(Some(cloned))
+        })
     }
 
     /// Classifies an execution error and transitions the intent to `Unknown` (transport break,
@@ -317,16 +366,18 @@ impl ExternalEffectLedger {
         error_msg: &str,
     ) -> CoreResult<Option<ExternalEffectRecord>> {
         let outcome = classify_dispatch_error_outcome(error_msg);
-        let mut records = self.load_records()?;
-        let Some(rec) = records.get_mut(operation_id) else {
-            return Ok(None);
-        };
-        rec.outcome = outcome;
-        rec.detail = Some(redact_secrets(error_msg));
-        rec.updated_at = next_timestamp_rfc3339();
-        let cloned = rec.clone();
-        self.save_records_atomic(&records)?;
-        Ok(Some(cloned))
+        self.with_locked(|| {
+            let mut records = self.load_records()?;
+            let Some(rec) = records.get_mut(operation_id) else {
+                return Ok(None);
+            };
+            rec.outcome = outcome;
+            rec.detail = Some(redact_secrets(error_msg));
+            rec.updated_at = next_timestamp_rfc3339();
+            let cloned = rec.clone();
+            self.save_records_atomic(&records)?;
+            Ok(Some(cloned))
+        })
     }
 
     /// Explicitly reconciles an `Unknown` (or `Pending`) record after readback verification.
@@ -344,20 +395,22 @@ impl ExternalEffectLedger {
                 "reconcile target outcome must be 'committed' or 'failed'".to_string(),
             ));
         }
-        let mut records = self.load_records()?;
-        let rec = records.get_mut(operation_id).ok_or_else(|| {
-            CoreError::EntryNotFound(format!("external effect '{operation_id}' not found"))
-        })?;
-        rec.outcome = resolved_outcome;
-        rec.verified_readback = resolved_outcome == ExternalEffectOutcome::Committed;
-        rec.detail = note
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(redact_secrets);
-        rec.updated_at = next_timestamp_rfc3339();
-        let cloned = rec.clone();
-        self.save_records_atomic(&records)?;
-        Ok(cloned)
+        self.with_locked(|| {
+            let mut records = self.load_records()?;
+            let rec = records.get_mut(operation_id).ok_or_else(|| {
+                CoreError::EntryNotFound(format!("external effect '{operation_id}' not found"))
+            })?;
+            rec.outcome = resolved_outcome;
+            rec.verified_readback = resolved_outcome == ExternalEffectOutcome::Committed;
+            rec.detail = note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(redact_secrets);
+            rec.updated_at = next_timestamp_rfc3339();
+            let cloned = rec.clone();
+            self.save_records_atomic(&records)?;
+            Ok(cloned)
+        })
     }
 
     /// Marks `Committed` entries for `server` as readback-verified when a subsequent readonly tool
@@ -370,24 +423,64 @@ impl ExternalEffectLedger {
         if !self.path.is_file() {
             return Ok(0);
         }
-        let mut records = self.load_records()?;
-        let mut count = 0usize;
-        let now = next_timestamp_rfc3339();
-        for rec in records.values_mut() {
-            if rec.server == server
-                && rec.outcome == ExternalEffectOutcome::Committed
-                && !rec.verified_readback
-            {
-                rec.verified_readback = true;
-                rec.readback_tool = Some(readback_tool.to_string());
-                rec.updated_at.clone_from(&now);
-                count += 1;
+        self.with_locked(|| {
+            let mut records = self.load_records()?;
+            let mut count = 0usize;
+            let now = next_timestamp_rfc3339();
+            for rec in records.values_mut() {
+                if rec.server == server
+                    && rec.outcome == ExternalEffectOutcome::Committed
+                    && !rec.verified_readback
+                {
+                    rec.verified_readback = true;
+                    rec.readback_tool = Some(readback_tool.to_string());
+                    rec.updated_at.clone_from(&now);
+                    count += 1;
+                }
             }
+            if count > 0 {
+                self.save_records_atomic(&records)?;
+            }
+            Ok(count)
+        })
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // `/bin/kill -0 <pid>` avoids unsafe libc FFI while staying POSIX-portable.
+        let Ok(output) = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+        else {
+            return true;
+        };
+        if output.status.success() {
+            return true;
         }
-        if count > 0 {
-            self.save_records_atomic(&records)?;
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr.contains("operation not permitted") || stderr.contains("eperm") {
+            return true;
         }
-        Ok(count)
+        if stderr.contains("no such process") || stderr.contains("esrch") {
+            return false;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -405,5 +498,160 @@ pub fn classify_dispatch_error_outcome(error_msg: &str) -> ExternalEffectOutcome
         ExternalEffectOutcome::Failed
     } else {
         ExternalEffectOutcome::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    fn make_ledger() -> (tempfile::TempDir, ExternalEffectLedger) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = ExternalEffectLedger::new(dir.path());
+        (dir, ledger)
+    }
+
+    fn write_raw_pending(ledger: &ExternalEffectLedger, op_id: &str, pid: Option<u32>) {
+        let mut map = ledger.load_records().expect("load");
+        let now = next_timestamp_rfc3339();
+        map.insert(
+            op_id.to_string(),
+            ExternalEffectRecord {
+                operation_id: op_id.to_string(),
+                server: "billing".to_string(),
+                tool: "charge".to_string(),
+                outcome: ExternalEffectOutcome::Pending,
+                writer: None,
+                lease_id: None,
+                lease_epoch: None,
+                op_seq: None,
+                pid,
+                verified_readback: false,
+                readback_tool: None,
+                detail: None,
+                started_at: now.clone(),
+                updated_at: now,
+            },
+        );
+        ledger.save_records_atomic(&map).expect("save");
+    }
+
+    #[test]
+    fn live_pid_pending_intent_is_not_marked_unknown() {
+        let (_dir, ledger) = make_ledger();
+        let my_pid = std::process::id();
+        write_raw_pending(&ledger, "op-self", Some(my_pid));
+
+        let mut live_child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = live_child.id();
+        write_raw_pending(&ledger, "op-live-other", Some(child_pid));
+
+        let recovered = ledger.recover_crashed_intents().expect("recover");
+        assert!(recovered.is_empty(), "live intents must not be recovered");
+
+        // Even when simulating a different active PID, our live process PID must remain Pending.
+        let recovered_other_view = ledger
+            .recover_crashed_intents_for_pid(my_pid.saturating_add(1))
+            .expect("recover other view");
+        assert!(
+            recovered_other_view.is_empty(),
+            "live process PID must stay Pending"
+        );
+
+        let recs = ledger.load_records().expect("load");
+        assert_eq!(recs["op-self"].outcome, ExternalEffectOutcome::Pending);
+        assert_eq!(
+            recs["op-live-other"].outcome,
+            ExternalEffectOutcome::Pending
+        );
+
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+    }
+
+    #[test]
+    fn dead_pid_pending_intent_is_marked_unknown() {
+        let (_dir, ledger) = make_ledger();
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn true");
+        let dead_pid = child.id();
+        let status = child.wait().expect("wait true");
+        assert!(status.success());
+
+        write_raw_pending(&ledger, "op-exited-child", Some(dead_pid));
+        write_raw_pending(&ledger, "op-nonexistent", Some(999_999));
+
+        let recovered = ledger.recover_crashed_intents().expect("recover");
+        assert_eq!(recovered.len(), 2);
+
+        let recs = ledger.load_records().expect("load");
+        assert_eq!(
+            recs["op-exited-child"].outcome,
+            ExternalEffectOutcome::Unknown
+        );
+        assert_eq!(
+            recs["op-nonexistent"].outcome,
+            ExternalEffectOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn concurrent_threads_do_not_lose_intents() {
+        let (_dir, ledger) = make_ledger();
+        let threads = 8usize;
+        let per_thread = 12usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let l = ledger.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for i in 0..per_thread {
+                    let op_id = format!("op-t{t}-i{i}");
+                    l.begin_intent(
+                        NewExternalEffectIntent {
+                            operation_id: op_id.clone(),
+                            server: "svc".to_string(),
+                            tool: "write".to_string(),
+                            fence: None,
+                        },
+                        false,
+                    )
+                    .expect("begin_intent");
+                    if i % 2 == 0 {
+                        l.mark_committed(&op_id).expect("mark_committed");
+                    } else {
+                        l.mark_error(&op_id, "json-rpc error: invalid params")
+                            .expect("mark_error");
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let recs = ledger.load_records().expect("load");
+        assert_eq!(recs.len(), threads * per_thread);
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let op_id = format!("op-t{t}-i{i}");
+                let expected = if i % 2 == 0 {
+                    ExternalEffectOutcome::Committed
+                } else {
+                    ExternalEffectOutcome::Failed
+                };
+                assert_eq!(recs[&op_id].outcome, expected, "op_id={op_id}");
+            }
+        }
     }
 }
