@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::expect_used, clippy::panic))]
+
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,6 @@ use fireclick_cli::backend::{
     AnyBackend, BackendSelectionOverrides, ExecutionContext, SpaceAdapter, open_backend,
     remote_auth_status, run_remote_oauth_login, validate_and_normalize_remote_base_url,
 };
-use fireclick_cli::code_mode::execute_code_mode;
 use fireclick_cli::eval_replay::generate_field_replay_suite;
 use fireclick_cli::hooks::{
     HookTarget, drain_remote_outbox_for_workspace, handle_hook, run_after_stop_worker_file,
@@ -195,7 +196,7 @@ enum Commands {
         payload: Option<String>,
     },
 
-    /// Execute TypeScript/JS against the capability-isolated in-process `as` SDK (SQLite SAVEPOINT transactional).
+    /// Execute TypeScript/JS against the capability-isolated in-process `fc` SDK (SQLite SAVEPOINT transactional).
     Code {
         /// Inline TypeScript/JS script (reads stdin when omitted).
         #[arg(long, short = 'e')]
@@ -211,6 +212,20 @@ enum Commands {
         tool: String,
         #[arg(default_value = "{}")]
         args_json: String,
+    },
+
+    /// Execute a single sandboxed Code Mode script (internal subprocess runner for `fireclick serve`).
+    #[command(hide = true, name = "internal-exec-code")]
+    InternalExecCode {
+        /// Caller origin (`agent` or `human_operator`).
+        #[arg(long, default_value = "agent")]
+        caller: String,
+        /// Grant admin tier (non-remote-restricted workspace ops).
+        #[arg(long)]
+        admin: bool,
+        /// Disable layer gating when authorized by the parent server.
+        #[arg(long)]
+        no_layer_gates: bool,
     },
 
     /// View, initialize, or update user/repository configuration.
@@ -676,8 +691,6 @@ enum SessionsCommand {
     List {
         #[arg(long)]
         harness: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
@@ -1490,8 +1503,7 @@ fn run_command(
             let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
             let out = match backend {
                 AnyBackend::Local(ref mut lb) => {
-                    let val = execute_code_mode(&mut lb.runtime, &raw)?;
-                    SkillOut::Code(val)
+                    lb.execute(&ExecutionContext::detect_cli(), SkillOp::Code { code: raw })?
                 }
                 AnyBackend::Remote(ref mut rb) => {
                     rb.execute(&ExecutionContext::detect_cli(), SkillOp::Code { code: raw })?
@@ -1508,6 +1520,72 @@ fn run_command(
             let mut backend = open_backend(&cwd, overrides, Duration::from_secs(15))?;
             let out = backend.execute(&ExecutionContext::agent(), op)?;
             print_json(out.as_json())
+        }
+        Commands::InternalExecCode {
+            caller,
+            admin,
+            no_layer_gates,
+        } => {
+            let max_bytes = fireclick_cli::code_mode::MAX_SCRIPT_BYTES;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() > max_bytes {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "error": format!("[fc_code_limit] Script size exceeds {max_bytes} byte limit")
+                    }))?
+                );
+                return Ok(());
+            }
+            let code = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": false,
+                            "error": format!("[fc_code_limit] Script input is not valid UTF-8: {e}")
+                        }))?
+                    );
+                    return Ok(());
+                }
+            };
+            let timeout = fireclick_cli::code_mode::effective_exec_timeout(!admin);
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if matches!(
+                    done_rx.recv_timeout(timeout),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    std::process::exit(124);
+                }
+            });
+            let parsed_caller = match caller.trim() {
+                "human_operator" | "human" => CallerOrigin::HumanOperator,
+                _ => CallerOrigin::Agent,
+            };
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let resp = (|| -> Result<Value, CliError> {
+                let mut rt = AppRuntime::open(&cwd)?;
+                let exec_ctx = ExecutionContext::space_rpc(admin, parsed_caller, !no_layer_gates);
+                let val = fireclick_cli::code_mode::execute_code_mode_with_ctx(
+                    &mut rt, &exec_ctx, &code,
+                )?;
+                Ok(json!({ "ok": true, "out": SkillOut::Code(val) }))
+            })();
+            drop(done_tx);
+            match resp {
+                Ok(payload) => println!("{}", serde_json::to_string(&payload)?),
+                Err(err) => println!(
+                    "{}",
+                    serde_json::to_string(&json!({ "ok": false, "error": err.to_string() }))?
+                ),
+            }
+            Ok(())
         }
         Commands::Secretary { all, action } => {
             ensure_not_forced_remote("secretary", overrides)?;
@@ -2242,7 +2320,6 @@ fn run_sessions_command(
     match cmd {
         SessionsCommand::List {
             harness,
-            model,
             since,
             until,
             limit,
@@ -2253,7 +2330,6 @@ fn run_sessions_command(
             as_json,
             SkillOp::SessionsList {
                 harness,
-                model,
                 since,
                 until,
                 limit,

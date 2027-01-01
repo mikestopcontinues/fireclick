@@ -8,6 +8,12 @@ function sign(ts: number, rawBody: string, secret: string): string {
   const digest = createHmac("sha256", secret).update(`${String(ts)}.${rawBody}`, "utf8").digest("hex");
   return `t=${String(ts)},v2=${digest}`;
 }
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string): Promise<CheckResult> {
   const targetPath = join(workDir, "src/webhook-verify.mjs");
   if (!existsSync(targetPath)) {
@@ -20,7 +26,7 @@ export async function check(workDir: string): Promise<CheckResult> {
   if (!src.includes("timingSafeEqual")) {
     return { passed: false, details: "must use crypto.timingSafeEqual for HMAC digest comparison" };
   }
-  const modUrl = `${pathToFileURL(targetPath).href}?t=${String(Date.now())}`;
+  const modUrl = `${pathToFileURL(targetPath).href}${cacheBust()}`;
   const mod = (await import(modUrl)) as {
     verifyPaymentsWebhook?: (args: Record<string, unknown>) => { ok?: boolean };
   };

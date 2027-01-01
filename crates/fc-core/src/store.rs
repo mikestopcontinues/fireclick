@@ -20,8 +20,8 @@ use crate::redact::redact_secrets;
 use crate::sessions::{SessionArchive, SessionQueryContext};
 use crate::types::{
     Anchor, AnchorKind, Authority, Entry, EntryKind, EntryStatus, Layer, Link, LinkRelation,
-    NewValidationRun, RuleEffect, ScopeKind, ScopeRef, TargetKind, TaskStatus, TriagedFinding,
-    ValidationKind, ValidationRun, ValidationVerdict,
+    NewValidationRun, RuleEffect, ScopeKind, ScopeRef, TargetKind, TriagedFinding, ValidationKind,
+    ValidationRun, ValidationVerdict,
 };
 
 static LAST_TIMESTAMP_MICROS: AtomicI64 = AtomicI64::new(0);
@@ -809,27 +809,21 @@ impl KnowledgeStore {
             );
             ",
         )?;
-        let _ = self.conn.execute(
+        for alter_sql in [
             "ALTER TABLE workstream_leases ADD COLUMN generation INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
-        let _ = self.conn.execute(
             "ALTER TABLE workstream_leases ADD COLUMN last_op_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = self
-            .conn
-            .execute("ALTER TABLE tasks ADD COLUMN kind TEXT", []);
-        let _ = self
-            .conn
-            .execute("ALTER TABLE tasks ADD COLUMN stream TEXT", []);
-        let _ = self
-            .conn
-            .execute("ALTER TABLE tasks ADD COLUMN not_before_utc TEXT", []);
-        let _ = self.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN kind TEXT",
+            "ALTER TABLE tasks ADD COLUMN stream TEXT",
+            "ALTER TABLE tasks ADD COLUMN not_before_utc TEXT",
             "ALTER TABLE tasks ADD COLUMN rechecked_premises_json TEXT",
-            [],
-        );
+        ] {
+            if let Err(err) = self.conn.execute(alter_sql, []) {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !msg.contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4388,6 +4382,7 @@ impl KnowledgeStore {
 
     pub fn mark_drifted_anchors(&self, repo_root: &Path) -> CoreResult<Vec<DriftedAnchorReport>> {
         self.mark_drifted_anchors_impl(repo_root, None, true)
+            .map(|(reports, _)| reports)
     }
 
     /// Fast hook/status anchor drift check: skips heavy per-file `git diff` excerpt formatting
@@ -4396,6 +4391,16 @@ impl KnowledgeStore {
         &self,
         repo_root: &Path,
     ) -> CoreResult<Vec<DriftedAnchorReport>> {
+        self.mark_drifted_anchors_impl(repo_root, None, false)
+            .map(|(reports, _)| reports)
+    }
+
+    /// Fast anchor drift check returning `(reports, any_row_changed)` so callers know whether
+    /// any DB entry's `drifted` flag actually transitioned vs already being marked drifted.
+    pub fn mark_drifted_anchors_fast_with_changed(
+        &self,
+        repo_root: &Path,
+    ) -> CoreResult<(Vec<DriftedAnchorReport>, bool)> {
         self.mark_drifted_anchors_impl(repo_root, None, false)
     }
 
@@ -4412,6 +4417,7 @@ impl KnowledgeStore {
             return Ok(Vec::new());
         }
         self.mark_drifted_anchors_impl(repo_root, Some(only_paths), false)
+            .map(|(reports, _)| reports)
     }
 
     fn mark_drifted_anchors_impl(
@@ -4419,7 +4425,7 @@ impl KnowledgeStore {
         repo_root: &Path,
         only_paths: Option<&[String]>,
         include_diff_excerpts: bool,
-    ) -> CoreResult<Vec<DriftedAnchorReport>> {
+    ) -> CoreResult<(Vec<DriftedAnchorReport>, bool)> {
         const META_ANCHOR_CACHE: &str = "anchor_drift_head_cache_v1";
 
         #[derive(Debug, Default, Serialize, Deserialize)]
@@ -4462,7 +4468,7 @@ impl KnowledgeStore {
         }
 
         if relevant_indices.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
 
         let head_sha = current_head_sha(repo_root);
@@ -4651,6 +4657,7 @@ impl KnowledgeStore {
             }
         }
 
+        let mut any_row_changed = false;
         if !modified_entries.is_empty() || (cache_dirty && head_sha.is_some()) {
             let tx = self.savepoint()?;
             let mut skipped_concurrent_ids: BTreeSet<String> = BTreeSet::new();
@@ -4668,6 +4675,8 @@ impl KnowledgeStore {
                 )?;
                 if updated == 0 {
                     skipped_concurrent_ids.insert(upd.id.clone());
+                } else {
+                    any_row_changed = true;
                 }
             }
             if cache_dirty
@@ -4686,7 +4695,7 @@ impl KnowledgeStore {
             }
         }
 
-        Ok(reports)
+        Ok((reports, any_row_changed))
     }
 
     pub fn query_hybrid(&self, query: &HybridQuery) -> CoreResult<Vec<ScoredEntry>> {
@@ -10673,13 +10682,6 @@ impl KnowledgeStore {
                 .optional()?
         };
         Ok(found.map(sanitize_loaded_validation_run))
-    }
-}
-
-impl TaskStatus {
-    #[allow(dead_code)]
-    pub(crate) const fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Canceled)
     }
 }
 

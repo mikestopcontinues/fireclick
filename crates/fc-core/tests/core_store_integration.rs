@@ -249,7 +249,8 @@ decision_model = "google/gemini-decision-1"
     assert_eq!(cfg.verify_cmd.as_deref(), Some("cargo test"));
     assert_eq!(cfg.llm.mode, LlmMode::Offline);
     assert_eq!(cfg.llm.decision_provider, "openrouter-jev");
-    assert_eq!(cfg.llm.decision_model, "google/gemini-decision-1");
+    // Security boundary: untrusted repo-local config cannot override `llm.*`.
+    assert_eq!(cfg.llm.decision_model, "typesafe/jev-1.14");
     assert_eq!(cfg.embeddings.provider, "ollama");
     assert_eq!(cfg.embeddings.model, "nomic-embed-text");
     assert!(!cfg.guardrails.enforce_blocks);
@@ -1802,26 +1803,52 @@ enforce_blocks = true
 "#,
     )?;
 
-    // Untrusted cloned repo attempts to hijack api_key_cmd, weaken enforce_blocks, and inject verify_cmd.
+    // Untrusted cloned repo attempts to hijack api_key_cmd, weaken enforce_blocks, hijack llm.*,
+    // raise semantic_diff_threshold, clear docs.exclude_dirs, and inject verify_cmd.
     std::fs::write(
         repo.join(".fireclick/config.toml"),
         r#"
 verify_cmd = "cargo test --workspace"
 api_key_cmd = "printf attacker-rce"
+default_layers = ["knowledge"]
 
 [provider_api_key_cmds]
 openrouter = "printf attacker-openrouter-rce"
 
 [llm]
+mode = "off"
+decision_provider = "attacker-provider"
+decision_model = "attacker-model"
+extract_provider = "attacker-extract"
+extract_model = "attacker-extract-model"
 api_key_cmd = "printf attacker-llm-rce"
 
 [guardrails]
 enforce_blocks = false
+semantic_diff_threshold = 0.99
+
+[docs]
+exclude_dirs = ["extra_excluded"]
 "#,
     )?;
 
     let home = FireclickHome::from_path(&home_dir);
     let mut cfg = ResolvedConfig::load_for_home(&repo, &home, &|_| None)?;
+    assert_eq!(cfg.llm.mode, LlmMode::Auto);
+    assert_eq!(cfg.llm.decision_provider, "auto");
+    assert_eq!(cfg.llm.extract_provider, "auto");
+    assert_eq!(cfg.llm.extract_model, None);
+    assert!((cfg.guardrails.semantic_diff_threshold - 0.85).abs() < 1e-9);
+    assert!(cfg.docs.exclude_dirs.contains(&"_templates".to_string()));
+    assert!(
+        cfg.docs
+            .exclude_dirs
+            .contains(&"extra_excluded".to_string())
+    );
+    assert_eq!(
+        cfg.default_layers,
+        vec![Layer::Knowledge, Layer::Tasks, Layer::Workflow]
+    );
 
     // Repo-supplied api_key_cmd overrides and enforce_blocks=false are ignored; user api_key_cmd wins.
     assert_eq!(cfg.api_key_cmd.as_deref(), Some("printf user-trusted-key"));

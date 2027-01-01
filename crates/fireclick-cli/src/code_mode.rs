@@ -1,8 +1,17 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Script,
-    Source, js_string, object::FunctionObjectBuilder, property::Attribute, vm::RuntimeLimits,
+    Source,
+    context::ContextBuilder,
+    job::{GenericJob, Job, JobExecutor, PromiseJob},
+    js_string,
+    object::FunctionObjectBuilder,
+    property::Attribute,
+    vm::RuntimeLimits,
 };
 use fc_core::{
     ExternalEffectLedger, ExternalEffectOutcome, KnowledgeStore, Layer, LeaseFenceToken,
@@ -15,8 +24,143 @@ use crate::mcp::invoke_mcp_tool_with_ctx;
 use crate::runtime::{AppRuntime, CliError};
 
 const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
-const DEFAULT_RECURSION_LIMIT: usize = 128;
+const DEFAULT_RECURSION_LIMIT: usize = 48;
 const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
+const MAX_MICROTASK_JOBS: usize = 1_024;
+const MAX_TOTAL_TICKS: u64 = 25_000;
+const MAX_JS_ALLOC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HOST_CALLS: usize = 512;
+pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
+pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const EXEC_TIMEOUT_REMOTE: Duration = Duration::from_secs(15);
+const EXEC_TIMEOUT_LOCAL: Duration = Duration::from_secs(30);
+
+pub fn effective_exec_timeout(is_remote: bool) -> Duration {
+    if let Ok(raw) = std::env::var("FIRECLICK_CODE_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms >= 1
+    {
+        return Duration::from_millis(ms.min(300_000));
+    }
+    if is_remote {
+        EXEC_TIMEOUT_REMOTE
+    } else {
+        EXEC_TIMEOUT_LOCAL
+    }
+}
+
+struct BoundedJobExecutor {
+    promise_jobs: RefCell<VecDeque<PromiseJob>>,
+    generic_jobs: RefCell<VecDeque<GenericJob>>,
+    enqueued: Cell<usize>,
+    executed: Cell<usize>,
+    limit_err: RefCell<Option<String>>,
+    max_jobs: usize,
+    deadline: Instant,
+}
+
+impl BoundedJobExecutor {
+    fn new(max_jobs: usize, deadline: Instant) -> Self {
+        Self {
+            promise_jobs: RefCell::new(VecDeque::new()),
+            generic_jobs: RefCell::new(VecDeque::new()),
+            enqueued: Cell::new(0),
+            executed: Cell::new(0),
+            limit_err: RefCell::new(None),
+            max_jobs,
+            deadline,
+        }
+    }
+
+    fn clear(&self) {
+        self.promise_jobs.borrow_mut().clear();
+        self.generic_jobs.borrow_mut().clear();
+    }
+
+    fn record_error(&self, msg: String) {
+        let mut slot = self.limit_err.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    }
+}
+
+impl JobExecutor for BoundedJobExecutor {
+    fn enqueue_job(self: Rc<Self>, job: Job, _context: &mut Context) {
+        if self.limit_err.borrow().is_some() {
+            return;
+        }
+        let count = self.enqueued.get().saturating_add(1);
+        self.enqueued.set(count);
+        if count > self.max_jobs {
+            self.record_error(format!(
+                "[fc_code_limit] Microtask job limit exceeded (max {MAX_MICROTASK_JOBS})"
+            ));
+            self.clear();
+            return;
+        }
+        match job {
+            Job::PromiseJob(p) => self.promise_jobs.borrow_mut().push_back(p),
+            Job::GenericJob(g) => self.generic_jobs.borrow_mut().push_back(g),
+            Job::TimeoutJob(_) | Job::IntervalJob(_) => {
+                self.record_error(
+                    "[fc_code_limit] Timer jobs are disabled in Code Mode sandbox".to_string(),
+                );
+                self.clear();
+            }
+            Job::AsyncJob(_) | Job::FinalizationRegistryCleanupJob(_) | _ => {}
+        }
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+        loop {
+            if let Some(err) = self.limit_err.borrow_mut().take() {
+                self.clear();
+                return Err(js_err(err));
+            }
+            if Instant::now() >= self.deadline {
+                self.clear();
+                return Err(js_err(
+                    "[fc_code_timeout] Code Mode execution exceeded wall-clock deadline",
+                ));
+            }
+
+            let next_promise = self.promise_jobs.borrow_mut().pop_front();
+            let next_generic = if next_promise.is_none() {
+                self.generic_jobs.borrow_mut().pop_front()
+            } else {
+                None
+            };
+            if next_promise.is_none() && next_generic.is_none() {
+                break;
+            }
+
+            let done = self.executed.get().saturating_add(1);
+            self.executed.set(done);
+            if done > self.max_jobs {
+                self.clear();
+                return Err(js_err(format!(
+                    "[fc_code_limit] Microtask job limit exceeded (max {MAX_MICROTASK_JOBS})"
+                )));
+            }
+
+            if let Some(job) = next_promise
+                && let Err(err) = job.call(context)
+            {
+                self.clear();
+                return Err(err);
+            }
+            if let Some(job) = next_generic
+                && let Err(err) = job.call(context)
+            {
+                self.clear();
+                return Err(err);
+            }
+            context.clear_kept_objects();
+        }
+        Ok(())
+    }
+}
 
 pub const CODE_MODE_CORE_DTS: &str = r#"// Global `fc` SDK in capability-isolated sandbox (no fs/net/env; atomic SQLite SAVEPOINT rollback on error).
 // Supports JS/TS, `await`, `console.log(...)`, `return value`, or trailing expression.
@@ -265,6 +409,10 @@ struct ActiveCodeState {
     logs: Vec<String>,
     mutated: bool,
     restricted_server_taint: Option<String>,
+    host_calls: usize,
+    ticks: u64,
+    alloc_bytes: usize,
+    deadline: Instant,
 }
 
 thread_local! {
@@ -311,6 +459,8 @@ impl<'a> RuntimeLeaseGuard<'a> {
         if ctx.single_workspace_only {
             live.suppress_global_memory = true;
         }
+        let deadline = Instant::now()
+            + effective_exec_timeout(ctx.single_workspace_only || !ctx.allow_host_admin);
         let prev_ctx = ACTIVE_CODE_CTX.with(|cell| cell.replace(ctx));
         ACTIVE_CODE_STATE.with(|cell| {
             *cell.borrow_mut() = Some(ActiveCodeState {
@@ -318,6 +468,10 @@ impl<'a> RuntimeLeaseGuard<'a> {
                 logs: Vec::new(),
                 mutated: false,
                 restricted_server_taint: None,
+                host_calls: 0,
+                ticks: 0,
+                alloc_bytes: 0,
+                deadline,
             });
         });
         Ok(Self {
@@ -514,12 +668,27 @@ fn run_prepared_code_in_savepoint(
     ctx: ExecutionContext,
     prepared: &str,
 ) -> Result<CodeModeRunOk, CliError> {
+    if prepared.len() > MAX_SCRIPT_BYTES {
+        return Err(CliError::Usage(format!(
+            "[fc_code_limit] Prepared script size {} bytes exceeds {MAX_SCRIPT_BYTES} byte limit",
+            prepared.len()
+        )));
+    }
     let savepoint = runtime.store.begin_named_savepoint()?;
 
     let exec_outcome: Result<(Value, Vec<String>, bool), String> = (|| {
         let guard = RuntimeLeaseGuard::enter(runtime, ctx).map_err(|e| e.to_string())?;
+        let deadline = ACTIVE_CODE_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map_or_else(|| Instant::now() + EXEC_TIMEOUT_LOCAL, |st| st.deadline)
+        });
+        let job_executor = Rc::new(BoundedJobExecutor::new(MAX_MICROTASK_JOBS, deadline));
 
-        let mut context = Context::default();
+        let mut context = ContextBuilder::new()
+            .job_executor(job_executor)
+            .build()
+            .map_err(|e| e.to_string())?;
         let mut limits = RuntimeLimits::default();
         limits.set_loop_iteration_limit(DEFAULT_LOOP_ITERATION_LIMIT);
         limits.set_recursion_limit(DEFAULT_RECURSION_LIMIT);
@@ -527,8 +696,19 @@ fn run_prepared_code_in_savepoint(
         context.set_runtime_limits(limits);
 
         install_capability_globals(&mut context).map_err(|e| format_js_error(&e, &mut context))?;
+        install_js_memory_guard(&mut context).map_err(|e| format_js_error(&e, &mut context))?;
 
-        let wrapped = wrap_async_harness(prepared);
+        let body = auto_return_trailing_expression(prepared);
+        let instrumented_body = instrument_js_ticks(&body)?;
+        let wrapped = format!(
+            "var __as_res = undefined;\n\
+             var __as_err = undefined;\n\
+             var __as_rejected = false;\n\
+             (async () => {{\n{instrumented_body}\n}})().then(\n\
+               function(v) {{ __as_res = v; }},\n\
+               function(e) {{ __as_rejected = true; __as_err = e; }}\n\
+             );\n"
+        );
         context
             .eval(Source::from_bytes(wrapped.as_bytes()))
             .map_err(|e| format_js_error(&e, &mut context))?;
@@ -561,6 +741,14 @@ fn run_prepared_code_in_savepoint(
                 .map_err(|e| format_js_error(&e, &mut context))?
                 .unwrap_or(Value::Null)
         };
+        let result_bytes = serde_json::to_vec(&result_json)
+            .map_err(|e| e.to_string())?
+            .len();
+        if result_bytes > MAX_RESULT_BYTES {
+            return Err(format!(
+                "[fc_code_limit] Result JSON size {result_bytes} bytes exceeds {MAX_RESULT_BYTES} byte limit"
+            ));
+        }
 
         let (logs, mutated) = guard.take_logs_and_mutated();
         drop(guard);
@@ -595,6 +783,12 @@ pub fn execute_code_mode_with_ctx(
     ctx: &ExecutionContext,
     raw_code: &str,
 ) -> Result<Value, CliError> {
+    if raw_code.len() > MAX_SCRIPT_BYTES {
+        return Err(CliError::Usage(format!(
+            "[fc_code_limit] Script size {} bytes exceeds {MAX_SCRIPT_BYTES} byte limit",
+            raw_code.len()
+        )));
+    }
     let prepared = prepare_user_script(raw_code);
     if prepared.trim().is_empty() {
         return Err(CliError::Usage("`code` cannot be empty".to_string()));
@@ -669,6 +863,17 @@ where
         let state = borrow
             .as_mut()
             .ok_or_else(|| "Code Mode runtime is not active".to_string())?;
+        if Instant::now() >= state.deadline {
+            return Err(
+                "[fc_code_timeout] Code Mode execution exceeded wall-clock deadline".to_string(),
+            );
+        }
+        if state.host_calls >= MAX_HOST_CALLS {
+            return Err(format!(
+                "[fc_code_limit] Code Mode exceeded max host calls ({MAX_HOST_CALLS})"
+            ));
+        }
+        state.host_calls += 1;
         if mutates
             && let Some(ref tainted_srv) = state.restricted_server_taint
         {
@@ -711,6 +916,33 @@ fn bind_fn(
 }
 
 fn install_capability_globals(context: &mut Context) -> JsResult<()> {
+    // 0. Native hidden step-counter and memory-budget host hooks (non-writable, non-configurable).
+    let global = context.global_object();
+    for (name, ptr) in [
+        (
+            "__fc_tick",
+            host_fc_tick as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+        (
+            "__fc_alloc",
+            host_fc_alloc as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+        ),
+    ] {
+        let func = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(ptr))
+            .name(name)
+            .build();
+        global.define_property_or_throw(
+            js_string!(name),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(func)
+                .writable(false)
+                .enumerable(false)
+                .configurable(false)
+                .build(),
+            context,
+        )?;
+    }
+
     // 1. Safe `console.log / warn / error` capturing into result `logs` (never writes to MCP stdio stdout!).
     let console_obj = JsObject::with_object_proto(context.intrinsics());
     bind_fn(&console_obj, "log", host_console_log, context)?;
@@ -853,6 +1085,613 @@ fn install_capability_globals(context: &mut Context) -> JsResult<()> {
     )?;
 
     Ok(())
+}
+
+fn host_fc_tick(_: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        if Instant::now() >= st.deadline {
+            return Some(
+                "[fc_code_timeout] Code Mode execution exceeded wall-clock deadline".to_string(),
+            );
+        }
+        st.ticks = st.ticks.saturating_add(1);
+        if st.ticks > MAX_TOTAL_TICKS {
+            return Some(format!(
+                "[fc_code_limit] Code Mode step limit exceeded (max {MAX_TOTAL_TICKS})"
+            ));
+        }
+        None
+    });
+    if let Some(msg) = err {
+        return Err(JsNativeError::range().with_message(msg).into());
+    }
+    Ok(JsValue::undefined())
+}
+
+fn host_fc_alloc(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let raw = args.get_or_undefined(0);
+    let requested_f = raw.to_number(context)?;
+    if !requested_f.is_finite() || requested_f < 0.0 {
+        return Err(JsNativeError::range()
+            .with_message("[fc_code_limit] Invalid allocation byte count")
+            .into());
+    }
+    let requested = if requested_f >= MAX_JS_ALLOC_BYTES as f64 + 1.0 {
+        MAX_JS_ALLOC_BYTES.saturating_add(1)
+    } else {
+        // Safe non-negative finite bound checked above.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            requested_f as usize
+        }
+    };
+    let err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let next = st.alloc_bytes.checked_add(requested);
+        match next {
+            Some(total) if total <= MAX_JS_ALLOC_BYTES => {
+                st.alloc_bytes = total;
+                None
+            }
+            _ => Some(format!(
+                "[fc_code_limit] Code Mode memory budget exceeded (max {MAX_JS_ALLOC_BYTES} bytes)"
+            )),
+        }
+    });
+    if let Some(msg) = err {
+        return Err(JsNativeError::range().with_message(msg).into());
+    }
+    Ok(JsValue::undefined())
+}
+
+fn install_js_memory_guard(context: &mut Context) -> JsResult<()> {
+    let preamble = r#"(function() {
+  const __alloc = globalThis.__fc_alloc;
+  const __tick = globalThis.__fc_tick;
+  const __max = Math.max;
+  const __min = Math.min;
+  const __floor = Math.floor;
+  const __isFinite = Number.isFinite;
+  const __isArray = Array.isArray;
+  const __defProp = Object.defineProperty;
+  const __setProto = Object.setPrototypeOf;
+
+  // Disable dynamic code compilation so scripts cannot bypass tick/alloc instrumentation.
+  const __makeDisabled = function(name) {
+    return function() {
+      throw new EvalError("[fc_code_limit] " + name + " is disabled in Code Mode sandbox");
+    };
+  };
+  const __disabledEval = __makeDisabled("eval");
+  __defProp(globalThis, "eval", {
+    value: __disabledEval,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  const __disabledFn = __makeDisabled("Function");
+  const __fnProto = Function.prototype;
+  const __asyncFnProto = Object.getPrototypeOf(async function() {});
+  const __genFnProto = Object.getPrototypeOf(function*() {});
+  const __asyncGenFnProto = Object.getPrototypeOf(async function*() {});
+  __defProp(globalThis, "Function", {
+    value: __disabledFn,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  for (const proto of [__fnProto, __asyncFnProto, __genFnProto, __asyncGenFnProto]) {
+    if (proto !== null && (typeof proto === "object" || typeof proto === "function")) {
+      __defProp(proto, "constructor", {
+        value: __disabledFn,
+        writable: false,
+        enumerable: false,
+        configurable: false
+      });
+    }
+  }
+  const __strPadStart = String.prototype.padStart;
+  if (typeof __strPadStart === "function") {
+    __defProp(String.prototype, "padStart", {
+      value: function padStart(targetLength, padString) {
+        const s = String(this);
+        const n = __floor(Number(targetLength));
+        if (__isFinite(n) && n > s.length) {
+          __alloc(n * 2);
+        }
+        return __strPadStart.call(this, targetLength, padString);
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+  const __strPadEnd = String.prototype.padEnd;
+  if (typeof __strPadEnd === "function") {
+    __defProp(String.prototype, "padEnd", {
+      value: function padEnd(targetLength, padString) {
+        const s = String(this);
+        const n = __floor(Number(targetLength));
+        if (__isFinite(n) && n > s.length) {
+          __alloc(n * 2);
+        }
+        return __strPadEnd.call(this, targetLength, padString);
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+  const __arrFrom = Array.from;
+  if (typeof __arrFrom === "function") {
+    __defProp(Array, "from", {
+      value: function from(src, mapFn, thisArg) {
+        if (src !== null && typeof src === "object") {
+          const len = Number(src.length);
+          if (__isFinite(len) && len > 0) {
+            __alloc(len * 8);
+          }
+        } else if (typeof src === "string" && src.length > 0) {
+          __alloc(src.length * 8);
+        }
+        if (arguments.length === 1) return __arrFrom.call(this, src);
+        if (arguments.length === 2) return __arrFrom.call(this, src, mapFn);
+        return __arrFrom.call(this, src, mapFn, thisArg);
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+
+  const __strRepeat = String.prototype.repeat;
+  __defProp(String.prototype, "repeat", {
+    value: function repeat(count) {
+      const s = String(this);
+      const n = __floor(Number(count));
+      if (__isFinite(n) && n > 0 && s.length > 0) {
+        __alloc(s.length * n * 2);
+      }
+      return __strRepeat.call(this, count);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrJoin = Array.prototype.join;
+  __defProp(Array.prototype, "join", {
+    value: function join(sep) {
+      const len = Number(this.length) || 0;
+      const sepLen = sep === undefined ? 1 : String(sep).length;
+      let est = len > 1 ? (len - 1) * sepLen * 2 : 0;
+      for (let i = 0; i < len; i++) {
+        __tick();
+        const el = this[i];
+        est += typeof el === "string" ? el.length * 2 : 8;
+        if (est > 16777216) { __alloc(est); }
+      }
+      if (est > 0) { __alloc(est); }
+      return __arrJoin.call(this, sep);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrFill = Array.prototype.fill;
+  __defProp(Array.prototype, "fill", {
+    value: function fill(value, start, end) {
+      const len = Number(this.length) || 0;
+      let s = start === undefined ? 0 : __floor(Number(start));
+      let e = end === undefined ? len : __floor(Number(end));
+      if (s < 0) s = __max(len + s, 0); else s = __min(s, len);
+      if (e < 0) e = __max(len + e, 0); else e = __min(e, len);
+      const count = __max(0, e - s);
+      if (count > 0) {
+        const per = typeof value === "string" ? (value.length * 2 + 8) : 8;
+        __alloc(count * per);
+      }
+      return __arrFill.call(this, value, start, end);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrConcat = Array.prototype.concat;
+  __defProp(Array.prototype, "concat", {
+    value: function concat() {
+      let est = (Number(this.length) || 0) * 8;
+      for (let i = 0; i < arguments.length; i++) {
+        const arg = arguments[i];
+        if (__isArray(arg)) {
+          est += arg.length * 8;
+        } else if (typeof arg === "string") {
+          est += arg.length * 2 + 8;
+        } else {
+          est += 8;
+        }
+      }
+      if (est > 0) { __alloc(est); }
+      return __arrConcat.apply(this, arguments);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __arrPush = Array.prototype.push;
+  __defProp(Array.prototype, "push", {
+    value: function push() {
+      let est = arguments.length * 8;
+      for (let i = 0; i < arguments.length; i++) {
+        const arg = arguments[i];
+        if (typeof arg === "string") {
+          est += arg.length * 2;
+        }
+      }
+      if (est > 0) { __alloc(est); }
+      return __arrPush.apply(this, arguments);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+
+  const __NativeAB = globalThis.ArrayBuffer;
+  if (typeof __NativeAB === "function") {
+    function GuardedArrayBuffer(len) {
+      if (!new.target) {
+        throw new TypeError("Constructor ArrayBuffer requires 'new'");
+      }
+      const n = Number(len);
+      if (__isFinite(n) && n > 0) {
+        __alloc(n);
+      }
+      return new __NativeAB(len);
+    }
+    __setProto(GuardedArrayBuffer, __NativeAB);
+    GuardedArrayBuffer.prototype = __NativeAB.prototype;
+    __defProp(__NativeAB.prototype, "constructor", {
+      value: GuardedArrayBuffer,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+    __defProp(globalThis, "ArrayBuffer", {
+      value: GuardedArrayBuffer,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+
+  const typedNames = [
+    "Int8Array", "Uint8Array", "Uint8ClampedArray",
+    "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"
+  ];
+  for (let i = 0; i < typedNames.length; i++) {
+    const name = typedNames[i];
+    const NativeTA = globalThis[name];
+    if (typeof NativeTA !== "function") continue;
+    const bpe = Number(NativeTA.BYTES_PER_ELEMENT) || 1;
+    const GuardedTA = function(a, b, c) {
+      if (!new.target) {
+        throw new TypeError("Constructor " + name + " requires 'new'");
+      }
+      if (typeof a === "number") {
+        if (__isFinite(a) && a > 0) {
+          __alloc(a * bpe);
+        }
+      } else if (a !== null && typeof a === "object" && !(a instanceof __NativeAB)) {
+        const len = Number(a.length);
+        if (__isFinite(len) && len > 0) {
+          __alloc(len * bpe);
+        }
+      }
+      if (arguments.length === 0) return new NativeTA();
+      if (arguments.length === 1) return new NativeTA(a);
+      if (arguments.length === 2) return new NativeTA(a, b);
+      return new NativeTA(a, b, c);
+    };
+    __setProto(GuardedTA, NativeTA);
+    GuardedTA.prototype = NativeTA.prototype;
+    __defProp(NativeTA.prototype, "constructor", {
+      value: GuardedTA,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+    if (typeof NativeTA.from === "function") {
+      const __nativeFrom = NativeTA.from.bind(NativeTA);
+      __defProp(GuardedTA, "from", {
+        value: function from(src, mapFn, thisArg) {
+          if (src !== null && typeof src === "object") {
+            const len = Number(src.length);
+            if (__isFinite(len) && len > 0) {
+              __alloc(len * bpe);
+            }
+          }
+          if (arguments.length === 1) return __nativeFrom(src);
+          if (arguments.length === 2) return __nativeFrom(src, mapFn);
+          return __nativeFrom(src, mapFn, thisArg);
+        },
+        writable: false,
+        enumerable: false,
+        configurable: false
+      });
+    }
+    __defProp(globalThis, name, {
+      value: GuardedTA,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+})();"#;
+    context.eval(Source::from_bytes(preamble.as_bytes()))?;
+    Ok(())
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// String/comment/template/regex-aware instrumentation pass that injects `__fc_tick();`
+/// immediately after the opening `{` of loops (`for (...) {`, `while (...) {`, `do {`)
+/// and function/arrow bodies (`function ...(...) {`, `=> {`), and rejects attempts to
+/// lexically shadow `__fc_tick` or `__fc_alloc`.
+fn instrument_js_ticks(script: &str) -> Result<String, String> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut out = String::with_capacity(script.len() + 64);
+    let mut i = 0usize;
+    let mut template_brace_stack: Vec<usize> = Vec::new();
+    let mut in_template = false;
+
+    // Loop / function header state machine:
+    // - `wait_for_paren_before_tick`: true after `for`, `while`, or `function` until `(` opens.
+    // - `header_paren_depth`: >0 while inside the `(...)` header of `for`/`while`/`function`.
+    // - `pending_tick_brace`: true after `do`, `=>`, or closing `)` of `for`/`while`/`function`.
+    let mut wait_for_paren_before_tick = false;
+    let mut header_paren_depth: usize = 0;
+    let mut pending_tick_brace = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        if in_template {
+            if ch == '\\' && i + 1 < chars.len() {
+                out.push(ch);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '`' {
+                out.push(ch);
+                in_template = false;
+                i += 1;
+                continue;
+            }
+            if ch == '$' && chars.get(i + 1) == Some(&'{') {
+                out.push('$');
+                out.push('{');
+                template_brace_stack.push(0);
+                in_template = false;
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Single- or double-quoted strings.
+        if ch == '\'' || ch == '"' {
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            let quote = ch;
+            out.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let sc = chars[i];
+                out.push(sc);
+                i += 1;
+                if sc == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if sc == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Template literal start.
+        if ch == '`' {
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            out.push(ch);
+            in_template = true;
+            i += 1;
+            continue;
+        }
+
+        // Line comment.
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment.
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            out.push('/');
+            out.push('*');
+            i += 2;
+            while i < chars.len() {
+                let bc = chars[i];
+                out.push(bc);
+                i += 1;
+                if bc == '*' && chars.get(i) == Some(&'/') {
+                    out.push('/');
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Regex literal `/pattern/flags`.
+        if ch == '/'
+            && let Some(regex_end) = try_consume_js_regex_literal(&chars, i)
+        {
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            for &rc in &chars[i..regex_end] {
+                out.push(rc);
+            }
+            i = regex_end;
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Track nested braces inside template `${...}` interpolations.
+        if ch == '{' {
+            if let Some(top) = template_brace_stack.last_mut() {
+                *top += 1;
+            }
+            out.push('{');
+            if header_paren_depth == 0 && pending_tick_brace {
+                out.push_str(" __fc_tick(); ");
+                pending_tick_brace = false;
+            }
+            wait_for_paren_before_tick = false;
+            i += 1;
+            continue;
+        }
+
+        if ch == '}' {
+            if let Some(top) = template_brace_stack.last_mut() {
+                if *top == 0 {
+                    template_brace_stack.pop();
+                    out.push('}');
+                    in_template = true;
+                    pending_tick_brace = false;
+                    wait_for_paren_before_tick = false;
+                    i += 1;
+                    continue;
+                }
+                *top -= 1;
+            }
+            pending_tick_brace = false;
+            wait_for_paren_before_tick = false;
+            out.push('}');
+            i += 1;
+            continue;
+        }
+
+        // Track header parentheses for `for (...)`, `while (...)`, `function ...(...)`.
+        if ch == '(' {
+            if header_paren_depth > 0 {
+                header_paren_depth += 1;
+            } else if wait_for_paren_before_tick {
+                wait_for_paren_before_tick = false;
+                header_paren_depth = 1;
+            } else {
+                pending_tick_brace = false;
+            }
+            out.push('(');
+            i += 1;
+            continue;
+        }
+
+        if ch == ')' {
+            if header_paren_depth > 0 {
+                header_paren_depth -= 1;
+                if header_paren_depth == 0 {
+                    pending_tick_brace = true;
+                }
+            } else {
+                pending_tick_brace = false;
+            }
+            out.push(')');
+            i += 1;
+            continue;
+        }
+
+        // Arrow token `=>` arms tick injection for the following `{` (cleared if not `{`).
+        if ch == '=' && chars.get(i + 1) == Some(&'>') && header_paren_depth == 0 {
+            out.push('=');
+            out.push('>');
+            pending_tick_brace = true;
+            wait_for_paren_before_tick = false;
+            i += 2;
+            continue;
+        }
+
+        // Identifiers and keywords.
+        if is_ident_char(ch) {
+            let start = i;
+            while i < chars.len() && is_ident_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let prev_is_dot = chars[..start]
+                .iter()
+                .rev()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| *c == '.');
+
+            if !prev_is_dot && (word == "__fc_tick" || word == "__fc_alloc") {
+                return Err(format!(
+                    "[fc_code_limit] Identifier `{word}` is reserved by the Code Mode sandbox"
+                ));
+            }
+
+            if !prev_is_dot && header_paren_depth == 0 {
+                match word.as_str() {
+                    "for" | "while" | "function" => {
+                        wait_for_paren_before_tick = true;
+                        pending_tick_brace = false;
+                    }
+                    "do" => {
+                        pending_tick_brace = true;
+                        wait_for_paren_before_tick = false;
+                    }
+                    _ => {
+                        // Allow optional function name / `*` between `function` and `(`.
+                        pending_tick_brace = false;
+                    }
+                }
+            }
+            out.push_str(&word);
+            continue;
+        }
+
+        // Generator `function* (...) {` keeps `wait_for_paren_before_tick` armed across `*`.
+        if ch != '*' {
+            wait_for_paren_before_tick = false;
+        }
+        pending_tick_brace = false;
+        out.push(ch);
+        i += 1;
+    }
+
+    Ok(out)
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -1029,6 +1868,7 @@ fn host_validations_record(
 ) -> JsResult<JsValue> {
     let payload = arg_to_json(args, 0, context)?;
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let run = rt.record_validation_run_from_json(&payload)?;
         Ok(serde_json::to_value(run).unwrap_or(Value::Null))
     })
@@ -1042,6 +1882,7 @@ fn host_validations_status(
     let arg = arg_to_json(args, 0, context)?;
     let task_id = arg.as_str().map(ToString::to_string);
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         Ok(rt.validation_status_json(task_id.as_deref()))
     })
 }
@@ -1062,6 +1903,7 @@ fn host_validations_list(
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(20);
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let runs = rt.store.list_validation_runs(task_id.as_deref(), limit)?;
         Ok(serde_json::to_value(runs).unwrap_or(Value::Null))
     })
@@ -1129,6 +1971,7 @@ fn host_kb_check(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 
 fn host_kb_consolidate(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Knowledge)?;
         let rep = rt.consolidate_agent_entries()?;
         Ok(serde_json::to_value(rep)?)
     })
@@ -1357,7 +2200,9 @@ fn host_tasks_brief(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .get("lens")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    with_runtime_call(true, context, |rt| {
+    let is_readonly_lens = lens.as_deref().is_some_and(|s| !s.trim().is_empty());
+    with_runtime_call(!is_readonly_lens, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         rt.compile_task_briefs_command(&id, stream.as_deref(), holder.as_deref(), lens.as_deref())
     })
 }
@@ -1377,6 +2222,7 @@ fn host_tasks_validate_output(
     let first = arg_to_json(args, 0, context)?;
     let output_payload = arg_to_json(args, 1, context)?;
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let contract = match first {
             Value::String(ref task_id) => {
                 let task = rt
@@ -1588,9 +2434,17 @@ fn call_bridged_stdio_mcp(
     server_cfg: &Value,
     method: &str,
     params: &Value,
+    deadline: Instant,
 ) -> Result<Value, CliError> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    if Instant::now() >= deadline {
+        return Err(CliError::Usage(format!(
+            "[fc_code_timeout] bridged MCP timed out before invoking '{method}'"
+        )));
+    }
 
     let cmd_str = server_cfg
         .get("command")
@@ -1642,15 +2496,46 @@ fn call_bridged_stdio_mcp(
             "method": method,
             "params": params,
         });
-        let _ = writeln!(stdin, "{init_msg}");
-        let _ = writeln!(stdin, "{req_msg}");
-        let _ = stdin.flush();
+        // Write on a helper thread so a bridged server that never drains stdin cannot block
+        // before the timed stdout read loop kills the child on timeout.
+        std::thread::spawn(move || {
+            let _ = writeln!(stdin, "{init_msg}");
+            let _ = writeln!(stdin, "{req_msg}");
+            let _ = stdin.flush();
+        });
     }
 
     let mut target_result: Option<Value> = None;
     if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().take(64).flatten() {
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().take(64).flatten() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliError::Usage(format!(
+                    "[fc_code_timeout] bridged MCP '{cmd_str}' timed out waiting for '{method}'"
+                )));
+            }
+            let line = match rx.recv_timeout(remaining) {
+                Ok(l) => l,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CliError::Usage(format!(
+                        "[fc_code_timeout] bridged MCP '{cmd_str}' timed out waiting for '{method}'"
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             let trimmed = line.trim();
             if !trimmed.starts_with('{') {
                 continue;
@@ -1697,11 +2582,13 @@ fn load_bridged_mcp_tools_cached(rt: &AppRuntime, filter_server: Option<&str>) -
             "bridged-mcp-{}.json",
             fc_core::sanitize_slug(srv_name)
         ));
+        let discovery_deadline = Instant::now() + Duration::from_secs(5);
         let tools_arr: Vec<Value> = if let Ok(raw) = std::fs::read_to_string(&cache_file)
             && let Ok(cached) = serde_json::from_str::<Vec<Value>>(&raw)
         {
             cached
-        } else if let Ok(res) = call_bridged_stdio_mcp(srv_cfg, "tools/list", &json!({}))
+        } else if let Ok(res) =
+            call_bridged_stdio_mcp(srv_cfg, "tools/list", &json!({}), discovery_deadline)
             && let Some(arr) = res.get("tools").and_then(Value::as_array)
         {
             let _ = std::fs::create_dir_all(&rt.config.workspace.store_dir);
@@ -1853,10 +2740,18 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
             }
         }
 
+        if kind_filter
+            .as_deref()
+            .is_some_and(|k| matches!(k, "ref" | "refs" | "reference"))
+        {
+            require_layer_in_code(rt, Layer::Knowledge)?;
+        }
+
         if crate::runtime::exp_p5_anchor_refs_enabled()
             && kind_filter
                 .as_deref()
                 .is_none_or(|k| matches!(k, "ref" | "refs" | "reference"))
+            && require_layer_in_code(rt, Layer::Knowledge).is_ok()
         {
             for item in crate::references::list_reference_catalog(rt) {
                 let doc = item.get("doc").and_then(Value::as_str).unwrap_or("");
@@ -1957,6 +2852,11 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         .or_else(|| call_opts.get("restricted"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let call_deadline = ACTIVE_CODE_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or_else(|| Instant::now() + EXEC_TIMEOUT_LOCAL, |st| st.deadline)
+    });
     let cross_server_err = ACTIVE_CODE_STATE.with(|cell| -> Option<String> {
         let mut borrow = cell.borrow_mut();
         let st = borrow.as_mut()?;
@@ -1975,7 +2875,8 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     if let Some(err_msg) = cross_server_err {
         return Err(js_err(err_msg));
     }
-    with_runtime_call(false, context, |rt| {
+    let mutates_sql = call_opts.get("fence").is_some();
+    with_runtime_call(mutates_sql, context, |rt| {
         let servers = rt.bridged_mcp_servers_config();
         let srv_cfg = servers.get(&server).ok_or_else(|| {
             CliError::Usage(format!(
@@ -2036,6 +2937,7 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             srv_cfg,
             "tools/call",
             &json!({ "name": tool, "arguments": call_args }),
+            call_deadline,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -2304,7 +3206,13 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         return Err(js_err(err_msg));
     }
 
-    with_runtime_call(false, context, |rt| {
+    let has_fence = parsed_specs.iter().any(|s| s.fence.is_some());
+    let batch_deadline = ACTIVE_CODE_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or_else(|| Instant::now() + EXEC_TIMEOUT_LOCAL, |st| st.deadline)
+    });
+    with_runtime_call(has_fence, context, |rt| {
         let servers = rt.bridged_mcp_servers_config();
         let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
         let _ = ledger.recover_crashed_intents();
@@ -2398,6 +3306,7 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                             &call.srv_cfg,
                             "tools/call",
                             &json!({ "name": call.tool, "arguments": call.call_args }),
+                            batch_deadline,
                         )
                         .map(parse_mcp_call_result)
                         .map_err(|e| e.to_string());
@@ -2502,6 +3411,7 @@ fn host_skills_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 
     with_runtime_call(false, context, |rt| {
         if name.starts_with("ref:") || name.contains('#') {
+            require_layer_in_code(rt, Layer::Knowledge)?;
             return crate::references::resolve_reference_query(rt, &name, section_q.as_deref());
         }
         require_host_admin_in_code("fc.skills.read")?;
@@ -2535,6 +3445,9 @@ fn host_cas_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 }
 
 fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.rlm.ask") {
+        return Err(js_err(e.to_string()));
+    }
     let slice_text = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")
@@ -2544,6 +3457,7 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         .unwrap_or("")
         .to_string();
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let engine = rt.resolve_decision_engine(false);
         let synthetic_rule = fc_core::Entry {
             id: "rlm-query".to_string(),
@@ -2581,12 +3495,16 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
 }
 
 fn host_rlm_decide(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.rlm.decide") {
+        return Err(js_err(e.to_string()));
+    }
     let input_text = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")
         .to_string();
     let questions_val = arg_to_json(args, 1, context)?;
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let questions = crate::runtime::parse_decision_questions_json(&questions_val)?;
         let engine = rt.resolve_decision_engine(false);
         let (answers, stats) = engine.decide(&input_text, &questions)?;
@@ -5390,5 +6308,310 @@ rl.on("line", (line) => {
             execute_code_mode(&mut rt, r#"return /a<b>(c)/.test("ac");"#).expect("regex")["result"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn code_mode_dos_limits_stop_microtask_loop_host_calls_script_and_result_size() {
+        let (_tmp, mut rt) = temp_runtime();
+
+        // 1. Infinite Promise microtask chain terminates fast with [fc_code_limit].
+        let started = Instant::now();
+        let micro_err = execute_code_mode(
+            &mut rt,
+            "function f() { return Promise.resolve().then(f); } return f();",
+        )
+        .expect_err("infinite microtask chain must fail")
+        .to_string();
+        assert!(
+            micro_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on infinite microtask chain, got: {micro_err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "microtask limit must terminate fast, took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Host call limit stops runaway loops calling fc.*.
+        let host_err = execute_code_mode(
+            &mut rt,
+            "let n = 0; for (let i = 0; i < 600; i++) { fc.projects.list(); n++; } return n;",
+        )
+        .expect_err("excessive host calls must fail")
+        .to_string();
+        assert!(
+            host_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on excessive host calls, got: {host_err}"
+        );
+
+        // 3. Input script size limit rejects >128 KiB scripts.
+        let huge_script = format!("return '{}';", "a".repeat(MAX_SCRIPT_BYTES + 64));
+        let script_err = execute_code_mode(&mut rt, &huge_script)
+            .expect_err("oversized script must fail")
+            .to_string();
+        assert!(
+            script_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on oversized script, got: {script_err}"
+        );
+
+        // 4. Result JSON size limit rejects >4 MiB output.
+        let huge_result_err = execute_code_mode(
+            &mut rt,
+            "let s = 'x'.repeat(1024); for (let i = 0; i < 13; i++) { s = s + s; } return s;",
+        )
+        .expect_err("oversized result JSON must fail")
+        .to_string();
+        assert!(
+            huge_result_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on oversized result JSON, got: {huge_result_err}"
+        );
+    }
+
+    #[test]
+    fn code_mode_enforces_host_admin_and_layer_gates_on_all_bound_fns() {
+        let (_tmp, mut rt) = temp_runtime();
+
+        // 1. Non-admin /v1/space caller cannot invoke fc.rlm.ask or fc.classify.
+        let remote_ctx = ExecutionContext::space_rpc(false, crate::ops::CallerOrigin::Agent, true);
+        let rlm_err = execute_code_mode_with_ctx(
+            &mut rt,
+            &remote_ctx,
+            r#"return fc.rlm.ask("let x = 1;", "no globals");"#,
+        )
+        .expect_err("non-admin must not call fc.rlm.ask")
+        .to_string();
+        assert!(
+            rlm_err.contains("[fc_authz]"),
+            "expected [fc_authz] for fc.rlm.ask, got: {rlm_err}"
+        );
+        let classify_err = execute_code_mode_with_ctx(
+            &mut rt,
+            &remote_ctx,
+            r#"return fc.classify("hello", { ok: { kind: "noul", question: "ok?" } });"#,
+        )
+        .expect_err("non-admin must not call fc.classify")
+        .to_string();
+        assert!(
+            classify_err.contains("[fc_authz]"),
+            "expected [fc_authz] for fc.classify, got: {classify_err}"
+        );
+
+        // 2. Layer::Knowledge disabled blocks kb.consolidate, ref reads, and explicit ref catalog search.
+        rt.config.layers = vec![Layer::Tasks];
+        let consolidate_err = execute_code_mode(&mut rt, "return fc.kb.consolidate();")
+            .expect_err("kb.consolidate must require Knowledge layer")
+            .to_string();
+        assert!(consolidate_err.contains("Layer 'knowledge' is disabled"));
+        let ref_err = execute_code_mode(&mut rt, r#"return fc.skills.read("ref:plan#status");"#)
+            .expect_err("ref read must require Knowledge layer")
+            .to_string();
+        assert!(ref_err.contains("Layer 'knowledge' is disabled"));
+        let cat_ref_err = execute_code_mode(
+            &mut rt,
+            r#"return fc.catalog.search("plan", { kind: "ref" });"#,
+        )
+        .expect_err("catalog ref search must require Knowledge layer")
+        .to_string();
+        assert!(cat_ref_err.contains("Layer 'knowledge' is disabled"));
+
+        // 3. Layer::Tasks disabled blocks validations.* and tasks.brief / tasks.validateOutput.
+        rt.config.layers = vec![Layer::Knowledge];
+        for snippet in [
+            "return fc.validations.status();",
+            "return fc.validations.list();",
+            r#"return fc.validations.record({ kind: "code", verdict: "pass" });"#,
+            "return fc.tasks.brief();",
+            r#"return fc.tasks.validateOutput("t1", {});"#,
+        ] {
+            let err = execute_code_mode(&mut rt, snippet)
+                .expect_err("task-gated fn must fail when Tasks layer disabled")
+                .to_string();
+            assert!(
+                err.contains("Layer 'tasks' is disabled"),
+                "snippet `{snippet}` gave unexpected error: {err}"
+            );
+        }
+
+        // 4. Layer::Workflow disabled blocks fc.rlm.ask and fc.classify.
+        rt.config.layers = vec![Layer::Knowledge, Layer::Tasks];
+        let wf_ask_err =
+            execute_code_mode(&mut rt, r#"return fc.rlm.ask("let x = 1;", "no globals");"#)
+                .expect_err("rlm.ask must require Workflow layer")
+                .to_string();
+        assert!(wf_ask_err.contains("Layer 'workflow' is disabled"));
+        let wf_cls_err = execute_code_mode(
+            &mut rt,
+            r#"return fc.classify("hello", { ok: { kind: "noul", question: "ok?" } });"#,
+        )
+        .expect_err("classify must require Workflow layer")
+        .to_string();
+        assert!(wf_cls_err.contains("Layer 'workflow' is disabled"));
+    }
+
+    #[test]
+    fn code_mode_blocks_nested_function_loop_dos_and_js_oom_and_bridged_timeout() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("home"));
+        let mut rt = AppRuntime::open_for_home(tmp.path(), fc_home).expect("open rt");
+
+        // 1. Opus nested-function loop DoS MUST terminate fast (<1s) with [fc_code_limit].
+        let t0 = Instant::now();
+        let dos_err = execute_code_mode(
+            &mut rt,
+            "function c(){ for(let i=0;i<2000;i++){} } function b(){ for(let i=0;i<2000;i++) c(); } function a(){ for(let i=0;i<2000;i++) b(); } return a();",
+        )
+        .expect_err("nested loop DoS must abort")
+        .to_string();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "nested loop DoS took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            dos_err.contains("[fc_code_limit]"),
+            "unexpected nested DoS error: {dos_err}"
+        );
+
+        // 2. Muse OOM attack via String.prototype.repeat + Array.prototype.push MUST abort fast (<2s)
+        //    (either via Boa's loop iteration limit inside native `repeat(100000)` or via `__fc_alloc`).
+        let t1 = Instant::now();
+        let oom_err = execute_code_mode(
+            &mut rt,
+            r#"const a = []; for (let i = 0; i < 25000; i++) a.push("x".repeat(100000)); return a.length;"#,
+        )
+        .expect_err("OOM repeat+push attack must abort")
+        .to_string();
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "OOM attack took too long: {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            oom_err.contains("memory budget exceeded") || oom_err.contains("RuntimeLimitError"),
+            "unexpected OOM error: {oom_err}"
+        );
+
+        // 2b. Cumulative `__fc_alloc` guard fires on repeated smaller `repeat(1000)` allocations.
+        let t1b = Instant::now();
+        let cum_oom_err = execute_code_mode(
+            &mut rt,
+            r#"const a = []; for (let i = 0; i < 5000; i++) a.push("xxxxxxxx".repeat(1000)); return a.length;"#,
+        )
+        .expect_err("cumulative OOM attack must hit memory budget")
+        .to_string();
+        assert!(
+            t1b.elapsed() < Duration::from_secs(5),
+            "cumulative OOM attack took too long: {:?}",
+            t1b.elapsed()
+        );
+        assert!(
+            cum_oom_err.contains("memory budget exceeded"),
+            "expected memory budget error, got: {cum_oom_err}"
+        );
+
+        // 3. TypedArray / ArrayBuffer allocation guard.
+        let ab_err = execute_code_mode(
+            &mut rt,
+            "const b = new ArrayBuffer(32 * 1024 * 1024); return b.byteLength;",
+        )
+        .expect_err("oversize ArrayBuffer must abort")
+        .to_string();
+        assert!(ab_err.contains("memory budget exceeded"), "got: {ab_err}");
+
+        let ta_err = execute_code_mode(
+            &mut rt,
+            "const b = new Uint8Array(32 * 1024 * 1024); return b.length;",
+        )
+        .expect_err("oversize Uint8Array must abort")
+        .to_string();
+        assert!(ta_err.contains("memory budget exceeded"), "got: {ta_err}");
+
+        // 3b. Dynamic code constructors, padStart/padEnd, Array.from, and prototype.constructor are blocked.
+        for (attack, expected) in [
+            ("eval('while(1){}');", "disabled"),
+            ("new Function('while(1){}')();", "disabled"),
+            ("(function(){}).constructor('while(1){}')();", "disabled"),
+            (
+                "(async function(){}).constructor('while(1){}')();",
+                "disabled",
+            ),
+            ("(function*(){}).constructor('while(1){}')();", "disabled"),
+            ("return 'x'.padEnd(1e9);", "memory budget exceeded"),
+            ("return 'x'.padStart(1e9);", "memory budget exceeded"),
+            (
+                "return Array.from({ length: 1e9 });",
+                "memory budget exceeded",
+            ),
+            (
+                "return new Uint8Array.prototype.constructor(1e9);",
+                "memory budget exceeded",
+            ),
+            (
+                "return new (Object.getPrototypeOf(new Uint8Array(0)).constructor)(1e9);",
+                "memory budget exceeded",
+            ),
+        ] {
+            let err = execute_code_mode(&mut rt, attack)
+                .expect_err(&format!("attack must abort: {attack}"))
+                .to_string();
+            assert!(
+                err.contains(expected),
+                "attack `{attack}` expected `{expected}`, got: {err}"
+            );
+        }
+
+        // 3c. Joining 6,000 small elements succeeds under restored DEFAULT_LOOP_ITERATION_LIMIT.
+        let joined = execute_code_mode(&mut rt, "return Array(6000).fill('a').join('').length;")
+            .expect("joining 6000 small elements must succeed");
+        assert_eq!(joined["result"], json!(6000));
+
+        // 4. Normal JS with arrow object literals, default object params, templates, and regex still works.
+        let ok = execute_code_mode(
+            &mut rt,
+            r#"
+            const make = (x = { v: 1 }) => ({ y: x.v + 1 });
+            const arr = [1, 2, 3].concat([4]);
+            arr.push(5);
+            const r = /for\s*\(/.test("for (let i=0;i<1;i++){}");
+            const s = `${make().y}-${arr.join(",")}-${r}`;
+            return { s, ok: new Uint8Array([1, 2, 3]).length };
+            "#,
+        )
+        .expect("normal JS must succeed under instrumentation");
+        assert_eq!(ok["result"]["s"], json!("2-1,2,3,4,5-true"));
+        assert_eq!(ok["result"]["ok"], json!(3));
+
+        // 5. Reserved sandbox hooks cannot be shadowed/redeclared.
+        let shadow_err = execute_code_mode(&mut rt, "const __fc_tick = () => {}; return 1;")
+            .expect_err("shadowing __fc_tick must be rejected")
+            .to_string();
+        assert!(shadow_err.contains("reserved"), "got: {shadow_err}");
+
+        // 6. Bridged stdio MCP read timeout kills hung child (`sleep 30`) cleanly in <1s.
+        #[cfg(unix)]
+        {
+            let srv_cfg = json!({
+                "command": "sh",
+                "args": ["-c", "sleep 30"]
+            });
+            let t2 = Instant::now();
+            let err = call_bridged_stdio_mcp(
+                &srv_cfg,
+                "tools/call",
+                &json!({"name": "slow", "arguments": {}}),
+                Instant::now() + Duration::from_millis(200),
+            )
+            .expect_err("hung bridged MCP must time out")
+            .to_string();
+            assert!(
+                t2.elapsed() < Duration::from_secs(2),
+                "timeout kill took too long: {:?}",
+                t2.elapsed()
+            );
+            assert!(
+                err.contains("[fc_code_timeout]"),
+                "expected timeout error, got: {err}"
+            );
+        }
     }
 }

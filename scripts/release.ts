@@ -5,7 +5,7 @@
 //     in strict lockstep (`tag="${FIRECLICK_RELEASE_TAG:-vX.Y.Z}"` + byte-identical launcher invariant).
 //   - Supports `--dry-run`, `--check`, `--check-tag <vX.Y.Z>`, `--apply-only`, `--no-verify`, `--no-push`, and `--json`.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -40,6 +40,15 @@ export const LAUNCHER_SCRIPTS = [
   "plugins/antigravity/scripts/fireclick.sh",
   "plugins/pi/scripts/fireclick.sh",
   ".agents/plugins/fireclick/scripts/fireclick.sh",
+] as const;
+
+export const SKILL_COPY_DIRS = [
+  "plugins/antigravity/skills",
+  "plugins/claude-code/skills",
+  "plugins/codex/skills",
+  "plugins/grok/skills",
+  "plugins/pi/skills",
+  ".agents/plugins/fireclick/skills",
 ] as const;
 
 export interface ReleaseSyncResult {
@@ -156,20 +165,74 @@ function updateCargoLockText(text: string, nextVersion: string): string {
   return updated;
 }
 
+function detectJsonIndent(text: string): string | number {
+  const match = /\r?\n([ \t]+)"/.exec(text);
+  if (match?.[1]) return match[1];
+  return 2;
+}
+
 function updatePluginJsonText(text: string, nextVersion: string, relPath: string): string {
-  let replaced = false;
-  const updated = text.replace(
-    /("version"\s*:\s*")([^"]+)(")/,
-    (_m, prefix: string, _old: string, suffix: string) => {
-      replaced = true;
-      return `${prefix}${nextVersion}${suffix}`;
-    },
-  );
-  if (!replaced) {
-    throw new Error(`Could not find "version" field in ${relPath}`);
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Expected top-level JSON object in ${relPath}`);
   }
-  JSON.parse(updated);
-  return updated;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj["version"] !== "string") {
+    throw new Error(`Could not find top-level string "version" field in ${relPath}`);
+  }
+  const updatedObj: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    updatedObj[k] = k === "version" ? nextVersion : v;
+  }
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const trailingNewline = text.endsWith("\n") ? eol : "";
+  const serialized = JSON.stringify(updatedObj, null, detectJsonIndent(text)).replace(/\n/g, eol);
+  return `${serialized}${trailingNewline}`;
+}
+
+function listFilesRecursive(rootDir: string, prefix = ""): string[] {
+  const out: string[] = [];
+  const entries = readdirSync(rootDir).sort();
+  for (const entry of entries) {
+    if (entry === ".DS_Store") continue;
+    const abs = join(rootDir, entry);
+    const rel = prefix.length > 0 ? `${prefix}/${entry}` : entry;
+    const st = statSync(abs);
+    if (st.isDirectory()) {
+      out.push(...listFilesRecursive(abs, rel));
+    } else if (st.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+export function verifySkillsSync(repoRoot: string): void {
+  const canonicalDir = join(repoRoot, "skills");
+  if (!existsSync(canonicalDir)) {
+    throw new Error(`Missing canonical skills directory: skills`);
+  }
+  const canonicalFiles = listFilesRecursive(canonicalDir);
+  for (const copyRel of SKILL_COPY_DIRS) {
+    const copyDir = join(repoRoot, copyRel);
+    if (!existsSync(copyDir)) {
+      throw new Error(`Missing plugin skills copy directory: ${copyRel}`);
+    }
+    const copyFiles = listFilesRecursive(copyDir);
+    if (
+      copyFiles.length !== canonicalFiles.length ||
+      copyFiles.some((f, idx) => f !== canonicalFiles[idx])
+    ) {
+      throw new Error(`Skill file list drift detected between skills/ and ${copyRel}/`);
+    }
+    for (const relFile of canonicalFiles) {
+      const a = readFileSync(join(canonicalDir, relFile));
+      const b = readFileSync(join(copyDir, relFile));
+      if (!a.equals(b)) {
+        throw new Error(`Skill content drift detected: skills/${relFile} != ${copyRel}/${relFile}`);
+      }
+    }
+  }
 }
 
 function updateLauncherScriptText(text: string, nextVersion: string, relPath: string): string {
@@ -252,6 +315,10 @@ export function verifyRepoVersionConsistency(
     } else if (content !== canonicalLauncher) {
       throw new Error(`Launcher drift detected between ${LAUNCHER_SCRIPTS[0]} and ${relPath}`);
     }
+  }
+
+  if (existsSync(join(repoRoot, "skills"))) {
+    verifySkillsSync(repoRoot);
   }
 
   return { version, tag };

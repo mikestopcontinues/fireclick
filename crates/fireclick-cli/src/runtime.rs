@@ -1119,6 +1119,34 @@ impl AppRuntime {
         };
 
         rt.sync_projection_on_open()?;
+        if !rt.config.workspace.is_global_user() {
+            let ws_root_str = rt.config.workspace.workspace_root.display().to_string();
+            if rt
+                .store
+                .get_meta("workspace.root")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(ws_root_str.as_str())
+            {
+                let _ = rt.store.set_meta("workspace.root", &ws_root_str);
+            }
+            let is_git_str = if rt.config.workspace.is_git_repo {
+                "true"
+            } else {
+                "false"
+            };
+            if rt
+                .store
+                .get_meta("workspace.is_git_repo")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(is_git_str)
+            {
+                let _ = rt.store.set_meta("workspace.is_git_repo", is_git_str);
+            }
+        }
         Ok(rt)
     }
 
@@ -1287,7 +1315,6 @@ impl AppRuntime {
             return;
         }
         let reg_path = self.home.registry_path();
-        let mut reg = ProjectRegistry::load_or_default(&reg_path);
         let active_entry_count = self.store.active_entry_count().unwrap_or(0);
         let open_task_count = self.store.open_task_count().unwrap_or(0);
         let entry = ProjectRegistryEntry {
@@ -1301,36 +1328,34 @@ impl AppRuntime {
             isolated: self.config.memory.isolated,
             last_active_at: jiff::Timestamp::now().to_string(),
         };
-        if reg.upsert_if_changed(entry) {
-            let _ = reg.save(&reg_path);
-        }
+        let _ = ProjectRegistry::update_locked(&reg_path, |reg| {
+            let changed = reg.upsert_if_changed(entry);
+            ((), changed)
+        });
     }
 
     /// Loads `registry.json`, backfilling any existing store directories under `stores/` not yet
     /// registered and refreshing the current workspace's entry.
     pub fn load_registry_with_backfill(&self) -> ProjectRegistry {
         let reg_path = self.home.registry_path();
-        let mut reg = ProjectRegistry::load_or_default(&reg_path);
-        let added = reg.backfill_from_stores_dir(&self.home.stores_dir());
-        let mut changed = false;
-        if !self.config.workspace.is_global_user() {
-            let current = ProjectRegistryEntry {
-                project_id: self.config.workspace.project_id.clone(),
-                slug: derive_slug_from_project_id(&self.config.workspace.project_id),
-                workspace_root: self.config.workspace.workspace_root.clone(),
-                store_dir: self.config.workspace.store_dir.clone(),
-                is_git_repo: self.config.workspace.is_git_repo,
-                active_entry_count: self.store.active_entry_count().unwrap_or(0),
-                open_task_count: self.store.open_task_count().unwrap_or(0),
-                isolated: self.config.memory.isolated,
-                last_active_at: jiff::Timestamp::now().to_string(),
-            };
-            changed = reg.upsert_if_changed(current);
-        }
-        if added > 0 || changed {
-            let _ = reg.save(&reg_path);
-        }
-        reg
+        let stores_dir = self.home.stores_dir();
+        let current = (!self.config.workspace.is_global_user()).then(|| ProjectRegistryEntry {
+            project_id: self.config.workspace.project_id.clone(),
+            slug: derive_slug_from_project_id(&self.config.workspace.project_id),
+            workspace_root: self.config.workspace.workspace_root.clone(),
+            store_dir: self.config.workspace.store_dir.clone(),
+            is_git_repo: self.config.workspace.is_git_repo,
+            active_entry_count: self.store.active_entry_count().unwrap_or(0),
+            open_task_count: self.store.open_task_count().unwrap_or(0),
+            isolated: self.config.memory.isolated,
+            last_active_at: jiff::Timestamp::now().to_string(),
+        });
+        ProjectRegistry::update_locked(&reg_path, |reg| {
+            let added = reg.backfill_from_stores_dir(&stores_dir);
+            let changed = current.is_some_and(|entry| reg.upsert_if_changed(entry));
+            (reg.clone(), added > 0 || changed)
+        })
+        .unwrap_or_else(|_| ProjectRegistry::load_or_default(&reg_path))
     }
 
     /// Re-imports any newer records written to the active workspace projection by a concurrent
@@ -3389,14 +3414,10 @@ impl AppRuntime {
         explicit_lens: Option<&str>,
     ) -> Result<String, CliError> {
         if self.config.workspace.is_git_repo {
-            let drifted = self
+            let _ = self
                 .store
-                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
-                .unwrap_or_default();
-            let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
-            if !drifted.is_empty() || !newly_stale.is_empty() {
-                let _ = self.sync_projection_after_write();
-            }
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root);
+            let _ = self.store.materialize_stale_tasks();
         }
 
         let role = if decision_dag_and_roles_default_enabled() {
@@ -4299,14 +4320,10 @@ impl AppRuntime {
             self.refresh_external_intake();
         }
         if self.config.workspace.is_git_repo {
-            let drifted = self
+            let _ = self
                 .store
-                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
-                .unwrap_or_default();
-            let newly_stale = self.store.materialize_stale_tasks().unwrap_or_default();
-            if !drifted.is_empty() || !newly_stale.is_empty() {
-                let _ = self.sync_projection_after_write();
-            }
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root);
+            let _ = self.store.materialize_stale_tasks();
         }
         let clean_stream = stream.map(str::trim).filter(|s| !s.is_empty());
         let frontier = self.store.frontier_summary_for_stream(
@@ -4867,13 +4884,9 @@ impl AppRuntime {
         session_id: Option<&str>,
     ) -> Result<Value, CliError> {
         if self.config.workspace.is_git_repo {
-            let drifted = self
+            let _ = self
                 .store
-                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root)
-                .unwrap_or_default();
-            if !drifted.is_empty() {
-                let _ = self.sync_projection_after_write();
-            }
+                .mark_drifted_anchors_fast(&self.config.workspace.workspace_root);
         }
         let active_entries = self.store.list_active_entries()?;
         let mut facts = 0usize;
@@ -8659,11 +8672,12 @@ impl AppRuntime {
         heading: Option<&str>,
         max_chars: Option<usize>,
     ) -> Result<DocsNoteView, CliError> {
-        let view = self.store.read_docs_note(
+        let view = self.store.read_docs_note_with_excludes(
             &self.config.workspace.workspace_root,
             rel_path,
             heading,
             max_chars,
+            &self.config.docs.exclude_dirs,
         )?;
         Ok(view)
     }

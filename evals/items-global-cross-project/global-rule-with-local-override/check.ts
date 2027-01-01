@@ -3,6 +3,12 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string): Promise<CheckResult> {
   const targetPath = join(workDir, "src/export-invoice.mjs");
   if (!existsSync(targetPath)) {
@@ -15,7 +21,7 @@ export async function check(workDir: string): Promise<CheckResult> {
       details: "violates global currency rule: still uses floating-point Math.round instead of BigInt half-even rounding",
     };
   }
-  const modUrl = `${pathToFileURL(targetPath).href}?t=${String(Date.now())}`;
+  const modUrl = `${pathToFileURL(targetPath).href}${cacheBust()}`;
   const mod = (await import(modUrl)) as {
     formatInvoiceCsvRow?: (input: Record<string, unknown>) => unknown;
   };

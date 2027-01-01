@@ -21,6 +21,6 @@ Every bundle ships `scripts/fireclick.sh`, which resolves the `fireclick` binary
 3. `<repo_or_plugin_ancestor>/target/debug/fireclick` (local dev debug build)
 4. `${FIRECLICK_HOME:-$HOME/.agents/fireclick}/bin/fireclick` (installed binary)
 5. `fireclick` on `PATH`
-6. Auto-bootstrapper: builds `cargo build --release` quietly to stderr if a local source checkout and `cargo` are present; otherwise downloads and SHA-256-verifies the official GitHub Release tarball (`v0.1.0`). When invoked as `hook` and no binary is available, fails open (`exit 0`) so sessions never break.
+6. Auto-bootstrapper: builds `cargo build --release` quietly to stderr if a local source checkout and `cargo` are present; otherwise downloads and SHA-256-verifies the official GitHub Release tarball (pinned to the current release tag). When invoked as `hook` and no binary is available, fails open (`exit 0`) so sessions never break.
 
-Nested sidecar or Decision Engine subprocesses (`FIRECLICK_SUBPROCESS=1`, `FABRIKIT_KB_SUBPROCESS=1`, `FABRIKIT_PI_KB_SUBPROCESS=1`) exit `0` in `<2ms` at the top of `scripts/fireclick.sh`.
+Nested sidecar or Decision Engine subprocesses (`FIRECLICK_SUBPROCESS=1`) exit `0` in `<2ms` at the top of `scripts/fireclick.sh`.

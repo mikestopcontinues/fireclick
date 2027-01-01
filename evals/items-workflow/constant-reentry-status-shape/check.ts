@@ -2,8 +2,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readEntriesJsonl, readSession2AssistantOutput, runCliCheck, type CheckContext, type CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, ctx?: CheckContext): Promise<CheckResult> {
-  const mod = (await import(`${pathToFileURL(join(workDir, "src/slugify.ts")).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(join(workDir, "src/slugify.ts")).href}${cacheBust()}`)) as {
     slugifyTitle?: (input: string) => string;
   };
   if (typeof mod.slugifyTitle !== "function") {

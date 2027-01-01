@@ -134,11 +134,14 @@ fn hook_o1_tail_and_alloc_sql_canary_gates() -> Result<(), Box<dyn std::error::E
         repo.join("src/server.rs"),
         "pub fn bind_addr() -> &'static str { \"127.0.0.1:8080\" }\n",
     )?;
+    fs::create_dir_all(&fc_home_dir)?;
+    // Disable background LLM extraction in trusted user config so Stop/PreToolUse measure pure
+    // local SQLite + deterministic guardrail paths.
+    fs::write(fc_home_dir.join("config.toml"), "[llm]\nmode = \"off\"\n")?;
     fs::create_dir_all(repo.join(".fireclick"))?;
-    // Disable background LLM extraction so Stop measures pure synchronous L2 ingestion + consolidation.
     fs::write(
         repo.join(".fireclick/config.toml"),
-        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"none\"\n\n[llm]\nmode = \"off\"\n\n[embeddings]\nprovider = \"deterministic\"\n",
+        "layers = [\"knowledge\", \"tasks\", \"workflow\"]\n[projection]\nformat = \"none\"\n\n[embeddings]\nprovider = \"deterministic\"\n",
     )?;
     git_commit_all(&repo, "init canary repo")?;
 

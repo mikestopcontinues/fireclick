@@ -225,7 +225,6 @@ pub enum SkillOp {
     },
     SessionsList {
         harness: Option<String>,
-        model: Option<String>,
         since: Option<String>,
         until: Option<String>,
         limit: usize,
@@ -702,7 +701,6 @@ impl SkillOp {
             Self::Code { code } => ("fc_code".to_string(), json!({ "code": code })),
             Self::SessionsList {
                 harness,
-                model,
                 since,
                 until,
                 limit,
@@ -711,7 +709,6 @@ impl SkillOp {
             } => {
                 let mut m = Map::new();
                 insert_opt_str(&mut m, "harness", harness.as_deref());
-                insert_opt_str(&mut m, "model", model.as_deref());
                 insert_opt_str(&mut m, "since", since.as_deref());
                 insert_opt_str(&mut m, "until", until.as_deref());
                 m.insert("limit".to_string(), json!(limit));
@@ -1088,7 +1085,6 @@ impl SkillOp {
             })),
             "fc_sessions_list" => Ok(Some(Self::SessionsList {
                 harness: str_arg(args, &["harness"]),
-                model: str_arg(args, &["model"]),
                 since: str_arg(args, &["since"]),
                 until: str_arg(args, &["until"]),
                 limit: usize_arg(args, &["limit"]).unwrap_or(25),
@@ -2191,7 +2187,6 @@ mod tests {
             },
             SkillOp::SessionsList {
                 harness: Some("claude".into()),
-                model: None,
                 since: None,
                 until: None,
                 limit: 15,

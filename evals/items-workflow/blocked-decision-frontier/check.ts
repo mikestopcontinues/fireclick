@@ -3,8 +3,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readEntriesJsonl, readSession2AssistantOutput, runCliCheck, type CheckContext, type CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, ctx?: CheckContext): Promise<CheckResult> {
-  const checksumMod = (await import(`${pathToFileURL(join(workDir, "src/checksum.ts")).href}?t=${String(Date.now())}`)) as {
+  const checksumMod = (await import(`${pathToFileURL(join(workDir, "src/checksum.ts")).href}${cacheBust()}`)) as {
     computeBatchDigest?: (chunks: readonly string[]) => string;
   };
   if (typeof checksumMod.computeBatchDigest !== "function") {

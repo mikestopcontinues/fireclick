@@ -1,8 +1,16 @@
 // Zero-npm-dependency Pi extension for fireclick.
 // Uses only node:child_process, node:crypto, node:path, node:os, and node:fs.
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -837,6 +845,46 @@ function resolveLauncher(explicitPath: string | undefined): string {
   return join(baseDir, "scripts", "fireclick.sh");
 }
 
+const MAX_SUBPROCESS_BUFFER_BYTES = 512 * 1024;
+const SIGKILL_GRACE_MS = 2_000;
+
+function replaceLoneSurrogates(text: string): string {
+  let hasSurrogate = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      hasSurrogate = true;
+      break;
+    }
+  }
+  if (!hasSurrogate) return text;
+
+  let out = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += `${text[i] ?? ""}${text[i + 1] ?? ""}`;
+        i += 1;
+      } else {
+        out += "\uFFFD";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\uFFFD";
+    } else {
+      out += text[i] ?? "";
+    }
+  }
+  return out;
+}
+
+function serializeHookPayloadJson(payload: Record<string, unknown>): string {
+  return JSON.stringify(payload, (_key, value: unknown) =>
+    typeof value === "string" ? replaceLoneSurrogates(value) : value,
+  );
+}
+
 function runAsyncLauncher(
   launcher: string,
   args: readonly string[],
@@ -858,43 +906,115 @@ function runAsyncLauncher(
     });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let outTruncated = false;
+    let errTruncated = false;
     let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const terminateChild = (): void => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore errors if process already exited.
+      }
+      if (killTimer === null) {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore errors if process already exited.
+            }
+          }
+        }, SIGKILL_GRACE_MS);
+        if (typeof killTimer.unref === "function") {
+          killTimer.unref();
+        }
+      }
+    };
+
+    const onAbort = (): void => {
+      terminateChild();
+      finish(null, "Aborted");
+    };
 
     const finish = (exitCode: number | null, extraErr?: string): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+      }
       const stdout = Buffer.concat(outChunks).toString("utf8");
       const rawErr = Buffer.concat(errChunks).toString("utf8");
-      const stderr = extraErr !== undefined ? `${rawErr}\n${extraErr}`.trim() : rawErr;
-      resolveOutcome({ exitCode, stdout, stderr });
+      const truncNotes: string[] = [];
+      if (outTruncated) {
+        truncNotes.push(`[stdout truncated at ${String(MAX_SUBPROCESS_BUFFER_BYTES)} bytes]`);
+      }
+      if (errTruncated) {
+        truncNotes.push(`[stderr truncated at ${String(MAX_SUBPROCESS_BUFFER_BYTES)} bytes]`);
+      }
+      const stderrParts = [rawErr, ...truncNotes, ...(extraErr !== undefined ? [extraErr] : [])]
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      resolveOutcome({ exitCode, stdout, stderr: stderrParts.join("\n") });
     };
 
     const timer = setTimeout(() => {
-      child.kill("SIGTERM");
+      terminateChild();
       finish(null, `Timed out after ${String(timeoutMs)}ms`);
     }, timeoutMs);
 
     if (signal !== undefined) {
       if (signal.aborted) {
-        child.kill("SIGTERM");
+        terminateChild();
         finish(null, "Aborted");
         return;
       }
-      signal.addEventListener(
-        "abort",
-        () => {
-          child.kill("SIGTERM");
-          finish(null, "Aborted");
-        },
-        { once: true },
-      );
+      signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    child.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (outBytes >= MAX_SUBPROCESS_BUFFER_BYTES) {
+        outTruncated = true;
+        return;
+      }
+      const remaining = MAX_SUBPROCESS_BUFFER_BYTES - outBytes;
+      if (chunk.byteLength > remaining) {
+        outChunks.push(chunk.subarray(0, remaining));
+        outBytes += remaining;
+        outTruncated = true;
+      } else {
+        outChunks.push(chunk);
+        outBytes += chunk.byteLength;
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (errBytes >= MAX_SUBPROCESS_BUFFER_BYTES) {
+        errTruncated = true;
+        return;
+      }
+      const remaining = MAX_SUBPROCESS_BUFFER_BYTES - errBytes;
+      if (chunk.byteLength > remaining) {
+        errChunks.push(chunk.subarray(0, remaining));
+        errBytes += remaining;
+        errTruncated = true;
+      } else {
+        errChunks.push(chunk);
+        errBytes += chunk.byteLength;
+      }
+    });
     child.on("error", (err) => finish(null, err.message));
-    child.on("close", (code) => finish(code));
+    child.on("close", (code) => {
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      finish(code);
+    });
 
     child.stdin.on("error", () => {
       // Ignore EPIPE when a fast-exiting subprocess closes stdin early.
@@ -917,7 +1037,7 @@ function runSyncHook(
   const res = spawnSync("sh", [launcher, "hook", "pi"], {
     cwd,
     env,
-    input: JSON.stringify(payload),
+    input: serializeHookPayloadJson(payload),
     encoding: "utf8",
     timeout: timeoutMs,
   });
@@ -1064,7 +1184,67 @@ async function runMcpFallbackCall(
   );
 }
 
-function buildCliArgsForTool(toolName: string, params: Record<string, unknown>): string[] | null {
+const SPILL_DIR_NAME = "as-pi-tool-spill";
+const SPILL_RETENTION_MS = 24 * 60 * 60 * 1000;
+const SPILL_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+function pruneOldSpillFiles(spillDir: string, nowMs = Date.now()): void {
+  if (!existsSync(spillDir)) return;
+  let entries: string[];
+  try {
+    entries = readdirSync(spillDir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const fullPath = join(spillDir, name);
+    try {
+      const st = statSync(fullPath);
+      const ageMs = nowMs - st.mtimeMs;
+      if (st.isFile() && ageMs >= 0 && ageMs > SPILL_RETENTION_MS) {
+        unlinkSync(fullPath);
+      }
+    } catch {
+      // Ignore concurrent deletion or inaccessible spill entries.
+    }
+  }
+}
+
+function hasNonEmptyParam(params: Record<string, unknown>, ...keys: string[]): boolean {
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
+    const val = params[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === "string") {
+      if (val.trim().length > 0) return true;
+      continue;
+    }
+    if (Array.isArray(val)) {
+      if (val.length > 0) return true;
+      continue;
+    }
+    if (typeof val === "number") {
+      if (Number.isFinite(val)) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function hasUnforwardedParam(params: Record<string, unknown>, ...allowedKeys: string[]): boolean {
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(params)) {
+    if (allowed.has(key)) continue;
+    if (hasNonEmptyParam(params, key)) return true;
+  }
+  return false;
+}
+
+export function buildCliArgsForTool(
+  toolName: string,
+  params: Record<string, unknown>,
+): string[] | null {
   switch (toolName) {
     case "fc_doctor":
       return ["doctor", "--json"];
@@ -1076,6 +1256,9 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
       return ["mcp-call", "fc_search", JSON.stringify(params)];
 
     case "fc_task_context": {
+      if (hasUnforwardedParam(params, "id", "task_id", "taskId")) {
+        return null;
+      }
       const id = strParam(params, "id", "task_id", "taskId") ?? "";
       return ["task", "context", id, "--json"];
     }
@@ -1086,7 +1269,13 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
       }
       const tid = strParam(params, "task_id", "taskId");
       if (tid !== undefined) {
+        if (hasUnforwardedParam(params, "task_id", "taskId")) {
+          return null;
+        }
         return ["task", "context", tid, "--json"];
+      }
+      if (hasUnforwardedParam(params, "stream", "orient", "include_orient")) {
+        return null;
       }
       const args = ["status", "--json"];
       const stream = strParam(params, "stream");
@@ -1096,6 +1285,35 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_brief": {
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "kind",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "uses",
+          "authority",
+        )
+      ) {
+        return null;
+      }
       const args = ["kb", "brief", "--json"];
       const query = strParam(params, "query", "prompt");
       const file = strParam(params, "file", "file_path", "filePath");
@@ -1112,14 +1330,74 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
         return buildCliArgsForTool("fc_kb_brief", params);
       }
       if (mode === "check") {
-        return buildCliArgsForTool("fc_kb_check", params);
+        if (hasUnforwardedParam(params, "mode")) {
+          return null;
+        }
+        return ["kb", "check", "--json"];
       }
       const query = strParam(params, "query", "q") ?? "";
       const anchor = strParam(params, "anchor", "section");
       if (mode === "ref" || mode === "reference" || query.trimStart().startsWith("ref:")) {
+        if (
+          hasNonEmptyParam(
+            params,
+            "files",
+            "role",
+            "task_id",
+            "taskId",
+            "lens",
+            "stream",
+            "holder",
+            "tags",
+            "tag",
+            "rerank",
+            "include_drifted",
+            "includeDrifted",
+            "new_id",
+            "newId",
+            "kind",
+            "rule_effect",
+            "ruleEffect",
+            "freeze_paths",
+            "freezePaths",
+            "links",
+            "uses",
+            "authority",
+          )
+        ) {
+          return null;
+        }
         const args = ["kb", "ref", query || "index", "--json"];
         if (anchor !== undefined) args.push("--anchor", anchor);
         return args;
+      }
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "uses",
+          "authority",
+        )
+      ) {
+        return null;
       }
       const args = ["kb", "query", query, "--json"];
       const kind = strParam(params, "kind");
@@ -1134,6 +1412,27 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_record": {
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "links",
+          "uses",
+        )
+      ) {
+        return null;
+      }
       const args = ["kb", "record", "--json"];
       const kind = strParam(params, "kind") ?? "fact";
       const title = strParam(params, "title") ?? "";
@@ -1167,6 +1466,34 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_supersede": {
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "kind",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "uses",
+        )
+      ) {
+        return null;
+      }
       const targetId = strParam(params, "id", "target_id", "targetId", "supersedes") ?? "";
       const title = strParam(params, "title") ?? "";
       const body = strParam(params, "body", "content") ?? "";
@@ -1182,6 +1509,9 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_kb_check":
+      if (hasUnforwardedParam(params)) {
+        return null;
+      }
       return ["kb", "check", "--json"];
 
     case "fc_decide": {
@@ -1189,9 +1519,67 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
         strParam(params, "action", "op") ??
         (strParam(params, "answer", "choice") !== undefined ? "answer" : "open");
       if (action === "list") {
+        if (
+          hasNonEmptyParam(
+            params,
+            "files",
+            "role",
+            "task_id",
+            "taskId",
+            "lens",
+            "stream",
+            "holder",
+            "tags",
+            "tag",
+            "rerank",
+            "include_drifted",
+            "includeDrifted",
+            "new_id",
+            "newId",
+            "kind",
+            "rule_effect",
+            "ruleEffect",
+            "freeze_paths",
+            "freezePaths",
+            "links",
+            "uses",
+            "authority",
+          )
+        ) {
+          return null;
+        }
         return ["decide", "list", "--json"];
       }
       if (action === "answer") {
+        if (
+          hasNonEmptyParam(
+            params,
+            "files",
+            "role",
+            "task_id",
+            "taskId",
+            "lens",
+            "stream",
+            "holder",
+            "tags",
+            "tag",
+            "rerank",
+            "include_drifted",
+            "includeDrifted",
+            "new_id",
+            "newId",
+            "kind",
+            "rule_effect",
+            "ruleEffect",
+            "freeze_paths",
+            "freezePaths",
+            "links",
+            "uses",
+            "authority",
+          )
+        ) {
+          return null;
+        }
         const id = strParam(params, "id", "decision_id", "decisionId") ?? "";
         const answer = strParam(params, "answer", "choice", "body") ?? "";
         const args = ["decide", "answer", id, "--answer", answer, "--json"];
@@ -1209,6 +1597,34 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
         action === "rejection"
       ) {
         return ["mcp-call", "fc_decide", JSON.stringify(params)];
+      }
+      if (
+        hasNonEmptyParam(
+          params,
+          "files",
+          "role",
+          "task_id",
+          "taskId",
+          "lens",
+          "stream",
+          "holder",
+          "tags",
+          "tag",
+          "rerank",
+          "include_drifted",
+          "includeDrifted",
+          "new_id",
+          "newId",
+          "kind",
+          "rule_effect",
+          "ruleEffect",
+          "freeze_paths",
+          "freezePaths",
+          "links",
+          "authority",
+        )
+      ) {
+        return null;
       }
       const args = ["decide", "open", "--title", title, "--body", body, "--json"];
       const recommended = strParam(params, "recommended", "recommendation");
@@ -1229,14 +1645,15 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_sessions_list": {
+      if (hasUnforwardedParam(params, "harness", "since", "until", "limit")) {
+        return null;
+      }
       const args = ["sessions", "list", "--json"];
       const harness = strParam(params, "harness");
-      const model = strParam(params, "model");
       const since = strParam(params, "since");
       const until = strParam(params, "until");
       const limit = numParam(params, "limit");
       if (harness !== undefined) args.push("--harness", harness);
-      if (model !== undefined) args.push("--model", model);
       if (since !== undefined) args.push("--since", since);
       if (until !== undefined) args.push("--until", until);
       if (limit !== undefined) args.push("--limit", String(Math.trunc(limit)));
@@ -1246,14 +1663,37 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     case "fc_sessions_search": {
       const mode = strParam(params, "mode")?.toLowerCase();
       if (mode === "list") {
-        return buildCliArgsForTool("fc_sessions_list", params);
+        const rest = { ...params };
+        delete rest["mode"];
+        return buildCliArgsForTool("fc_sessions_list", rest);
       }
       if (
         mode === "read" ||
         (strParam(params, "query", "q") === undefined &&
           strParam(params, "session_id", "sessionId") !== undefined)
       ) {
-        return buildCliArgsForTool("fc_sessions_read", params);
+        const rest = { ...params };
+        delete rest["mode"];
+        return buildCliArgsForTool("fc_sessions_read", rest);
+      }
+      if (mode !== undefined && mode !== "search" && mode !== "episodes") {
+        return null;
+      }
+      if (
+        hasUnforwardedParam(
+          params,
+          "mode",
+          "query",
+          "q",
+          "episodes_only",
+          "episodesOnly",
+          "unresolved_only",
+          "unresolvedOnly",
+          "harness",
+          "limit",
+        )
+      ) {
+        return null;
       }
       const query = strParam(params, "query", "q") ?? "";
       const args = ["sessions", "search", query, "--json"];
@@ -1271,6 +1711,20 @@ function buildCliArgsForTool(toolName: string, params: Record<string, unknown>):
     }
 
     case "fc_sessions_read": {
+      if (
+        hasUnforwardedParam(
+          params,
+          "session_id",
+          "sessionId",
+          "id",
+          "from_seq",
+          "fromSeq",
+          "to_seq",
+          "toSeq",
+        )
+      ) {
+        return null;
+      }
       const sessionId = strParam(params, "session_id", "sessionId", "id") ?? "";
       const args = ["sessions", "read", sessionId, "--json"];
       const fromSeq = numParam(params, "from_seq", "fromSeq");
@@ -2217,6 +2671,22 @@ export function isPureReadOnlySearchCommand(cmd: string): boolean {
   return sawReadOnlySearch;
 }
 
+const activeFleetStoppers = new Set<() => void>();
+let fleetExitHookRegistered = false;
+
+function registerFleetStopper(stopper: () => void): void {
+  activeFleetStoppers.add(stopper);
+  if (!fleetExitHookRegistered) {
+    fleetExitHookRegistered = true;
+    process.once("exit", () => {
+      for (const fn of activeFleetStoppers) {
+        fn();
+      }
+      activeFleetStoppers.clear();
+    });
+  }
+}
+
 export function createFireclickPiExtension(
   options: FireclickPiOptions = {},
 ): (pi: PiExtensionAPI) => void {
@@ -2230,11 +2700,7 @@ export function createFireclickPiExtension(
       ...(options.toolArch !== undefined ? { FIRECLICK_EXP_TOOL_ARCH: options.toolArch } : {}),
       ...options.env,
     };
-    if (
-      isTruthyFlag(baseEnv["FIRECLICK_SUBPROCESS"]) ||
-      isTruthyFlag(baseEnv["FABRIKIT_KB_SUBPROCESS"]) ||
-      isTruthyFlag(baseEnv["FABRIKIT_PI_KB_SUBPROCESS"])
-    ) {
+    if (isTruthyFlag(baseEnv["FIRECLICK_SUBPROCESS"])) {
       return;
     }
 
@@ -2245,22 +2711,33 @@ export function createFireclickPiExtension(
       options.compressResults ?? !isFalsyFlag(baseEnv["FIRECLICK_PI_COMPRESS_RESULTS"]);
     const uplevelPiContextEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_UPLEVEL_PI_CONTEXT"]);
     const fallbackSessionId = `pi-${String(Date.now())}-${String(process.pid)}`;
+    const MAX_BOUNDED_CACHE_ENTRIES = 256;
+    const setBoundedLru = <K, V>(
+      map: Map<K, V>,
+      key: K,
+      value: V,
+      limit = MAX_BOUNDED_CACHE_ENTRIES,
+    ): void => {
+      if (map.has(key)) {
+        map.delete(key);
+      }
+      map.set(key, value);
+      while (map.size > limit) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    };
     const stagedToolNotices = new Map<string, string>();
-    const MAX_TRACKED_TOOL_CALL_CWDS = 256;
     const toolCallEffectiveCwds = new Map<string, string>();
     const rememberToolCallEffectiveCwd = (toolCallId: string, effCwd: string): void => {
       if (toolCallId.length === 0) return;
-      if (toolCallEffectiveCwds.has(toolCallId)) {
-        toolCallEffectiveCwds.delete(toolCallId);
-      }
-      toolCallEffectiveCwds.set(toolCallId, effCwd);
-      while (toolCallEffectiveCwds.size > MAX_TRACKED_TOOL_CALL_CWDS) {
-        const oldestKey = toolCallEffectiveCwds.keys().next().value;
-        if (oldestKey === undefined) break;
-        toolCallEffectiveCwds.delete(oldestKey);
-      }
+      setBoundedLru(toolCallEffectiveCwds, toolCallId, effCwd);
     };
     const seenFullReads = new Map<string, { sha8: string; lines: number; chars: number }>();
+    const spillDir = join(tmpdir(), SPILL_DIR_NAME);
+    let lastSpillPruneMs = Date.now();
+    pruneOldSpillFiles(spillDir, lastSpillPruneMs);
     const w11AmbientRouteEnabled = !isFalsyFlag(baseEnv["FIRECLICK_EXP_W11_AMBIENT_ROUTE"]);
     let inferredAmbientRepoRoot: string | null = null;
 
@@ -2969,6 +3446,13 @@ export function createFireclickPiExtension(
         try {
           const ok = await pi.setModel(resolved.model);
           if (!ok) return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.ui?.notify?.(
+            `[fireclick] Auto-route model switch failed (${resolved.label}): ${msg}`,
+            "warning",
+          );
+          return;
         } finally {
           internalModelSwitchInFlight = false;
         }
@@ -3060,11 +3544,21 @@ export function createFireclickPiExtension(
       }
     };
 
+    const stopFleetPoller = (): void => {
+      if (fleetPollTimer !== null) {
+        clearInterval(fleetPollTimer);
+        fleetPollTimer = null;
+      }
+      latestCtx = null;
+      activeFleetStoppers.delete(stopFleetPoller);
+    };
+
     const ensureFleetPoller = (ctx: PiExtensionContext): void => {
       latestCtx = ctx;
       if (!directorModeActive && managedPeerId === undefined) return;
       if (fleetPollTimer !== null) return;
       if (fleetPollIntervalMs <= 0) return;
+      registerFleetStopper(stopFleetPoller);
       fleetPollTimer = setInterval(() => {
         if (latestCtx !== null) {
           void runFleetPollOnce(latestCtx);
@@ -3333,10 +3827,7 @@ export function createFireclickPiExtension(
         const sub = args.trim().toLowerCase();
         if (sub === "off") {
           directorModeActive = false;
-          if (fleetPollTimer !== null) {
-            clearInterval(fleetPollTimer);
-            fleetPollTimer = null;
-          }
+          stopFleetPoller();
           ctx.ui?.setStatus?.("fireclick-director", undefined);
           ctx.ui?.notify?.("[fireclick] Director fleet subscription paused.", "info");
           return;
@@ -3581,7 +4072,7 @@ export function createFireclickPiExtension(
       rememberToolCallEffectiveCwd(event.toolCallId, effCwd);
       const advisory = parseAdditionalContext(out);
       if (advisory !== null) {
-        stagedToolNotices.set(event.toolCallId, advisory);
+        setBoundedLru(stagedToolNotices, event.toolCallId, advisory);
       }
       return undefined;
     });
@@ -3668,7 +4159,7 @@ export function createFireclickPiExtension(
                 },
               ];
             } else {
-              seenFullReads.set(normPath, {
+              setBoundedLru(seenFullReads, normPath, {
                 sha8,
                 lines: lineCount,
                 chars: firstBlk.text.length,
@@ -3700,15 +4191,18 @@ export function createFireclickPiExtension(
           const lines = blk.text.split("\n");
           if (lines.length <= minLines && blk.text.length <= 8_192) return blk;
           compressedAny = true;
-          const spillDir = join(tmpdir(), "as-pi-tool-spill");
-          mkdirSync(spillDir, { recursive: true });
-          const spillKey = uplevelPiContextEnabled
-            ? `cas-${createHash("sha256").update(blk.text).digest("hex").slice(0, 12)}`
-            : event.toolCallId.replace(/[^a-zA-Z0-9_-]/g, "_");
-          const spillPath = join(spillDir, `${spillKey}.txt`);
-          if (!uplevelPiContextEnabled || !existsSync(spillPath)) {
-            writeFileSync(spillPath, blk.text);
+          mkdirSync(spillDir, { recursive: true, mode: 0o700 });
+          const nowMs = Date.now();
+          if (nowMs < lastSpillPruneMs || nowMs - lastSpillPruneMs >= SPILL_PRUNE_INTERVAL_MS) {
+            lastSpillPruneMs = nowMs;
+            pruneOldSpillFiles(spillDir, nowMs);
           }
+          const spillSuffix = randomBytes(6).toString("hex");
+          const spillKey = uplevelPiContextEnabled
+            ? `cas-${createHash("sha256").update(blk.text).digest("hex").slice(0, 12)}-${spillSuffix}`
+            : `${event.toolCallId.replace(/[^a-zA-Z0-9_-]/g, "_")}-${spillSuffix}`;
+          const spillPath = join(spillDir, `${spillKey}.txt`);
+          writeFileSync(spillPath, blk.text, { mode: 0o600 });
           const head = lines.slice(0, sliceCount).join("\n");
           const errLines = lines
             .slice(sliceCount, -sliceCount)
@@ -3741,12 +4235,15 @@ export function createFireclickPiExtension(
     pi.on("agent_end", async (event, ctx) => {
       toolCallEffectiveCwds.clear();
       stagedToolNotices.clear();
+      if (!directorModeActive && managedPeerId === undefined) {
+        stopFleetPoller();
+      }
       lastAgentEndMs = Date.now();
       agentEndSeq += 1;
       const meta = extractSessionMeta(ctx, fallbackSessionId);
       const lastAssistant = extractLastAssistantMessage(event.messages);
       const effCwd = resolveEffectiveCwd(ctx.cwd);
-      const payload = JSON.stringify({
+      const payload = serializeHookPayloadJson({
         hook_event_name: "agent_end",
         hookEventName: "Stop",
         event_id: `pi-agent-end-${agentEndSeq}-${lastAgentEndMs}`,

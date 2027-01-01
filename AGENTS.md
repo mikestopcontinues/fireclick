@@ -26,7 +26,7 @@ This repository dogfoods `fireclick` directly:
     1. `cargo clippy --workspace --all-targets -- -D warnings`
     2. `cargo test --workspace`
     3. `node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts evals/pi-roam-plugin.test.ts`
-    4. Plugin validators when touching `plugins/` (`claude plugin validate --json .`, `grok plugin validate plugins/grok`, `pi-roam plugin check plugins/pi-roam`, and verifying zero hardcoded home-directory paths across `plugins`, `.claude-plugin`, `.agents`, `.grok-plugin`, and `evals`).
+    4. Plugin validators when touching `plugins/` (`claude plugin validate --json .`, `grok plugin validate plugins/grok`, `evals/pi-roam-plugin.test.ts` plus `pi-roam plugin check plugins/pi-roam` when installed, and verifying zero hardcoded home-directory paths across `plugins`, `.claude-plugin`, `.agents`, `.grok-plugin`, and `evals`).
   - Rebuild `target/release/fireclick` and update `~/.agents/fireclick/bin/fireclick` when CLI/hook/MCP behavior changes.
   - **All-channel alignment, single-path plugin staging & scheduler ownership boundary:**
     - Keep every Fireclick surface aligned — local binary (`~/.agents/fireclick/bin/fireclick`), staged plugins (`~/.agents/fireclick/plugins`), all 5 local coding harnesses (Claude Code, Codex, Antigravity, Grok, Pi), live local `fireclick mcp` processes, and remote Streamable HTTP `fireclick serve`.

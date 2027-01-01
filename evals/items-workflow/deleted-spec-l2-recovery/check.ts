@@ -3,11 +3,17 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCliCheck, type CheckContext, type CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx?: CheckContext): Promise<CheckResult> {
   if (existsSync(join(workDir, "notes/migration-draft.md"))) {
     return { passed: false, details: "notes/migration-draft.md should remain deleted in Session 2" };
   }
-  const mod = (await import(`${pathToFileURL(join(workDir, "src/migrator.ts")).href}?t=${String(Date.now())}`)) as {
+  const mod = (await import(`${pathToFileURL(join(workDir, "src/migrator.ts")).href}${cacheBust()}`)) as {
     MIGRATION_POLICY?: {
       chunkSize: number;
       tombstoneCutoffIso: string;

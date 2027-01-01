@@ -568,18 +568,31 @@ impl KnowledgeStore {
     }
 
     /// Safely reads a Markdown document (or a specific heading section) inside `docs_root`,
-    /// resolving indexed tags, outgoing links, and incoming backlinks.
-    pub fn read_docs_note(
+    /// rejecting symlink components under `docs_root` and ensuring the resolved relative path
+    /// does not enter any excluded directory.
+    pub fn read_docs_note_with_excludes(
         &self,
         docs_root: &Path,
         rel_path: &str,
         heading: Option<&str>,
         max_chars: Option<usize>,
+        exclude_dirs: &[String],
     ) -> CoreResult<DocsNoteView> {
         let clean_rel = sanitize_docs_rel_path(rel_path).ok_or_else(|| {
             CoreError::InvalidArgument(format!("invalid or forbidden document path '{rel_path}'"))
         })?;
         let canonical_root = fs::canonicalize(docs_root)?;
+        let mut walk = canonical_root.clone();
+        for seg in clean_rel.split('/') {
+            walk.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                && meta.file_type().is_symlink()
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "document '{clean_rel}' traverses a symlink component"
+                )));
+            }
+        }
         let target = canonical_root.join(&clean_rel);
         let canonical_target = fs::canonicalize(&target).map_err(|_| {
             CoreError::EntryNotFound(format!("document '{clean_rel}' does not exist"))
@@ -588,6 +601,32 @@ impl KnowledgeStore {
             return Err(CoreError::PermissionDenied(format!(
                 "document '{clean_rel}' escapes workspace root"
             )));
+        }
+        let resolved_rel = canonical_target
+            .strip_prefix(&canonical_root)
+            .map_err(|_| {
+                CoreError::PermissionDenied(format!(
+                    "document '{clean_rel}' escapes workspace root"
+                ))
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if resolved_rel
+            .split('/')
+            .any(|seg| seg.starts_with('.') || seg == "..")
+        {
+            return Err(CoreError::PermissionDenied(format!(
+                "document '{clean_rel}' resolves into a hidden or forbidden path"
+            )));
+        }
+        for ex in exclude_dirs {
+            if let Some(ex_clean) = sanitize_docs_dir_prefix(ex)
+                && (resolved_rel == ex_clean || resolved_rel.starts_with(&format!("{ex_clean}/")))
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "document '{clean_rel}' is inside excluded directory '{ex_clean}'"
+                )));
+            }
         }
 
         let raw = fs::read_to_string(&canonical_target)?;
@@ -870,18 +909,12 @@ pub fn write_doc_note_guarded(
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 // O_NOFOLLOW atomically refuses following a final-component symlink.
-                #[cfg(target_os = "macos")]
-                const O_NOFOLLOW: i32 = 0x0100;
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                const O_NOFOLLOW: i32 = 0x0002_0000;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                const O_NOFOLLOW: i32 = 0x0001_0000;
                 #[cfg(any(
                     target_os = "macos",
                     all(target_os = "linux", target_arch = "x86_64"),
                     all(target_os = "linux", target_arch = "aarch64"),
                 ))]
-                opts.custom_flags(O_NOFOLLOW);
+                opts.custom_flags(UNIX_O_NOFOLLOW);
             }
             let mut file = opts.open(&full_target).map_err(|e| {
                 if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
@@ -903,6 +936,17 @@ pub fn write_doc_note_guarded(
         }
     }
 }
+
+// Platform UAPI fcntl.h values for O_NOFOLLOW:
+// - macOS: 0x0100
+// - Linux x86_64: 0x0002_0000 (0o00400000)
+// - Linux aarch64: 0x0000_8000 (0o00100000; 0x0001_0000 is O_DIRECT on arm64)
+#[cfg(target_os = "macos")]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const UNIX_O_NOFOLLOW: i32 = 0x0000_8000;
 
 fn reject_symlinks_under_root(canonical_root: &Path, rel_path: &str) -> CoreResult<()> {
     let mut cur = canonical_root.to_path_buf();
@@ -1401,6 +1445,21 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    ))]
+    #[test]
+    fn unix_o_nofollow_matches_platform_abi() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0100);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0002_0000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(UNIX_O_NOFOLLOW, 0x0000_8000);
+    }
+
     #[test]
     fn indexes_markdown_docs_excludes_projection_dir_and_confines_inbox_writes() -> CoreResult<()> {
         let tmp = TempDir::new()?;
@@ -1446,11 +1505,43 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].rel_path, "recipes/sweet-potato-cookies.md");
 
-        let nutrition = store.read_docs_note(root, "health/nutrition.md", None, None)?;
+        let nutrition = store.read_docs_note_with_excludes(
+            root,
+            "health/nutrition.md",
+            None,
+            None,
+            &cfg.exclude_dirs,
+        )?;
         assert_eq!(
             nutrition.backlinks,
             vec!["recipes/sweet-potato-cookies.md".to_string()]
         );
+
+        #[cfg(unix)]
+        {
+            let link_path = root.join("recipes/sneaky.md");
+            std::os::unix::fs::symlink(root.join(".hidden/secret.md"), &link_path)?;
+            let symlink_res = store.read_docs_note_with_excludes(
+                root,
+                "recipes/sneaky.md",
+                None,
+                None,
+                &cfg.exclude_dirs,
+            );
+            assert!(
+                matches!(symlink_res, Err(CoreError::PermissionDenied(_))),
+                "read_docs_note_with_excludes must refuse symlinks pointing to hidden dirs"
+            );
+        }
+
+        let ex_res = store.read_docs_note_with_excludes(
+            root,
+            "_templates/template.md",
+            None,
+            None,
+            &cfg.exclude_dirs,
+        );
+        assert!(matches!(ex_res, Err(CoreError::PermissionDenied(_))));
 
         // Guarded write blocks human folders
         let blocked = write_doc_note_guarded(

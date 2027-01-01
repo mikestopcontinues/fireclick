@@ -266,6 +266,10 @@ pub fn parse_decisions_response(
     Ok((parsed_answers, stats))
 }
 
+fn finite_f64(val: &Value) -> Option<f64> {
+    val.as_f64().filter(|f| f.is_finite())
+}
+
 fn parse_single_decision_answer(
     ans: &Value,
     question: &DecisionQuestion,
@@ -276,6 +280,11 @@ fn parse_single_decision_answer(
             let prob = extract_noul_prob(ans).ok_or_else(|| {
                 AiError::InvalidResponse(format!("could not parse noul probability for '{qid}'"))
             })?;
+            if !prob.is_finite() {
+                return Err(AiError::InvalidResponse(format!(
+                    "non-finite noul probability for '{qid}'"
+                )));
+            }
             Ok(DecisionAnswer::Noul {
                 prob: prob.clamp(0.0, 1.0),
             })
@@ -284,6 +293,11 @@ fn parse_single_decision_answer(
             let (selected, confidence) = extract_choice_answer(ans, criteria).ok_or_else(|| {
                 AiError::InvalidResponse(format!("could not parse choice answer for '{qid}'"))
             })?;
+            if !confidence.is_finite() {
+                return Err(AiError::InvalidResponse(format!(
+                    "non-finite choice confidence for '{qid}'"
+                )));
+            }
             Ok(DecisionAnswer::Choice {
                 selected,
                 confidence: confidence.clamp(0.0, 1.0),
@@ -294,6 +308,11 @@ fn parse_single_decision_answer(
                 extract_score_answer(ans, criteria.len()).ok_or_else(|| {
                     AiError::InvalidResponse(format!("could not parse score answer for '{qid}'"))
                 })?;
+            if !normalized.is_finite() {
+                return Err(AiError::InvalidResponse(format!(
+                    "non-finite score normalized value for '{qid}'"
+                )));
+            }
             Ok(DecisionAnswer::Score {
                 index,
                 normalized: normalized.clamp(0.0, 1.0),
@@ -303,7 +322,7 @@ fn parse_single_decision_answer(
 }
 
 fn extract_noul_prob(ans: &Value) -> Option<f64> {
-    if let Some(p) = ans.as_f64() {
+    if let Some(p) = finite_f64(ans) {
         return Some(p);
     }
     if let Some(b) = ans.as_bool() {
@@ -332,7 +351,7 @@ fn extract_noul_prob(ans: &Value) -> Option<f64> {
             if let Some(yes_flag) = is_yes {
                 let conf = obj
                     .get("confidence")
-                    .and_then(Value::as_f64)
+                    .and_then(finite_f64)
                     .map_or(0.92, |c| c.clamp(0.5, 1.0));
                 return Some(if yes_flag { conf } else { 1.0 - conf });
             }
@@ -349,7 +368,7 @@ fn extract_noul_prob(ans: &Value) -> Option<f64> {
         "score",
     ] {
         if let Some(v) = obj.get(key) {
-            if let Some(p) = v.as_f64() {
+            if let Some(p) = finite_f64(v) {
                 return Some(p);
             }
             if let Some(b) = v.as_bool() {
@@ -362,7 +381,7 @@ fn extract_noul_prob(ans: &Value) -> Option<f64> {
             }
             if let Some(nested) = v.as_object() {
                 for nk in ["prob", "probability", "yes", "confidence", "value"] {
-                    if let Some(np) = nested.get(nk).and_then(Value::as_f64) {
+                    if let Some(np) = nested.get(nk).and_then(finite_f64) {
                         return Some(np);
                     }
                 }
@@ -375,7 +394,7 @@ fn extract_noul_prob(ans: &Value) -> Option<f64> {
 fn parse_loose_prob_str(s: &str) -> Option<f64> {
     let trimmed = s.trim();
     if let Ok(p) = trimmed.parse::<f64>() {
-        return Some(p);
+        return p.is_finite().then_some(p);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "yes" | "true" | "y" => Some(0.95),
@@ -419,13 +438,13 @@ fn extract_choice_answer(
 
     let explicit_conf = ["confidence", "prob", "probability"]
         .into_iter()
-        .find_map(|k| obj.get(k).and_then(Value::as_f64));
+        .find_map(|k| obj.get(k).and_then(finite_f64));
 
     if let Some(sel) = explicit_selected {
         let conf = explicit_conf
-            .or_else(|| prob_map.and_then(|m| m.get(&sel)).and_then(Value::as_f64))
+            .or_else(|| prob_map.and_then(|m| m.get(&sel)).and_then(finite_f64))
             .unwrap_or(1.0);
-        return Some((sel, conf));
+        return conf.is_finite().then_some((sel, conf));
     }
 
     if let Some(m) = prob_map
@@ -447,7 +466,7 @@ fn argmax_prob_map(
         if !criteria.is_empty() && !criteria.contains_key(k) {
             continue;
         }
-        if let Some(p) = v.as_f64()
+        if let Some(p) = finite_f64(v)
             && best.as_ref().is_none_or(|(_, bp)| p > *bp)
         {
             best = Some((k.clone(), p));
@@ -468,12 +487,12 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
         };
         return Some((idx, norm));
     }
-    if let Some(f) = ans.as_f64() {
-        return Some(score_from_float(f, max_idx));
+    if let Some(f) = finite_f64(ans) {
+        return score_from_float(f, max_idx);
     }
     let obj = ans.as_object()?;
 
-    let explicit_norm = obj.get("normalized").and_then(Value::as_f64);
+    let explicit_norm = obj.get("normalized").and_then(finite_f64);
 
     if let Some(u) = obj
         .get("index")
@@ -486,12 +505,12 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
         } else {
             0.0
         });
-        return Some((idx, norm));
+        return norm.is_finite().then_some((idx, norm));
     }
 
     for key in ["score", "value", "expected"] {
-        if let Some(f) = obj.get(key).and_then(Value::as_f64) {
-            let (idx, computed_norm) = score_from_float(f, max_idx);
+        if let Some(f) = obj.get(key).and_then(finite_f64) {
+            let (idx, computed_norm) = score_from_float(f, max_idx)?;
             return Some((idx, explicit_norm.unwrap_or(computed_norm)));
         }
     }
@@ -505,7 +524,7 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
             let mut best_i = 0usize;
             let mut best_p = f64::NEG_INFINITY;
             for (i, v) in arr.iter().enumerate() {
-                if let Some(p) = v.as_f64() {
+                if let Some(p) = finite_f64(v) {
                     let capped_i = i.min(max_idx);
                     expected += (capped_i as f64) * p;
                     sum_p += p;
@@ -515,8 +534,11 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
                     }
                 }
             }
-            if sum_p > 0.0 {
+            if sum_p > 0.0 && sum_p.is_finite() {
                 let mean_idx = expected / sum_p;
+                if !mean_idx.is_finite() {
+                    return None;
+                }
                 let norm = explicit_norm.unwrap_or_else(|| {
                     if max_idx > 0 {
                         (mean_idx / max_idx as f64).clamp(0.0, 1.0)
@@ -524,7 +546,7 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
                         0.0
                     }
                 });
-                return Some((best_i, norm));
+                return norm.is_finite().then_some((best_i, norm));
             }
         }
     }
@@ -532,14 +554,17 @@ fn extract_score_answer(ans: &Value, num_levels: usize) -> Option<(usize, f64)> 
     None
 }
 
-fn score_from_float(val: f64, max_idx: usize) -> (usize, f64) {
+fn score_from_float(val: f64, max_idx: usize) -> Option<(usize, f64)> {
+    if !val.is_finite() {
+        return None;
+    }
     if max_idx == 0 {
-        return (0, 0.0);
+        return Some((0, 0.0));
     }
     let clamped = val.clamp(0.0, max_idx as f64);
     let idx = clamped.round() as usize;
     let norm = (clamped / max_idx as f64).clamp(0.0, 1.0);
-    (idx.min(max_idx), norm)
+    Some((idx.min(max_idx), norm))
 }
 
 impl DecisionEngine for HttpDecisionsEngine {
@@ -1639,4 +1664,48 @@ fn is_stopword(word: &str) -> bool {
             | "domain"
             | "distractor"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_finite_floats_in_decision_parsing() {
+        let noul_q = DecisionQuestion::Noul {
+            instructions: "check".to_string(),
+        };
+        for bad in [
+            serde_json::json!("NaN"),
+            serde_json::json!("inf"),
+            serde_json::json!("-inf"),
+            serde_json::json!("Infinity"),
+            serde_json::json!({"prob": "NaN"}),
+            serde_json::json!({"noul": "inf"}),
+            serde_json::json!({"confidence": "-inf", "answer": "yes"}),
+        ] {
+            if let Ok(DecisionAnswer::Noul { prob }) =
+                parse_single_decision_answer(&bad, &noul_q, "q1")
+            {
+                assert!(
+                    prob.is_finite(),
+                    "expected finite prob for {bad}, got {prob}"
+                );
+            }
+        }
+        assert!(parse_loose_prob_str("NaN").is_none());
+        assert!(parse_loose_prob_str("inf").is_none());
+        assert!(parse_loose_prob_str("-inf").is_none());
+        assert!(parse_loose_prob_str("Infinity").is_none());
+        assert!(extract_noul_prob(&serde_json::json!("NaN")).is_none());
+        assert!(extract_noul_prob(&serde_json::json!({"prob": "inf"})).is_none());
+        assert!(score_from_float(f64::NAN, 4).is_none());
+        assert!(score_from_float(f64::INFINITY, 4).is_none());
+        assert!(score_from_float(f64::NEG_INFINITY, 4).is_none());
+        assert!(parse_single_decision_answer(&serde_json::json!("NaN"), &noul_q, "q_nan").is_err());
+        assert!(parse_single_decision_answer(&serde_json::json!("inf"), &noul_q, "q_inf").is_err());
+        assert!(
+            parse_single_decision_answer(&serde_json::json!("-inf"), &noul_q, "q_ninf").is_err()
+        );
+    }
 }

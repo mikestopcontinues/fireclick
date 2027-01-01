@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -32,6 +32,187 @@ const REFRESH_TOKEN_TTL_SECS: i64 = 86_400 * 90;
 const AUTH_CODE_TTL_SECS: i64 = 180;
 const PENDING_FLOW_TTL_SECS: i64 = 600;
 const MAX_DYNAMIC_CLIENTS: usize = 128;
+const MAX_TOTAL_OAUTH_CLIENTS: usize = 256;
+const MAX_PENDING_OAUTH_FLOWS: usize = 1_024;
+const OAUTH_MAX_RATE_LIMIT_KEYS: usize = 1_024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+const OAUTH_REGISTER_BURST: f64 = 20.0;
+const OAUTH_REGISTER_REFILL_PER_SEC: f64 = 10.0 / 60.0; // 10 req/min
+const OAUTH_AUTHORIZE_BURST: f64 = 30.0;
+const OAUTH_AUTHORIZE_REFILL_PER_SEC: f64 = 20.0 / 60.0; // 20 req/min
+const OAUTH_TOKEN_BURST: f64 = 60.0;
+const OAUTH_TOKEN_REFILL_PER_SEC: f64 = 30.0 / 60.0; // 30 req/min
+const MAX_OIDC_RESPONSE_BYTES: usize = 1024 * 1024;
+
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: std::time::Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: std::time::Instant::now(),
+        }
+    }
+
+    fn try_take(&mut self) -> Result<(), u64> {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            let needed = (1.0 - self.tokens).max(0.0);
+            let wait_secs = (needed / self.refill_per_sec).ceil();
+            Err(if wait_secs.is_finite() && wait_secs >= 1.0 {
+                let s = format!("{wait_secs:.0}");
+                s.parse::<u64>().unwrap_or(1)
+            } else {
+                1
+            })
+        }
+    }
+}
+
+struct KeyedRateLimiter {
+    buckets: HashMap<String, (TokenBucket, u64)>,
+    max_keys: usize,
+    capacity: f64,
+    refill_per_sec: f64,
+    seq: u64,
+}
+
+impl KeyedRateLimiter {
+    fn new(max_keys: usize, capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            max_keys,
+            capacity,
+            refill_per_sec,
+            seq: 0,
+        }
+    }
+
+    fn try_take(&mut self, key: &str) -> Result<(), u64> {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if let Some((bucket, last_used)) = self.buckets.get_mut(key) {
+            *last_used = seq;
+            return bucket.try_take();
+        }
+        if self.buckets.len() >= self.max_keys
+            && let Some(evict_key) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.buckets.remove(&evict_key);
+        }
+        let mut bucket = TokenBucket::new(self.capacity, self.refill_per_sec);
+        let res = bucket.try_take();
+        self.buckets.insert(key.to_string(), (bucket, seq));
+        res
+    }
+}
+
+struct OptionalPeerAddr(Option<SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+        )))
+    }
+}
+
+fn parse_xff_ip(raw: &str) -> Option<std::net::IpAddr> {
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = raw.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    None
+}
+
+fn extract_caller_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let peer_ip = peer.map(|a| a.ip());
+    // Trust forwarding headers ONLY when the direct TCP peer is loopback (e.g. local Caddy/cloudflared).
+    if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            // Walk from the RIGHTMOST proxy-appended entry only, skipping trusted loopback proxy
+            // hops and stopping immediately at any unparseable entry so a malformed rightmost
+            // entry can never fall back left onto a client-spoofed address.
+            for entry in xff
+                .split(',')
+                .rev()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match parse_xff_ip(entry) {
+                    Some(ip) if ip.is_loopback() => {}
+                    Some(ip) => return ip.to_string(),
+                    None => break,
+                }
+            }
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_xff_ip)
+        {
+            return real_ip.to_string();
+        }
+    }
+    peer_ip.map_or_else(|| "direct".to_string(), |ip| ip.to_string())
+}
+
+fn rate_limit_exceeded_response(retry_after: u64) -> Response {
+    let mut resp = oauth_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "slow_down",
+        "OAuth endpoint rate limit exceeded; retry shortly",
+    );
+    if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    }
+    resp
+}
+
+enum OAuthInsertError {
+    CapacityFull,
+    #[allow(dead_code)]
+    Db(DbError),
+}
+
+impl From<DbError> for OAuthInsertError {
+    fn from(value: DbError) -> Self {
+        Self::Db(value)
+    }
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct ServeArgs {
@@ -136,9 +317,12 @@ pub struct OidcUpstreamConfig {
     pub userinfo_endpoint: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RemoteSessionState {
+    #[cfg_attr(not(test), allow(dead_code))]
     created_at: i64,
+    last_active_at: i64,
+    owner_token_hash: String,
     l0_brief_sent: bool,
 }
 
@@ -147,12 +331,39 @@ pub struct ServerState {
     runtime: Arc<Mutex<AppRuntime>>,
     oauth: Arc<Mutex<OAuthStore>>,
     mcp_sessions: Arc<Mutex<HashMap<String, RemoteSessionState>>>,
+    request_semaphore: Arc<tokio::sync::Semaphore>,
+    oauth_register_limiter: Arc<Mutex<KeyedRateLimiter>>,
+    oauth_authorize_limiter: Arc<Mutex<KeyedRateLimiter>>,
+    oauth_token_limiter: Arc<Mutex<KeyedRateLimiter>>,
     public_base_url: String,
     oidc: Option<OidcUpstreamConfig>,
     static_bearer_sha256: Option<String>,
     space_enrollment_sha256: Option<String>,
     allowed_redirect_uris: Vec<String>,
     insecure_no_auth: bool,
+}
+
+impl ServerState {
+    fn check_register_rate_limit(&self, key: &str) -> Result<(), Response> {
+        self.oauth_register_limiter
+            .lock()
+            .map_or(Ok(()), |mut lim| lim.try_take(key))
+            .map_err(rate_limit_exceeded_response)
+    }
+
+    fn check_authorize_rate_limit(&self, key: &str) -> Result<(), Response> {
+        self.oauth_authorize_limiter
+            .lock()
+            .map_or(Ok(()), |mut lim| lim.try_take(key))
+            .map_err(rate_limit_exceeded_response)
+    }
+
+    fn check_token_rate_limit(&self, key: &str) -> Result<(), Response> {
+        self.oauth_token_limiter
+            .lock()
+            .map_or(Ok(()), |mut lim| lim.try_take(key))
+            .map_err(rate_limit_exceeded_response)
+    }
 }
 
 struct OAuthStore {
@@ -184,6 +395,7 @@ struct AuthCodeRow {
 struct AuthGrant {
     scopes: String,
     is_admin: bool,
+    owner_token_hash: String,
 }
 
 impl AuthGrant {
@@ -333,6 +545,22 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
         runtime: Arc::new(Mutex::new(runtime)),
         oauth: Arc::new(Mutex::new(oauth_store)),
         mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+        request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        oauth_register_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+            OAUTH_MAX_RATE_LIMIT_KEYS,
+            OAUTH_REGISTER_BURST,
+            OAUTH_REGISTER_REFILL_PER_SEC,
+        ))),
+        oauth_authorize_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+            OAUTH_MAX_RATE_LIMIT_KEYS,
+            OAUTH_AUTHORIZE_BURST,
+            OAUTH_AUTHORIZE_REFILL_PER_SEC,
+        ))),
+        oauth_token_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+            OAUTH_MAX_RATE_LIMIT_KEYS,
+            OAUTH_TOKEN_BURST,
+            OAUTH_TOKEN_REFILL_PER_SEC,
+        ))),
         public_base_url: public_base_url.clone(),
         oidc,
         static_bearer_sha256,
@@ -349,7 +577,7 @@ pub fn run_serve_command(explicit_cwd: Option<&Path>, args: &ServeArgs) -> Resul
         let listener = tokio::net::TcpListener::bind(bind_addr).await?;
         let local = listener.local_addr()?;
         eprintln!("fireclick serve listening on http://{local} (public: {public_base_url}/mcp)");
-        let app = build_router(state);
+        let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
@@ -450,9 +678,14 @@ async fn handle_auth_server_metadata(State(state): State<ServerState>) -> impl I
 
 async fn handle_oauth_register(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let caller_ip = extract_caller_ip(&headers, peer);
+    if let Err(resp) = state.check_register_rate_limit(&caller_ip) {
+        return resp;
+    }
     let Ok(payload) = parse_json_bytes_rejecting_duplicate_keys(&body) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -505,6 +738,16 @@ async fn handle_oauth_register(
         .get("token_endpoint_auth_method")
         .and_then(Value::as_str)
         .unwrap_or("none");
+    if !matches!(
+        auth_method,
+        "client_secret_basic" | "client_secret_post" | "none"
+    ) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "unsupported token_endpoint_auth_method (allowed: none, client_secret_post, client_secret_basic)",
+        );
+    }
 
     let Ok(client_id) = random_token_url_safe(24) else {
         return oauth_error(
@@ -564,22 +807,29 @@ async fn handle_oauth_register(
                 "store lock poisoned",
             );
         };
-        if store
-            .register_client(
-                &client_id,
-                secret_hash.as_deref(),
-                &redirect_uris,
-                client_name.as_deref(),
-                allow_space_scope,
-                now,
-            )
-            .is_err()
-        {
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "failed to persist client",
-            );
+        match store.register_client(
+            &client_id,
+            secret_hash.as_deref(),
+            &redirect_uris,
+            client_name.as_deref(),
+            allow_space_scope,
+            now,
+        ) {
+            Ok(()) => {}
+            Err(OAuthInsertError::CapacityFull) => {
+                return oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "slow_down",
+                    "OAuth client registration capacity reached; retry later",
+                );
+            }
+            Err(OAuthInsertError::Db(_)) => {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "failed to persist client",
+                );
+            }
         }
     }
 
@@ -608,8 +858,14 @@ async fn handle_oauth_register(
 
 async fn handle_oauth_authorize(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let caller_ip = extract_caller_ip(&headers, peer);
+    if let Err(resp) = state.check_authorize_rate_limit(&caller_ip) {
+        return resp;
+    }
     let Some(ref oidc) = state.oidc else {
         return oauth_error(
             StatusCode::NOT_IMPLEMENTED,
@@ -770,25 +1026,32 @@ async fn handle_oauth_authorize(
                 "lock error",
             );
         };
-        if store
-            .insert_pending_flow(
-                &flow_id,
-                client_id,
-                redirect_uri,
-                &client_state,
-                code_challenge,
-                &upstream_state,
-                &upstream_verifier,
-                &granted_scopes,
-                expires_at,
-            )
-            .is_err()
-        {
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "failed to save flow",
-            );
+        match store.insert_pending_flow(
+            &flow_id,
+            client_id,
+            redirect_uri,
+            &client_state,
+            code_challenge,
+            &upstream_state,
+            &upstream_verifier,
+            &granted_scopes,
+            expires_at,
+        ) {
+            Ok(()) => {}
+            Err(OAuthInsertError::CapacityFull) => {
+                return oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "slow_down",
+                    "too many pending authorization flows; retry shortly",
+                );
+            }
+            Err(OAuthInsertError::Db(_)) => {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "failed to save flow",
+                );
+            }
         }
     }
 
@@ -815,8 +1078,14 @@ async fn handle_oauth_authorize(
 
 async fn handle_oauth_callback(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let caller_ip = extract_caller_ip(&headers, peer);
+    if let Err(resp) = state.check_authorize_rate_limit(&caller_ip) {
+        return resp;
+    }
     let Some(oidc) = state.oidc.clone() else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -949,6 +1218,7 @@ async fn handle_oauth_callback(
 
 async fn handle_oauth_token(
     State(state): State<ServerState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -963,6 +1233,9 @@ async fn handle_oauth_token(
         .unwrap_or_default();
     let client_secret = params.get("client_secret").cloned().or(basic_client_secret);
 
+    let caller_ip = extract_caller_ip(&headers, peer);
+    let mut client_verified = false;
+    let mut secret_invalid = false;
     // If client registered a secret via DCR, verify it in constant time.
     if !client_id.is_empty() {
         let Ok(store) = state.oauth.lock() else {
@@ -973,13 +1246,11 @@ async fn handle_oauth_token(
             );
         };
         match store.verify_client_secret(&client_id, client_secret.as_deref()) {
-            Ok(true) => {}
+            Ok(true) => {
+                client_verified = true;
+            }
             Ok(false) => {
-                return oauth_error(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_client",
-                    "invalid client_secret",
-                );
+                secret_invalid = true;
             }
             Err(_) => {
                 return oauth_error(
@@ -989,6 +1260,25 @@ async fn handle_oauth_token(
                 );
             }
         }
+    }
+
+    // Key verified registered clients by `client_id` so anonymous registration/spam bursts
+    // never block legitimate logins or `refresh_token` exchanges; unknown/unauthenticated
+    // callers are rate-limited by IP.
+    let rate_key = if client_verified {
+        format!("client:{client_id}")
+    } else {
+        format!("ip:{caller_ip}")
+    };
+    if let Err(resp) = state.check_token_rate_limit(&rate_key) {
+        return resp;
+    }
+    if secret_invalid {
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "invalid client_secret",
+        );
     }
 
     match grant_type {
@@ -1179,8 +1469,15 @@ async fn handle_space_info(State(state): State<ServerState>, headers: HeaderMap)
     if let Err(challenge) = authorize_request(&state, &headers, "space") {
         return challenge;
     }
+    let Ok(permit) = state.request_semaphore.clone().try_acquire_owned() else {
+        return json_no_store_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "Server overloaded; retry shortly" }),
+        );
+    };
     let rt_arc = Arc::clone(&state.runtime);
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let Ok(rt) = rt_arc.lock() else {
             return Err("runtime mutex poisoned".to_string());
         };
@@ -1197,6 +1494,139 @@ async fn handle_space_info(State(state): State<ServerState>, headers: HeaderMap)
     }
 }
 
+fn should_run_code_in_subprocess() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    if stem == "fireclick" { Some(exe) } else { None }
+}
+
+fn run_code_in_subprocess(
+    exe: &Path,
+    ws_root: &Path,
+    grant_is_admin: bool,
+    exec_ctx: ExecutionContext,
+    code: &str,
+) -> Result<Result<crate::ops::SkillOut, String>, String> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    if code.len() > crate::code_mode::MAX_SCRIPT_BYTES {
+        return Ok(Err(format!(
+            "[fc_code_limit] Script size {} bytes exceeds {} byte limit",
+            code.len(),
+            crate::code_mode::MAX_SCRIPT_BYTES
+        )));
+    }
+    let timeout = crate::code_mode::effective_exec_timeout(!grant_is_admin);
+    let caller_str = match exec_ctx.caller {
+        CallerOrigin::HumanOperator => "human_operator",
+        CallerOrigin::Agent => "agent",
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--cwd")
+        .arg(ws_root)
+        .arg("internal-exec-code")
+        .arg("--caller")
+        .arg(caller_str);
+    if grant_is_admin {
+        cmd.arg("--admin");
+    }
+    if !exec_ctx.enforce_layer_gates {
+        cmd.arg("--no-layer-gates");
+    }
+    cmd.env("FIRECLICK_SUBPROCESS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn Code Mode sandbox process: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = code.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        });
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "sandbox process missing stdout".to_string())?;
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>();
+    let max_stdout = crate::code_mode::MAX_RESULT_BYTES * 2;
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout
+            .take(max_stdout as u64 + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(bytes)) => {
+            if bytes.len() > max_stdout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(Err(
+                    "[fc_code_limit] sandbox output exceeded size limit".to_string()
+                ));
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("failed to wait on sandbox process: {e}"))?;
+            if !status.success() {
+                return Ok(Err(
+                    "[fc_code] sandbox process terminated (timeout or resource limit)".to_string(),
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid JSON from sandbox process: {e}"))?;
+            if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                let out_val = parsed
+                    .get("out")
+                    .cloned()
+                    .ok_or_else(|| "sandbox response missing `out`".to_string())?;
+                let out: crate::ops::SkillOut = serde_json::from_value(out_val)
+                    .map_err(|e| format!("invalid SkillOut from sandbox process: {e}"))?;
+                Ok(Ok(out))
+            } else {
+                let msg = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("[fc_code] sandbox process error")
+                    .to_string();
+                Ok(Err(msg))
+            }
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("sandbox stdout read failed: {e}"))
+        }
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(Err(
+                "[fc_code] sandbox process terminated (timeout or resource limit)".to_string(),
+            ))
+        }
+    }
+}
+
 async fn handle_space_op(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1205,6 +1635,12 @@ async fn handle_space_op(
     let grant = match authorize_request(&state, &headers, "space") {
         Ok(g) => g,
         Err(challenge) => return challenge,
+    };
+    let Ok(permit) = state.request_semaphore.clone().try_acquire_owned() else {
+        return json_no_store_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": "Server overloaded; retry shortly" }),
+        );
     };
 
     let started = std::time::Instant::now();
@@ -1235,43 +1671,67 @@ async fn handle_space_op(
     );
 
     let rt_arc = Arc::clone(&state.runtime);
-    let dispatch_res = tokio::task::spawn_blocking(move || {
-        let Ok(mut rt) = rt_arc.lock() else {
-            return Err("runtime mutex poisoned".to_string());
-        };
-        // Reconcile any external human edits to workspace projection files before executing
-        // operations so server writes never overwrite live edits or resurrect withdrawals.
-        if let Err(err) = rt.sync_projection_on_open() {
-            return Ok(Err(err.to_string()));
-        }
-        if let Err(err) = authorize_op(
-            AccessProfile::SpaceAdapterRpc,
-            &req.op,
-            &rt.config.layers,
-            rt.docs_is_active(),
-        ) {
-            return Ok(Err(err.to_string()));
-        }
-        match execute_local_op(&mut rt, &exec_ctx, req.op) {
-            Ok(out) => Ok(Ok(out)),
-            Err(err) => Ok(Err(err.to_string())),
-        }
-    })
+    let dispatch_res = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Ok(mut rt) = rt_arc.lock() else {
+                return Err("runtime mutex poisoned".to_string());
+            };
+            // Reconcile any external human edits to workspace projection files before executing
+            // operations so server writes never overwrite live edits or resurrect withdrawals.
+            if let Err(err) = rt.sync_projection_on_open() {
+                return Ok(Err(err.to_string()));
+            }
+            if let Err(err) = authorize_op(
+                AccessProfile::SpaceAdapterRpc,
+                &req.op,
+                &rt.config.layers,
+                rt.docs_is_active(),
+            ) {
+                return Ok(Err(err.to_string()));
+            }
+            if let crate::ops::SkillOp::Code { ref code } = req.op
+                && let Some(exe) = should_run_code_in_subprocess()
+            {
+                let ws_root = rt.config.workspace.workspace_root.clone();
+                let outcome =
+                    run_code_in_subprocess(&exe, &ws_root, grant.is_admin, exec_ctx, code);
+                if matches!(outcome, Ok(Ok(_))) {
+                    let _ = rt.sync_projection_on_open();
+                }
+                return outcome;
+            }
+            match execute_local_op(&mut rt, &exec_ctx, req.op) {
+                Ok(out) => Ok(Ok(out)),
+                Err(err) => Ok(Err(err.to_string())),
+            }
+        }),
+    )
     .await;
 
     let elapsed_ms = started.elapsed().as_millis();
     match dispatch_res {
-        Ok(Ok(Ok(out))) => {
+        Ok(Ok(Ok(Ok(out)))) => {
             eprintln!(
                 "fireclick serve: space op={op_label} status=200 is_error=false duration_ms={elapsed_ms}"
             );
             json_no_store_response(StatusCode::OK, &json!({ "ok": true, "out": out }))
         }
-        Ok(Ok(Err(msg))) => {
+        Ok(Ok(Ok(Err(msg)))) => {
             eprintln!(
                 "fireclick serve: space op={op_label} status=200 is_error=true duration_ms={elapsed_ms}"
             );
             json_no_store_response(StatusCode::OK, &json!({ "ok": false, "error": msg }))
+        }
+        Err(_timeout) => {
+            eprintln!(
+                "fireclick serve: space op={op_label} status=504 is_error=true duration_ms={elapsed_ms}"
+            );
+            json_no_store_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                &json!({ "ok": false, "error": "Request timed out" }),
+            )
         }
         _ => {
             eprintln!(
@@ -1290,9 +1750,20 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
-        return challenge;
-    }
+    let grant = match authorize_request(&state, &headers, "mcp") {
+        Ok(g) => g,
+        Err(challenge) => return challenge,
+    };
+    let Ok(permit) = state.request_semaphore.clone().try_acquire_owned() else {
+        return json_no_store_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32000, "message": "Server overloaded; retry shortly" }
+            }),
+        );
+    };
 
     let started = std::time::Instant::now();
     let parsed: Value = match parse_json_bytes_rejecting_duplicate_keys(&body) {
@@ -1327,14 +1798,15 @@ async fn handle_mcp_post(
     let mut session_header_to_set: Option<String> = None;
     if is_init {
         if let Ok(sid) = random_token_url_safe(18) {
+            let now = unix_now();
             if let Ok(mut map) = state.mcp_sessions.lock() {
                 if map.len() >= 1_024 {
-                    let cutoff = unix_now() - 86_400;
-                    map.retain(|_, st| st.created_at >= cutoff);
+                    let cutoff = now - 86_400;
+                    map.retain(|_, st| st.last_active_at >= cutoff);
                     while map.len() >= 1_024 {
                         let oldest_key = map
                             .iter()
-                            .min_by_key(|(_, st)| st.created_at)
+                            .min_by_key(|(_, st)| st.last_active_at)
                             .map(|(k, _)| k.clone());
                         if let Some(k) = oldest_key {
                             map.remove(&k);
@@ -1346,7 +1818,9 @@ async fn handle_mcp_post(
                 map.insert(
                     sid.clone(),
                     RemoteSessionState {
-                        created_at: unix_now(),
+                        created_at: now,
+                        last_active_at: now,
+                        owner_token_hash: grant.owner_token_hash.clone(),
                         l0_brief_sent: false,
                     },
                 );
@@ -1354,11 +1828,17 @@ async fn handle_mcp_post(
             session_header_to_set = Some(sid);
         }
     } else if let Some(existing_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        let known = state
-            .mcp_sessions
-            .lock()
-            .is_ok_and(|map| map.contains_key(existing_sid));
-        if !known {
+        let valid_owner = state.mcp_sessions.lock().is_ok_and(|mut map| {
+            let Some(st) = map.get_mut(existing_sid) else {
+                return false;
+            };
+            if st.owner_token_hash != grant.owner_token_hash {
+                return false;
+            }
+            st.last_active_at = unix_now();
+            true
+        });
+        if !valid_owner {
             let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
             eprintln!(
                 "fireclick serve: mcp method={rpc_method} status=404 is_error=true reason=unknown_session duration_ms={}",
@@ -1405,68 +1885,88 @@ async fn handle_mcp_post(
 
     let rt_arc = Arc::clone(&state.runtime);
     let sessions_arc = Arc::clone(&state.mcp_sessions);
-    let dispatch_res = tokio::task::spawn_blocking(move || {
-        let Ok(mut rt) = rt_arc.lock() else {
-            return Err("runtime mutex poisoned");
-        };
-        let mut resp = dispatch_consumer_mcp_payload(&mut rt, &parsed);
-        if let Some(sid) = brief_sid
-            && let Some(ref mut resp_val) = resp
-            && !rpc_response_has_error(Some(resp_val))
-        {
-            let already_sent = sessions_arc
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&sid).map(|st| st.l0_brief_sent))
-                .unwrap_or(true);
-            if !already_sent
-                && let Ok(brief) = rt.run_personal_chat_brief(300)
-                && !brief.trim().is_empty()
-                && let Some(content_arr) = resp_val
-                    .get_mut("result")
-                    .and_then(|r| r.get_mut("content"))
-                    .and_then(Value::as_array_mut)
+    let dispatch_res = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Ok(mut rt) = rt_arc.lock() else {
+                return Err("runtime mutex poisoned");
+            };
+            let mut resp = dispatch_consumer_mcp_payload(&mut rt, &parsed);
+            if let Some(sid) = brief_sid
+                && let Some(ref mut resp_val) = resp
+                && !rpc_response_has_error(Some(resp_val))
             {
-                let should_insert = sessions_arc.lock().is_ok_and(|mut map| {
-                    let entry = map.entry(sid).or_insert(RemoteSessionState {
-                        created_at: unix_now(),
-                        l0_brief_sent: false,
+                let already_sent = sessions_arc
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&sid).map(|st| st.l0_brief_sent))
+                    .unwrap_or(true);
+                if !already_sent
+                    && let Ok(brief) = rt.run_personal_chat_brief(300)
+                    && !brief.trim().is_empty()
+                    && let Some(content_arr) = resp_val
+                        .get_mut("result")
+                        .and_then(|r| r.get_mut("content"))
+                        .and_then(Value::as_array_mut)
+                {
+                    let should_insert = sessions_arc.lock().is_ok_and(|mut map| {
+                        let Some(entry) = map.get_mut(&sid) else {
+                            return false;
+                        };
+                        if entry.l0_brief_sent {
+                            false
+                        } else {
+                            entry.l0_brief_sent = true;
+                            true
+                        }
                     });
-                    if entry.l0_brief_sent {
-                        false
-                    } else {
-                        entry.l0_brief_sent = true;
-                        true
+                    if should_insert {
+                        content_arr.insert(
+                            0,
+                            json!({
+                                "type": "text",
+                                "text": format!("[standing_brief]\n{}", brief.trim()),
+                            }),
+                        );
                     }
-                });
-                if should_insert {
-                    content_arr.insert(
-                        0,
-                        json!({
-                            "type": "text",
-                            "text": format!("[standing_brief]\n{}", brief.trim()),
-                        }),
-                    );
                 }
             }
-        }
-        Ok(resp)
-    })
+            Ok(resp)
+        }),
+    )
     .await;
 
-    let Ok(Ok(maybe_resp)) = dispatch_res else {
-        eprintln!(
-            "fireclick serve: mcp method={rpc_method} status=500 is_error=true duration_ms={}",
-            started.elapsed().as_millis()
-        );
-        return json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32603, "message": "Internal runtime error" }
-            }),
-        );
+    let maybe_resp = match dispatch_res {
+        Ok(Ok(Ok(r))) => r,
+        Err(_timeout) => {
+            eprintln!(
+                "fireclick serve: mcp method={rpc_method} status=504 is_error=true duration_ms={}",
+                started.elapsed().as_millis()
+            );
+            return json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32000, "message": "Request timed out" }
+                }),
+            );
+        }
+        _ => {
+            eprintln!(
+                "fireclick serve: mcp method={rpc_method} status=500 is_error=true duration_ms={}",
+                started.elapsed().as_millis()
+            );
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32603, "message": "Internal runtime error" }
+                }),
+            );
+        }
     };
 
     let is_err = rpc_response_has_error(maybe_resp.as_ref());
@@ -1504,13 +2004,21 @@ async fn handle_mcp_get(State(state): State<ServerState>, headers: HeaderMap) ->
 }
 
 async fn handle_mcp_delete(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(challenge) = authorize_request(&state, &headers, "mcp") {
-        return challenge;
-    }
+    let grant = match authorize_request(&state, &headers, "mcp") {
+        Ok(g) => g,
+        Err(challenge) => return challenge,
+    };
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
         && let Ok(mut map) = state.mcp_sessions.lock()
     {
-        map.remove(sid);
+        if let Some(st) = map.get(sid) {
+            if st.owner_token_hash != grant.owner_token_hash {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            map.remove(sid);
+        } else {
+            return StatusCode::NOT_FOUND.into_response();
+        }
     }
     StatusCode::OK.into_response()
 }
@@ -1524,6 +2032,7 @@ fn authorize_request(
         return Ok(AuthGrant {
             scopes: "mcp space offline_access".to_string(),
             is_admin: true,
+            owner_token_hash: "insecure".to_string(),
         });
     }
 
@@ -1547,6 +2056,7 @@ fn authorize_request(
         return Ok(AuthGrant {
             scopes: "mcp space offline_access".to_string(),
             is_admin: true,
+            owner_token_hash: token_hash,
         });
     }
 
@@ -1556,6 +2066,7 @@ fn authorize_request(
         let grant = AuthGrant {
             scopes,
             is_admin: false,
+            owner_token_hash: token_hash,
         };
         if !grant.has_scope(required_scope) {
             return Err(forbidden_insufficient_scope(
@@ -1652,6 +2163,7 @@ impl OAuthStore {
                  redirect_uris_json TEXT NOT NULL,
                  client_name TEXT,
                  allow_space_scope INTEGER NOT NULL DEFAULT 0,
+                 is_static INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS oauth_pending_flows (
@@ -1686,6 +2198,7 @@ impl OAuthStore {
         )
         .map_err(fc_core::CoreError::from)?;
         ensure_allow_space_scope_column(&conn).map_err(fc_core::CoreError::from)?;
+        ensure_is_static_column(&conn).map_err(fc_core::CoreError::from)?;
         for table in ["oauth_pending_flows", "oauth_auth_codes", "oauth_tokens"] {
             ensure_scopes_column(&conn, table).map_err(fc_core::CoreError::from)?;
         }
@@ -1707,12 +2220,13 @@ impl OAuthStore {
         );
         self.conn
             .execute(
-                "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, created_at)
-                 VALUES (?1, ?2, ?3, 'static', ?4, ?5)
+                "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, is_static, created_at)
+                 VALUES (?1, ?2, ?3, 'static', ?4, 1, ?5)
                  ON CONFLICT(client_id) DO UPDATE SET
                    client_secret_sha256 = excluded.client_secret_sha256,
                    redirect_uris_json = excluded.redirect_uris_json,
-                   allow_space_scope = excluded.allow_space_scope",
+                   allow_space_scope = excluded.allow_space_scope,
+                   is_static = 1",
                 params![client_id, secret_sha256, uris_json, allow_space, unix_now()],
             )
             .map_err(fc_core::CoreError::from)?;
@@ -1727,28 +2241,90 @@ impl OAuthStore {
         client_name: Option<&str>,
         allow_space_scope: bool,
         now: i64,
-    ) -> Result<(), DbError> {
-        let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".to_string());
-        let allow_space_i64: i64 = i64::from(allow_space_scope);
-        self.conn.execute(
-            "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![client_id, secret_sha256, uris_json, client_name, allow_space_i64, now],
-        )?;
-        // Cap dynamic public clients table size against unauthenticated registration spam without evicting confidential clients.
-        let count: i64 = self.conn.query_row(
+    ) -> Result<(), OAuthInsertError> {
+        let is_public = secret_sha256.is_none();
+        let mut total_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        let mut public_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM oauth_clients WHERE client_secret_sha256 IS NULL",
             [],
             |r| r.get(0),
         )?;
-        if usize::try_from(count).unwrap_or(0) > MAX_DYNAMIC_CLIENTS {
-            let _ = self.conn.execute(
-                "DELETE FROM oauth_clients WHERE client_id IN (
-                    SELECT client_id FROM oauth_clients WHERE client_secret_sha256 IS NULL ORDER BY created_at ASC LIMIT 16
-                 )",
+
+        if usize::try_from(total_count).unwrap_or(0) >= MAX_TOTAL_OAUTH_CLIENTS
+            || (is_public && usize::try_from(public_count).unwrap_or(0) >= MAX_DYNAMIC_CLIENTS)
+        {
+            // Never evict static clients or clients holding active unexpired tokens or auth codes.
+            // Reclaim stale unused public clients first when only the public cap is hit, and
+            // stale unused clients of BOTH types when the total client cap is reached so anonymous
+            // confidential registrations cannot permanently lock out registration.
+            let stale_cutoff = now - PENDING_FLOW_TTL_SECS;
+            if is_public && usize::try_from(public_count).unwrap_or(0) >= MAX_DYNAMIC_CLIENTS {
+                let _ = self.conn.execute(
+                    "DELETE FROM oauth_clients WHERE client_id IN (
+                        SELECT c.client_id FROM oauth_clients c
+                        WHERE c.client_secret_sha256 IS NULL
+                          AND c.is_static = 0
+                          AND c.created_at < ?1
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_tokens t
+                              WHERE t.client_id = c.client_id AND t.expires_at > ?2
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_auth_codes a
+                              WHERE a.client_id = c.client_id AND a.expires_at > ?2
+                          )
+                        ORDER BY c.created_at ASC LIMIT 16
+                     )",
+                    params![stale_cutoff, now],
+                );
+            }
+            total_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+            if usize::try_from(total_count).unwrap_or(0) >= MAX_TOTAL_OAUTH_CLIENTS {
+                let _ = self.conn.execute(
+                    "DELETE FROM oauth_clients WHERE client_id IN (
+                        SELECT c.client_id FROM oauth_clients c
+                        WHERE c.is_static = 0
+                          AND c.created_at < ?1
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_tokens t
+                              WHERE t.client_id = c.client_id AND t.expires_at > ?2
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM oauth_auth_codes a
+                              WHERE a.client_id = c.client_id AND a.expires_at > ?2
+                          )
+                        ORDER BY c.created_at ASC LIMIT 16
+                     )",
+                    params![stale_cutoff, now],
+                );
+            }
+            total_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+            public_count = self.conn.query_row(
+                "SELECT COUNT(*) FROM oauth_clients WHERE client_secret_sha256 IS NULL",
                 [],
-            );
+                |r| r.get(0),
+            )?;
         }
+
+        if usize::try_from(total_count).unwrap_or(0) >= MAX_TOTAL_OAUTH_CLIENTS
+            || (is_public && usize::try_from(public_count).unwrap_or(0) >= MAX_DYNAMIC_CLIENTS)
+        {
+            return Err(OAuthInsertError::CapacityFull);
+        }
+
+        let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".to_string());
+        let allow_space_i64: i64 = i64::from(allow_space_scope);
+        self.conn.execute(
+            "INSERT INTO oauth_clients (client_id, client_secret_sha256, redirect_uris_json, client_name, allow_space_scope, is_static, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![client_id, secret_sha256, uris_json, client_name, allow_space_i64, now],
+        )?;
         Ok(())
     }
 
@@ -1836,11 +2412,17 @@ impl OAuthStore {
         upstream_code_verifier: &str,
         scopes: &str,
         expires_at: i64,
-    ) -> Result<(), DbError> {
+    ) -> Result<(), OAuthInsertError> {
         let _ = self.conn.execute(
             "DELETE FROM oauth_pending_flows WHERE expires_at < ?1",
             params![unix_now()],
         );
+        let pending_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM oauth_pending_flows", [], |r| r.get(0))?;
+        if usize::try_from(pending_count).unwrap_or(0) >= MAX_PENDING_OAUTH_FLOWS {
+            return Err(OAuthInsertError::CapacityFull);
+        }
         self.conn.execute(
             "INSERT INTO oauth_pending_flows (
                 flow_id, client_id, redirect_uri, client_state,
@@ -2007,7 +2589,9 @@ impl OAuthStore {
                     "client_id mismatch",
                 ));
             }
-            if !redirect_uri.is_empty() && row.redirect_uri != redirect_uri {
+            if (!row.redirect_uri.is_empty() || !redirect_uri.is_empty())
+                && row.redirect_uri != redirect_uri
+            {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
@@ -2367,6 +2951,26 @@ fn ensure_allow_space_scope_column(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+fn ensure_is_static_column(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(oauth_clients)")?;
+    let mut has_col = false;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col_name: String = row.get(1)?;
+        if col_name == "is_static" {
+            has_col = true;
+            break;
+        }
+    }
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE oauth_clients ADD COLUMN is_static INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn ensure_scopes_column(conn: &Connection, table: &str) -> Result<(), DbError> {
     let pragma_sql = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&pragma_sql)?;
@@ -2419,19 +3023,24 @@ fn resolve_oidc_config(args: &ServeArgs) -> Result<Option<OidcUpstreamConfig>, C
     })?;
 
     let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-    let http_client = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
-    let disc_req = http_client.get(&discovery_url);
-    let discovered: Option<OidcDiscoveryDoc> = fc_ai::block_on_io(async move {
-        let resp = disc_req
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| e.to_string())?;
-        resp.json::<OidcDiscoveryDoc>()
-            .await
-            .map_err(|e| e.to_string())
-    })
-    .ok();
+    let discovered: Option<OidcDiscoveryDoc> =
+        match fc_ai::try_build_http_client(Duration::from_secs(5), Duration::from_secs(10)) {
+            Ok(http_client) => {
+                let disc_req = http_client.get(&discovery_url);
+                fc_ai::block_on_io(async move {
+                    let resp = disc_req
+                        .send()
+                        .await
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(|e| e.to_string())?;
+                    let bytes =
+                        fc_ai::read_response_bytes_limited(resp, MAX_OIDC_RESPONSE_BYTES).await?;
+                    serde_json::from_slice::<OidcDiscoveryDoc>(&bytes).map_err(|e| e.to_string())
+                })
+                .ok()
+            }
+            Err(_) => None,
+        };
 
     let (authorization_endpoint, token_endpoint, userinfo_endpoint) = match discovered {
         Some(doc) => (
@@ -2489,7 +3098,13 @@ async fn verify_upstream_oidc_code(
     let encoded_secret: String =
         url::form_urlencoded::byte_serialize(oidc.client_secret.as_bytes()).collect();
     let basic = BASE64_STD.encode(format!("{encoded_id}:{encoded_secret}"));
-    let client = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(15));
+    let client = fc_ai::try_build_http_client(Duration::from_secs(5), Duration::from_secs(15))
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to initialize upstream OIDC HTTP client".to_string(),
+            )
+        })?;
     let token_resp = client
         .post(&oidc.token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -2505,7 +3120,15 @@ async fn verify_upstream_oidc_code(
             )
         })?;
 
-    let token_json: Value = token_resp.json().await.map_err(|_| {
+    let token_bytes = fc_ai::read_response_bytes_limited(token_resp, MAX_OIDC_RESPONSE_BYTES)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream OIDC token response exceeded limit or failed".to_string(),
+            )
+        })?;
+    let token_json: Value = serde_json::from_slice(&token_bytes).map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
             "invalid upstream OIDC token JSON".to_string(),
@@ -2535,7 +3158,15 @@ async fn verify_upstream_oidc_code(
             )
         })?;
 
-    let userinfo: Value = userinfo_resp.json().await.map_err(|_| {
+    let userinfo_bytes = fc_ai::read_response_bytes_limited(userinfo_resp, MAX_OIDC_RESPONSE_BYTES)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream OIDC userinfo response exceeded limit or failed".to_string(),
+            )
+        })?;
+    let userinfo: Value = serde_json::from_slice(&userinfo_bytes).map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
             "invalid upstream OIDC userinfo JSON".to_string(),
@@ -2789,10 +3420,31 @@ fn extract_basic_auth_client(headers: &HeaderMap) -> (Option<String>, Option<Str
     let Some((id, sec)) = text.split_once(':') else {
         return (None, None);
     };
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
     let decode_part = |s: &str| -> String {
-        url::form_urlencoded::parse(format!("v={s}").as_bytes())
-            .next()
-            .map_or_else(|| s.to_string(), |(_, v)| v.into_owned())
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap_or_else(|_| s.to_string())
     };
     (Some(decode_part(id)), Some(decode_part(sec)))
 }
@@ -2990,6 +3642,22 @@ mod tests {
             runtime: Arc::new(Mutex::new(rt)),
             oauth: Arc::new(Mutex::new(oauth_store)),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_register_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_REGISTER_BURST,
+                OAUTH_REGISTER_REFILL_PER_SEC,
+            ))),
+            oauth_authorize_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_AUTHORIZE_BURST,
+                OAUTH_AUTHORIZE_REFILL_PER_SEC,
+            ))),
+            oauth_token_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_TOKEN_BURST,
+                OAUTH_TOKEN_REFILL_PER_SEC,
+            ))),
             public_base_url: public_base.clone(),
             oidc: Some(OidcUpstreamConfig {
                 issuer: format!("http://{oidc_addr}"),
@@ -3934,6 +4602,22 @@ mod tests {
             runtime: Arc::new(Mutex::new(rt)),
             oauth: Arc::new(Mutex::new(oauth_store)),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_register_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_REGISTER_BURST,
+                OAUTH_REGISTER_REFILL_PER_SEC,
+            ))),
+            oauth_authorize_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_AUTHORIZE_BURST,
+                OAUTH_AUTHORIZE_REFILL_PER_SEC,
+            ))),
+            oauth_token_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_TOKEN_BURST,
+                OAUTH_TOKEN_REFILL_PER_SEC,
+            ))),
             public_base_url: base.clone(),
             oidc: None,
             static_bearer_sha256: Some(sha256_hex(bearer.as_bytes())),
@@ -3942,7 +4626,11 @@ mod tests {
             insecure_no_auth: false,
         };
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
@@ -4016,5 +4704,632 @@ mod tests {
         assert_eq!(mcp_ok_json["result"], json!({}));
 
         Ok(())
+    }
+
+    #[test]
+    fn extract_basic_auth_preserves_literal_plus_and_decodes_percent() {
+        let mut headers = HeaderMap::new();
+        // client_id = "id+with+plus%2Fslash", client_secret = "sec+ret%3D1"
+        let encoded = BASE64_STD.encode("id+with+plus%2Fslash:sec+ret%3D1");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {encoded}")).expect("header"),
+        );
+        let (cid, sec) = extract_basic_auth_client(&headers);
+        assert_eq!(cid.as_deref(), Some("id+with+plus/slash"));
+        assert_eq!(sec.as_deref(), Some("sec+ret=1"));
+    }
+
+    #[test]
+    fn oauth_exchange_rejects_omitted_redirect_uri_when_authorize_included_one() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = OAuthStore::open(&tmp.path().join("oauth.db")).expect("open oauth store");
+        let now = unix_now();
+        store
+            .register_client(
+                "cid-1",
+                None,
+                &["https://example.com/cb".to_string()],
+                Some("Test client"),
+                false,
+                now,
+            )
+            .ok()
+            .expect("register client");
+        let verifier = "v-test-verifier-123456789012345678901234567890";
+        let challenge = pkce_s256_challenge(verifier);
+        let code_hash = sha256_hex(b"code-1");
+        store
+            .insert_auth_code(
+                &code_hash,
+                "cid-1",
+                "https://example.com/cb",
+                &challenge,
+                "owner",
+                "mcp offline_access",
+                now + 60,
+            )
+            .expect("insert code");
+
+        let err = store
+            .exchange_auth_code_atomic(
+                &code_hash,
+                "cid-1",
+                None,
+                "",
+                verifier,
+                &sha256_hex(b"acc-1"),
+                &sha256_hex(b"ref-1"),
+                now,
+            )
+            .expect_err("omitting redirect_uri must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "invalid_grant");
+
+        let ok = store.exchange_auth_code_atomic(
+            &code_hash,
+            "cid-1",
+            None,
+            "https://example.com/cb",
+            verifier,
+            &sha256_hex(b"acc-2"),
+            &sha256_hex(b"ref-2"),
+            now,
+        );
+        assert!(ok.is_ok(), "matching redirect_uri must succeed: {ok:?}");
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_unsupported_auth_method_isolates_sessions_and_updates_lru()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let store = fc_core::KnowledgeStore::open_in_memory()?;
+        let sessions = fc_core::SessionArchive::open_in_memory()?;
+        let home = fc_core::FireclickHome::from_path(tmp.path());
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir)?;
+        let cfg = fc_core::ResolvedConfig::load_for_home(&ws_dir, &home, &|_| None)?;
+        let rt = AppRuntime {
+            home,
+            config: cfg,
+            store,
+            sessions,
+            embed_warning: None,
+            defer_projection_sync: true,
+            in_transaction: false,
+            suppress_global_memory: true,
+            skill_catalog_cache: Mutex::new(None),
+        };
+        let oauth_store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let now = unix_now();
+        let tok_a = "token-owner-a";
+        let tok_b = "token-owner-b";
+        let tok_a_hash = sha256_hex(tok_a.as_bytes());
+        let tok_b_hash = sha256_hex(tok_b.as_bytes());
+        oauth_store.insert_token_pair(
+            &tok_a_hash,
+            &sha256_hex(b"ref-a"),
+            "c-a",
+            "user-a",
+            "mcp offline_access",
+            now + 3600,
+            now + 36000,
+            now,
+        )?;
+        oauth_store.insert_token_pair(
+            &tok_b_hash,
+            &sha256_hex(b"ref-b"),
+            "c-b",
+            "user-b",
+            "mcp offline_access",
+            now + 3600,
+            now + 36000,
+            now,
+        )?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}");
+        let mcp_sessions = Arc::new(Mutex::new(HashMap::new()));
+        let state = ServerState {
+            runtime: Arc::new(Mutex::new(rt)),
+            oauth: Arc::new(Mutex::new(oauth_store)),
+            mcp_sessions: Arc::clone(&mcp_sessions),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_register_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_REGISTER_BURST,
+                OAUTH_REGISTER_REFILL_PER_SEC,
+            ))),
+            oauth_authorize_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_AUTHORIZE_BURST,
+                OAUTH_AUTHORIZE_REFILL_PER_SEC,
+            ))),
+            oauth_token_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_TOKEN_BURST,
+                OAUTH_TOKEN_REFILL_PER_SEC,
+            ))),
+            public_base_url: base.clone(),
+            oidc: None,
+            static_bearer_sha256: None,
+            space_enrollment_sha256: None,
+            allowed_redirect_uris: default_gemini_redirect_uris(),
+            insecure_no_auth: false,
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
+
+        // 1. Unsupported token_endpoint_auth_method rejected with 400.
+        let bad_dcr = http
+            .post(format!("{base}/oauth/register"))
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "redirect_uris": ["https://vertexaisearch.cloud.google.com/oauth-redirect"],
+                "token_endpoint_auth_method": "private_key_jwt"
+            }))
+            .send()
+            .await?;
+        assert_eq!(bad_dcr.status().as_u16(), 400);
+        let bad_dcr_json: Value = bad_dcr.json().await?;
+        assert_eq!(bad_dcr_json["error"], json!("invalid_client_metadata"));
+
+        // 2. Owner A initializes a session.
+        let init_resp = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
+            }))
+            .send()
+            .await?;
+        assert_eq!(init_resp.status().as_u16(), 200);
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("mcp-session-id header")
+            .to_string();
+
+        // 3. Cross-token POST and DELETE by owner B return 404 without removing owner A's session.
+        let cross_post = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_b}"))
+            .header("Content-Type", "application/json")
+            .header("mcp-session-id", &sid)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+            .send()
+            .await?;
+        assert_eq!(cross_post.status().as_u16(), 404);
+
+        let cross_del = http
+            .delete(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_b}"))
+            .header("mcp-session-id", &sid)
+            .send()
+            .await?;
+        assert_eq!(cross_del.status().as_u16(), 404);
+
+        // 4. Backdate created_at & last_active_at > 24h; owner A ping refreshes last_active_at!
+        {
+            let mut map = mcp_sessions.lock().expect("sessions lock");
+            let st = map.get_mut(&sid).expect("session present");
+            st.created_at = now - 90_000;
+            st.last_active_at = now - 90_000;
+        }
+        let own_ping = http
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .header("Content-Type", "application/json")
+            .header("mcp-session-id", &sid)
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }))
+            .send()
+            .await?;
+        assert_eq!(own_ping.status().as_u16(), 200);
+        {
+            let map = mcp_sessions.lock().expect("sessions lock");
+            let st = map.get(&sid).expect("session present");
+            assert!(
+                st.last_active_at >= now - 5,
+                "last_active_at must refresh on valid request"
+            );
+            assert_eq!(st.created_at, now - 90_000);
+        }
+
+        // 5. Owner A DELETE removes the session cleanly.
+        let own_del = http
+            .delete(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .header("mcp-session-id", &sid)
+            .send()
+            .await?;
+        assert_eq!(own_del.status().as_u16(), 200);
+        assert!(
+            !mcp_sessions
+                .lock()
+                .expect("sessions lock")
+                .contains_key(&sid)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn token_bucket_enforces_burst_and_returns_retry_after() {
+        let mut bucket = TokenBucket::new(2.0, 0.5);
+        assert!(bucket.try_take().is_ok());
+        assert!(bucket.try_take().is_ok());
+        let retry = bucket
+            .try_take()
+            .expect_err("3rd take must be rate-limited");
+        assert!(retry >= 1);
+    }
+
+    #[tokio::test]
+    async fn oauth_register_exhaustion_does_not_block_token_refresh_and_caps_clients_and_flows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("home"));
+        let rt = AppRuntime::open_for_home(tmp.path(), fc_home)?;
+        let oauth_store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let now = unix_now();
+        let client_id = "legit-client-1";
+        let secret = "legit-secret-1";
+        let secret_hash = sha256_hex(secret.as_bytes());
+        assert!(
+            oauth_store
+                .register_client(
+                    client_id,
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("Legit"),
+                    false,
+                    now,
+                )
+                .is_ok()
+        );
+        let refresh_tok = "refresh-tok-legit-1";
+        oauth_store.insert_token_pair(
+            &sha256_hex(b"access-tok-legit-1"),
+            &sha256_hex(refresh_tok.as_bytes()),
+            client_id,
+            "owner",
+            "mcp offline_access",
+            now + 3600,
+            now + 7200,
+            now,
+        )?;
+
+        // Pending flow cap rejects with CapacityFull after MAX_PENDING_OAUTH_FLOWS.
+        for i in 0..MAX_PENDING_OAUTH_FLOWS {
+            assert!(
+                oauth_store
+                    .insert_pending_flow(
+                        &format!("f-{i}"),
+                        client_id,
+                        "http://127.0.0.1/callback",
+                        "st",
+                        "ch",
+                        &format!("up-{i}"),
+                        "ver",
+                        "mcp",
+                        now + 600,
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            oauth_store.insert_pending_flow(
+                "f-overflow",
+                client_id,
+                "http://127.0.0.1/callback",
+                "st",
+                "ch",
+                "up-overflow",
+                "ver",
+                "mcp",
+                now + 600,
+            ),
+            Err(OAuthInsertError::CapacityFull)
+        ));
+
+        // Total client cap rejects confidential clients too without silent eviction.
+        for i in 1..MAX_TOTAL_OAUTH_CLIENTS {
+            assert!(
+                oauth_store
+                    .register_client(
+                        &format!("conf-{i}"),
+                        Some(&secret_hash),
+                        &["http://127.0.0.1/callback".to_string()],
+                        Some("Conf"),
+                        false,
+                        now,
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            oauth_store.register_client(
+                "conf-overflow",
+                Some(&secret_hash),
+                &["http://127.0.0.1/callback".to_string()],
+                Some("Overflow"),
+                false,
+                now,
+            ),
+            Err(OAuthInsertError::CapacityFull)
+        ));
+
+        // Start router and exhaust /oauth/register from the same IP; /oauth/token refresh MUST still return 200.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}");
+        let state = ServerState {
+            runtime: Arc::new(Mutex::new(rt)),
+            oauth: Arc::new(Mutex::new(oauth_store)),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            oauth_register_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                2.0,
+                0.01,
+            ))),
+            oauth_authorize_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_AUTHORIZE_BURST,
+                OAUTH_AUTHORIZE_REFILL_PER_SEC,
+            ))),
+            oauth_token_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(
+                OAUTH_MAX_RATE_LIMIT_KEYS,
+                OAUTH_TOKEN_BURST,
+                OAUTH_TOKEN_REFILL_PER_SEC,
+            ))),
+            public_base_url: base.clone(),
+            oidc: None,
+            static_bearer_sha256: None,
+            space_enrollment_sha256: None,
+            allowed_redirect_uris: default_gemini_redirect_uris(),
+            insecure_no_auth: false,
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
+        for _ in 0..3 {
+            let _ = http
+                .post(format!("{base}/oauth/register"))
+                .header("x-forwarded-for", "198.51.100.7")
+                .json(&json!({ "redirect_uris": ["http://127.0.0.1/callback"] }))
+                .send()
+                .await?;
+        }
+        let reg_429 = http
+            .post(format!("{base}/oauth/register"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .json(&json!({ "redirect_uris": ["http://127.0.0.1/callback"] }))
+            .send()
+            .await?;
+        assert_eq!(
+            reg_429.status().as_u16(),
+            429,
+            "register burst must hit 429"
+        );
+
+        // Legitimate client refresh from the exact same IP MUST succeed with 200!
+        let tok_ok = http
+            .post(format!("{base}/oauth/token"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "grant_type=refresh_token&refresh_token={refresh_tok}&client_id={client_id}&client_secret={secret}"
+            ))
+            .send()
+            .await?;
+        assert_eq!(
+            tok_ok.status().as_u16(),
+            200,
+            "exhausting /oauth/register must NOT 429 /oauth/token refresh"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_eviction_protects_active_clients_and_reclaims_stale_confidential_clients()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let store = OAuthStore::open(&tmp.path().join("oauth.db"))?;
+        let now = unix_now();
+        let stale = now - PENDING_FLOW_TTL_SECS - 120;
+        let secret_hash = sha256_hex(b"secret");
+
+        // Active old client holding a live unexpired token MUST survive eviction.
+        store
+            .register_client(
+                "active-old-pub",
+                None,
+                &["http://127.0.0.1/callback".to_string()],
+                Some("ActivePub"),
+                false,
+                stale,
+            )
+            .map_err(|_| "register active-old-pub")?;
+        store.insert_token_pair(
+            &sha256_hex(b"active-access"),
+            &sha256_hex(b"active-refresh"),
+            "active-old-pub",
+            "owner",
+            "mcp",
+            now + 3600,
+            now + 7200,
+            now,
+        )?;
+
+        // Fill public cap with stale unused clients, then register 10 more public clients.
+        for i in 1..MAX_DYNAMIC_CLIENTS {
+            store
+                .register_client(
+                    &format!("stale-pub-{i}"),
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("StalePub"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register stale pub")?;
+        }
+        for i in 0..10 {
+            store
+                .register_client(
+                    &format!("new-pub-{i}"),
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("NewPub"),
+                    false,
+                    now,
+                )
+                .map_err(|_| "register new pub")?;
+        }
+        assert!(
+            store
+                .client_allows_redirect("active-old-pub", "http://127.0.0.1/callback")?
+                .is_some(),
+            "active client with unexpired token must NEVER be evicted"
+        );
+
+        // Fill remaining total cap with stale unused confidential clients, then register one more.
+        let current_total: i64 =
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        let remaining = MAX_TOTAL_OAUTH_CLIENTS.saturating_sub(usize::try_from(current_total)?);
+        for i in 0..remaining {
+            store
+                .register_client(
+                    &format!("stale-conf-{i}"),
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("StaleConf"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register stale conf")?;
+        }
+        assert!(
+            store
+                .register_client(
+                    "fresh-conf-after-evict",
+                    Some(&secret_hash),
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("FreshConf"),
+                    false,
+                    now,
+                )
+                .is_ok(),
+            "stale unused confidential clients must be reclaimed so registration is never locked out"
+        );
+        assert!(
+            store
+                .client_allows_redirect("active-old-pub", "http://127.0.0.1/callback")?
+                .is_some(),
+            "active client must still survive confidential eviction wave"
+        );
+        // R3-H1: A dynamic client spoofing client_name="static" MUST still be evictable,
+        // whereas a server-installed static client (is_static = 1) MUST survive eviction!
+        store.upsert_static_client(
+            "real-static-client",
+            &secret_hash,
+            &["http://127.0.0.1/callback".to_string()],
+            true,
+        )?;
+        let spoof_store = OAuthStore::open(&tmp.path().join("oauth-spoof.db"))?;
+        spoof_store.upsert_static_client(
+            "real-static-client",
+            &secret_hash,
+            &["http://127.0.0.1/callback".to_string()],
+            true,
+        )?;
+        for i in 0..MAX_DYNAMIC_CLIENTS {
+            spoof_store
+                .register_client(
+                    &format!("spoof-static-pub-{i}"),
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("static"),
+                    false,
+                    stale,
+                )
+                .map_err(|_| "register spoof static pub")?;
+        }
+        assert!(
+            spoof_store
+                .register_client(
+                    "after-spoof-static",
+                    None,
+                    &["http://127.0.0.1/callback".to_string()],
+                    Some("Legit"),
+                    false,
+                    now,
+                )
+                .is_ok(),
+            "dynamic clients spoofing client_name='static' must still evict via is_static=0"
+        );
+        assert!(
+            spoof_store
+                .client_allows_redirect("real-static-client", "http://127.0.0.1/callback")?
+                .is_some(),
+            "server-installed static client (is_static=1) must never be evicted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_caller_ip_uses_rightmost_non_loopback_only_from_loopback_peer() {
+        let loopback: SocketAddr = "127.0.0.1:41234".parse().expect("addr");
+        let external: SocketAddr = "198.51.100.42:41234".parse().expect("addr");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+        assert_eq!(extract_caller_ip(&hdrs, Some(external)), "198.51.100.42");
+
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9, 127.0.0.1"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+
+        // R3-L1: An unparseable rightmost entry must NOT fall back left to a spoofed client IP,
+        // while a valid ip:port proxy entry parses cleanly.
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9:54321"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "203.0.113.9");
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, not-an-ip"),
+        );
+        assert_eq!(extract_caller_ip(&hdrs, Some(loopback)), "127.0.0.1");
+        assert_eq!(extract_caller_ip(&hdrs, None), "direct");
     }
 }

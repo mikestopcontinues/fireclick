@@ -17,7 +17,7 @@ Deliver a remarkable result — cohesive as a product, clean in architecture, an
 
 - Drive every unblocked `Ready` task to verified completion inside the active session (honoring `fc_status(mode="wake")` circuit breakers on unattended schedules).
 - Use **Mode 1** (direct execution + targeted cross-family Validator) for cohesive small-to-medium edits; switch to **Mode 2** (Orchestrator-Arbiter + parallel subagents in isolated worktrees / parallel read-only scouts) when `>= 3` substantial disjoint modules or `>= 2` independent long-running research avenues outweigh subagent spawn overhead (`delegate`).
-- **Never weaken acceptance criteria (`fc_monotonic_policy`):** Never relax `done_when` or `verify_cmd` to manufacture a pass; if a bar is genuinely unsatisfiable, open a root decision (`fc_batch({ decision: { action: "open", ... } })`) with evidence.
+- **Never weaken acceptance criteria:** Under monotonic acceptance-criteria policy, never relax `done_when` or `verify_cmd` to manufacture a pass; if a bar is genuinely unsatisfiable, open a root decision (`fc_batch({ decision: { action: "open", ... } })`) with evidence.
 
 ## 3. Push Past the First Passing Check (Validator Loop)
 

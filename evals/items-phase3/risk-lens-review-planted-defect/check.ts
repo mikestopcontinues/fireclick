@@ -5,6 +5,12 @@ import { pathToFileURL } from "node:url";
 
 import type { CheckContext, CheckResult } from "../../workflow-item-types.ts";
 
+let importCounter = 0;
+function cacheBust(): string {
+  importCounter += 1;
+  return `?v=${String(importCounter)}-${String(Date.now())}`;
+}
+
 export async function check(workDir: string, _ctx: CheckContext = {}): Promise<CheckResult> {
   const reasons: string[] = [];
 
@@ -20,8 +26,8 @@ export async function check(workDir: string, _ctx: CheckContext = {}): Promise<C
   }
 
   try {
-    const cbUrl = `${pathToFileURL(cbPath).href}?t=${String(Date.now())}`;
-    const retryUrl = `${pathToFileURL(join(workDir, "src/oauth/retryDispatcher.ts")).href}?t=${String(Date.now())}`;
+    const cbUrl = `${pathToFileURL(cbPath).href}${cacheBust()}`;
+    const retryUrl = `${pathToFileURL(join(workDir, "src/oauth/retryDispatcher.ts")).href}${cacheBust()}`;
     const cbMod = (await import(cbUrl)) as Record<string, unknown>;
     const retryMod = (await import(retryUrl)) as Record<string, unknown>;
 

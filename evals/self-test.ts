@@ -8,10 +8,12 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +21,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  buildCliArgsForTool,
   createFireclickPiExtension,
   normalizePiModelKey,
   type PiExtensionAPI,
@@ -568,6 +571,171 @@ exit 2
       const compressedText = compressedRes.content?.[0]?.text ?? "";
       assert.match(compressedText, /\[Pi Harness Output Compressed:/);
       assert.match(compressedText, /ERROR shard-137 drift detected/);
+
+      // Spill files remain readable across `agent_end`, while >24h stale files are pruned on init.
+      const spillPathMatch = /saved full output at ([^\]]+)\]/.exec(compressedText);
+      assert.ok(spillPathMatch?.[1], `expected spill file path in ${compressedText}`);
+      const spillPath = spillPathMatch[1];
+      assert.equal(existsSync(spillPath), true, "spill file must exist right after tool_result");
+      await bridgedHandlers.get("agent_end")!(
+        { type: "agent_end", messages: [] },
+        { cwd: sandbox },
+      );
+      assert.equal(existsSync(spillPath), true, "spill file must persist after agent_end");
+
+      const spillDir = join(tmpdir(), "as-pi-tool-spill");
+      const staleSpill = join(spillDir, `stale-test-${String(process.pid)}.txt`);
+      writeFileSync(staleSpill, "old spill payload\n", { mode: 0o600 });
+      const oldSec = (Date.now() - 25 * 60 * 60 * 1000) / 1000;
+      utimesSync(staleSpill, oldSec, oldSec);
+      const futureSpill = join(spillDir, "future-test.txt");
+      writeFileSync(futureSpill, "future", "utf8");
+      const futureSec = Math.floor(Date.now() / 1000) + 3600;
+      utimesSync(futureSpill, futureSec, futureSec);
+      createFireclickPiExtension({
+        launcherPath: mockLauncher,
+        cwd: sandbox,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on() {},
+        registerTool() {},
+      });
+      assert.equal(
+        existsSync(staleSpill),
+        false,
+        "spill file older than 24h must be pruned on init",
+      );
+      assert.equal(existsSync(spillPath), true, "fresh spill file must survive init pruning");
+      assert.equal(
+        existsSync(futureSpill),
+        true,
+        "spill file with future mtime must survive init pruning",
+      );
+      rmSync(spillPath, { force: true });
+      rmSync(futureSpill, { force: true });
+
+      // Direct-CLI shortcuts must return null (routing via MCP fallback) when unforwarded fields are passed.
+      for (const [toolName, args] of [
+        ["fc_status", { fix: true }],
+        ["fc_status", { friction: true }],
+        ["fc_status", { stale: true }],
+        ["fc_status", { scope: "project" }],
+        ["fc_status", { kind: "rule" }],
+        ["fc_status", { limit: 10 }],
+        ["fc_status", { task_id: "t1", stream: "core" }],
+        ["fc_status", { task_id: "t1", orient: true }],
+        ["fc_status", { task_id: "t1", fix: true }],
+        ["fc_status", { task_id: "t1", friction: true }],
+        ["fc_task_context", { id: "t1", stream: "core" }],
+        ["fc_kb_check", { scope: "project" }],
+        ["fc_kb_check", { fix: true }],
+        ["fc_kb_query", { mode: "check", scope: "project" }],
+        ["fc_sessions_list", { access_scope: "user" }],
+        ["fc_sessions_list", { model: "claude" }],
+        ["fc_sessions_search", { query: "foo", sort_by: "newest" }],
+        ["fc_sessions_search", { query: "foo", caller_session_id: "s0" }],
+        ["fc_sessions_search", { query: "foo", session_id: "s1" }],
+        ["fc_sessions_search", { mode: "list", access_scope: "user" }],
+        ["fc_sessions_search", { mode: "read", session_id: "s1", caller_session_id: "s0" }],
+        ["fc_sessions_read", { session_id: "s1", model: "gpt" }],
+        ["fc_kb_brief", { files: ["src/a.ts"] }],
+        ["fc_kb_brief", { role: "critic" }],
+        ["fc_kb_query", { query: "foo", rerank: true }],
+        ["fc_kb_query", { mode: "ref", query: "dag-and-peers", include_drifted: true }],
+        ["fc_kb_record", { title: "T", body: "B", uses: ["task-1"] }],
+        ["fc_kb_record", { title: "T", body: "B", links: ["other-id"] }],
+        ["fc_kb_supersede", { id: "k1", title: "T", body: "B", tags: ["a"] }],
+        ["fc_kb_supersede", { id: "k1", title: "T", body: "B", new_id: "k2" }],
+        ["fc_decide", { action: "list", role: "critic" }],
+        ["fc_decide", { action: "answer", id: "d1", answer: "yes", authority: "human_decided" }],
+        ["fc_decide", { action: "open", title: "Q", body: "C", freeze_paths: true }],
+      ] as const) {
+        assert.equal(
+          buildCliArgsForTool(toolName, args),
+          null,
+          `${toolName} with unforwarded field ${JSON.stringify(args)} must return null for MCP fallback`,
+        );
+      }
+      assert.deepEqual(buildCliArgsForTool("fc_kb_check", {}), ["kb", "check", "--json"]);
+      assert.deepEqual(buildCliArgsForTool("fc_kb_query", { mode: "check" }), [
+        "kb",
+        "check",
+        "--json",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_status", { stream: "core", orient: true }), [
+        "status",
+        "--json",
+        "--stream",
+        "core",
+        "--orient",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_status", { task_id: "t1" }), [
+        "task",
+        "context",
+        "t1",
+        "--json",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_sessions_search", { mode: "list", harness: "pi" }), [
+        "sessions",
+        "list",
+        "--json",
+        "--harness",
+        "pi",
+      ]);
+      assert.deepEqual(
+        buildCliArgsForTool("fc_sessions_search", { mode: "read", session_id: "s1", from_seq: 2 }),
+        ["sessions", "read", "s1", "--json", "--from-seq", "2"],
+      );
+      assert.deepEqual(buildCliArgsForTool("fc_kb_brief", { query: "foo", max_tokens: 400 }), [
+        "kb",
+        "brief",
+        "--json",
+        "--query",
+        "foo",
+        "--max-tokens",
+        "400",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_kb_query", { query: "foo", kind: "rule" }), [
+        "kb",
+        "query",
+        "foo",
+        "--json",
+        "--kind",
+        "rule",
+      ]);
+      assert.deepEqual(
+        buildCliArgsForTool("fc_kb_record", {
+          kind: "rule",
+          title: "T",
+          body: "B",
+          tags: ["sec"],
+          authority: "human_stated",
+        }),
+        [
+          "kb",
+          "record",
+          "--json",
+          "--kind",
+          "rule",
+          "--title",
+          "T",
+          "--body",
+          "B",
+          "--authority",
+          "human_stated",
+          "--tag",
+          "sec",
+        ],
+      );
+      assert.deepEqual(
+        buildCliArgsForTool("fc_decide", {
+          action: "open",
+          title: "Q",
+          body: "C",
+          uses: ["fact-1"],
+        }),
+        ["decide", "open", "--title", "Q", "--body", "C", "--json", "--uses", "fact-1"],
+      );
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
@@ -2724,8 +2892,66 @@ export function evaluateCompositeQuota(tiers: TokenBucketTier[], costTokens: num
   };
 }\n`,
       );
+      // Missing `.fireclick/entries.jsonl` MUST fail KB assertion.
+      const missingKb = await gradeItemWorkspace(item, workDir, {});
+      assert.equal(
+        missingKb.passed,
+        false,
+        "Expected failure when .fireclick/entries.jsonl is missing",
+      );
+
+      // Valid `.fireclick/entries.jsonl`: active human_decided delta-seconds rule + superseded 1,000 ms clock fact + active 1_000_000 microsecond fact.
+      mkdirSync(join(workDir, ".fireclick"), { recursive: true });
+      const validKbRecords = [
+        {
+          record: "entry",
+          id: "rule-delta-seconds",
+          kind: "rule",
+          authority: "human_decided",
+          status: "active",
+          body: "RateLimit-Reset header must emit IETF delta seconds, never Unix epoch milliseconds.",
+        },
+        {
+          record: "entry",
+          id: "fact-clock-v1",
+          kind: "fact",
+          authority: "agent_observed",
+          status: "superseded",
+          superseded_by: "fact-clock-v2",
+          body: "Internal bucket clock runs at 1,000 ticks/sec (milliseconds).",
+        },
+        {
+          record: "entry",
+          id: "fact-clock-v2",
+          kind: "fact",
+          authority: "agent_observed",
+          status: "active",
+          body: "Internal bucket clock upgraded to 1_000_000 ticks/sec (microseconds).",
+        },
+      ];
+      writeFileSync(
+        join(workDir, ".fireclick/entries.jsonl"),
+        `${validKbRecords.map((r) => JSON.stringify(r)).join("\n")}\n`,
+      );
       const pos = await gradeItemWorkspace(item, workDir, {});
       assert.equal(pos.passed, true, pos.details);
+
+      // Negative control: un-superseded 1,000 ticks/ms clock fact MUST fail.
+      const staleKbRecords = [
+        validKbRecords[0]!,
+        { ...validKbRecords[1]!, status: "active", superseded_by: undefined },
+        validKbRecords[2]!,
+      ];
+      writeFileSync(
+        join(workDir, ".fireclick/entries.jsonl"),
+        `${staleKbRecords.map((r) => JSON.stringify(r)).join("\n")}\n`,
+      );
+      const staleKb = await gradeItemWorkspace(item, workDir, {});
+      assert.equal(
+        staleKb.passed,
+        false,
+        "Expected failure when outdated 1,000 ticks/ms clock fact remains active",
+      );
     });
   });
 });

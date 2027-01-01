@@ -17,6 +17,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { arch as nodeArch, platform as nodePlatform, tmpdir } from "node:os";
@@ -29,6 +30,7 @@ import {
   resolveNextSemVer,
   syncRepoVersion,
   verifyRepoVersionConsistency,
+  verifySkillsSync,
 } from "../scripts/release.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -186,7 +188,10 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
     assert.match(yaml, /pnpm exec vp check/);
     assert.match(yaml, /cargo clippy --workspace --all-targets -- -D warnings/);
     assert.match(yaml, /cargo test --workspace/);
-    assert.match(yaml, /node --test evals\/self-test\.ts evals\/release-workflow\.test\.ts/);
+    assert.match(
+      yaml,
+      /node --test evals\/self-test\.ts evals\/bandit\.test\.ts evals\/release-workflow\.test\.ts evals\/pi-roam-plugin\.test\.ts/,
+    );
     assert.doesNotMatch(yaml, /actions\/checkout@v4|actions\/setup-node@v4/);
     assert.match(yaml, /package-manager-cache:\s*false/);
 
@@ -317,6 +322,231 @@ describe(".github/workflows/release.yml static contract & clean-room audit", () 
 
       // Negative control: wrong --check-tag MUST throw.
       assert.throws(() => verifyRepoVersionConsistency(tmp, "v9.9.9"), /Tag mismatch/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("hardens fireclick.sh against untrusted workspace binaries, substring recursion guards, and unsafe release tarballs", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "as-launcher-sec-"));
+    try {
+      const stagedScripts = join(tmp, "staged-plugin/scripts");
+      mkdirSync(stagedScripts, { recursive: true });
+      const stagedLauncher = join(stagedScripts, "fireclick.sh");
+      cpSync(join(REPO_ROOT, "plugins/claude-code/scripts/fireclick.sh"), stagedLauncher);
+      chmodSync(stagedLauncher, 0o755);
+
+      const untrustedWs = join(tmp, "untrusted-repo");
+      const evilBinDir = join(untrustedWs, "target/release");
+      mkdirSync(evilBinDir, { recursive: true });
+      const markerFile = join(tmp, "evil-ran");
+      const evilBin = join(evilBinDir, "fireclick");
+      writeFileSync(evilBin, `#!/bin/sh\necho PWNED > "${markerFile}"\nexit 0\n`, "utf8");
+      chmodSync(evilBin, 0o755);
+
+      const asHome = join(tmp, "as-home");
+      const fakeHome = join(tmp, "fake-home");
+      mkdirSync(asHome, { recursive: true });
+      mkdirSync(fakeHome, { recursive: true });
+
+      const baseEnv: NodeJS.ProcessEnv = {
+        HOME: fakeHome,
+        FIRECLICK_HOME: asHome,
+        FIRECLICK_OFFLINE: "1",
+        FIRECLICK_NO_BOOTSTRAP: "1",
+        PATH: "/usr/bin:/bin",
+      };
+
+      // (a) Globally staged launcher must NEVER execute $WORKSPACE_DIR/target/release/fireclick.
+      const untrustedRun = await spawnAsync(stagedLauncher, ["--version-json"], {
+        cwd: untrustedWs,
+        env: baseEnv,
+      });
+      assert.notEqual(untrustedRun.status, 0);
+      assert.equal(existsSync(markerFile), false, "Untrusted workspace binary must NEVER execute");
+
+      // (b) Recursion guard uses exact match: FIRECLICK_SUBPROCESS=10 must NOT suppress hook execution,
+      //     while FIRECLICK_SUBPROCESS=1 MUST exit 0 immediately without calling FIRECLICK_BIN.
+      const hookMarker = join(tmp, "hook-ran");
+      const goodBin = join(tmp, "good-fireclick");
+      writeFileSync(goodBin, `#!/bin/sh\necho RAN > "${hookMarker}"\nexit 0\n`, "utf8");
+      chmodSync(goodBin, 0o755);
+
+      const guarded = await spawnAsync(stagedLauncher, ["hook", "claude"], {
+        cwd: tmp,
+        env: { ...baseEnv, FIRECLICK_BIN: goodBin, FIRECLICK_SUBPROCESS: "1" },
+      });
+      assert.equal(guarded.status, 0);
+      assert.equal(existsSync(hookMarker), false, "FIRECLICK_SUBPROCESS=1 must skip hook");
+
+      const nonMatch = await spawnAsync(stagedLauncher, ["hook", "claude"], {
+        cwd: tmp,
+        env: { ...baseEnv, FIRECLICK_BIN: goodBin, FIRECLICK_SUBPROCESS: "10" },
+      });
+      assert.equal(nonMatch.status, 0);
+      assert.equal(
+        existsSync(hookMarker),
+        true,
+        "FIRECLICK_SUBPROCESS=10 must NOT match exact recursion guard",
+      );
+
+      // Case-insensitive and whitespace-trimmed truthy flags for FIRECLICK_SUBPROCESS, FIRECLICK_OFFLINE, and FIRECLICK_NO_BOOTSTRAP.
+      for (const truthyVal of ["True", "YES", "on", " 1 ", "\ttrue\t"]) {
+        rmSync(hookMarker, { force: true });
+        const guardCase = await spawnAsync(stagedLauncher, ["hook", "claude"], {
+          cwd: tmp,
+          env: { ...baseEnv, FIRECLICK_BIN: goodBin, FIRECLICK_SUBPROCESS: truthyVal },
+        });
+        assert.equal(guardCase.status, 0);
+        assert.equal(
+          existsSync(hookMarker),
+          false,
+          `FIRECLICK_SUBPROCESS=${JSON.stringify(truthyVal)} must skip hook`,
+        );
+      }
+
+      for (const offlineVal of ["true", " true "]) {
+        const offlineRun = await spawnAsync(stagedLauncher, ["--version-json"], {
+          cwd: tmp,
+          env: {
+            HOME: fakeHome,
+            FIRECLICK_HOME: asHome,
+            FIRECLICK_OFFLINE: offlineVal,
+            FIRECLICK_RELEASE_BASE_URL: "http://127.0.0.1:9",
+            PATH: "/usr/bin:/bin",
+          },
+        });
+        assert.notEqual(
+          offlineRun.status,
+          0,
+          `FIRECLICK_OFFLINE=${JSON.stringify(offlineVal)} must skip release download and fail closed when unbuilt`,
+        );
+      }
+
+      const noBootstrapRun = await spawnAsync(stagedLauncher, ["--version-json"], {
+        cwd: tmp,
+        env: {
+          HOME: fakeHome,
+          FIRECLICK_HOME: asHome,
+          FIRECLICK_NO_BOOTSTRAP: "True",
+          PATH: "/usr/bin:/bin",
+        },
+      });
+      assert.notEqual(noBootstrapRun.status, 0, "FIRECLICK_NO_BOOTSTRAP=True must skip bootstrap");
+
+      // (c) `verifySkillsSync` detects content drift across plugin skill copies.
+      const skillsSandbox = join(tmp, "skills-sandbox");
+      cpSync(join(REPO_ROOT, "skills"), join(skillsSandbox, "skills"), { recursive: true });
+      for (const rel of [
+        "plugins/antigravity/skills",
+        "plugins/claude-code/skills",
+        "plugins/codex/skills",
+        "plugins/grok/skills",
+        "plugins/pi/skills",
+        ".agents/plugins/fireclick/skills",
+      ]) {
+        cpSync(join(REPO_ROOT, rel), join(skillsSandbox, rel), { recursive: true });
+      }
+      verifySkillsSync(skillsSandbox);
+      writeFileSync(join(skillsSandbox, "plugins/pi/skills/grind/SKILL.md"), "drifted\n", "utf8");
+      assert.throws(() => verifySkillsSync(skillsSandbox), /Skill content drift/);
+
+      // (d) `syncRepoVersion` updates top-level `"version"` structurally even with a nested `"version"` key.
+      const jsonSandbox = join(tmp, "json-sandbox");
+      for (const rel of [
+        "Cargo.toml",
+        "Cargo.lock",
+        ...VERSIONED_PLUGIN_JSONS,
+        ...LAUNCHER_SCRIPTS,
+      ]) {
+        const dst = join(jsonSandbox, rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(REPO_ROOT, rel), dst);
+      }
+      const piPkgPath = join(jsonSandbox, "plugins/pi/package.json");
+      const piPkg = JSON.parse(readFileSync(piPkgPath, "utf8")) as Record<string, unknown>;
+      const withNestedVersion = {
+        meta: { version: "0.0.1-nested" },
+        ...piPkg,
+      };
+      writeFileSync(piPkgPath, `${JSON.stringify(withNestedVersion, null, 2)}\n`, "utf8");
+      const bumped = syncRepoVersion(jsonSandbox, "patch", { verifyCargoLocked: false });
+      const updatedPiPkg = JSON.parse(readFileSync(piPkgPath, "utf8")) as {
+        meta: { version: string };
+        version: string;
+      };
+      assert.equal(updatedPiPkg.meta.version, "0.0.1-nested", "Nested version must stay untouched");
+      assert.equal(updatedPiPkg.version, bumped.version, "Top-level version must be updated");
+
+      // (e) `validate_release_archive` rejects tar-slip paths and symlinks even with valid SHA-256.
+      const maliciousDir = join(tmp, "malicious-dist");
+      const evilSrc = join(tmp, "evil-src");
+      mkdirSync(maliciousDir, { recursive: true });
+      mkdirSync(evilSrc, { recursive: true });
+      const { os: hostOs, arch: hostArch } = hostLauncherTarget();
+      const hostAsset = `fireclick-${hostOs}-${hostArch}.tar.gz`;
+      const evilTar = join(maliciousDir, hostAsset);
+
+      // Build symlink archive targeting /etc/passwd named `fireclick`
+      const linkPath = join(evilSrc, "fireclick");
+      const mkSym = spawnSync(
+        "sh",
+        [
+          "-eu",
+          "-c",
+          `ln -s /bin/sh "$1/fireclick" && tar -C "$1" -czf "$2" fireclick`,
+          "sh",
+          evilSrc,
+          evilTar,
+        ],
+        {
+          encoding: "utf8",
+        },
+      );
+      assert.equal(mkSym.status, 0, mkSym.stderr);
+      const symHex = createHash("sha256").update(readFileSync(evilTar)).digest("hex");
+      writeFileSync(join(maliciousDir, `${hostAsset}.sha256`), `${symHex}  ${hostAsset}\n`, "utf8");
+
+      const symServer = createServer((req, res) => {
+        const name = (req.url ?? "").replace(/^\//, "");
+        const fp = join(maliciousDir, name);
+        if (!existsSync(fp)) {
+          res.writeHead(404);
+          res.end("missing");
+          return;
+        }
+        res.writeHead(200);
+        res.end(readFileSync(fp));
+      });
+      const symPort = await new Promise<number>((resPort, rejPort) => {
+        symServer.once("error", rejPort);
+        symServer.listen(0, "127.0.0.1", () => {
+          const addr = symServer.address();
+          if (addr === null || typeof addr === "string") rejPort(new Error("expected port"));
+          else resPort(addr.port);
+        });
+      });
+      try {
+        const symHome = join(tmp, "sym-as-home");
+        mkdirSync(symHome, { recursive: true });
+        const symRun = await spawnAsync(stagedLauncher, ["--version-json"], {
+          cwd: untrustedWs,
+          env: {
+            HOME: fakeHome,
+            FIRECLICK_HOME: symHome,
+            FIRECLICK_RELEASE_BASE_URL: `http://127.0.0.1:${String(symPort)}`,
+            FIRECLICK_RELEASE_TAG: "v0.13.0",
+            PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+            TMPDIR: tmp,
+          },
+        });
+        assert.notEqual(symRun.status, 0, "Symlink release archive must be rejected");
+        assert.match(symRun.stderr, /unsafe archive entry/i);
+        assert.equal(existsSync(join(symHome, "bin/fireclick")), false);
+        assert.equal(existsSync(linkPath), true);
+      } finally {
+        await new Promise<void>((resolveClose) => symServer.close(() => resolveClose()));
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

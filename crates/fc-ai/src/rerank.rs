@@ -189,6 +189,7 @@ fn download_file_atomic(
     let tmp_path = dir.join(tmp_name);
 
     let result = (|| -> Result<(), AiError> {
+        const MAX_MODEL_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
         let req = client.get(url);
         let bytes: Vec<u8> = block_on_io(async move {
             let resp = req
@@ -196,11 +197,9 @@ fn download_file_atomic(
                 .await
                 .and_then(reqwest::Response::error_for_status)
                 .map_err(|e| redact_url_secrets(&e.to_string()))?;
-            let data = resp
-                .bytes()
+            crate::http::read_response_bytes_limited(resp, MAX_MODEL_DOWNLOAD_BYTES)
                 .await
-                .map_err(|e| redact_url_secrets(&e.to_string()))?;
-            Ok::<Vec<u8>, String>(data.to_vec())
+                .map_err(|e| redact_url_secrets(&e))
         })
         .map_err(AiError::Http)?;
 
@@ -975,6 +974,11 @@ fn self_attention_multihead(
                         vvexpf(row.as_mut_ptr(), row.as_ptr(), std::ptr::from_ref(&sl_i32));
                     }
                     let sum_exp: f32 = row.iter().sum();
+                    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+                        return Err(AiError::InvalidResponse(
+                            "non-finite or non-positive softmax denominator".into(),
+                        ));
+                    }
                     let inv_sum = 1.0 / sum_exp;
                     for s in row.iter_mut() {
                         *s *= inv_sum;
@@ -1037,6 +1041,11 @@ fn self_attention_multihead(
                         *s = (*s - max_s).exp();
                         sum_exp += *s;
                     }
+                    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+                        return Err(AiError::InvalidResponse(
+                            "non-finite or non-positive softmax denominator".into(),
+                        ));
+                    }
                     let inv_sum = 1.0 / sum_exp;
                     let out_slice = &mut ctx_buf
                         [(s_start + qi) * h + hd_off..(s_start + qi) * h + hd_off + head_dim];
@@ -1069,10 +1078,33 @@ fn linear_nt(
     if m == 0 {
         return Ok(());
     }
-    assert_eq!(x.len(), m * k);
-    assert_eq!(w.len(), n * k);
-    assert_eq!(bias.len(), n);
-    assert_eq!(out.len(), m * n);
+    if x.len() != m * k {
+        return Err(AiError::InvalidResponse(format!(
+            "linear_nt x length mismatch: got {}, expected {}",
+            x.len(),
+            m * k
+        )));
+    }
+    if w.len() != n * k {
+        return Err(AiError::InvalidResponse(format!(
+            "linear_nt w length mismatch: got {}, expected {}",
+            w.len(),
+            n * k
+        )));
+    }
+    if bias.len() != n {
+        return Err(AiError::InvalidResponse(format!(
+            "linear_nt bias length mismatch: got {}, expected {n}",
+            bias.len()
+        )));
+    }
+    if out.len() != m * n {
+        return Err(AiError::InvalidResponse(format!(
+            "linear_nt out length mismatch: got {}, expected {}",
+            out.len(),
+            m * n
+        )));
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -1253,9 +1285,10 @@ impl CandleCrossEncoderReranker {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        let layers = self.bind_layers()?;
         let mut out = Vec::with_capacity(pairs.len());
         for chunk in pairs.chunks(RERANK_BATCH_CHUNK_SIZE) {
-            let mut chunk_logits = self.logits_chunk(chunk)?;
+            let mut chunk_logits = self.logits_chunk(chunk, &layers)?;
             out.append(&mut chunk_logits);
         }
         Ok(out)
@@ -1349,7 +1382,11 @@ impl CandleCrossEncoderReranker {
         Ok(layers)
     }
 
-    fn logits_chunk(&self, chunk: &[(&str, &str)]) -> Result<Vec<f32>, AiError> {
+    fn logits_chunk(
+        &self,
+        chunk: &[(&str, &str)],
+        layers: &[LayerWeights<'_>],
+    ) -> Result<Vec<f32>, AiError> {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
@@ -1375,18 +1412,38 @@ impl CandleCrossEncoderReranker {
         }
 
         // Gather word + position + token_type(0) embeddings directly from mmap without touching the 768MB table!
-        let word_emb_bytes = self
+        let word_emb_view = self
             .weights_mmap
-            .get("roberta.embeddings.word_embeddings.weight")?
-            .data();
-        let pos_emb_bytes = self
+            .get("roberta.embeddings.word_embeddings.weight")?;
+        if word_emb_view.dtype() != candle_core::DType::F32.into() {
+            return Err(AiError::InvalidResponse(format!(
+                "expected F32 dtype for word_embeddings, got {:?}",
+                word_emb_view.dtype()
+            )));
+        }
+        let word_emb_bytes = word_emb_view.data();
+
+        let pos_emb_view = self
             .weights_mmap
-            .get("roberta.embeddings.position_embeddings.weight")?
-            .data();
-        let type_emb_bytes = self
+            .get("roberta.embeddings.position_embeddings.weight")?;
+        if pos_emb_view.dtype() != candle_core::DType::F32.into() {
+            return Err(AiError::InvalidResponse(format!(
+                "expected F32 dtype for position_embeddings, got {:?}",
+                pos_emb_view.dtype()
+            )));
+        }
+        let pos_emb_bytes = pos_emb_view.data();
+
+        let type_emb_view = self
             .weights_mmap
-            .get("roberta.embeddings.token_type_embeddings.weight")?
-            .data();
+            .get("roberta.embeddings.token_type_embeddings.weight")?;
+        if type_emb_view.dtype() != candle_core::DType::F32.into() {
+            return Err(AiError::InvalidResponse(format!(
+                "expected F32 dtype for token_type_embeddings, got {:?}",
+                type_emb_view.dtype()
+            )));
+        }
+        let type_emb_bytes = type_emb_view.data();
         let emb_ln_w =
             view_f32_tensor(&self.weights_mmap, "roberta.embeddings.LayerNorm.weight", h)?;
         let emb_ln_b = view_f32_tensor(&self.weights_mmap, "roberta.embeddings.LayerNorm.bias", h)?;
@@ -1414,7 +1471,6 @@ impl CandleCrossEncoderReranker {
             eps,
         );
 
-        let layers = self.bind_layers()?;
         if layers.is_empty() {
             // Degenerate 0-layer case: classify directly from CLS embeddings.
             let mut cls_only = vec![0.0_f32; batch_size * h];
@@ -1598,6 +1654,11 @@ impl CandleCrossEncoderReranker {
                         for s in &mut scores_scratch {
                             *s = (*s - max_s).exp();
                             sum_exp += *s;
+                        }
+                        if sum_exp <= 0.0 || !sum_exp.is_finite() {
+                            return Err(AiError::InvalidResponse(
+                                "non-finite or non-positive CLS softmax denominator".into(),
+                            ));
                         }
                         let inv_sum = 1.0 / sum_exp;
                         let out_slice = &mut cls_ctx[b * h + hd_off..b * h + hd_off + head_dim];

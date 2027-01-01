@@ -584,7 +584,6 @@ pub fn compute_roots_fingerprint(roots: &[(PathBuf, SkillSourceKind)]) -> String
 
 fn scan_skill_entries(roots: &[(PathBuf, SkillSourceKind)]) -> (usize, Vec<ScannedSkillEntry>) {
     let mut scanned_dirs = 0usize;
-    let mut seen_names: BTreeSet<String> = BTreeSet::new();
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
@@ -625,7 +624,6 @@ fn scan_skill_entries(roots: &[(PathBuf, SkillSourceKind)]) -> (usize, Vec<Scann
             if !meta.is_file() || meta.len() > MAX_SKILL_FILE_BYTES {
                 continue;
             }
-            let name_key = dir_name.to_ascii_lowercase();
             // Fast path: when neither the skill directory nor SKILL.md is a symlink, joining onto
             // the already-canonicalized root avoids per-entry `canonicalize()` lstat walks.
             let canonical_pb = if entry_is_symlink || skill_is_symlink {
@@ -634,7 +632,9 @@ fn scan_skill_entries(roots: &[(PathBuf, SkillSourceKind)]) -> (usize, Vec<Scann
                 canonical_root.join(&dir_name).join("SKILL.md")
             };
             let canonical_path = canonical_pb.display().to_string();
-            if !seen_names.insert(name_key) || !seen_paths.insert(canonical_path.clone()) {
+            // Deduplicate only by canonical file path here; distinct skills sharing a folder
+            // basename are resolved by declared frontmatter `name_lower` during sync publication.
+            if !seen_paths.insert(canonical_path.clone()) {
                 continue;
             }
             let (mtime_secs, mtime_nanos) = system_time_parts(meta.modified().ok());
@@ -954,6 +954,20 @@ impl SkillCatalogStore {
         let now = next_timestamp_rfc3339();
 
         for item in &scanned {
+            if !force_watermark
+                && let Some((fp, src, root, _hash, name_lower)) =
+                    existing_meta.get(&item.canonical_path)
+                && fp == &item.stat_fingerprint
+                && src == item.source_kind.as_str()
+                && root == &item.catalog_root
+            {
+                if !seen_effective_names.insert(name_lower.clone()) {
+                    stale_paths.push(item.canonical_path.clone());
+                    continue;
+                }
+                unchanged_skills += 1;
+                continue;
+            }
             let Ok(raw) = fs::read_to_string(&item.skill_md_path) else {
                 unreadable_skills += 1;
                 // Invalidate any previously indexed stale record when a skill becomes
@@ -1627,7 +1641,11 @@ impl SkillCatalogStore {
         let mut fts_bodies: HashMap<String, String> = HashMap::new();
         let fts_tokens = fts_sanitize_tokens(trimmed_q);
         if !fts_tokens.is_empty() {
-            let fts_query = fts_tokens.join(" OR ");
+            let fts_query = fts_tokens
+                .iter()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(" OR ");
             let mut stmt = self.conn.prepare(
                 "SELECT f.canonical_path,
                         bm25(skill_catalog_fts, 6.0, 3.0, 2.5, 1.0) AS rank_score,

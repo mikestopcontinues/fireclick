@@ -26,6 +26,7 @@ fn run_cli(
         .current_dir(cwd)
         .args(args)
         .env("FIRECLICK_HOME", fc_home)
+        .env("HOME", fc_home)
         .env("FIRECLICK_DETERMINISTIC_AI", "1")
         .env("FIRECLICK_OFFLINE", "1")
         .env_remove("FIRECLICK_SUBPROCESS")

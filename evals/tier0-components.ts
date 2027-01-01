@@ -153,8 +153,6 @@ function runBin(
     ...envOverrides,
   };
   delete env["FIRECLICK_SUBPROCESS"];
-  delete env["FABRIKIT_KB_SUBPROCESS"];
-  delete env["FABRIKIT_PI_KB_SUBPROCESS"];
 
   const res = spawnSync(binPath, args, {
     cwd,

@@ -29,6 +29,7 @@ fn run_cli(
     cmd.current_dir(cwd)
         .args(args)
         .env("FIRECLICK_HOME", fc_home)
+        .env("HOME", fc_home)
         .env("FIRECLICK_OFFLINE", "1")
         .env("FIRECLICK_EMBED_PROVIDER", "deterministic")
         .env("FIRECLICK_LLM_MODE", "off")
@@ -7074,4 +7075,305 @@ fn round5_remote_edit_local_read_isolation_persistent_mcp_mount_replacement_and_
     let _ = srv_y.kill();
     let _ = srv_y.wait();
     body_res
+}
+
+#[test]
+fn docs_read_rejects_excluded_dirs_and_symlinks_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fc_home_dir = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    init_git_repo(&ws)?;
+    fs::create_dir_all(ws.join(".fireclick"))?;
+    fs::create_dir_all(ws.join("notes"))?;
+    fs::create_dir_all(ws.join("private"))?;
+    fs::write(
+        ws.join(".fireclick/config.toml"),
+        r#"layers = ["knowledge", "tasks"]
+
+[docs]
+enabled = true
+exclude_dirs = ["private"]
+
+[embeddings]
+provider = "deterministic"
+
+[llm]
+mode = "off"
+"#,
+    )?;
+    fs::write(ws.join("notes/public.md"), "# Public\n\nAllowed content.\n")?;
+    fs::write(
+        ws.join("private/secret.md"),
+        "# Secret\n\nForbidden content.\n",
+    )?;
+    git_commit_all(&ws, "seed docs")?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.join(".git/HEAD"), ws.join("notes/link-to-git.md"))?;
+        std::os::unix::fs::symlink(
+            ws.join("private/secret.md"),
+            ws.join("notes/link-to-private.md"),
+        )?;
+        std::os::unix::fs::symlink(ws.join("private"), ws.join("notes/link-dir"))?;
+    }
+
+    let fc_home = FireclickHome::from_path(&fc_home_dir);
+    let mut rt = AppRuntime::open_for_home(&ws, fc_home)?;
+    let _ = rt.docs_index_command(false, false)?;
+
+    // 1. Direct SkillOp::DocsRead via execute_local_op.
+    let ok_out = fireclick_cli::backend::execute_local_op(
+        &mut rt,
+        &fireclick_cli::backend::ExecutionContext::agent(),
+        fireclick_cli::ops::SkillOp::DocsRead {
+            path: "notes/public.md".to_string(),
+            heading: None,
+            max_chars: None,
+        },
+    )?;
+    let ok_json = serde_json::to_value(ok_out)?;
+    assert!(
+        ok_json.to_string().contains("Allowed content."),
+        "public note must be readable: {ok_json}"
+    );
+
+    let mut forbidden_paths = vec!["private/secret.md"];
+    #[cfg(unix)]
+    {
+        forbidden_paths.extend([
+            "notes/link-to-git.md",
+            "notes/link-to-private.md",
+            "notes/link-dir/secret.md",
+        ]);
+    }
+    for bad in &forbidden_paths {
+        let err = fireclick_cli::backend::execute_local_op(
+            &mut rt,
+            &fireclick_cli::backend::ExecutionContext::agent(),
+            fireclick_cli::ops::SkillOp::DocsRead {
+                path: (*bad).to_string(),
+                heading: None,
+                max_chars: None,
+            },
+        )
+        .expect_err("excluded or symlinked doc path must be rejected");
+        assert!(
+            !err.to_string().contains("Allowed content."),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    // 2. Also verify through live `/mcp` `fc_docs_read` over HTTP.
+    let mut srv = Command::new(bin_path())
+        .current_dir(&ws)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "http://127.0.0.1:18799",
+            "--insecure-no-auth",
+        ])
+        .env("FIRECLICK_HOME", &fc_home_dir)
+        .env("HOME", &fc_home_dir)
+        .env("FIRECLICK_OFFLINE", "1")
+        .env("FIRECLICK_EMBED_PROVIDER", "deterministic")
+        .env("FIRECLICK_LLM_MODE", "off")
+        .env("FIRECLICK_NO_KEYCHAIN", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::BufRead as _;
+        let stderr = srv.stderr.take().ok_or("missing stderr")?;
+        let mut line = String::new();
+        let mut br = std::io::BufReader::new(stderr);
+        let addr = loop {
+            line.clear();
+            if br.read_line(&mut line)? == 0 {
+                return Err("serve exited before printing listen addr".into());
+            }
+            if let Some(rest) = line.split("listening on http://").nth(1)
+                && let Some(a) = rest.split_whitespace().next()
+            {
+                break a.to_string();
+            }
+        };
+        let url = format!("http://{addr}/mcp");
+        let client = fc_ai::build_http_client(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
+        );
+        fc_ai::block_on_io(async {
+            for bad in &forbidden_paths {
+                let resp = client
+                    .post(&url)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "fc_docs_read",
+                            "arguments": { "path": bad }
+                        }
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let is_err = body["result"]["isError"].as_bool().unwrap_or(false)
+                    || body.get("error").is_some();
+                assert!(is_err, "/mcp fc_docs_read MUST reject {bad}, got: {body}");
+            }
+            Ok::<(), String>(())
+        })?;
+        Ok(())
+    })();
+
+    let _ = srv.kill();
+    let _ = srv.wait();
+    res
+}
+
+#[test]
+fn serve_space_code_kills_hung_js_subprocess_and_keeps_serving()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let ws = tmp.path().join("ws");
+    let fc_home_dir = tmp.path().join("home");
+    init_git_repo(&ws)?;
+    fs::create_dir_all(ws.join(".fireclick"))?;
+    fs::create_dir_all(&fc_home_dir)?;
+    fs::write(
+        ws.join(".fireclick/config.toml"),
+        "layers = [\"knowledge\", \"tasks\"]\n\n[embeddings]\nprovider = \"deterministic\"\n\n[llm]\nmode = \"off\"\n",
+    )?;
+    git_commit_all(&ws, "init sandbox ws")?;
+
+    let mut srv = Command::new(bin_path())
+        .current_dir(&ws)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "http://127.0.0.1:18801",
+            "--insecure-no-auth",
+        ])
+        .env("FIRECLICK_HOME", &fc_home_dir)
+        .env("HOME", &fc_home_dir)
+        .env("FIRECLICK_OFFLINE", "1")
+        .env("FIRECLICK_EMBED_PROVIDER", "deterministic")
+        .env("FIRECLICK_LLM_MODE", "off")
+        .env("FIRECLICK_NO_KEYCHAIN", "1")
+        .env("FIRECLICK_CODE_TIMEOUT_MS", "500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::BufRead as _;
+        let stderr = srv.stderr.take().ok_or("missing stderr")?;
+        let mut line = String::new();
+        let mut seen = String::new();
+        let mut br = std::io::BufReader::new(stderr);
+        let addr = loop {
+            line.clear();
+            if br.read_line(&mut line)? == 0 {
+                return Err(
+                    format!("serve exited before printing listen addr; stderr: {seen}").into(),
+                );
+            }
+            seen.push_str(&line);
+            if let Some(rest) = line.split("listening on http://").nth(1)
+                && let Some(a) = rest.split_whitespace().next()
+            {
+                break a.to_string();
+            }
+        };
+        let space_url = format!("http://{addr}/v1/space");
+        let mcp_url = format!("http://{addr}/mcp");
+        let client = fc_ai::build_http_client(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(10),
+        );
+        fc_ai::block_on_io(async {
+            let started = std::time::Instant::now();
+            let attack = "const a = Array(5000).fill(0); a.forEach(() => a.forEach(() => a.forEach(() => 0)));";
+            let attack_resp = client
+                .post(&space_url)
+                .json(&json!({
+                    "op": { "op": "code", "code": attack }
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let elapsed = started.elapsed();
+            let attack_body: Value = attack_resp.json().await.map_err(|e| e.to_string())?;
+            assert_eq!(
+                attack_body["ok"],
+                json!(false),
+                "cubic forEach attack must fail cleanly: {attack_body}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "sandbox termination took too long: {elapsed:?} (body: {attack_body})"
+            );
+
+            // Server MUST immediately serve normal /v1/space fc_status and /mcp right after.
+            let status_resp = client
+                .post(&space_url)
+                .json(&json!({
+                    "op": {
+                        "op": "status",
+                        "stream": null,
+                        "orient": false,
+                        "task_id": null,
+                        "mode": null,
+                        "scan_dir": null,
+                        "stall_hours": null,
+                        "live": false,
+                        "all": false,
+                        "fix": false,
+                        "session_id": null,
+                        "remotes": []
+                    }
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status_body: Value = status_resp.json().await.map_err(|e| e.to_string())?;
+            assert_eq!(
+                status_body["ok"],
+                json!(true),
+                "/v1/space status must succeed immediately after sandbox kill: {status_body}"
+            );
+
+            let mcp_resp = client
+                .post(&mcp_url)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "ping"
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mcp_body: Value = mcp_resp.json().await.map_err(|e| e.to_string())?;
+            assert_eq!(
+                mcp_body["result"],
+                json!({}),
+                "/mcp ping must succeed immediately after sandbox kill: {mcp_body}"
+            );
+            Ok::<(), String>(())
+        })?;
+        Ok(())
+    })();
+
+    let _ = srv.kill();
+    let _ = srv.wait();
+    res
 }
