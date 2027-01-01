@@ -1523,14 +1523,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       ];
       const sessionsDbPath = findSessionsDb();
       const origMode = statSync(sessionsDbPath).mode;
+      const setSessionsDbReadOnly = (readOnly: boolean): void => {
+        const mode = readOnly ? 0o444 : origMode;
+        for (const suffix of ["", "-wal", "-shm"]) {
+          try {
+            chmodSync(`${sessionsDbPath}${suffix}`, mode);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+        }
+      };
       let toggleReadOnlyBeforePage2 = true;
       const threePageApi: RoamRunEndApiLike<undefined> = {
         conversationId: "conv-ordered",
         entries: async (_query, _limit, cursor) => {
           const idx = cursor !== undefined ? Number(cursor) : 0;
-          // After page 1 has been committed, make `sessions.db` read-only right before page 2 flushes!
+          // After page 1 has been committed, make `sessions.db` (+ WAL sidecars) read-only right before page 2 flushes!
           if (toggleReadOnlyBeforePage2 && idx === 2) {
-            chmodSync(sessionsDbPath, 0o444);
+            setSessionsDbReadOnly(true);
           }
           return {
             items: orderedEntries.slice(idx, idx + 1),
@@ -1548,7 +1558,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           undefined,
         );
       } finally {
-        chmodSync(sessionsDbPath, origMode);
+        setSessionsDbReadOnly(false);
       }
       const failPhaseRuns = observedLiveRuns.slice(runsBeforeDbFail);
       assert.equal(

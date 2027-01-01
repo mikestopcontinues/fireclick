@@ -1679,12 +1679,22 @@ fn stop_validation_gate_rejects_research_pass_for_code_diff() {
     {
         use std::os::unix::fs::PermissionsExt;
         let db_path = rt.config.workspace.sessions_db_path.clone();
+        let wal_path = db_path.with_extension("db-wal");
+        let shm_path = db_path.with_extension("db-shm");
         let orig_mode = fs::metadata(&db_path)
             .expect("db stat")
             .permissions()
             .mode();
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444))
-            .expect("chmod 444 for block+fail");
+        let set_wal_ro = |ro: bool| {
+            let mode = if ro { 0o444 } else { orig_mode };
+            for p in [&db_path, &wal_path, &shm_path] {
+                if p.exists() {
+                    fs::set_permissions(p, fs::Permissions::from_mode(mode))
+                        .expect("chmod sessions db/wal/shm");
+                }
+            }
+        };
+        set_wal_ro(true);
         let mut rt_ro =
             AppRuntime::open_for_home(&repo, fc_core::FireclickHome::from_path(&fc_home_dir))
                 .expect("open ro runtime for block");
@@ -1758,8 +1768,7 @@ fn stop_validation_gate_rejects_research_pass_for_code_diff() {
             false,
         )
         .expect("transcript failure must return ack json");
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode))
-            .expect("restore db perms after block+transcript test");
+        set_wal_ro(false);
         assert!(
             transcript_fail.contains("\"failed\""),
             "local transcript SQLite error must report failed ack, never committed: {transcript_fail}"
@@ -3777,11 +3786,13 @@ fn stop_auto_capture_never_overwrites_or_reopens_answered_human_decided_decision
         use std::os::unix::fs::PermissionsExt;
         let db_path = rt.config.workspace.sessions_db_path.clone();
         let wal_path = db_path.with_extension("db-wal");
+        let shm_path = db_path.with_extension("db-shm");
         let orig_mode = fs::metadata(&db_path)
             .expect("db stat")
             .permissions()
             .mode();
         let orig_wal_mode = fs::metadata(&wal_path).ok().map(|m| m.permissions().mode());
+        let orig_shm_mode = fs::metadata(&shm_path).ok().map(|m| m.permissions().mode());
         let set_ro = |ro: bool| {
             let mode = if ro { 0o444 } else { orig_mode };
             fs::set_permissions(&db_path, fs::Permissions::from_mode(mode))
@@ -3794,6 +3805,15 @@ fn stop_auto_capture_never_overwrites_or_reopens_answered_human_decided_decision
                 };
                 fs::set_permissions(&wal_path, fs::Permissions::from_mode(wmode))
                     .expect("chmod sessions.db-wal");
+            }
+            if shm_path.exists() {
+                let smode = if ro {
+                    0o444
+                } else {
+                    orig_shm_mode.unwrap_or(0o644)
+                };
+                fs::set_permissions(&shm_path, fs::Permissions::from_mode(smode))
+                    .expect("chmod sessions.db-shm");
             }
         };
         // Open a fresh AppRuntime after setting sessions.db (+ -wal) read-only so SQLite write fails.
