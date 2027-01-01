@@ -166,6 +166,7 @@ fn download_file_atomic(
     let tmp_path = dir.join(tmp_name);
 
     let result = (|| -> Result<(), AiError> {
+        const MAX_MODEL_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
         let req = client.get(url);
         let bytes: Vec<u8> = block_on_io(async move {
             let resp = req
@@ -173,11 +174,9 @@ fn download_file_atomic(
                 .await
                 .and_then(reqwest::Response::error_for_status)
                 .map_err(|e| redact_url_secrets(&e.to_string()))?;
-            let data = resp
-                .bytes()
+            crate::http::read_response_bytes_limited(resp, MAX_MODEL_DOWNLOAD_BYTES)
                 .await
-                .map_err(|e| redact_url_secrets(&e.to_string()))?;
-            Ok::<Vec<u8>, String>(data.to_vec())
+                .map_err(|e| redact_url_secrets(&e))
         })
         .map_err(AiError::Http)?;
 

@@ -448,35 +448,6 @@ pub fn redact_turns(turns: &[TurnInput]) -> Vec<TurnInput> {
     turns.iter().map(redact_turn_input).collect()
 }
 
-struct ImmediateTx<'a> {
-    conn: &'a Connection,
-    committed: bool,
-}
-
-impl<'a> ImmediateTx<'a> {
-    fn begin(conn: &'a Connection) -> CoreResult<Self> {
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        Ok(Self {
-            conn,
-            committed: false,
-        })
-    }
-
-    fn commit(mut self) -> CoreResult<()> {
-        self.conn.execute_batch("COMMIT;")?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for ImmediateTx<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK;");
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineStopCommitMode {
     /// Append all incoming turns after the current stored count.
@@ -717,7 +688,7 @@ impl SessionArchive {
                 after_snapshot();
             }
 
-            let tx = ImmediateTx::begin(&self.conn)?;
+            let tx = self.conn.immediate_transaction()?;
             // R4-H5: Revalidate authoritative cursor & turn count INSIDE `BEGIN IMMEDIATE`.
             let live_cursor = self.get_tail_cursor(&meta.session_id, transcript_path)?;
             let live_existing = self.session_turn_count(&meta.session_id)?;
@@ -985,7 +956,7 @@ impl SessionArchive {
         let session_id = meta.session_id.clone();
         let harness = meta.harness.clone();
 
-        let tx = ImmediateTx::begin(&self.conn)?;
+        let tx = self.conn.immediate_transaction()?;
         if let Some(ek) = event_key {
             let ts = next_timestamp_rfc3339();
             let inserted = self.conn.execute(
@@ -1046,7 +1017,7 @@ impl SessionArchive {
         }
         let redacted_turns = redact_turns(turns);
         let session_id = meta.session_id.clone();
-        let tx = ImmediateTx::begin(&self.conn)?;
+        let tx = self.conn.immediate_transaction()?;
         if let Some(ek) = event_key {
             let ts = next_timestamp_rfc3339();
             let inserted = self.conn.execute(
@@ -1097,7 +1068,7 @@ impl SessionArchive {
         let redacted_title = title.map(redact_secrets);
         let norm_dest = crate::config::normalize_remote_base_url(destination_url);
         let ws_key = workspace_root;
-        let tx = ImmediateTx::begin(&self.conn)?;
+        let tx = self.conn.immediate_transaction()?;
         let did = self.insert_remote_outbox_in_tx(
             ws_key,
             &norm_dest,
@@ -1182,7 +1153,7 @@ impl SessionArchive {
         let lease_until = now_secs.saturating_add(lease_secs.max(5));
         let ts = next_timestamp_rfc3339();
         let ws_key = workspace_root;
-        let tx = ImmediateTx::begin(&self.conn)?;
+        let tx = self.conn.immediate_transaction()?;
 
         let head: Option<OutboxHeadRow> = self
             .conn
@@ -1320,7 +1291,7 @@ impl SessionArchive {
         let now_secs = jiff::Timestamp::now().as_second();
         let ts = next_timestamp_rfc3339();
         let ws_key = workspace_root;
-        let tx = ImmediateTx::begin(&self.conn)?;
+        let tx = self.conn.immediate_transaction()?;
         let updated = self.conn.execute(
             "UPDATE remote_l2_outbox
              SET status = 'quarantined', quarantine_reason = ?1,
@@ -1405,11 +1376,47 @@ impl SessionArchive {
         workspace_root: &str,
         status: Option<&str>,
     ) -> CoreResult<Vec<RemoteOutboxRow>> {
-        Ok(self
-            .list_remote_outbox(status)?
-            .into_iter()
-            .filter(|r| r.workspace_root == workspace_root)
-            .collect())
+        let sql = if status.is_some() {
+            "SELECT seq, delivery_id, workspace_root, destination_url, session_id, harness, title,
+                    from_turn, to_turn, turns_json, status, quarantine_reason, attempts, last_error
+             FROM remote_l2_outbox WHERE workspace_root = ?1 AND status = ?2 ORDER BY seq ASC"
+        } else {
+            "SELECT seq, delivery_id, workspace_root, destination_url, session_id, harness, title,
+                    from_turn, to_turn, turns_json, status, quarantine_reason, attempts, last_error
+             FROM remote_l2_outbox WHERE workspace_root = ?1 ORDER BY seq ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |r: &DbRow| -> DbResult<RemoteOutboxRow> {
+            let turns_json: String = r.get(9)?;
+            let turns: Vec<TurnInput> = serde_json::from_str(&turns_json).unwrap_or_default();
+            Ok(RemoteOutboxRow {
+                seq: r.get(0)?,
+                delivery_id: r.get(1)?,
+                workspace_root: r.get(2)?,
+                destination_url: r.get(3)?,
+                session_id: r.get(4)?,
+                harness: r.get(5)?,
+                title: r.get(6)?,
+                from_turn: usize::try_from(r.get::<i64>(7)?).unwrap_or(0),
+                to_turn: usize::try_from(r.get::<i64>(8)?).unwrap_or(0),
+                turns,
+                status: r.get(10)?,
+                quarantine_reason: r.get(11)?,
+                attempts: u32::try_from(r.get::<i64>(12)?).unwrap_or(0),
+                last_error: r.get(13)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(st) = status {
+            for row in stmt.query_map(params![workspace_root, st], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map(params![workspace_root], map_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// Durable unbounded SQLite lookup for committed inline Stop event IDs (R6-M2).
@@ -1448,7 +1455,7 @@ impl SessionArchive {
     ) -> CoreResult<i64> {
         let gen_key = format!("gen:{generation_id}");
         let ts = next_timestamp_rfc3339();
-        let tx = ImmediateTx::begin(&self.conn)?;
+        let tx = self.conn.immediate_transaction()?;
         self.conn.execute(
             "INSERT OR IGNORE INTO inline_stop_events (session_id, event_key, committed_at)
              VALUES (?1, ?2, ?3)",
@@ -1684,19 +1691,22 @@ impl SessionArchive {
         )?;
         // Backfill new columns on pre-existing `sessions.db` databases safely BEFORE creating
         // indexes referencing those columns.
-        let _ = self.conn.execute(
+        for alter_sql in [
             "ALTER TABLE session_deliveries ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = self.conn.execute(
             "ALTER TABLE remote_l2_outbox ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = self.conn.execute(
+        ] {
+            if let Err(err) = self.conn.execute(alter_sql, []) {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !msg.contains("duplicate column name") {
+                    return Err(err.into());
+                }
+            }
+        }
+        self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_remote_l2_outbox_ws_status_seq
              ON remote_l2_outbox(workspace_root, status, seq)",
             [],
-        );
+        )?;
         Ok(())
     }
 

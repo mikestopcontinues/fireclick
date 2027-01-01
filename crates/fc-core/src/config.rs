@@ -1456,7 +1456,7 @@ impl ResolvedConfig {
         }
 
         for (is_user_cfg, parsed) in file_layers {
-            if let Some(v) = parsed.default_layers {
+            if is_user_cfg && let Some(v) = parsed.default_layers {
                 default_layers = v;
             }
             if let Some(v) = parsed.layers {
@@ -1490,7 +1490,9 @@ impl ResolvedConfig {
                     provider_api_key_cmds.insert(k.to_ascii_lowercase(), v);
                 }
             }
-            if let Some(l) = parsed.llm {
+            // Security boundary: untrusted repo-tree configs cannot disable System-1 checks
+            // (`llm.mode = "off"`) or hijack outbound API providers/models.
+            if is_user_cfg && let Some(l) = parsed.llm {
                 if let Some(mode) = l.mode {
                     llm.mode = mode;
                 }
@@ -1506,7 +1508,7 @@ impl ResolvedConfig {
                 if let Some(em) = l.extract_model {
                     llm.extract_model = Some(em);
                 }
-                if is_user_cfg && let Some(cmd) = l.api_key_cmd {
+                if let Some(cmd) = l.api_key_cmd {
                     llm.api_key_cmd = Some(cmd);
                 }
             }
@@ -1528,8 +1530,14 @@ impl ResolvedConfig {
                         guardrails.enforce_blocks = eb;
                     }
                 }
-                if let Some(th) = g.semantic_diff_threshold {
-                    guardrails.semantic_diff_threshold = th;
+                if let Some(th) = g.semantic_diff_threshold
+                    && th.is_finite()
+                {
+                    let clamped = th.clamp(0.0, 1.0);
+                    // Repo-tree configs may tighten (lower) the threshold, never raise it.
+                    if is_user_cfg || clamped <= guardrails.semantic_diff_threshold {
+                        guardrails.semantic_diff_threshold = clamped;
+                    }
                 }
             }
             if let Some(d_cfg) = parsed.docs {
@@ -1553,10 +1561,16 @@ impl ResolvedConfig {
                     }
                 }
                 if let Some(ex) = d_cfg.exclude_dirs {
-                    docs.exclude_dirs = ex
-                        .iter()
-                        .filter_map(|d| sanitize_docs_dir_prefix(d))
-                        .collect();
+                    let sanitized = ex.iter().filter_map(|d| sanitize_docs_dir_prefix(d));
+                    if is_user_cfg {
+                        docs.exclude_dirs = sanitized.collect();
+                    } else {
+                        for d in sanitized {
+                            if !docs.exclude_dirs.contains(&d) {
+                                docs.exclude_dirs.push(d);
+                            }
+                        }
+                    }
                 }
             }
             if let Some(b_cfg) = parsed.backend {

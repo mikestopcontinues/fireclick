@@ -576,10 +576,34 @@ impl KnowledgeStore {
         heading: Option<&str>,
         max_chars: Option<usize>,
     ) -> CoreResult<DocsNoteView> {
+        self.read_docs_note_with_excludes(docs_root, rel_path, heading, max_chars, &[])
+    }
+
+    /// Safely reads a Markdown document while rejecting symlink components under `docs_root`
+    /// and ensuring the resolved relative path does not enter any excluded directory.
+    pub fn read_docs_note_with_excludes(
+        &self,
+        docs_root: &Path,
+        rel_path: &str,
+        heading: Option<&str>,
+        max_chars: Option<usize>,
+        exclude_dirs: &[String],
+    ) -> CoreResult<DocsNoteView> {
         let clean_rel = sanitize_docs_rel_path(rel_path).ok_or_else(|| {
             CoreError::InvalidArgument(format!("invalid or forbidden document path '{rel_path}'"))
         })?;
         let canonical_root = fs::canonicalize(docs_root)?;
+        let mut walk = canonical_root.clone();
+        for seg in clean_rel.split('/') {
+            walk.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                && meta.file_type().is_symlink()
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "document '{clean_rel}' traverses a symlink component"
+                )));
+            }
+        }
         let target = canonical_root.join(&clean_rel);
         let canonical_target = fs::canonicalize(&target).map_err(|_| {
             CoreError::EntryNotFound(format!("document '{clean_rel}' does not exist"))
@@ -588,6 +612,32 @@ impl KnowledgeStore {
             return Err(CoreError::PermissionDenied(format!(
                 "document '{clean_rel}' escapes workspace root"
             )));
+        }
+        let resolved_rel = canonical_target
+            .strip_prefix(&canonical_root)
+            .map_err(|_| {
+                CoreError::PermissionDenied(format!(
+                    "document '{clean_rel}' escapes workspace root"
+                ))
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if resolved_rel
+            .split('/')
+            .any(|seg| seg.starts_with('.') || seg == "..")
+        {
+            return Err(CoreError::PermissionDenied(format!(
+                "document '{clean_rel}' resolves into a hidden or forbidden path"
+            )));
+        }
+        for ex in exclude_dirs {
+            if let Some(ex_clean) = sanitize_docs_dir_prefix(ex)
+                && (resolved_rel == ex_clean || resolved_rel.starts_with(&format!("{ex_clean}/")))
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "document '{clean_rel}' is inside excluded directory '{ex_clean}'"
+                )));
+            }
         }
 
         let raw = fs::read_to_string(&canonical_target)?;
@@ -1451,6 +1501,26 @@ mod tests {
             nutrition.backlinks,
             vec!["recipes/sweet-potato-cookies.md".to_string()]
         );
+
+        #[cfg(unix)]
+        {
+            let link_path = root.join("recipes/sneaky.md");
+            std::os::unix::fs::symlink(root.join(".hidden/secret.md"), &link_path)?;
+            let symlink_res = store.read_docs_note(root, "recipes/sneaky.md", None, None);
+            assert!(
+                matches!(symlink_res, Err(CoreError::PermissionDenied(_))),
+                "read_docs_note must refuse symlinks pointing to hidden dirs"
+            );
+        }
+
+        let ex_res = store.read_docs_note_with_excludes(
+            root,
+            "_templates/template.md",
+            None,
+            None,
+            &cfg.exclude_dirs,
+        );
+        assert!(matches!(ex_res, Err(CoreError::PermissionDenied(_))));
 
         // Guarded write blocks human folders
         let blocked = write_doc_note_guarded(

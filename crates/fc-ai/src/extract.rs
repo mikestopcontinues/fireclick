@@ -650,6 +650,7 @@ fn run_headless_subprocess(
     stdin_payload: &str,
     timeout: Duration,
 ) -> Result<String, AiError> {
+    const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("FIRECLICK_SUBPROCESS", "1")
@@ -671,18 +672,18 @@ fn run_headless_subprocess(
         });
     }
 
-    let stdout_handle = child.stdout.take().map(|mut out| {
+    let stdout_handle = child.stdout.take().map(|out| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
+            let _ = out.take(MAX_SUBPROCESS_OUTPUT_BYTES).read_to_end(&mut buf);
             buf
         })
     });
 
-    let stderr_handle = child.stderr.take().map(|mut err| {
+    let stderr_handle = child.stderr.take().map(|err| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
+            let _ = err.take(MAX_SUBPROCESS_OUTPUT_BYTES).read_to_end(&mut buf);
             buf
         })
     });

@@ -1730,17 +1730,70 @@ pub fn export_jsonl(store: &KnowledgeStore, path: &Path) -> CoreResult<JsonlExpo
     export_jsonl_with_preimage(store, path, JsonlWriteGuard::Unguarded)
 }
 
+fn ensure_no_symlink_ancestors_or_target(path: &Path) -> CoreResult<()> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        // Only check workspace-relative or `.fireclick`-scoped paths; system `/var` on macOS
+        // is a symlink to `/private/var`. Check `path` itself plus any ancestor inside a `.fireclick`
+        // or immediate parent component.
+        if cur == path && std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(CoreError::PermissionDenied(format!(
+                "refusing symlink at JSONL projection path '{}'",
+                path.display()
+            )));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let mut p = parent;
+        loop {
+            let is_boundary = p
+                .file_name()
+                .is_some_and(|n| n == ".fireclick" || n == ".git");
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "refusing symlink ancestor '{}' for JSONL projection path '{}'",
+                    p.display(),
+                    path.display()
+                )));
+            }
+            if is_boundary {
+                break;
+            }
+            match p.parent() {
+                Some(next) if next != p && p.file_name().is_some() => {
+                    // Stop once we pass the first non-hidden directory immediately above parent
+                    // (avoiding macOS `/var -> /private/var` false positives outside workspaces).
+                    if next.file_name().is_none()
+                        || matches!(
+                            next.to_str(),
+                            Some("/" | "/var" | "/private" | "/tmp" | "/Users" | "/home")
+                        )
+                    {
+                        break;
+                    }
+                    p = next;
+                }
+                _ => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn export_jsonl_with_preimage(
     store: &KnowledgeStore,
     path: &Path,
     write_guard: JsonlWriteGuard<'_>,
 ) -> CoreResult<JsonlExportReport> {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(CoreError::PermissionDenied(format!(
-            "refusing symlink at JSONL projection path '{}'",
-            path.display()
-        )));
-    }
+    ensure_no_symlink_ancestors_or_target(path)?;
     let entries: Vec<Entry> = store
         .list_all_entries()?
         .into_iter()
@@ -1813,12 +1866,7 @@ pub fn sync_from_jsonl_if_changed(
     store: &KnowledgeStore,
     path: &Path,
 ) -> CoreResult<JsonlSyncReport> {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(CoreError::PermissionDenied(format!(
-            "refusing symlink at JSONL projection path '{}'",
-            path.display()
-        )));
-    }
+    ensure_no_symlink_ancestors_or_target(path)?;
     if !path.is_file() {
         return Ok(JsonlSyncReport {
             changed: false,

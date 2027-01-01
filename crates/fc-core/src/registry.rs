@@ -207,22 +207,41 @@ impl ProjectRegistry {
             if !store_db.is_file() {
                 continue;
             }
-            let (active_entry_count, open_task_count) = KnowledgeStore::open_read_only(&store_db)
-                .map_or((0, 0), |s| {
-                    (
-                        s.active_entry_count().unwrap_or(0),
-                        s.open_task_count().unwrap_or(0),
-                    )
-                });
+            let (active_entry_count, open_task_count, workspace_root, is_git_repo) =
+                KnowledgeStore::open_read_only(&store_db).map_or(
+                    (0, 0, PathBuf::new(), false),
+                    |s| {
+                        let ws_root = s
+                            .get_meta("workspace.root")
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            .map_or_default(str_trim_to_pathbuf);
+                        let is_git = s
+                            .get_meta("workspace.is_git_repo")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+                        (
+                            s.active_entry_count().unwrap_or(0),
+                            s.open_task_count().unwrap_or(0),
+                            ws_root,
+                            is_git,
+                        )
+                    },
+                );
+            if !workspace_root.as_os_str().is_empty() && is_dead_temp_dir(&workspace_root) {
+                continue;
+            }
             let slug = derive_slug_from_project_id(name);
             self.projects.insert(
                 name.to_string(),
                 ProjectRegistryEntry {
                     project_id: name.to_string(),
                     slug,
-                    workspace_root: PathBuf::new(),
+                    workspace_root,
                     store_dir: path,
-                    is_git_repo: false,
+                    is_git_repo,
                     active_entry_count,
                     open_task_count,
                     isolated: false,
@@ -404,17 +423,24 @@ pub fn prune_empty_stores(home: &FireclickHome, dry_run: bool) -> CoreResult<Pru
     }
 
     let reg_path = home.registry_path();
-    let mut registry_pruned = 0usize;
-    if reg_path.is_file() {
-        let mut reg = ProjectRegistry::load_or_default(&reg_path);
-        let before = reg.projects.len();
-        reg.projects
-            .retain(|id, e| !pruned_stores.contains(id) && e.store_dir.is_dir());
-        registry_pruned = before.saturating_sub(reg.projects.len());
-        if !dry_run && registry_pruned > 0 {
-            reg.save(&reg_path)?;
-        }
-    }
+    let registry_pruned = if reg_path.is_file() {
+        ProjectRegistry::update_locked(&reg_path, |reg| {
+            let before = reg.projects.len();
+            reg.projects.retain(|id, e| {
+                if pruned_stores.contains(id) || !e.store_dir.is_dir() {
+                    return false;
+                }
+                let is_empty = e.active_entry_count == 0 && e.open_task_count == 0;
+                !(is_empty
+                    && (e.workspace_root.as_os_str().is_empty()
+                        || is_dead_temp_dir(&e.workspace_root)))
+            });
+            let removed = before.saturating_sub(reg.projects.len());
+            (removed, !dry_run && removed > 0)
+        })?
+    } else {
+        0
+    };
 
     Ok(PruneEmptyReport {
         dry_run,
@@ -463,6 +489,27 @@ fn inspect_session_total(sessions_db: &Path) -> usize {
         return 1;
     };
     archive.total_session_count().unwrap_or(1)
+}
+
+fn str_trim_to_pathbuf(s: &str) -> PathBuf {
+    let t = s.trim();
+    if t.is_empty() {
+        PathBuf::new()
+    } else {
+        PathBuf::from(t)
+    }
+}
+
+fn is_dead_temp_dir(path: &Path) -> bool {
+    if path.exists() {
+        return false;
+    }
+    let tmp = std::env::temp_dir();
+    if path.starts_with(&tmp) {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    s.starts_with("/tmp/") || s.starts_with("/var/folders/")
 }
 
 fn compute_dir_size(dir: &Path) -> u64 {
@@ -600,5 +647,78 @@ mod tests {
             home.user_store_db_path().is_file(),
             "user store must never be pruned"
         );
+    }
+
+    #[test]
+    fn backfill_recovers_workspace_meta_and_skips_dead_temp_dirs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = FireclickHome::from_path(tmp.path().join("fc-home"));
+        let live_ws = tmp.path().join("live-repo");
+        std::fs::create_dir_all(&live_ws).expect("mkdir live ws");
+        let dead_tmp_ws = std::env::temp_dir().join(format!(
+            "fc-nonexistent-backfill-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dead_tmp_ws);
+
+        let live_dir = home.stores_dir().join("live-aaaa11112222");
+        let live_store = KnowledgeStore::open(&live_dir.join("store.db")).expect("open live");
+        live_store
+            .set_meta("workspace.root", &live_ws.to_string_lossy())
+            .expect("set ws root");
+        live_store
+            .set_meta("workspace.is_git_repo", "true")
+            .expect("set git");
+        drop(live_store);
+
+        let dead_dir = home.stores_dir().join("dead-bbbb33334444");
+        let dead_store = KnowledgeStore::open(&dead_dir.join("store.db")).expect("open dead");
+        dead_store
+            .set_meta("workspace.root", &dead_tmp_ws.to_string_lossy())
+            .expect("set dead root");
+        drop(dead_store);
+
+        let mut reg = ProjectRegistry::default();
+        let added = reg.backfill_from_stores_dir(&home.stores_dir());
+        assert_eq!(
+            added, 1,
+            "should backfill live store and skip dead temp store"
+        );
+        let live_entry = reg.projects.get("live-aaaa11112222").expect("live entry");
+        assert_eq!(live_entry.workspace_root, live_ws);
+        assert!(live_entry.is_git_repo);
+        assert!(!reg.projects.contains_key("dead-bbbb33334444"));
+    }
+
+    #[test]
+    fn update_locked_serializes_concurrent_updates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_path = tmp.path().join("registry.json");
+        std::thread::scope(|scope| {
+            for i in 0..8usize {
+                let p = &reg_path;
+                scope.spawn(move || {
+                    let id = format!("proj-{i}-00000000000{i}");
+                    ProjectRegistry::update_locked(p, |reg| {
+                        let entry = ProjectRegistryEntry {
+                            project_id: id.clone(),
+                            slug: format!("proj-{i}"),
+                            workspace_root: PathBuf::from(format!("/work/proj-{i}")),
+                            store_dir: PathBuf::from(format!("/stores/{id}")),
+                            is_git_repo: true,
+                            active_entry_count: i,
+                            open_task_count: 0,
+                            isolated: false,
+                            last_active_at: next_timestamp_rfc3339(),
+                        };
+                        let changed = reg.upsert_if_changed(entry);
+                        ((), changed)
+                    })
+                    .expect("update_locked");
+                });
+            }
+        });
+        let loaded = ProjectRegistry::load(&reg_path).expect("load");
+        assert_eq!(loaded.projects.len(), 8);
     }
 }

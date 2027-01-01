@@ -61,25 +61,57 @@ where
 
 pub fn build_http_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
     ensure_rustls_pq_provider();
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .timeout(timeout);
+    match builder.build() {
+        Ok(client) => client,
+        Err(primary_err) => {
+            // Retry once with minimal TLS/timeout config so we never silently fall back
+            // to an unbounded timeout-less client.
+            match reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(connect_timeout)
+                .timeout(timeout)
+                .build()
+            {
+                Ok(client) => client,
+                Err(fallback_err) => {
+                    eprintln!(
+                        "fc-ai: failed to build reqwest client with explicit timeouts (primary={primary_err}; fallback={fallback_err})"
+                    );
+                    reqwest::Client::new()
+                }
+            }
+        }
+    }
 }
 
 pub async fn read_response_bytes_limited(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > max_bytes {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
         return Err(format!(
-            "HTTP response body ({} bytes) exceeded limit ({max_bytes} bytes)",
-            bytes.len()
+            "HTTP response content-length ({cl} bytes) exceeded limit ({max_bytes} bytes)"
         ));
     }
-    Ok(bytes.to_vec())
+    let initial_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .map_or(0, |cl| cl.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "HTTP response body exceeded limit ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub async fn read_response_text_limited(

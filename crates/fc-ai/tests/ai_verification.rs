@@ -264,9 +264,12 @@ fn atomic_cache_download_writes_and_skips_when_present() -> TestResult {
 
 #[test]
 fn live_candle_bge_small_semantic_separation_and_latency() -> TestResult {
-    let cache_dir = match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".agents").join("fireclick"),
-        None => TempDir::new()?.keep(),
+    let cache_dir = match std::env::var_os("FIRECLICK_HOME") {
+        Some(fc_home) if !fc_home.is_empty() => PathBuf::from(fc_home),
+        _ => match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(".agents").join("fireclick"),
+            None => TempDir::new()?.keep(),
+        },
     };
 
     let load_start = Instant::now();
@@ -737,21 +740,14 @@ fn macos_foundation_decision_engine_parses_fenced_json_and_live_guardrail() -> T
 
 #[test]
 fn live_openrouter_jev_and_gemini_decision_1_guardrail_smoke() -> TestResult {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(key) = std::env::var("OPENROUTER_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        println!("Skipping live OpenRouter smoke check: OPENROUTER_API_KEY not set");
         return Ok(());
     };
-    let key_path = PathBuf::from(home)
-        .join(".config")
-        .join("fabrikit")
-        .join("openrouter-key");
-    if !key_path.is_file() {
-        println!("Skipping live OpenRouter smoke check: key file not present");
-        return Ok(());
-    }
-    let key = fs::read_to_string(&key_path)?.trim().to_string();
-    if key.is_empty() {
-        return Ok(());
-    }
 
     let loopback_rule = sample_entry(
         "rule-loopback",

@@ -1002,10 +1002,11 @@ impl KnowledgeStore {
         upsert_task_in_tx(&tx, &task, Some(&candidate_recheck))
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
         if to_status != TaskStatus::InProgress {
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM workstream_leases WHERE task_id = ?1",
                 params![task.id],
-            );
+            )
+            .map_err(|e| TaskGateError::Storage(e.to_string()))?;
         }
         tx.commit()
             .map_err(|e| TaskGateError::Storage(e.to_string()))?;
@@ -1068,11 +1069,10 @@ impl KnowledgeStore {
             },
         };
 
-        // Preserve original acquired_at, generation, and last_op_seq when renewing a still-active
-        // lease in the same owner tree; increment monotonic generation fence and reset last_op_seq
-        // to 0 whenever reclaiming an expired lease or transferring ownership.
-        let existing_row: Option<(String, String, String, i64, i64)> = self
-            .conn
+        // Wrap lease read + reclamation/generation increment + upsert in a SAVEPOINT
+        // so concurrent callers cannot race on `generation = prev_gen + 1`.
+        let tx = self.savepoint()?;
+        let existing_row: Option<(String, String, String, i64, i64)> = tx
             .query_row(
                 "SELECT acquired_at, expires_at, owner, generation, last_op_seq FROM workstream_leases WHERE lease_id = ?1",
                 params![id],
@@ -1092,13 +1092,13 @@ impl KnowledgeStore {
             None => (now_str.clone(), 1, 0),
         };
         if let Some(ref tid) = clean_task {
-            let _ = self.conn.execute(
+            tx.execute(
                 "DELETE FROM workstream_leases WHERE task_id = ?1 AND lease_id != ?2 AND expires_at <= ?3",
                 params![tid, id, now_str],
-            );
+            )?;
         }
 
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO workstream_leases (
                 lease_id, task_id, owner, session_id, path_globs_json, acquired_at, expires_at, generation, last_op_seq
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -1123,6 +1123,7 @@ impl KnowledgeStore {
                 i64::try_from(last_op_seq).unwrap_or(0),
             ],
         )?;
+        tx.commit()?;
 
         Ok(WorkstreamLease {
             lease_id: id,
