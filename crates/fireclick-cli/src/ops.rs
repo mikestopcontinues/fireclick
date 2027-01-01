@@ -16,24 +16,28 @@ pub enum CallerOrigin {
 
 impl CallerOrigin {
     pub fn detect_cli_default() -> Self {
-        if let Ok(explicit) = env::var("FIRECLICK_CALLER") {
-            match explicit.trim().to_ascii_lowercase().as_str() {
-                "agent" | "mcp" | "subagent" => return Self::Agent,
-                "human" | "operator" | "user" => return Self::HumanOperator,
-                _ => {}
-            }
-        }
+        // Harness environment variables are authoritative and MUST win over `FIRECLICK_CALLER`
+        // so an automated agent inside a coding harness can never spoof `FIRECLICK_CALLER=human`.
         for key in [
             "CLAUDECODE",
             "CLAUDE_CODE_SESSION_ID",
             "CODEX_SANDBOX",
             "CODEX_THREAD_ID",
             "GROK_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "PI_SESSION_ID",
             "FIRECLICK_HARNESS",
             "FIRECLICK_SUBPROCESS",
         ] {
             if env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
                 return Self::Agent;
+            }
+        }
+        if let Ok(explicit) = env::var("FIRECLICK_CALLER") {
+            match explicit.trim().to_ascii_lowercase().as_str() {
+                "agent" | "mcp" | "subagent" => return Self::Agent,
+                "human" | "operator" | "user" => return Self::HumanOperator,
+                _ => {}
             }
         }
         Self::HumanOperator
@@ -135,9 +139,12 @@ pub enum SkillOp {
         kind: Option<String>,
         authority: Option<String>,
         rule_effect: Option<String>,
+        #[serde(default)]
         freeze_paths: Option<bool>,
+        #[serde(default)]
         release_when: Option<String>,
         source_quote: Option<String>,
+        #[serde(default)]
         applies_to: Vec<String>,
         always_include: Option<bool>,
         tags: Vec<String>,
@@ -979,7 +986,7 @@ impl SkillOp {
                 authority: str_arg(args, &["authority"]),
                 rule_effect: str_arg(args, &["rule_effect", "ruleEffect"]),
                 freeze_paths: bool_arg(args, &["freeze_paths", "freezePaths"]),
-                release_when: str_arg(args, &["release_when", "releaseWhen"]),
+                release_when: str_arg_keep_empty(args, &["release_when", "releaseWhen"]),
                 source_quote: str_arg(args, &["source_quote", "sourceQuote"]),
                 applies_to: str_array_arg(args, &["applies_to", "appliesTo"]),
                 always_include: bool_arg(args, &["always_include", "alwaysInclude"]),
@@ -2282,5 +2289,45 @@ mod tests {
                 "Roundtrip mismatch for tool {tool_name} with args {args}"
             );
         }
+
+        // Empty-string `release_when: ""` on `fc_kb_supersede` MUST survive MCP round-trip (so
+        // callers can explicitly clear release criteria), and legacy wire JSON omitting
+        // `applies_to`/`freeze_paths`/`release_when` MUST deserialize cleanly.
+        let clear_op = SkillOp::from_mcp_call(
+            "fc_kb_supersede",
+            &json!({ "id": "g1", "title": "T", "body": "B", "release_when": "" }),
+        )
+        .expect("valid parse");
+        assert!(matches!(
+            clear_op,
+            Some(SkillOp::KbSupersede {
+                release_when: Some(ref s),
+                ..
+            }) if s.is_empty()
+        ));
+        let legacy_wire: SkillOp = serde_json::from_value(json!({
+            "op": "kb_supersede",
+            "id": "k1",
+            "new_id": null,
+            "title": "T",
+            "body": "B",
+            "kind": null,
+            "authority": null,
+            "rule_effect": null,
+            "source_quote": null,
+            "always_include": null,
+            "tags": [],
+            "anchors": []
+        }))
+        .expect("legacy KbSupersede wire JSON without applies_to/freeze_paths/release_when must deserialize");
+        assert!(matches!(
+            legacy_wire,
+            SkillOp::KbSupersede {
+                freeze_paths: None,
+                release_when: None,
+                ref applies_to,
+                ..
+            } if applies_to.is_empty()
+        ));
     }
 }

@@ -1342,18 +1342,13 @@ impl KnowledgeStore {
     }
 
     pub fn get_entry(&self, id: &str) -> CoreResult<Option<Entry>> {
+        let sql = format!(
+            "SELECT {} FROM entries WHERE id = ?1",
+            self.entries_select_cols()
+        );
         let entry = self
             .conn
-            .query_row(
-                "SELECT id, scope_kind, scope_id, kind, status, authority,
-                        title, body, source_quote, rule_effect, always_include,
-                        tags_json, anchors_json, links_json, supersedes_id,
-                        open_decision, created_at, updated_at, freeze_paths, release_when
-                 FROM entries
-                 WHERE id = ?1",
-                params![id],
-                row_to_entry,
-            )
+            .query_row(&sql, params![id], |r| self.decode_entry_row(r))
             .optional()?;
         Ok(entry)
     }
@@ -1365,21 +1360,21 @@ impl KnowledgeStore {
             return Ok(Vec::new());
         }
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope_kind, scope_id, kind, status, authority,
-                    title, body, source_quote, rule_effect, always_include,
-                    tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at, freeze_paths, release_when
-             FROM entries
-             WHERE id = ?1",
-        )?;
+        let sql = format!(
+            "SELECT {} FROM entries WHERE id = ?1",
+            self.entries_select_cols()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut out = Vec::with_capacity(ids.len());
         for raw_id in ids {
             let trimmed = raw_id.trim();
             if trimmed.is_empty() || !seen.insert(trimmed) {
                 continue;
             }
-            if let Some(entry) = stmt.query_row(params![trimmed], row_to_entry).optional()? {
+            if let Some(entry) = stmt
+                .query_row(params![trimmed], |r| self.decode_entry_row(r))
+                .optional()?
+            {
                 out.push(entry);
             }
         }
@@ -1387,33 +1382,26 @@ impl KnowledgeStore {
     }
 
     pub fn list_active_entries(&self) -> CoreResult<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope_kind, scope_id, kind, status, authority,
-                    title, body, source_quote, rule_effect, always_include,
-                    tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at, freeze_paths, release_when
-             FROM entries
-             WHERE status = 'active'
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_entry)?;
+        let sql = format!(
+            "SELECT {} FROM entries WHERE status = 'active' ORDER BY id ASC",
+            self.entries_select_cols()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| self.decode_entry_row(r))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
-    /// Fast indexed lookup returning only active `RuleEffect::Block`, `RuleEffect::Gate`, and
-    /// `RuleEffect::Warn` guardrail entries (avoids deserializing facts, decisions, and guide
-    /// rules on every `PreToolUse` hook).
+    /// Fast indexed lookup returning only active `RuleEffect::Block`, `RuleEffect::Gate`,
+    /// `RuleEffect::Warn`, and legacy unmigrated `'verify'` guardrail entries (avoids
+    /// deserializing facts, decisions, and guide rules on every `PreToolUse` hook while never
+    /// failing open on pre-v0.15 read-only stores).
     pub fn list_active_guardrail_rules(&self) -> CoreResult<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope_kind, scope_id, kind, status, authority,
-                    title, body, source_quote, rule_effect, always_include,
-                    tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at, freeze_paths, release_when
-             FROM entries
-             WHERE status = 'active' AND rule_effect IN ('block', 'gate', 'warn')
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_entry)?;
+        let sql = format!(
+            "SELECT {} FROM entries WHERE status = 'active' AND rule_effect IN ('block', 'gate', 'warn', 'verify') ORDER BY id ASC",
+            self.entries_select_cols()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| self.decode_entry_row(r))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
@@ -1462,15 +1450,12 @@ impl KnowledgeStore {
     }
 
     pub fn list_all_entries(&self) -> CoreResult<Vec<Entry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope_kind, scope_id, kind, status, authority,
-                    title, body, source_quote, rule_effect, always_include,
-                    tags_json, anchors_json, links_json, supersedes_id,
-                    open_decision, created_at, updated_at, freeze_paths, release_when
-             FROM entries
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_entry)?;
+        let sql = format!(
+            "SELECT {} FROM entries ORDER BY id ASC",
+            self.entries_select_cols()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| self.decode_entry_row(r))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 

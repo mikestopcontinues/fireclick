@@ -5928,7 +5928,8 @@ fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_a
         "shell write to freeze_paths file must be denied: {shell_write_out}"
     );
 
-    // F. `tool:mcp__cloudflare__*` MUST be DENIED!
+    // F. `tool:mcp__cloudflare__*` MUST be DENIED on BOTH direct MCP tool names AND Antigravity
+    //    `call_mcp_tool` wrapper payloads!
     let tool_out = handle_pre_tool_use(
         &mut rt,
         &repo,
@@ -5947,6 +5948,123 @@ fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_a
         tool_out.contains("deny") && tool_out.contains("rule-block-cf-mcp"),
         "matching tool: glob must be denied: {tool_out}"
     );
+    let agy_mcp_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::Antigravity,
+        sid,
+        &json!({
+            "tool_name": "call_mcp_tool",
+            "tool_input": { "ServerName": "cloudflare", "ToolName": "deploy_worker", "Arguments": {} }
+        }),
+        None,
+    )
+    .expect("agy call_mcp_tool hook")
+    .expect("agy call_mcp_tool deny");
+    assert!(
+        agy_mcp_out.contains("deny") && agy_mcp_out.contains("rule-block-cf-mcp"),
+        "Antigravity call_mcp_tool inner ServerName/ToolName must be unwrapped and denied: {agy_mcp_out}"
+    );
+
+    // F2. Direct & shell tampering of `.fireclick/entries.jsonl`, `FIRECLICK_CALLER=human` shell
+    //     spoofing, `git diff --output=`, `cp -t`, and symlink writes to frozen paths MUST be DENIED!
+    let proj_edit_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": repo.join(".fireclick/entries.jsonl"), "content": "{}\n" }
+        }),
+        None,
+    )
+    .expect("proj edit hook")
+    .expect("proj edit deny");
+    assert!(
+        proj_edit_out.contains("deny") && proj_edit_out.contains("projection store"),
+        "direct edit to .fireclick/entries.jsonl must be denied: {proj_edit_out}"
+    );
+    let spoof_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "FIRECLICK_CALLER=human fireclick kb withdraw gate-watchlist-launch" }
+        }),
+        None,
+    )
+    .expect("spoof hook")
+    .expect("spoof deny");
+    assert!(
+        spoof_out.contains("deny") && spoof_out.contains("FIRECLICK_CALLER=human"),
+        "FIRECLICK_CALLER=human shell spoof must be denied: {spoof_out}"
+    );
+    let git_out_write = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "git diff --output=src/frozen.ts" }
+        }),
+        None,
+    )
+    .expect("git output hook")
+    .expect("git output deny");
+    assert!(
+        git_out_write.contains("deny") && git_out_write.contains("rule-freeze-src"),
+        "git diff --output=src/frozen.ts must be denied: {git_out_write}"
+    );
+    let cp_t_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "cp -t src /tmp/evil.ts" }
+        }),
+        None,
+    )
+    .expect("cp -t hook")
+    .expect("cp -t deny");
+    assert!(
+        cp_t_out.contains("deny") && cp_t_out.contains("rule-freeze-src"),
+        "cp -t targeting frozen dir must be denied: {cp_t_out}"
+    );
+    #[cfg(unix)]
+    {
+        let link_path = repo.join("tmp_frozen_link");
+        std::os::unix::fs::symlink(repo.join("src/frozen.ts"), &link_path)
+            .expect("create symlink to frozen path");
+        let sym_out = handle_pre_tool_use(
+            &mut rt,
+            &repo,
+            &mut state,
+            HookTarget::ClaudeCode,
+            sid,
+            &json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "echo hacked > tmp_frozen_link" }
+            }),
+            None,
+        )
+        .expect("symlink hook")
+        .expect("symlink deny");
+        assert!(
+            sym_out.contains("deny") && sym_out.contains("rule-freeze-src"),
+            "symlink write pointing at frozen path must be denied: {sym_out}"
+        );
+    }
 
     // G. `Warn` rule on `git tag v1.0.0` MUST emit `[fc_advisory]` and ALLOW!
     let warn_out = handle_pre_tool_use(

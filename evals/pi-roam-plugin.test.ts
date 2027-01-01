@@ -1250,11 +1250,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       spawnSync("git", ["add", "."], { cwd: repo });
       spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
 
-      const envVars = {
+      const envVars: NodeJS.ProcessEnv = {
         ...process.env,
         FIRECLICK_HOME: fcHome,
         FIRECLICK_NO_BG_WORKERS: "1",
       };
+      for (const k of [
+        "FIRECLICK_SUBPROCESS",
+        "FIRECLICK_HARNESS",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "GROK_SESSION_ID",
+        "PI_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+      ]) {
+        delete envVars[k];
+      }
 
       // Include multi-byte UTF-8 (emoji + CJK + em-dash) in the rule title to prove split-chunk stdout decoding!
       const multibyteRuleTitle = "Do not modify locked config — 保護 🚀";
@@ -3515,11 +3528,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         ),
       );
 
-      const envVars = {
+      const envVars: NodeJS.ProcessEnv = {
         ...process.env,
         FIRECLICK_HOME: fcHome,
         FIRECLICK_NO_BG_WORKERS: "1",
       };
+      for (const k of [
+        "FIRECLICK_SUBPROCESS",
+        "FIRECLICK_HARNESS",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "GROK_SESSION_ID",
+        "PI_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+      ]) {
+        delete envVars[k];
+      }
 
       const seenArgvs: Array<readonly string[]> = [];
       const liveStarter: RoamMachineProcessStarter<undefined> = {
@@ -5125,11 +5151,24 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       spawnSync("git", ["add", "."], { cwd: repoDir });
       spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
-      const envVars = {
+      const envVars: NodeJS.ProcessEnv = {
         ...process.env,
         FIRECLICK_HOME: homeDir,
         FIRECLICK_NO_BG_WORKERS: "1",
       };
+      for (const k of [
+        "FIRECLICK_SUBPROCESS",
+        "FIRECLICK_HARNESS",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "GROK_SESSION_ID",
+        "PI_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+      ]) {
+        delete envVars[k];
+      }
       const seedRes = spawnSync(
         binPath,
         [

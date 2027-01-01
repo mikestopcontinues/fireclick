@@ -142,21 +142,42 @@ pub(super) fn handle_pre_tool_use_inner(
     };
     let has_any_targets = !primary_paths.is_empty() || !sibling_wt_hits.is_empty();
 
-    // 0. Protect `.fireclick/config*.toml` and global `~/.agents/fireclick/config.toml` from
-    //    direct agent file-tool and shell mutations across BOTH primary checkout and verified
-    //    sibling worktrees when enforcement is active.
+    // 0. Protect `.fireclick/config*.toml`, global `~/.agents/fireclick/config.toml`, projection
+    //    stores (`.fireclick/entries.jsonl`, `<projection_dir>/entries/**`, `user_projection_path`),
+    //    and CLI caller/provenance env vars from direct agent file-tool and shell tampering across
+    //    BOTH primary checkout and verified sibling worktrees when enforcement is active.
     let user_cfg_path = runtime.home.config_path();
+    let user_proj_path = runtime.config.user_projection_path.as_deref();
+    let proj_dir = runtime.config.projection.dir.as_str();
     let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
     let effective_shell_cwd =
         extract_explicit_exec_cwd(payload).unwrap_or_else(|| invocation_cwd.to_path_buf());
     if runtime.config.guardrails.enforce_blocks
         && let Some(ref shell_cmd) = shell_cmd
     {
+        if let Some(spoofed_var) = shell_command_spoofs_fireclick_caller_or_flags(shell_cmd) {
+            let reason = format!(
+                "[fc_guardrail] Blocked shell attempt to override Fireclick provenance guard `{spoofed_var}`: agents cannot escalate to `human` caller origin or disable security invariants."
+            );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
         if let Some(cfg_path) =
             shell_command_mutates_fireclick_config(shell_cmd, Some(&user_cfg_path))
         {
             let reason = format!(
                 "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
+            );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
+        if let Some(proj_hit) = shell_command_mutates_projection_store(
+            shell_cmd,
+            &runtime.config.workspace.workspace_root,
+            &effective_shell_cwd,
+            proj_dir,
+            user_proj_path,
+        ) {
+            let reason = format!(
+                "[fc_guardrail] Blocked shell mutation targeting Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
             );
             return Ok(Some(format_deny_output(target, &reason)));
         }
@@ -184,29 +205,50 @@ pub(super) fn handle_pre_tool_use_inner(
             let reason = "[fc_guardrail] Blocked direct agent edit to protected user configuration file `config.toml`: global configuration and guardrails must be updated by the user or `fireclick config`.".to_string();
             return Ok(Some(format_deny_output(target, &reason)));
         }
+        if let Some(proj_hit) = direct_tool_targets_projection_store(
+            Some(tool_args),
+            invocation_cwd,
+            &primary_paths,
+            &sibling_wt_hits,
+            proj_dir,
+            user_proj_path,
+        ) {
+            let reason = format!(
+                "[fc_guardrail] Blocked direct agent edit to Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
+            );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
     }
 
     // Collect advisories (`Warn` guardrails, subagent route hints, soft-claim overlaps, peer presence).
     let mut advisories: Vec<String> = Vec::new();
 
-    // 0b. On trusted remote-mounted workspaces, still enforce machine-local global user guardrails
-    // (`tool:`, `cmd:`/`action:`, frozen-path shell writes, and `freeze_paths` file edits) and
-    // deliver staged Grok briefs without touching local project SQLite.
+    // 0b. On trusted remote-mounted workspaces, still enforce BOTH cached remote project
+    // guardrails AND machine-local global user guardrails (`tool:`, `cmd:`/`action:`, frozen-path
+    // shell writes, and `freeze_paths` file edits) and deliver staged Grok briefs without touching
+    // local project SQLite.
     if runtime.config.backend.mode == fc_core::BackendMode::Remote
         && runtime.config.backend.url_trusted
     {
+        let mut remote_rules: Vec<Entry> = state.cached_remote_guardrails.clone();
         if runtime.config.memory.enforce_global_guardrails
             && let Some(user_store) = runtime.open_user_store_read_only()
             && let Ok(global_rules) = user_store.list_active_guardrail_rules()
-            && !global_rules.is_empty()
         {
+            remote_rules.extend(global_rules);
+        }
+        if !remote_rules.is_empty() {
+            let det_ctx = DeterministicGuardrailCtx {
+                tool_name: &tool_name,
+                tool_args,
+                shell_cmd: shell_cmd.as_deref(),
+                workspace_root: &runtime.config.workspace.workspace_root,
+                effective_shell_cwd: &effective_shell_cwd,
+                enforce_blocks: runtime.config.guardrails.enforce_blocks,
+            };
             if let Some(deny_reason) = evaluate_deterministic_tool_and_shell_guardrails(
-                &global_rules,
-                &tool_name,
-                shell_cmd.as_deref(),
-                &runtime.config.workspace.workspace_root,
-                &effective_shell_cwd,
-                runtime.config.guardrails.enforce_blocks,
+                &remote_rules,
+                &det_ctx,
                 &mut advisories,
             ) {
                 return Ok(Some(format_deny_output(target, &deny_reason)));
@@ -218,7 +260,7 @@ pub(super) fn handle_pre_tool_use_inner(
                     .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
                 {
                     if let Some(deny_reason) = evaluate_frozen_file_edit_guardrails(
-                        &global_rules,
+                        &remote_rules,
                         rel_path,
                         runtime.config.guardrails.enforce_blocks,
                         &mut advisories,
@@ -314,13 +356,17 @@ pub(super) fn handle_pre_tool_use_inner(
 
         if !guardrail_entries.is_empty() {
             // 1a–1c. Deterministic `tool:`, frozen-path shell write, and `cmd:`/`action:` checks.
+            let det_ctx = DeterministicGuardrailCtx {
+                tool_name: &tool_name,
+                tool_args,
+                shell_cmd: shell_cmd.as_deref(),
+                workspace_root: &runtime.config.workspace.workspace_root,
+                effective_shell_cwd: &effective_shell_cwd,
+                enforce_blocks: runtime.config.guardrails.enforce_blocks,
+            };
             if let Some(deny_reason) = evaluate_deterministic_tool_and_shell_guardrails(
                 &guardrail_entries,
-                &tool_name,
-                shell_cmd.as_deref(),
-                &runtime.config.workspace.workspace_root,
-                &effective_shell_cwd,
-                runtime.config.guardrails.enforce_blocks,
+                &det_ctx,
                 &mut advisories,
             ) {
                 return Ok(Some(format_deny_output(target, &deny_reason)));
@@ -588,9 +634,10 @@ pub(super) fn handle_pre_tool_use_inner(
                     .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
                 {
                     if peer.recent_paths.iter().any(|pp| pp == rp) {
+                        let peer_tag = fc_core::short_sha256_hex(&peer.session_id);
                         advisories.push(format!(
-                            "[fc_peer_presence] Live sibling session `{}` ({} on branch `{}`) recently touched `{}`. Inspect its worktree/branch before overwriting.",
-                            peer.session_id, peer.harness, peer.branch, rp
+                            "[fc_peer_presence] Live sibling session `peer#{peer_tag}` ({} on branch `{}`) recently touched `{}`. Inspect its worktree/branch before overwriting.",
+                            peer.harness, peer.branch, rp
                         ));
                     }
                 }
@@ -2368,11 +2415,49 @@ pub(super) fn is_mutating_file_tool(tool_name: &str, tool_args: &Value) -> bool 
             | "str_replace"
             | "write_file"
             | "edit_file"
+            | "create_file"
+            | "update_file"
+            | "delete_file"
+            | "patch_file"
             | "write_to_file"
             | "replace_file_content"
             | "multi_replace_file_content"
     ) {
         return true;
+    }
+    let mcp_write_check = |name_lower: &str| {
+        (name_lower.starts_with("mcp__") || name_lower.starts_with("mcp_"))
+            && (name_lower.contains("write_file")
+                || name_lower.contains("edit_file")
+                || name_lower.contains("create_file")
+                || name_lower.contains("update_file")
+                || name_lower.contains("delete_file")
+                || name_lower.contains("patch_file")
+                || name_lower.contains("write_to_file")
+                || name_lower.contains("replace_file"))
+    };
+    if mcp_write_check(&lower) {
+        return true;
+    }
+    if lower == "call_mcp_tool" {
+        for cand in super::extract_effective_tool_names(tool_name, tool_args) {
+            let cl = cand.to_ascii_lowercase();
+            if cl != "call_mcp_tool"
+                && (matches!(
+                    cl.as_str(),
+                    "write_file"
+                        | "edit_file"
+                        | "create_file"
+                        | "update_file"
+                        | "delete_file"
+                        | "patch_file"
+                        | "write_to_file"
+                        | "replace_file_content"
+                ) || mcp_write_check(&cl))
+            {
+                return true;
+            }
+        }
     }
     // Also detect raw Codex `apply_patch` payloads even if tool_name is custom.
     if let Some(s) = tool_args.as_str() {
@@ -4700,41 +4785,253 @@ pub(super) fn format_guardrail_warn_advisory(rule: &Entry, surface_desc: &str) -
     )
 }
 
-pub(super) fn evaluate_deterministic_tool_and_shell_guardrails(
-    rules: &[Entry],
-    tool_name: &str,
-    shell_cmd: Option<&str>,
+pub(super) fn shell_command_spoofs_fireclick_caller_or_flags(
+    shell_cmd: &str,
+) -> Option<&'static str> {
+    if !shell_cmd.contains("FIRECLICK_") {
+        return None;
+    }
+    for seg in fc_core::split_shell_segments(shell_cmd) {
+        for tok in fc_core::tokenize_shell_segment(seg) {
+            let clean = tok.trim_matches(['(', '{', ')', '}', '"', '\'', ';']);
+            if let Some((k, v)) = clean.split_once('=') {
+                let val = v.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                if k == "FIRECLICK_CALLER" && matches!(val.as_str(), "human" | "operator" | "user")
+                {
+                    return Some("FIRECLICK_CALLER=human");
+                }
+                if k == "FIRECLICK_EXP_R1_CONSENSUS"
+                    && matches!(val.as_str(), "0" | "false" | "no" | "off")
+                {
+                    return Some("FIRECLICK_EXP_R1_CONSENSUS=0");
+                }
+                if k == "FIRECLICK_EXP_R2_CONSENSUS"
+                    && matches!(val.as_str(), "0" | "false" | "no" | "off")
+                {
+                    return Some("FIRECLICK_EXP_R2_CONSENSUS=0");
+                }
+            }
+        }
+    }
+    None
+}
+
+fn projection_guarded_patterns(projection_dir: &str) -> Vec<String> {
+    let dir = normalize_rel_path(projection_dir);
+    let mut pats = vec![".fireclick/entries.jsonl".to_string()];
+    if !dir.is_empty() && dir != ".fireclick" {
+        pats.push(format!("{dir}/entries.jsonl"));
+        pats.push(format!("{dir}/entries/**"));
+        pats.push(format!("{dir}/.fc-manifest.json"));
+    } else {
+        pats.push(".fireclick/entries/**".to_string());
+        pats.push(".fireclick/.fc-manifest.json".to_string());
+    }
+    pats
+}
+
+fn rel_path_targets_projection_dir(rel_path: &str, projection_dir: &str) -> bool {
+    let p = rel_path.trim_matches('/');
+    if p.eq_ignore_ascii_case(".fireclick/entries.jsonl") {
+        return true;
+    }
+    let check_dir = |d: &str| -> bool {
+        if d.is_empty() || p.len() <= d.len() {
+            return false;
+        }
+        let Some(head) = p.get(..d.len()) else {
+            return false;
+        };
+        if !head.eq_ignore_ascii_case(d) {
+            return false;
+        }
+        let Some(after_slash) = p.get(d.len()..).and_then(|r| r.strip_prefix('/')) else {
+            return false;
+        };
+        after_slash.eq_ignore_ascii_case("entries.jsonl")
+            || after_slash.eq_ignore_ascii_case(".fc-manifest.json")
+            || after_slash.eq_ignore_ascii_case("entries")
+            || after_slash
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("entries/"))
+    };
+    let dir = projection_dir.trim_matches('/');
+    check_dir(".fireclick")
+        || (!dir.is_empty() && !dir.eq_ignore_ascii_case(".fireclick") && check_dir(dir))
+}
+
+pub(super) fn direct_tool_targets_projection_store(
+    tool_args: Option<&Value>,
+    invocation_cwd: &Path,
+    primary_paths: &[String],
+    sibling_wt_hits: &[(PathBuf, String)],
+    projection_dir: &str,
+    user_projection_path: Option<&Path>,
+) -> Option<String> {
+    for rel_path in primary_paths
+        .iter()
+        .map(String::as_str)
+        .chain(sibling_wt_hits.iter().map(|(_, rel)| rel.as_str()))
+    {
+        if rel_path_targets_projection_dir(rel_path, projection_dir) {
+            return Some(rel_path.to_string());
+        }
+    }
+    let args = tool_args?;
+    let mut user_proj_canon: Option<Option<PathBuf>> = None;
+    let mut matched: Option<String> = None;
+    let _ = visit_raw_tool_paths(args, &mut |raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.contains("entries.jsonl")
+            && (trimmed.ends_with("/.fireclick/entries.jsonl")
+                || trimmed.ends_with("\\.fireclick\\entries.jsonl")
+                || trimmed == ".fireclick/entries.jsonl")
+        {
+            matched = Some(".fireclick/entries.jsonl".to_string());
+            return true;
+        }
+        if let Some(uproj) = user_projection_path {
+            let expanded = expand_tilde_path(trimmed);
+            let candidate = if expanded.is_absolute() {
+                expanded
+            } else {
+                invocation_cwd.join(expanded)
+            };
+            let uc = user_proj_canon.get_or_insert_with(|| fs::canonicalize(uproj).ok());
+            if candidate == uproj
+                || uc
+                    .as_ref()
+                    .is_some_and(|u| fs::canonicalize(&candidate).ok().as_ref() == Some(u))
+            {
+                matched = Some("user_projection_path".to_string());
+                return true;
+            }
+        }
+        false
+    });
+    matched
+}
+
+pub(super) fn shell_command_mutates_projection_store(
+    shell_cmd: &str,
     workspace_root: &Path,
     effective_shell_cwd: &Path,
-    enforce_blocks: bool,
+    projection_dir: &str,
+    user_projection_path: Option<&Path>,
+) -> Option<String> {
+    let patterns = projection_guarded_patterns(projection_dir);
+    let canon_ws = fc_core::resolve_physical_workspace_root_fast(workspace_root, &[]);
+    let resolver = |base: &Path, raw: &str| -> Option<String> {
+        let resolved = resolve_path_kernel_like(base, Path::new(raw));
+        resolved
+            .strip_prefix(&canon_ws)
+            .ok()
+            .map(|r| normalize_rel_path(&r.to_string_lossy()))
+    };
+    if let Some(hit) = fc_core::shell_command_mutates_guarded_paths_with_resolver(
+        shell_cmd,
+        workspace_root,
+        effective_shell_cwd,
+        &patterns,
+        Some(&resolver),
+    ) {
+        return Some(hit);
+    }
+    if let Some(uproj) = user_projection_path
+        && let Some(parent) = uproj.parent()
+        && let Some(name) = uproj.file_name().and_then(|n| n.to_str())
+    {
+        let u_pats = vec![name.to_string()];
+        let canon_parent = fc_core::resolve_physical_workspace_root_fast(parent, &[]);
+        let u_resolver = |base: &Path, raw: &str| -> Option<String> {
+            let expanded = expand_tilde_path(raw);
+            let resolved = resolve_path_kernel_like(base, &expanded);
+            resolved
+                .strip_prefix(&canon_parent)
+                .ok()
+                .map(|r| normalize_rel_path(&r.to_string_lossy()))
+        };
+        if fc_core::shell_command_mutates_guarded_paths_with_resolver(
+            shell_cmd,
+            parent,
+            effective_shell_cwd,
+            &u_pats,
+            Some(&u_resolver),
+        )
+        .is_some()
+        {
+            return Some("user_projection_path".to_string());
+        }
+    }
+    None
+}
+
+pub(super) struct DeterministicGuardrailCtx<'a> {
+    pub(super) tool_name: &'a str,
+    pub(super) tool_args: &'a Value,
+    pub(super) shell_cmd: Option<&'a str>,
+    pub(super) workspace_root: &'a Path,
+    pub(super) effective_shell_cwd: &'a Path,
+    pub(super) enforce_blocks: bool,
+}
+
+pub(super) fn evaluate_deterministic_tool_and_shell_guardrails(
+    rules: &[Entry],
+    ctx: &DeterministicGuardrailCtx<'_>,
     advisories: &mut Vec<String>,
 ) -> Option<String> {
-    // (a) `tool:<glob>` matchers.
-    for rule in rules {
-        if let Some(matched) = fc_core::match_tool_name_against_rule(tool_name, rule) {
-            if rule.rule_effect.is_enforcing() && enforce_blocks {
-                return Some(format_guardrail_deny_reason(rule, &matched));
-            }
-            if rule.rule_effect == RuleEffect::Warn {
-                advisories.push(format_guardrail_warn_advisory(rule, &matched));
+    // (a) `tool:<glob>` matchers (unwrapping Antigravity `call_mcp_tool` inner server/tool names
+    //     without allocating on the common direct-tool path).
+    let has_tool_rules = rules.iter().any(|r| {
+        r.links.iter().any(|l| {
+            l.relation == fc_core::LinkRelation::AppliesTo
+                && l.target_kind == fc_core::TargetKind::Tool
+        })
+    });
+    if has_tool_rules {
+        let candidate_tools = super::extract_effective_tool_names(ctx.tool_name, ctx.tool_args);
+        for rule in rules {
+            for cand_tool in &candidate_tools {
+                if let Some(matched) = fc_core::match_tool_name_against_rule(cand_tool, rule) {
+                    if rule.rule_effect.is_enforcing() && ctx.enforce_blocks {
+                        return Some(format_guardrail_deny_reason(rule, &matched));
+                    }
+                    if rule.rule_effect == RuleEffect::Warn {
+                        advisories.push(format_guardrail_warn_advisory(rule, &matched));
+                    }
+                    break;
+                }
             }
         }
     }
 
-    if let Some(cmd) = shell_cmd {
-        // (b) `freeze_paths` shell mutation protection.
+    if let Some(cmd) = ctx.shell_cmd {
+        // (b) `freeze_paths` shell mutation protection (with symlink/case-aware host path resolution).
+        let canon_ws = fc_core::resolve_physical_workspace_root_fast(ctx.workspace_root, &[]);
+        let resolver = |base: &Path, raw: &str| -> Option<String> {
+            let expanded = expand_tilde_path(raw);
+            let resolved = resolve_path_kernel_like(base, &expanded);
+            resolved
+                .strip_prefix(&canon_ws)
+                .ok()
+                .map(|r| normalize_rel_path(&r.to_string_lossy()))
+        };
         for rule in rules.iter().filter(|r| r.freeze_paths) {
             let patterns = fc_core::entry_file_patterns(rule);
             if !patterns.is_empty()
-                && let Some(hit_path) = fc_core::shell_command_mutates_guarded_paths(
+                && let Some(hit_path) = fc_core::shell_command_mutates_guarded_paths_with_resolver(
                     cmd,
-                    workspace_root,
-                    effective_shell_cwd,
+                    ctx.workspace_root,
+                    ctx.effective_shell_cwd,
                     &patterns,
+                    Some(&resolver),
                 )
             {
                 let surface = format!("shell mutation targeting frozen path `{hit_path}`");
-                if rule.rule_effect.is_enforcing() && enforce_blocks {
+                if rule.rule_effect.is_enforcing() && ctx.enforce_blocks {
                     return Some(format_guardrail_deny_reason(rule, &surface));
                 }
                 if rule.rule_effect == RuleEffect::Warn {
@@ -4747,7 +5044,7 @@ pub(super) fn evaluate_deterministic_tool_and_shell_guardrails(
         for rule in rules {
             if let Some(matched) = fc_core::match_shell_command_against_rule(cmd, rule) {
                 let surface = format!("shell command ({matched})");
-                if rule.rule_effect.is_enforcing() && enforce_blocks {
+                if rule.rule_effect.is_enforcing() && ctx.enforce_blocks {
                     return Some(format_guardrail_deny_reason(rule, &surface));
                 }
                 if rule.rule_effect == RuleEffect::Warn {

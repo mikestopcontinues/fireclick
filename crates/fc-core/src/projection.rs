@@ -1066,6 +1066,14 @@ impl ProjectionAdapter for MarkdownProjection {
             {
                 continue;
             }
+            if let Some(ref ex) = existing
+                && let Some(field) = markdown_frontmatter_guardrail_mismatch(&fm, ex)
+            {
+                return Err(CoreError::InvalidArgument(format!(
+                    "projection conflict on '{entries_rel}/{file_name}' for entry '{}': frontmatter guardrail field '{field}' is display-only in Markdown; update it via `fireclick kb supersede` instead of editing frontmatter",
+                    owned.entry_id
+                )));
+            }
             let live_sqlite_state_sha =
                 existing.as_ref().map(canonical_entry_sha256).transpose()?;
             // R4-H4 + R5-H5 + R6-M7: Verify BOTH projected content AND authoritative SQLite metadata
@@ -2196,21 +2204,18 @@ fn sync_from_jsonl_with_mode(
 }
 
 fn parse_jsonl_record_line(trimmed: &str) -> Result<JsonlRecord, serde_json::Error> {
-    match serde_json::from_str::<JsonlRecord>(trimmed) {
-        Ok(rec) => Ok(rec),
-        Err(first_err) => {
-            // Upgrade legacy persisted `"rule_effect": "verify"` JSONL rows cleanly on import
-            // without exposing a public `verify` API shim (`human_*` -> `block`, `agent_*` -> `gate`).
-            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                return Err(first_err);
-            };
-            let upgraded = if let Some(obj) = val.as_object_mut()
-                && obj.get("record").and_then(serde_json::Value::as_str) == Some("entry")
-                && obj
-                    .get("rule_effect")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("verify"))
-            {
+    let mut val: serde_json::Value = serde_json::from_str(trimmed)?;
+    let mut legacy_block_missing_freeze = false;
+    if let Some(obj) = val.as_object_mut()
+        && obj.get("record").and_then(serde_json::Value::as_str) == Some("entry")
+    {
+        let has_freeze_key = obj.contains_key("freeze_paths");
+        if let Some(eff) = obj
+            .get("rule_effect")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+        {
+            if eff == "verify" {
                 let auth = obj
                     .get("authority")
                     .and_then(serde_json::Value::as_str)
@@ -2225,17 +2230,24 @@ fn parse_jsonl_record_line(trimmed: &str) -> Result<JsonlRecord, serde_json::Err
                     "rule_effect".to_string(),
                     serde_json::Value::String(next_effect.to_string()),
                 );
-                true
-            } else {
-                false
-            };
-            if upgraded {
-                serde_json::from_value(val)
-            } else {
-                Err(first_err)
+            } else if eff == "block" && !has_freeze_key {
+                legacy_block_missing_freeze = true;
             }
         }
     }
+    let mut rec: JsonlRecord = serde_json::from_value(val)?;
+    if let JsonlRecord::Entry(ref mut entry) = rec {
+        if legacy_block_missing_freeze && !entry.freeze_paths && entry.legacy_block_should_freeze()
+        {
+            entry.freeze_paths = true;
+        }
+        entry.release_when = entry
+            .release_when
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    Ok(rec)
 }
 
 fn canonicalize_timestamp_str(ts: &str) -> String {
@@ -2244,11 +2256,141 @@ fn canonicalize_timestamp_str(ts: &str) -> String {
         .map_or_else(|_| ts.trim().to_string(), |parsed| parsed.to_string())
 }
 
-fn canonical_entry_sha256(e: &Entry) -> CoreResult<String> {
+pub(crate) fn canonical_entry_sha256(e: &Entry) -> CoreResult<String> {
     let mut norm = e.clone();
     norm.created_at = canonicalize_timestamp_str(&norm.created_at);
     norm.updated_at = canonicalize_timestamp_str(&norm.updated_at);
+    norm.release_when = norm
+        .release_when
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(sha256_hex(serde_json::to_string(&norm)?.as_bytes()))
+}
+
+/// Computes the exact pre-v0.15 `canonical_entry_sha256` (without `freeze_paths` / `release_when`
+/// and with the persisted raw `rule_effect` string) so one-time SQLite migration can reconcile
+/// existing JSONL baselines and Markdown manifests without triggering spurious conflicts.
+pub(crate) fn legacy_v1_entry_sha256(e: &Entry, raw_rule_effect: &str) -> CoreResult<String> {
+    #[derive(Serialize)]
+    struct LegacyV1Entry<'a> {
+        id: &'a str,
+        scope: &'a crate::types::ScopeRef,
+        kind: crate::types::EntryKind,
+        status: EntryStatus,
+        authority: crate::types::Authority,
+        title: &'a str,
+        body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_quote: &'a Option<String>,
+        rule_effect: &'a str,
+        always_include: bool,
+        tags: &'a [String],
+        anchors: &'a [crate::types::Anchor],
+        links: &'a [crate::types::Link],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        supersedes_id: &'a Option<String>,
+        open_decision: bool,
+        created_at: String,
+        updated_at: String,
+    }
+
+    let legacy = LegacyV1Entry {
+        id: &e.id,
+        scope: &e.scope,
+        kind: e.kind,
+        status: e.status,
+        authority: e.authority,
+        title: &e.title,
+        body: &e.body,
+        source_quote: &e.source_quote,
+        rule_effect: raw_rule_effect,
+        always_include: e.always_include,
+        tags: &e.tags,
+        anchors: &e.anchors,
+        links: &e.links,
+        supersedes_id: &e.supersedes_id,
+        open_decision: e.open_decision,
+        created_at: canonicalize_timestamp_str(&e.created_at),
+        updated_at: canonicalize_timestamp_str(&e.updated_at),
+    };
+    Ok(sha256_hex(serde_json::to_string(&legacy)?.as_bytes()))
+}
+
+/// Reconciles persisted JSONL baselines and Markdown manifests inside an active SQLite write
+/// transaction after the one-time Guardrails v2 migration updates canonical entry hashes.
+pub(crate) fn reconcile_projection_baselines_in_tx(
+    tx: &crate::db::DbConn,
+    migrated_hashes: &HashMap<String, (String, String)>,
+) -> CoreResult<()> {
+    let jsonl_prefix = format!("{META_JSONL_BASELINE}.%");
+    let mut jsonl_rows: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT key, value FROM meta WHERE key LIKE ?1")?;
+        let mapped = stmt.query_map(params![jsonl_prefix], |r| {
+            Ok((r.get::<String>(0)?, r.get::<String>(1)?))
+        })?;
+        for row in mapped {
+            jsonl_rows.push(row?);
+        }
+    }
+    for (key, raw) in jsonl_rows {
+        if let Ok(mut baseline) = serde_json::from_str::<JsonlDestinationBaseline>(&raw) {
+            let mut changed = false;
+            for (entry_id, sha) in &mut baseline.entries {
+                if let Some((old_sha, new_sha)) = migrated_hashes.get(entry_id)
+                    && sha == old_sha
+                {
+                    sha.clone_from(new_sha);
+                    changed = true;
+                }
+            }
+            if changed {
+                let updated = serde_json::to_string(&baseline)?;
+                tx.execute(
+                    "UPDATE meta SET value = ?1 WHERE key = ?2",
+                    params![updated, key],
+                )?;
+            }
+        }
+    }
+
+    let md_prefix = format!("{META_MD_PROJECTION_MANIFEST}.%");
+    let mut md_rows: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT key, value FROM meta WHERE key LIKE ?1")?;
+        let mapped = stmt.query_map(params![md_prefix], |r| {
+            Ok((r.get::<String>(0)?, r.get::<String>(1)?))
+        })?;
+        for row in mapped {
+            md_rows.push(row?);
+        }
+    }
+    for (key, raw) in md_rows {
+        if let Ok(mut manifest) = serde_json::from_str::<MarkdownManifest>(&raw) {
+            let mut changed = false;
+            for item in manifest
+                .files
+                .values_mut()
+                .chain(manifest.retiring_files.values_mut())
+            {
+                if let Some((old_sha, new_sha)) = migrated_hashes.get(&item.entry_id)
+                    && item.sqlite_state_sha256 == *old_sha
+                {
+                    item.sqlite_state_sha256.clone_from(new_sha);
+                    changed = true;
+                }
+            }
+            if changed {
+                let updated = serde_json::to_string(&manifest)?;
+                tx.execute(
+                    "UPDATE meta SET value = ?1 WHERE key = ?2",
+                    params![updated, key],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn canonical_task_sha256(t: &TaskRecord) -> CoreResult<String> {
@@ -2705,8 +2847,57 @@ fn compute_markdown_entries_dir_sha256(entries_dir: &Path) -> CoreResult<String>
 struct ProjectedEntryFrontmatter {
     entry_id: String,
     status: String,
+    rule_effect: Option<String>,
+    freeze_paths: Option<bool>,
+    release_when: Option<String>,
     h1_title: Option<String>,
     prose_body: String,
+}
+
+fn markdown_frontmatter_guardrail_mismatch(
+    fm: &ProjectedEntryFrontmatter,
+    existing: &Entry,
+) -> Option<&'static str> {
+    let expected_effect = if existing.rule_effect == crate::types::RuleEffect::Guide {
+        None
+    } else {
+        Some(existing.rule_effect.as_str())
+    };
+    let parsed_effect = fm
+        .rule_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("guide"));
+    let effects_match = match (expected_effect, parsed_effect) {
+        (None, None) => true,
+        (Some(exp), Some(got)) => exp.eq_ignore_ascii_case(got),
+        _ => false,
+    };
+    if !effects_match {
+        return Some("rule_effect");
+    }
+
+    if let Some(parsed_freeze) = fm.freeze_paths
+        && parsed_freeze != existing.freeze_paths
+    {
+        return Some("freeze_paths");
+    }
+
+    let expected_release = existing
+        .release_when
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parsed_release = fm
+        .release_when
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if parsed_release != expected_release {
+        return Some("release_when");
+    }
+
+    None
 }
 
 fn normalize_projected_body(raw: &str) -> String {
@@ -2786,6 +2977,9 @@ fn parse_projected_entry_frontmatter(raw: &str) -> Option<ProjectedEntryFrontmat
     };
     let mut entry_id = None;
     let mut status = "active".to_string();
+    let mut rule_effect = None;
+    let mut freeze_paths = None;
+    let mut release_when = None;
 
     let parse_scalar = |raw_v: &str| -> String {
         let t = raw_v.trim();
@@ -2798,6 +2992,13 @@ fn parse_projected_entry_frontmatter(raw: &str) -> Option<ProjectedEntryFrontmat
             entry_id = Some(parse_scalar(v));
         } else if let Some(v) = trimmed.strip_prefix("status:") {
             status = parse_scalar(v);
+        } else if let Some(v) = trimmed.strip_prefix("rule_effect:") {
+            rule_effect = Some(parse_scalar(v));
+        } else if let Some(v) = trimmed.strip_prefix("freeze_paths:") {
+            let parsed = parse_scalar(v);
+            freeze_paths = Some(parsed.eq_ignore_ascii_case("true"));
+        } else if let Some(v) = trimmed.strip_prefix("release_when:") {
+            release_when = Some(parse_scalar(v));
         }
     }
 
@@ -2828,6 +3029,9 @@ fn parse_projected_entry_frontmatter(raw: &str) -> Option<ProjectedEntryFrontmat
     Some(ProjectedEntryFrontmatter {
         entry_id,
         status,
+        rule_effect,
+        freeze_paths,
+        release_when,
         h1_title,
         prose_body: normalize_projected_body(&body_lines.join("\n")),
     })

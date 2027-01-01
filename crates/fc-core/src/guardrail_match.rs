@@ -287,16 +287,64 @@ pub fn matches_action_preset(preset: ActionPreset, shell_cmd: &str) -> Option<St
 }
 
 fn has_dry_run_or_help_flag(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        matches!(
+    // Only recognize explicit help/dry-run flags in option position (never as the value of a
+    // preceding option like `gh release create v1.0 -n "notes"` or `-var 'x=help'`).
+    // Never treat bare `-n` as dry-run globally because `-n` means `--notes`/`--name` on real
+    // deploy/release tools like `gh release create -n "..."`. Allow `--dry-run`/`--dryrun` after
+    // `--` so package-runner forwarding (`pnpm run db:seed:remote -- --dry-run`) works cleanly.
+    if args.first().map(String::as_str) == Some("help") {
+        return true;
+    }
+    let mut after_double_dash = false;
+    let mut prev_expects_value = false;
+    for a in args {
+        if a == "--" {
+            after_double_dash = true;
+            prev_expects_value = false;
+            continue;
+        }
+        if prev_expects_value {
+            prev_expects_value = false;
+            continue;
+        }
+        if matches!(a.as_str(), "--dry-run" | "--dryrun") {
+            return true;
+        }
+        if !after_double_dash && matches!(a.as_str(), "--help" | "-h" | "--version" | "-V") {
+            return true;
+        }
+        if matches!(
             a.as_str(),
-            "--dry-run" | "--dryrun" | "-n" | "--help" | "-h" | "--version" | "-V" | "help"
-        )
-    })
+            "-n" | "--notes"
+                | "--title"
+                | "-t"
+                | "-m"
+                | "--message"
+                | "-F"
+                | "--notes-file"
+                | "--target"
+                | "--var"
+                | "-var"
+                | "--env"
+                | "-e"
+                | "--tag"
+                | "--name"
+                | "--dir"
+                | "-C"
+                | "-c"
+                | "--config"
+                | "--file"
+                | "-f"
+        ) {
+            prev_expects_value = true;
+        }
+    }
+    false
 }
 
 fn has_local_flag(args: &[String]) -> bool {
     args.iter()
+        .take_while(|a| a.as_str() != "--")
         .any(|a| matches!(a.as_str(), "--local" | "--persist-to" | "--preview"))
 }
 
@@ -500,12 +548,15 @@ fn match_action_preset_on_invocations(
                 }
             }
             ActionPreset::RemoteDbWrite => {
-                if has_dry_run_or_help_flag(&inv.args) || has_local_flag(&inv.args) {
+                if has_dry_run_or_help_flag(&inv.args) {
                     continue;
                 }
                 // `cf d1 migrations apply` / `cf d1 execute` (remote when `--local` absent)
                 // `wrangler d1 migrations apply` / `wrangler d1 execute`
-                if matches!(cmd, "cf" | "wrangler") && pos.first() == Some(&"d1") {
+                if matches!(cmd, "cf" | "wrangler")
+                    && !has_local_flag(&inv.args)
+                    && pos.first() == Some(&"d1")
+                {
                     let is_d1_write = pos.get(1) == Some(&"execute")
                         || (pos.get(1) == Some(&"migrations") && pos.get(2) == Some(&"apply"));
                     if is_d1_write {
@@ -527,13 +578,16 @@ fn match_action_preset_on_invocations(
                         return Some(inv.normalized_line.clone());
                     }
                 }
-                // `prisma migrate deploy` / `prisma db push`, `drizzle-kit push|migrate`, `supabase db push`
+                // `prisma migrate deploy` / `prisma db push`, `drizzle-kit push|migrate`
+                // (never exempt on `--local` since Prisma/Drizzle ignore `--local`), and
+                // `supabase db push|reset` (exempt only when `--local` is explicitly passed).
                 if (cmd == "prisma"
                     && ((pos.first() == Some(&"migrate") && pos.get(1) == Some(&"deploy"))
                         || (pos.first() == Some(&"db")
                             && matches!(pos.get(1), Some(&"push" | &"seed")))))
                     || (cmd == "drizzle-kit" && matches!(pos.first(), Some(&"push" | &"migrate")))
                     || (cmd == "supabase"
+                        && !has_local_flag(&inv.args)
                         && pos.first() == Some(&"db")
                         && matches!(pos.get(1), Some(&"push" | &"reset")))
                 {
@@ -581,9 +635,14 @@ fn match_action_preset_on_invocations(
                         || a.starts_with('+')
                 });
                 let deletes_default_branch = push_args.iter().any(|a| {
-                    matches!(a.as_str(), ":master" | ":main")
-                        || (push_args.iter().any(|f| f == "--delete" || f == "-d")
-                            && matches!(a.as_str(), "master" | "main"))
+                    matches!(
+                        a.as_str(),
+                        ":master" | ":main" | ":refs/heads/master" | ":refs/heads/main"
+                    ) || (push_args.iter().any(|f| f == "--delete" || f == "-d")
+                        && matches!(
+                            a.as_str(),
+                            "master" | "main" | "refs/heads/master" | "refs/heads/main"
+                        ))
                 });
                 if is_force || deletes_default_branch {
                     return Some(inv.normalized_line.clone());
@@ -681,6 +740,225 @@ fn expand_inline_shell_var(tok: &str, vars: &BTreeMap<String, String>) -> String
     tok.to_string()
 }
 
+/// Extracts nested shell command strings embedded inside `$(...)`, `<(...)`, and backtick
+/// `` `...` `` command substitutions (respecting single-quoted literals).
+fn extract_command_substitutions(shell_cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = shell_cmd.chars().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && !in_single && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && (ch == '$' || ch == '<' || ch == '>')
+            && i + 1 < chars.len()
+            && chars[i + 1] == '('
+        {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            while j < chars.len() && depth > 0 {
+                let c = chars[j];
+                if c == '\\' && !sub_single && j + 1 < chars.len() {
+                    j += 2;
+                    continue;
+                }
+                if c == '\'' && !sub_double {
+                    sub_single = !sub_single;
+                } else if c == '"' && !sub_single {
+                    sub_double = !sub_double;
+                } else if !sub_single && !sub_double {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j > start {
+                let inner: String = chars[start..j].iter().collect();
+                if !inner.trim().is_empty() {
+                    out.push(inner);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if !in_single && ch == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() {
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '`' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < chars.len() && j > start {
+                let inner: String = chars[start..j].iter().collect();
+                if !inner.trim().is_empty() {
+                    out.push(inner);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn unwrap_wrapper_subcommand(cmd_base: &str, args: &[String]) -> Option<Vec<String>> {
+    match cmd_base {
+        "xargs" => {
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    a,
+                    "-I" | "-J" | "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a"
+                ) {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            (i < args.len()).then(|| args[i..].to_vec())
+        }
+        "find" => {
+            let pos = args
+                .iter()
+                .position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))?;
+            let tail = &args[pos + 1..];
+            let end = tail
+                .iter()
+                .position(|a| a == ";" || a == "\\;" || a == "+")
+                .unwrap_or(tail.len());
+            (end > 0).then(|| tail[..end].to_vec())
+        }
+        "docker" | "podman" => {
+            if args.first().map(String::as_str) != Some("exec") {
+                return None;
+            }
+            let mut i = 1usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(
+                    a,
+                    "-e" | "--env" | "--env-file" | "-u" | "--user" | "-w" | "--workdir"
+                ) {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    // Container name; command begins at `i + 1`.
+                    i += 1;
+                    break;
+                }
+            }
+            (i < args.len()).then(|| args[i..].to_vec())
+        }
+        "kubectl" => {
+            let exec_pos = args.iter().position(|a| a == "exec")?;
+            let tail = &args[exec_pos + 1..];
+            if let Some(dash) = tail.iter().position(|a| a == "--")
+                && dash + 1 < tail.len()
+            {
+                return Some(tail[dash + 1..].to_vec());
+            }
+            let mut i = 0usize;
+            while i < tail.len() {
+                let a = tail[i].as_str();
+                if matches!(a, "-n" | "--namespace" | "-c" | "--container" | "--context") {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    // Pod name; command begins at `i + 1`.
+                    i += 1;
+                    break;
+                }
+            }
+            (i < tail.len()).then(|| tail[i..].to_vec())
+        }
+        _ => None,
+    }
+}
+
+fn extract_ssh_remote_command(args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(
+            a,
+            "-b" | "-c"
+                | "-D"
+                | "-E"
+                | "-e"
+                | "-F"
+                | "-I"
+                | "-i"
+                | "-J"
+                | "-L"
+                | "-l"
+                | "-m"
+                | "-O"
+                | "-o"
+                | "-p"
+                | "-Q"
+                | "-R"
+                | "-S"
+                | "-W"
+                | "-w"
+        ) {
+            i += 2;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            // Host argument; remote command starts at `i + 1`.
+            i += 1;
+            break;
+        }
+    }
+    if i < args.len() {
+        Some(args[i..].join(" "))
+    } else {
+        None
+    }
+}
+
 fn parse_shell_invocations_inner(
     shell_cmd: &str,
     vars: &mut BTreeMap<String, String>,
@@ -689,6 +967,9 @@ fn parse_shell_invocations_inner(
 ) {
     if depth > MAX_SHELL_RECURSION_DEPTH {
         return;
+    }
+    for sub in extract_command_substitutions(shell_cmd) {
+        parse_shell_invocations_inner(&sub, vars, out, depth + 1);
     }
     for seg in split_shell_segments(shell_cmd) {
         let raw_toks = tokenize_shell_segment(seg);
@@ -718,6 +999,24 @@ fn parse_shell_invocations_inner(
             .into_iter()
             .map(|t| expand_inline_shell_var(&t, vars))
             .collect();
+        // Unwrap `env -S "<cmd>"` before `skip_shell_wrappers` consumes `-S <arg>`.
+        if let Some(env_pos) = toks
+            .iter()
+            .position(|t| t.rsplit('/').next() == Some("env"))
+            && let Some(s_pos) = toks[env_pos + 1..]
+                .iter()
+                .position(|a| a == "-S" || a.starts_with("--split-string="))
+        {
+            let abs = env_pos + 1 + s_pos;
+            let inner = if let Some(val) = toks[abs].strip_prefix("--split-string=") {
+                Some(val.to_string())
+            } else {
+                toks.get(abs + 1).cloned()
+            };
+            if let Some(inner_cmd) = inner {
+                parse_shell_invocations_inner(&inner_cmd, vars, out, depth + 1);
+            }
+        }
         let idx = skip_shell_wrappers(&toks);
         let Some(cmd_raw_orig) = toks.get(idx) else {
             continue;
@@ -739,8 +1038,15 @@ fn parse_shell_invocations_inner(
             .filter(|a| !a.is_empty())
             .collect();
 
-        // Recurse into `sh -c "..."`, `bash -c "..."`, `zsh -c "..."`, `dash -c "..."`.
-        if matches!(cmd_base.as_str(), "sh" | "bash" | "zsh" | "dash")
+        // Recurse into `eval "..."` / `eval cmd args`.
+        if cmd_base == "eval" && !args.is_empty() {
+            let joined = args.join(" ");
+            parse_shell_invocations_inner(&joined, vars, out, depth + 1);
+            continue;
+        }
+
+        // Recurse into `sh/bash/zsh/dash/fish -c "..."`.
+        if matches!(cmd_base.as_str(), "sh" | "bash" | "zsh" | "dash" | "fish")
             && let Some(c_pos) = args
                 .iter()
                 .position(|a| a == "-c" || (short_flag_contains(a, 'c') && a.len() <= 4))
@@ -748,6 +1054,18 @@ fn parse_shell_invocations_inner(
         {
             parse_shell_invocations_inner(inner, vars, out, depth + 1);
             continue;
+        }
+
+        // Recurse into `ssh host "<cmd>"`.
+        if cmd_base == "ssh"
+            && let Some(remote_cmd) = extract_ssh_remote_command(&args)
+        {
+            parse_shell_invocations_inner(&remote_cmd, vars, out, depth + 1);
+        }
+
+        // Unwrap `xargs`, `find -exec`, `docker/podman exec`, and `kubectl exec`.
+        if let Some(wrapped) = unwrap_wrapper_subcommand(&cmd_base, &args) {
+            unwrap_inline_slice(seg, &wrapped, vars, out, depth + 1);
         }
 
         // Unwrap `op run [flags] -- <inner>` (1Password secret wrapper).
@@ -761,7 +1079,8 @@ fn parse_shell_invocations_inner(
             continue;
         }
 
-        // Unwrap `pnpm [-C dir] [--filter pkg] exec <inner>`, `yarn exec <inner>`, `npx [-y] <inner>`, `bunx <inner>`.
+        // Unwrap `pnpm [-C dir] [--filter pkg] exec [--] <inner>`, `yarn exec [--] <inner>`,
+        // `npm exec [--] <inner>`, `npx [-y] [--] <inner>`, `bunx [--] <inner>`.
         if matches!(cmd_base.as_str(), "pnpm" | "yarn" | "npm")
             && let Some(exec_pos) = find_pkg_exec_subcommand(&args)
             && exec_pos + 1 < args.len()
@@ -774,6 +1093,10 @@ fn parse_shell_invocations_inner(
             let mut inner_start = 0usize;
             while inner_start < args.len() {
                 let a = args[inner_start].as_str();
+                if a == "--" {
+                    inner_start += 1;
+                    break;
+                }
                 if matches!(a, "-p" | "--package" | "-c" | "--call") {
                     inner_start += 2;
                 } else if a.starts_with('-') {
@@ -836,6 +1159,14 @@ fn unwrap_inline_slice(
     if depth > MAX_SHELL_RECURSION_DEPTH || slice.is_empty() {
         return;
     }
+    let slice = if slice.first().map(String::as_str) == Some("--") {
+        &slice[1..]
+    } else {
+        slice
+    };
+    if slice.is_empty() {
+        return;
+    }
     let idx = skip_shell_wrappers(slice);
     let Some(cmd_raw_orig) = slice.get(idx) else {
         return;
@@ -856,7 +1187,12 @@ fn unwrap_inline_slice(
         .map(|a| a.trim_end_matches([')', '}']).to_string())
         .filter(|a| !a.is_empty())
         .collect();
-    if matches!(cmd_base.as_str(), "sh" | "bash" | "zsh" | "dash")
+    if cmd_base == "eval" && !args.is_empty() {
+        let joined = args.join(" ");
+        parse_shell_invocations_inner(&joined, vars, out, depth + 1);
+        return;
+    }
+    if matches!(cmd_base.as_str(), "sh" | "bash" | "zsh" | "dash" | "fish")
         && let Some(c_pos) = args
             .iter()
             .position(|a| a == "-c" || (short_flag_contains(a, 'c') && a.len() <= 4))
@@ -966,23 +1302,32 @@ fn is_read_only_or_local_invocation(inv: &ShellInvocation) -> bool {
         }),
         "git" => {
             let rest = skip_git_global_flags(&inv.args);
-            matches!(
-                rest.first().map(String::as_str),
-                Some(
-                    "status"
-                        | "diff"
-                        | "log"
-                        | "show"
-                        | "branch"
-                        | "rev-parse"
-                        | "ls-files"
-                        | "describe"
-                        | "blame"
-                        | "shortlog"
+            let has_file_output_flag = rest.iter().any(|a| {
+                a == "-o"
+                    || a == "--output"
+                    || a.starts_with("--output=")
+                    || a == "--output-directory"
+                    || a.starts_with("--output-directory=")
+            });
+            !has_file_output_flag
+                && matches!(
+                    rest.first().map(String::as_str),
+                    Some(
+                        "status"
+                            | "diff"
+                            | "log"
+                            | "show"
+                            | "branch"
+                            | "rev-parse"
+                            | "ls-files"
+                            | "describe"
+                            | "blame"
+                            | "shortlog"
+                    )
                 )
-            ) && !rest
-                .iter()
-                .any(|a| matches!(a.as_str(), "-D" | "-d" | "-m" | "-M" | "--delete"))
+                && !rest
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-D" | "-d" | "-m" | "-M" | "--delete"))
         }
         "cargo" => matches!(
             pos.first(),
@@ -1042,6 +1387,29 @@ pub fn shell_command_mutates_guarded_paths(
     invocation_cwd: &Path,
     guarded_patterns: &[String],
 ) -> Option<String> {
+    shell_command_mutates_guarded_paths_with_resolver(
+        shell_cmd,
+        workspace_root,
+        invocation_cwd,
+        guarded_patterns,
+        None,
+    )
+}
+
+/// Host-side relative path resolver callback used by `shell_command_mutates_guarded_paths_with_resolver`
+/// to resolve symlinks and filesystem case at the CLI hook boundary while keeping `fc-core` zero-I/O.
+pub type ShellPathResolver<'a> = &'a dyn Fn(&Path, &str) -> Option<String>;
+
+/// Same as `shell_command_mutates_guarded_paths`, accepting an optional host-side path resolver
+/// (e.g., symlink/case-aware canonicalization at the CLI hook boundary while keeping `fc-core`
+/// strictly zero-I/O).
+pub fn shell_command_mutates_guarded_paths_with_resolver(
+    shell_cmd: &str,
+    workspace_root: &Path,
+    invocation_cwd: &Path,
+    guarded_patterns: &[String],
+    path_resolver: Option<ShellPathResolver<'_>>,
+) -> Option<String> {
     if guarded_patterns.is_empty() || shell_cmd.trim().is_empty() {
         return None;
     }
@@ -1058,8 +1426,24 @@ pub fn shell_command_mutates_guarded_paths(
         workspace_root,
         invocation_cwd,
         &normalized_patterns,
+        path_resolver,
         0,
     )
+}
+
+fn path_matches_guarded_patterns(candidate: &str, patterns: &[String]) -> Option<String> {
+    let norm = normalize_rel_path(candidate);
+    if norm.is_empty() {
+        return None;
+    }
+    if patterns.iter().any(|pat| {
+        pat == &norm
+            || glob_matches(pat, &norm)
+            || crate::config::glob_matches_case_insensitive(pat, &norm)
+    }) {
+        return Some(norm);
+    }
+    None
 }
 
 fn normalize_lexical_path(base: &Path, raw: &str) -> PathBuf {
@@ -1089,6 +1473,7 @@ fn match_token_against_guarded_patterns(
     workspace_root: &Path,
     current_dir: &Path,
     patterns: &[String],
+    path_resolver: Option<ShellPathResolver<'_>>,
 ) -> Option<String> {
     let trimmed = raw_token.trim_matches(['"', '\'', ')', '}', ';', ',']);
     if trimmed.is_empty()
@@ -1098,29 +1483,22 @@ fn match_token_against_guarded_patterns(
     {
         return None;
     }
+    if let Some(resolve) = path_resolver
+        && let Some(resolved_rel) = resolve(current_dir, trimmed)
+        && let Some(hit) = path_matches_guarded_patterns(&resolved_rel, patterns)
+    {
+        return Some(hit);
+    }
     let resolved = normalize_lexical_path(current_dir, trimmed);
     let norm_ws = normalize_lexical_path(Path::new("/"), &workspace_root.to_string_lossy());
-    if let Ok(rel) = resolved.strip_prefix(&norm_ws) {
-        let rel_norm = normalize_rel_path(&rel.to_string_lossy());
-        if !rel_norm.is_empty()
-            && patterns
-                .iter()
-                .any(|pat| pat == &rel_norm || glob_matches(pat, &rel_norm))
-        {
-            return Some(rel_norm);
-        }
+    if let Ok(rel) = resolved.strip_prefix(&norm_ws)
+        && let Some(hit) = path_matches_guarded_patterns(&rel.to_string_lossy(), patterns)
+    {
+        return Some(hit);
     }
     // Also check direct workspace-relative spelling when cwd matches or paths are written relative
     // to workspace root inside inline scripts (e.g. `open("src/frozen.ts", "w")`).
-    let direct_norm = normalize_rel_path(trimmed);
-    if !direct_norm.is_empty()
-        && patterns
-            .iter()
-            .any(|pat| pat == &direct_norm || glob_matches(pat, &direct_norm))
-    {
-        return Some(direct_norm);
-    }
-    None
+    path_matches_guarded_patterns(trimmed, patterns)
 }
 
 fn find_guarded_pattern_in_segment_text(
@@ -1128,14 +1506,98 @@ fn find_guarded_pattern_in_segment_text(
     workspace_root: &Path,
     current_dir: &Path,
     patterns: &[String],
+    path_resolver: Option<ShellPathResolver<'_>>,
 ) -> Option<String> {
     for tok in seg.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | '=' | '{' | '}')
     }) {
-        if let Some(hit) =
-            match_token_against_guarded_patterns(tok, workspace_root, current_dir, patterns)
-        {
+        if let Some(hit) = match_token_against_guarded_patterns(
+            tok,
+            workspace_root,
+            current_dir,
+            patterns,
+            path_resolver,
+        ) {
             return Some(hit);
+        }
+    }
+    None
+}
+
+fn extract_option_values<'a>(args: &'a [String], short: &[&str], long: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if (short.contains(&a) || long.contains(&a))
+            && let Some(next) = args.get(i + 1)
+        {
+            out.push(next.as_str());
+            i += 2;
+            continue;
+        }
+        let mut matched_eq = false;
+        for prefix in long {
+            if let Some(rest) = a.strip_prefix(prefix).and_then(|r| r.strip_prefix('=')) {
+                out.push(rest);
+                matched_eq = true;
+                break;
+            }
+        }
+        if !matched_eq {
+            for s in short {
+                if s.len() == 2
+                    && a.len() > 2
+                    && let Some(rest) = a.strip_prefix(s)
+                {
+                    out.push(rest);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn match_directory_overlaps_guarded_patterns(
+    raw_dir: &str,
+    workspace_root: &Path,
+    current_dir: &Path,
+    patterns: &[String],
+    path_resolver: Option<ShellPathResolver<'_>>,
+) -> Option<String> {
+    if let Some(hit) = match_token_against_guarded_patterns(
+        raw_dir,
+        workspace_root,
+        current_dir,
+        patterns,
+        path_resolver,
+    ) {
+        return Some(hit);
+    }
+    let dir_rel = path_resolver
+        .and_then(|resolve| resolve(current_dir, raw_dir))
+        .or_else(|| {
+            let resolved = normalize_lexical_path(current_dir, raw_dir);
+            let norm_ws = normalize_lexical_path(Path::new("/"), &workspace_root.to_string_lossy());
+            resolved
+                .strip_prefix(&norm_ws)
+                .ok()
+                .map(|r| normalize_rel_path(&r.to_string_lossy()))
+        })
+        .unwrap_or_else(|| normalize_rel_path(raw_dir));
+    let dir_norm = normalize_rel_path(&dir_rel);
+    if dir_norm.is_empty() || dir_norm == "." {
+        return patterns.first().cloned();
+    }
+    let prefix = format!("{}/", dir_norm.to_ascii_lowercase());
+    for pat in patterns {
+        if pat.to_ascii_lowercase().starts_with(&prefix) {
+            return Some(pat.clone());
         }
     }
     None
@@ -1146,10 +1608,23 @@ fn shell_command_mutates_guarded_paths_inner(
     workspace_root: &Path,
     invocation_cwd: &Path,
     patterns: &[String],
+    path_resolver: Option<ShellPathResolver<'_>>,
     depth: usize,
 ) -> Option<String> {
     if depth > MAX_SHELL_RECURSION_DEPTH {
         return None;
+    }
+    for sub in extract_command_substitutions(shell_cmd) {
+        if let Some(hit) = shell_command_mutates_guarded_paths_inner(
+            &sub,
+            workspace_root,
+            invocation_cwd,
+            patterns,
+            path_resolver,
+            depth + 1,
+        ) {
+            return Some(hit);
+        }
     }
     let mut current_dir = invocation_cwd.to_path_buf();
     let mut dir_stack: Vec<PathBuf> = Vec::new();
@@ -1187,8 +1662,22 @@ fn shell_command_mutates_guarded_paths_inner(
             continue;
         }
 
-        // Recurse into `sh/bash/zsh/dash -c`.
-        if matches!(cmd_base.as_str(), "sh" | "bash" | "zsh" | "dash")
+        // Recurse into `eval`, `sh/bash/zsh/dash/fish -c`, `xargs`, `find -exec`, `docker/kubectl exec`.
+        if cmd_base == "eval" && !args.is_empty() {
+            let joined = args.join(" ");
+            if let Some(hit) = shell_command_mutates_guarded_paths_inner(
+                &joined,
+                workspace_root,
+                &current_dir,
+                patterns,
+                path_resolver,
+                depth + 1,
+            ) {
+                return Some(hit);
+            }
+            continue;
+        }
+        if matches!(cmd_base.as_str(), "sh" | "bash" | "zsh" | "dash" | "fish")
             && let Some(c_pos) = args
                 .iter()
                 .position(|a| a == "-c" || (short_flag_contains(a, 'c') && a.len() <= 4))
@@ -1199,11 +1688,25 @@ fn shell_command_mutates_guarded_paths_inner(
                 workspace_root,
                 &current_dir,
                 patterns,
+                path_resolver,
                 depth + 1,
             ) {
                 return Some(hit);
             }
             continue;
+        }
+        if let Some(wrapped) = unwrap_wrapper_subcommand(&cmd_base, args) {
+            let joined = wrapped.join(" ");
+            if let Some(hit) = shell_command_mutates_guarded_paths_inner(
+                &joined,
+                workspace_root,
+                &current_dir,
+                patterns,
+                path_resolver,
+                depth + 1,
+            ) {
+                return Some(hit);
+            }
         }
 
         // 1. Shell output redirections (`>`, `>>`, `>|`, `&>`).
@@ -1220,34 +1723,86 @@ fn shell_command_mutates_guarded_paths_inner(
                 workspace_root,
                 &current_dir,
                 patterns,
+                path_resolver,
             ) {
                 return Some(hit);
             }
             rest = &rest[pos + 1..];
         }
 
-        // 2. `git checkout|restore|rm|mv` targeting guarded paths.
+        // 2. `git` mutating subcommands and file-emitting flags (`--output=`, `-o`, `--output-directory`).
         if cmd_base == "git" {
             let git_rest = skip_git_global_flags(args);
-            if let Some(sub) = git_rest.first().map(|s| s.trim_end_matches([')', '}']))
-                && matches!(sub, "checkout" | "restore" | "rm" | "mv")
-            {
-                for a in &git_rest[1..] {
-                    if let Some(hit) = match_token_against_guarded_patterns(
-                        a,
+            if let Some(sub) = git_rest.first().map(|s| s.trim_end_matches([')', '}'])) {
+                for out_val in extract_option_values(
+                    &git_rest[1..],
+                    &["-o"],
+                    &["--output", "--output-directory"],
+                ) {
+                    if let Some(hit) = match_directory_overlaps_guarded_patterns(
+                        out_val,
                         workspace_root,
                         &current_dir,
                         patterns,
+                        path_resolver,
                     ) {
                         return Some(hit);
+                    }
+                }
+                if sub == "reset" && git_rest[1..].iter().any(|a| a == "--hard") {
+                    return patterns.first().cloned();
+                }
+                if sub == "clean"
+                    && git_rest[1..]
+                        .iter()
+                        .any(|a| short_flag_contains(a, 'f') || a == "--force")
+                {
+                    return patterns.first().cloned();
+                }
+                if matches!(
+                    sub,
+                    "checkout" | "restore" | "rm" | "mv" | "archive" | "format-patch" | "bundle"
+                ) {
+                    for a in &git_rest[1..] {
+                        if matches!(a.as_str(), "." | "./" | ":/" | "*")
+                            && let Some(hit) = match_directory_overlaps_guarded_patterns(
+                                ".",
+                                workspace_root,
+                                &current_dir,
+                                patterns,
+                                path_resolver,
+                            )
+                        {
+                            return Some(hit);
+                        }
+                        if let Some(hit) = match_token_against_guarded_patterns(
+                            a,
+                            workspace_root,
+                            &current_dir,
+                            patterns,
+                            path_resolver,
+                        ) {
+                            return Some(hit);
+                        }
                     }
                 }
             }
             continue;
         }
 
-        // 3. `cp` / `mv` / `install`.
-        if matches!(cmd_base.as_str(), "cp" | "mv" | "install") {
+        // 3. `cp` / `mv` / `install` / `rsync` / `scp`.
+        if matches!(cmd_base.as_str(), "cp" | "mv" | "install" | "rsync" | "scp") {
+            for target_dir in extract_option_values(args, &["-t"], &["--target-directory"]) {
+                if let Some(hit) = match_directory_overlaps_guarded_patterns(
+                    target_dir,
+                    workspace_root,
+                    &current_dir,
+                    patterns,
+                    path_resolver,
+                ) {
+                    return Some(hit);
+                }
+            }
             let nf: Vec<&str> = args
                 .iter()
                 .map(String::as_str)
@@ -1260,17 +1815,19 @@ fn shell_command_mutates_guarded_paths_inner(
                         workspace_root,
                         &current_dir,
                         patterns,
+                        path_resolver,
                     ) {
                         return Some(hit);
                     }
                 }
             }
             if let Some(last) = nf.last()
-                && let Some(hit) = match_token_against_guarded_patterns(
+                && let Some(hit) = match_directory_overlaps_guarded_patterns(
                     last,
                     workspace_root,
                     &current_dir,
                     patterns,
+                    path_resolver,
                 )
             {
                 return Some(hit);
@@ -1278,8 +1835,34 @@ fn shell_command_mutates_guarded_paths_inner(
             continue;
         }
 
-        // 4. Direct mutating utilities & inline interpreters.
+        // 4. Direct mutating utilities, downloaders (`curl -o`, `wget -O`), & inline interpreters.
         match cmd_base.as_str() {
+            "curl" => {
+                for out_path in extract_option_values(args, &["-o"], &["--output"]) {
+                    if let Some(hit) = match_token_against_guarded_patterns(
+                        out_path,
+                        workspace_root,
+                        &current_dir,
+                        patterns,
+                        path_resolver,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+            }
+            "wget" => {
+                for out_path in extract_option_values(args, &["-O"], &["--output-document"]) {
+                    if let Some(hit) = match_token_against_guarded_patterns(
+                        out_path,
+                        workspace_root,
+                        &current_dir,
+                        patterns,
+                        path_resolver,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+            }
             "tee" | "rm" | "truncate" | "touch" | "chmod" | "chown" | "ln" | "dd" | "unlink"
             | "shred" | "patch" => {
                 for a in args {
@@ -1288,6 +1871,7 @@ fn shell_command_mutates_guarded_paths_inner(
                         workspace_root,
                         &current_dir,
                         patterns,
+                        path_resolver,
                     ) {
                         return Some(hit);
                     }
@@ -1304,24 +1888,35 @@ fn shell_command_mutates_guarded_paths_inner(
                             workspace_root,
                             &current_dir,
                             patterns,
+                            path_resolver,
                         ) {
                             return Some(hit);
                         }
                     }
                 }
             }
-            "perl" => {
+            "perl" | "php" => {
                 let lower = seg.to_ascii_lowercase();
-                let mutating_perl = args.iter().any(|a| short_flag_contains(a, 'i'))
-                    || ["open(", "unlink", "rename", "syswrite", "truncate"]
-                        .iter()
-                        .any(|k| lower.contains(k));
-                if mutating_perl
+                let mutating_script = args.iter().any(|a| short_flag_contains(a, 'i'))
+                    || [
+                        "open(",
+                        "unlink",
+                        "rename",
+                        "syswrite",
+                        "truncate",
+                        "file_put_contents",
+                        "fwrite",
+                        "copy(",
+                    ]
+                    .iter()
+                    .any(|k| lower.contains(k));
+                if mutating_script
                     && let Some(hit) = find_guarded_pattern_in_segment_text(
                         seg,
                         workspace_root,
                         &current_dir,
                         patterns,
+                        path_resolver,
                     )
                 {
                     return Some(hit);
@@ -1339,7 +1934,10 @@ fn shell_command_mutates_guarded_paths_inner(
                     "replace",
                     "writefile",
                     "appendfile",
+                    "copyfile",
                     "rmsync",
+                    "renamesync",
+                    "truncatesync",
                     "shutil.",
                     "write_text",
                     "write_bytes",
@@ -1355,6 +1953,7 @@ fn shell_command_mutates_guarded_paths_inner(
                         workspace_root,
                         &current_dir,
                         patterns,
+                        path_resolver,
                     )
                 {
                     return Some(hit);
@@ -1729,25 +2328,45 @@ mod tests {
     }
 
     #[test]
-    fn force_push_and_cmd_and_tool_matchers_work_deterministically() {
+    fn force_push_and_cmd_and_tool_matchers_work_deterministically() -> Result<(), String> {
         assert!(
             matches_action_preset(ActionPreset::ForcePush, "git push -f origin master").is_some()
         );
         assert!(
             matches_action_preset(ActionPreset::ForcePush, "git push --force-with-lease").is_some()
         );
+        assert!(
+            matches_action_preset(ActionPreset::ForcePush, "git push origin :refs/heads/main")
+                .is_some()
+        );
         assert!(matches_action_preset(ActionPreset::ForcePush, "git push origin master").is_none());
 
-        let link_cmd = parse_applies_to_spec("cmd:cf deploy*").expect("valid cmd spec");
-        let link_tool = parse_applies_to_spec("tool:mcp_cloudflare_*").expect("valid tool spec");
+        let link_cmd = parse_applies_to_spec("cmd:cf deploy*")?;
+        let link_tool = parse_applies_to_spec("tool:mcp_cloudflare_*")?;
         let rule = entry_with_links(RuleEffect::Gate, vec![link_cmd, link_tool]);
 
         assert!(
             match_shell_command_against_rule("pnpm -C apps/web exec cf deploy --prebuilt", &rule)
                 .is_some()
         );
+        assert!(match_shell_command_against_rule("pnpm exec -- cf deploy", &rule).is_some());
+        assert!(match_shell_command_against_rule("eval 'cf deploy'", &rule).is_some());
+        assert!(match_shell_command_against_rule("echo $(cf deploy)", &rule).is_some());
+        assert!(match_shell_command_against_rule("find . -exec cf deploy \\;", &rule).is_some());
+        assert!(
+            matches_action_preset(
+                ActionPreset::ProdDeploy,
+                "gh release create v9.9.9 -n \"auto release\""
+            )
+            .is_some()
+        );
+        assert!(
+            matches_action_preset(ActionPreset::RemoteDbWrite, "prisma migrate deploy --local")
+                .is_some()
+        );
         assert!(match_tool_name_against_rule("mcp_cloudflare_deploy_worker", &rule).is_some());
         assert!(match_tool_name_against_rule("read_file", &rule).is_none());
+        Ok(())
     }
 
     #[test]

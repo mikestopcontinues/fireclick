@@ -661,6 +661,8 @@ impl SessionHookState {
             staged_antigravity_skills: &'a [StagedSkillDelivery],
             staged_grok_skills: &'a [StagedSkillDelivery],
             config_hashes_snapshot: RedactedStrMap<'a>,
+            #[serde(skip_serializing_if = "<[fc_core::Entry]>::is_empty")]
+            cached_remote_guardrails: &'a [fc_core::Entry],
         }
 
         if !self.lock_held || self.state_unreadable {
@@ -726,6 +728,7 @@ impl SessionHookState {
             staged_antigravity_skills: self.staged_antigravity_skills.as_slice(),
             staged_grok_skills: self.staged_grok_skills.as_slice(),
             config_hashes_snapshot: RedactedStrMap(&self.config_hashes_snapshot),
+            cached_remote_guardrails: self.cached_remote_guardrails.as_slice(),
         };
         if let Ok(serialized) = serde_json::to_string(&view) {
             let mut tmp = p.as_os_str().to_os_string();
@@ -4870,6 +4873,40 @@ fn extract_tool_args(payload: &Value) -> &Value {
         .or_else(|| payload.get("input"))
         .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("args")))
         .unwrap_or(&Value::Null)
+}
+
+/// Extracts candidate effective tool identifiers for `tool:<glob>` matching.
+/// For direct tools, yields `[tool_name]`. For wrapper tools like Antigravity's `call_mcp_tool`,
+/// also unwraps nested `ServerName`/`ToolName` (or `server_name`/`tool_name`/`name`) so rules
+/// written as `tool:mcp__cloudflare__*`, `tool:mcp_cloudflare_*`, or `tool:deploy_worker` match
+/// identically across Claude Code, Codex, Grok, Pi, and Antigravity.
+pub(super) fn extract_effective_tool_names(tool_name: &str, tool_args: &Value) -> Vec<String> {
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.eq_ignore_ascii_case("call_mcp_tool") {
+        return vec![trimmed.to_string()];
+    }
+    let mut out = vec![trimmed.to_string()];
+    let inner_tool = ["ToolName", "toolName", "tool_name", "tool", "name"]
+        .iter()
+        .find_map(|k| tool_args.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inner_server = ["ServerName", "serverName", "server_name", "server"]
+        .iter()
+        .find_map(|k| tool_args.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(t) = inner_tool {
+        out.push(t.to_string());
+        if let Some(s) = inner_server {
+            out.push(format!("mcp__{s}__{t}"));
+            out.push(format!("mcp_{s}_{t}"));
+        }
+    }
+    out
 }
 
 fn format_antigravity_inject(content: &str) -> String {

@@ -7684,45 +7684,108 @@ fn guardrails_v2_migrates_legacy_sqlite_verify_and_block_and_jsonl_verify() -> C
     );
     let human_v = migrated
         .get_entry("legacy-human-verify")?
-        .expect("human verify");
+        .ok_or_else(|| CoreError::InvalidArgument("missing human verify".into()))?;
     assert_eq!(human_v.rule_effect, RuleEffect::Block);
     assert!(!human_v.freeze_paths);
 
     let agent_v = migrated
         .get_entry("legacy-agent-verify")?
-        .expect("agent verify");
+        .ok_or_else(|| CoreError::InvalidArgument("missing agent verify".into()))?;
     assert_eq!(agent_v.rule_effect, RuleEffect::Gate);
     assert!(!agent_v.freeze_paths);
 
     let path_b = migrated
         .get_entry("legacy-path-block")?
-        .expect("path block");
+        .ok_or_else(|| CoreError::InvalidArgument("missing path block".into()))?;
     assert_eq!(path_b.rule_effect, RuleEffect::Block);
     assert!(path_b.freeze_paths);
 
-    // Also verify legacy JSONL with `"rule_effect":"verify"` imports cleanly!
+    // Also verify legacy JSONL with `"rule_effect":"verify"` and untrimmed `release_when`
+    // imports cleanly without spurious repeat-import conflicts!
     let jsonl_path = tmp.path().join("legacy.jsonl");
     let legacy_jsonl = r#"{"record":"entry","id":"jsonl-human-verify","scope":{"kind":"project","id":"p1"},"kind":"rule","status":"active","authority":"human_decided","title":"MIT rule","body":"Stay MIT.","source_quote":"Stay MIT.","rule_effect":"verify","always_include":true,"tags":[],"anchors":[],"links":[],"open_decision":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
-{"record":"entry","id":"jsonl-agent-verify","scope":{"kind":"project","id":"p1"},"kind":"decision","status":"active","authority":"agent_observed","title":"Hold launch","body":"Hold until domain.","rule_effect":"verify","always_include":false,"tags":[],"anchors":[],"links":[],"open_decision":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
+{"record":"entry","id":"jsonl-agent-verify","scope":{"kind":"project","id":"p1"},"kind":"decision","status":"active","authority":"agent_observed","title":"Hold launch","body":"Hold until domain.","rule_effect":"verify","release_when":"  QA complete  ","always_include":false,"tags":[],"anchors":[],"links":[],"open_decision":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
+{"record":"entry","id":"jsonl-legacy-block","scope":{"kind":"project","id":"p1"},"kind":"rule","status":"active","authority":"human_decided","title":"Freeze env","body":"Never touch .env.","source_quote":"Never touch .env.","rule_effect":"block","always_include":false,"tags":[],"anchors":[{"kind":"file","path":".env","drifted":false}],"links":[],"open_decision":false,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}
 "#;
     fs_err::write(&jsonl_path, legacy_jsonl)?;
     let fresh = KnowledgeStore::open_in_memory()?;
     let sync_rep = crate::projection::sync_from_jsonl_if_changed(&fresh, &jsonl_path)?;
-    assert_eq!(sync_rep.entries_upserted, 2);
+    assert_eq!(sync_rep.entries_upserted, 3);
     assert_eq!(
         fresh
             .get_entry("jsonl-human-verify")?
-            .expect("hv")
+            .ok_or_else(|| CoreError::InvalidArgument("missing hv".into()))?
             .rule_effect,
         RuleEffect::Block
     );
-    assert_eq!(
-        fresh
-            .get_entry("jsonl-agent-verify")?
-            .expect("av")
-            .rule_effect,
-        RuleEffect::Gate
-    );
+    let av = fresh
+        .get_entry("jsonl-agent-verify")?
+        .ok_or_else(|| CoreError::InvalidArgument("missing av".into()))?;
+    assert_eq!(av.rule_effect, RuleEffect::Gate);
+    assert_eq!(av.release_when.as_deref(), Some("QA complete"));
+    let lb = fresh
+        .get_entry("jsonl-legacy-block")?
+        .ok_or_else(|| CoreError::InvalidArgument("missing lb".into()))?;
+    assert_eq!(lb.rule_effect, RuleEffect::Block);
+    assert!(lb.freeze_paths);
+
+    // Re-importing with whitespace-only file change must NOT conflict on trimmed `release_when`.
+    fs_err::write(&jsonl_path, format!("{legacy_jsonl}\n"))?;
+    let sync_rep2 = crate::projection::sync_from_jsonl_if_changed(&fresh, &jsonl_path)?;
+    assert_eq!(sync_rep2.entries_upserted, 0);
+
+    // Verify genuine pre-v0.15 read-only SQLite store (lacking `freeze_paths`/`release_when`
+    // columns) opens cleanly via `open_read_only()` and enforces legacy `block` + `verify`!
+    let legacy_ro_path = tmp.path().join("legacy-ro.db");
+    {
+        let conn = crate::db::DbConn::open(&legacy_ro_path)?;
+        conn.execute_batch(
+            "CREATE TABLE entries (
+                id TEXT PRIMARY KEY,
+                scope_kind TEXT NOT NULL,
+                scope_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                authority TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source_quote TEXT,
+                rule_effect TEXT NOT NULL DEFAULT 'guide',
+                always_include INTEGER NOT NULL DEFAULT 0,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                anchors_json TEXT NOT NULL DEFAULT '[]',
+                links_json TEXT NOT NULL DEFAULT '[]',
+                supersedes_id TEXT,
+                open_decision INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO entries VALUES (
+                'ro-block', 'user', 'global', 'rule', 'active', 'human_decided',
+                'Freeze secrets', 'Never touch .env', 'Never touch .env', 'block', 1,
+                '[]', '[{\"kind\":\"file\",\"path\":\".env\",\"drifted\":false}]', '[]', NULL, 0,
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            );
+            INSERT INTO entries VALUES (
+                'ro-verify', 'user', 'global', 'rule', 'active', 'human_decided',
+                'Stay MIT', 'No proprietary code', 'No proprietary code', 'verify', 1,
+                '[]', '[]', '[]', NULL, 0,
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            );",
+        )?;
+    }
+    let ro_store = KnowledgeStore::open_read_only(&legacy_ro_path)?;
+    let ro_rules = ro_store.list_active_guardrail_rules()?;
+    assert_eq!(ro_rules.len(), 2);
+    let ro_block = ro_store
+        .get_entry("ro-block")?
+        .ok_or_else(|| CoreError::InvalidArgument("missing ro-block".into()))?;
+    assert!(ro_block.freeze_paths);
+    let ro_verify = ro_store
+        .get_entry("ro-verify")?
+        .ok_or_else(|| CoreError::InvalidArgument("missing ro-verify".into()))?;
+    assert_eq!(ro_verify.rule_effect, RuleEffect::Block);
+    assert!(!ro_verify.freeze_paths);
     Ok(())
 }
 

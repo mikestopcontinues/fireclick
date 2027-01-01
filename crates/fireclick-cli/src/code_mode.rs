@@ -309,8 +309,8 @@ const SDK_CATALOG: &[SdkCatalogItem] = &[
     SdkCatalogItem {
         namespace: "kb",
         method: "fc.kb.supersede",
-        signature: "fc.kb.supersede({ id, new_id?, title, body, authority?, source_quote?, anchors?, tags? })",
-        summary: "Supersede an outdated L1 premise (never overrides human_decided without explicit human source_quote) and propagate transitive Uses staleness.",
+        signature: "fc.kb.supersede({ id, new_id?, title, body, authority?, rule_effect?: 'guide'|'warn'|'gate'|'block', freeze_paths?, release_when?, applies_to?: ['file:...'|'cmd:...'|'action:...'|'tool:...'], source_quote?, anchors?, tags? })",
+        summary: "Supersede an outdated L1 premise (never weakens human_decided or locked guardrails without live human authorization) and propagate transitive Uses staleness.",
     },
     SdkCatalogItem {
         namespace: "kb",

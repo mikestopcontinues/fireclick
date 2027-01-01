@@ -4107,10 +4107,18 @@ impl AppRuntime {
                     tags.push(h_tag);
                 }
 
-                let mut entry =
-                    NewEntry::new(self.default_scope(), p.kind, p.authority, p.title, p.body);
-                entry.rule_effect = p.rule_effect;
-                entry.source_quote = p.source_quote;
+                // Auto-distilled session memories are never live human approvals: clamp authority
+                // to `AgentInferred`, `rule_effect` to `Guide`, and clear `source_quote` so
+                // transcript extraction can never mint `human_*` or enforcing `block`/`gate` rules.
+                let mut entry = NewEntry::new(
+                    self.default_scope(),
+                    p.kind,
+                    Authority::AgentInferred,
+                    p.title,
+                    p.body,
+                );
+                entry.rule_effect = RuleEffect::Guide;
+                entry.source_quote = None;
                 entry.tags = tags;
                 entry.links = vec![Link {
                     relation: LinkRelation::Evidence,

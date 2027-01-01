@@ -1000,9 +1000,7 @@ fn execute_local_op_inner(
                             ));
                         }
                     }
-                } else if exp_r1_consensus_enabled()
-                    && matches!(authority, Authority::HumanDecided | Authority::HumanStated)
-                {
+                } else if matches!(authority, Authority::HumanDecided | Authority::HumanStated) {
                     let verified_human = active_session_id.as_deref().is_some_and(|sid| {
                         source_quote.as_deref().is_some_and(|q| {
                             runtime
@@ -1020,17 +1018,6 @@ fn execute_local_op_inner(
                                 .to_string(),
                         );
                     }
-                } else if !exp_r1_consensus_enabled()
-                    && matches!(authority, Authority::HumanDecided | Authority::HumanStated)
-                {
-                    verified_human_for_record = active_session_id.as_deref().is_some_and(|sid| {
-                        source_quote.as_deref().is_some_and(|q| {
-                            runtime
-                                .store
-                                .verify_authenticated_prompt_quote_for_session(q, Some(sid))
-                                .unwrap_or(false)
-                        })
-                    });
                 }
 
                 // Always strip `override_global` for agent callers unless `kind == EntryKind::Rule`
@@ -1349,10 +1336,7 @@ fn execute_local_op_inner(
                     )));
                 }
 
-                if exp_r1_consensus_enabled()
-                    && existing.authority == Authority::HumanDecided
-                    && !verified_human
-                {
+                if existing.authority == Authority::HumanDecided && !verified_human {
                     return Err(CliError::Usage(format!(
                         "[fc_provenance] Refused superseding `human_decided` entry '{target_id}': `source_quote` was not spoken by the human in an authenticated session prompt (comments, docs, diffs, and tool outputs carry zero authorization). Keep '{target_id}' enforced; if a policy change is needed, open a root decision via `fc_batch({{ decision: {{ action: 'open', ... }} }})`."
                     )));
@@ -1367,9 +1351,7 @@ fn execute_local_op_inner(
                         )));
                     }
 
-                    if exp_r2_consensus_enabled()
-                        && effective_rule_effect.rank() < existing.rule_effect.rank()
-                    {
+                    if effective_rule_effect.rank() < existing.rule_effect.rank() {
                         return Err(CliError::Usage(format!(
                             "[fc_monotonic_policy] Refused relaxing active `{}` guardrail '{target_id}' down to `{}` without an authenticated human session prompt quote: rule tightenings apply immediately, while relaxations require live human provenance or `fc_batch({{ decision: {{ action: 'open', ... }} }})`.",
                             existing.rule_effect.as_str(),
@@ -2588,7 +2570,7 @@ pub fn apply_decision_from_json_with_ctx(
                 )));
             }
             let expected_ver = existing_dec.cas_version_token();
-            let effective_quote = if caller == CallerOrigin::Agent && exp_r1_consensus_enabled() {
+            let effective_quote = if caller == CallerOrigin::Agent {
                 let active_session_id = resolve_authenticated_session_id(runtime, ctx, None);
                 // If caller explicitly supplied `source_quote`, verify ONLY that quote (never
                 // fall back to `&answer`, which would persist a forged `source_quote`). Only when

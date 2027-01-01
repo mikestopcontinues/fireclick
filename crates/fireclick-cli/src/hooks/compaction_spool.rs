@@ -244,6 +244,11 @@ pub(super) struct SessionHookState {
     /// before shell commands run, verified in `PostToolUse` to catch indirect/obfuscated mutations.
     #[serde(default)]
     pub(super) config_hashes_snapshot: BTreeMap<String, String>,
+    /// Cached active project guardrails fetched from the remote Space backend during `TurnStart`
+    /// so trusted-remote `PreToolUse` hooks enforce both remote project rules and machine-local
+    /// global guardrails with zero per-tool network latency.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) cached_remote_guardrails: Vec<fc_core::Entry>,
 }
 
 /// Session-scoped skill delivery and deduplication state stored under `<fireclick_home>/stores/user/`

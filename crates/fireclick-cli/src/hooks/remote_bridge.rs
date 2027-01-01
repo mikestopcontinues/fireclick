@@ -474,6 +474,7 @@ pub(super) fn handle_trusted_remote_hook(
                 state.turn_epoch = state.turn_epoch.saturating_add(1);
             }
             let query_str = prompt.as_deref().unwrap_or("");
+            let mut refreshed_remote_guardrails: Option<Vec<fc_core::Entry>> = None;
             let remote_attempt = crate::backend::RemoteSpaceAdapter::new(
                 home.clone(),
                 raw_url,
@@ -483,7 +484,7 @@ pub(super) fn handle_trusted_remote_hook(
             )
             .and_then(|mut rb| {
                 use crate::backend::SpaceAdapter as _;
-                rb.execute(
+                let brief_out = rb.execute(
                     &crate::backend::ExecutionContext::agent(),
                     crate::ops::SkillOp::KbBrief {
                         query: query_str.to_string(),
@@ -496,8 +497,39 @@ pub(super) fn handle_trusted_remote_hook(
                         holder: None,
                         audience: None,
                     },
-                )
+                )?;
+                if let Ok(crate::ops::SkillOut::KbQuery(q_val)) = rb.execute(
+                    &crate::backend::ExecutionContext::agent(),
+                    crate::ops::SkillOp::KbQuery {
+                        query: String::new(),
+                        kind: None,
+                        mode: None,
+                        anchor: None,
+                        scope: Some("project".to_string()),
+                        project: None,
+                        tags: Vec::new(),
+                        files: Vec::new(),
+                        limit: 100,
+                        include_drifted: true,
+                        rerank: Some(false),
+                    },
+                ) && let Some(arr) = q_val.get("entries")
+                    && let Ok(entries) = serde_json::from_value::<Vec<fc_core::Entry>>(arr.clone())
+                {
+                    let active_guardrails: Vec<fc_core::Entry> = entries
+                        .into_iter()
+                        .filter(|e| {
+                            e.status == fc_core::EntryStatus::Active
+                                && e.rule_effect.is_active_guardrail()
+                        })
+                        .collect();
+                    refreshed_remote_guardrails = Some(active_guardrails);
+                }
+                Ok(brief_out)
             });
+            if let Some(grs) = refreshed_remote_guardrails {
+                state.cached_remote_guardrails = grs;
+            }
 
             let (mut brief, remote_brief_ok) = if let Ok(out) = remote_attempt
                 && let Some(rb_text) = extract_remote_kb_brief(&out)
@@ -637,14 +669,35 @@ pub(super) fn handle_trusted_remote_hook(
             };
             let has_any_targets = !primary_paths.is_empty() || !sibling_wt_hits.is_empty();
 
-            // Protect `.fireclick/config*.toml` and global `~/.agents/fireclick/config.toml` from
-            // direct agent file-tool and shell mutations across primary checkout and sibling worktrees.
+            // Protect `.fireclick/config*.toml`, global `~/.agents/fireclick/config.toml`,
+            // projection stores, and Fireclick provenance env vars from direct agent tampering
+            // across primary checkout and sibling worktrees.
             let user_cfg_path = home.config_path();
+            let user_proj_path = cfg.user_projection_path.as_deref();
+            let proj_dir = cfg.projection.dir.as_str();
+            let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
+            let effective_shell_cwd =
+                extract_explicit_exec_cwd(payload).unwrap_or_else(|| invocation_cwd.to_path_buf());
             if cfg.guardrails.enforce_blocks
-                && let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
+                && let Some(ref shell_cmd) = shell_cmd
             {
+                if let Some(spoofed_var) =
+                    super::guardrails::shell_command_spoofs_fireclick_caller_or_flags(shell_cmd)
+                {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = format!(
+                        "[fc_guardrail] Blocked shell attempt to override Fireclick provenance guard `{spoofed_var}`: agents cannot escalate to `human` caller origin or disable security invariants."
+                    );
+                    return Ok(Some(format_deny_output(target, &reason)));
+                }
                 if let Some(cfg_path) =
-                    shell_command_mutates_fireclick_config(&shell_cmd, Some(&user_cfg_path))
+                    shell_command_mutates_fireclick_config(shell_cmd, Some(&user_cfg_path))
                 {
                     if state_dirty {
                         state.save(
@@ -655,6 +708,25 @@ pub(super) fn handle_trusted_remote_hook(
                     }
                     let reason = format!(
                         "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
+                    );
+                    return Ok(Some(format_deny_output(target, &reason)));
+                }
+                if let Some(proj_hit) = super::guardrails::shell_command_mutates_projection_store(
+                    shell_cmd,
+                    &cfg.workspace.workspace_root,
+                    &effective_shell_cwd,
+                    proj_dir,
+                    user_proj_path,
+                ) {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = format!(
+                        "[fc_guardrail] Blocked shell mutation targeting Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
                     );
                     return Ok(Some(format_deny_output(target, &reason)));
                 }
@@ -697,30 +769,54 @@ pub(super) fn handle_trusted_remote_hook(
                     let reason = "[fc_guardrail] Blocked direct agent edit to protected user configuration file `config.toml`: global configuration and guardrails must be updated by the user or `fireclick config`.".to_string();
                     return Ok(Some(format_deny_output(target, &reason)));
                 }
+                if let Some(proj_hit) = super::guardrails::direct_tool_targets_projection_store(
+                    Some(tool_args),
+                    invocation_cwd,
+                    &primary_paths,
+                    &sibling_wt_hits,
+                    proj_dir,
+                    user_proj_path,
+                ) {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = format!(
+                        "[fc_guardrail] Blocked direct agent edit to Fireclick projection store `{proj_hit}`: agents must update knowledge and tasks via `fc_batch` / `fireclick kb` (never by directly editing projection files)."
+                    );
+                    return Ok(Some(format_deny_output(target, &reason)));
+                }
             }
 
-            // Evaluate machine-local global user guardrails (`tool:`, `cmd:`/`action:`,
-            // frozen-path shell writes, and `freeze_paths` file edits) read-only when enabled
-            // across BOTH primary checkout and verified sibling worktrees.
+            // Evaluate BOTH cached remote project guardrails AND machine-local global user
+            // guardrails (`tool:`, `cmd:`/`action:`, frozen-path shell writes, and `freeze_paths`
+            // file edits) across BOTH primary checkout and verified sibling worktrees.
             let mut advisories: Vec<String> = Vec::new();
+            let mut combined_rules: Vec<fc_core::Entry> = state.cached_remote_guardrails.clone();
             if cfg.memory.enforce_global_guardrails
                 && cfg.workspace.user_store_db_path.is_file()
                 && let Ok(user_store) =
                     fc_core::KnowledgeStore::open_read_only(&cfg.workspace.user_store_db_path)
                 && let Ok(global_rules) = user_store.list_active_guardrail_rules()
-                && !global_rules.is_empty()
             {
-                let shell_cmd = extract_shell_command_if_shell_tool(&tool_name, tool_args);
-                let effective_shell_cwd = extract_explicit_exec_cwd(payload)
-                    .unwrap_or_else(|| invocation_cwd.to_path_buf());
+                combined_rules.extend(global_rules);
+            }
+            if !combined_rules.is_empty() {
+                let det_ctx = super::guardrails::DeterministicGuardrailCtx {
+                    tool_name: &tool_name,
+                    tool_args,
+                    shell_cmd: shell_cmd.as_deref(),
+                    workspace_root: &cfg.workspace.workspace_root,
+                    effective_shell_cwd: &effective_shell_cwd,
+                    enforce_blocks: cfg.guardrails.enforce_blocks,
+                };
                 if let Some(deny_reason) =
                     super::guardrails::evaluate_deterministic_tool_and_shell_guardrails(
-                        &global_rules,
-                        &tool_name,
-                        shell_cmd.as_deref(),
-                        &cfg.workspace.workspace_root,
-                        &effective_shell_cwd,
-                        cfg.guardrails.enforce_blocks,
+                        &combined_rules,
+                        &det_ctx,
                         &mut advisories,
                     )
                 {
@@ -741,7 +837,7 @@ pub(super) fn handle_trusted_remote_hook(
                     {
                         if let Some(deny_reason) =
                             super::guardrails::evaluate_frozen_file_edit_guardrails(
-                                &global_rules,
+                                &combined_rules,
                                 rel_path,
                                 cfg.guardrails.enforce_blocks,
                                 &mut advisories,

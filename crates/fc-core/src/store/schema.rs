@@ -314,36 +314,86 @@ impl KnowledgeStore {
             }
         }
         // One-time atomic Guardrails v2 migration on pre-existing stores:
-        // 1. Pre-existing `block` rows with file/symbol anchors or applies_to links were
-        //    unconditional path freezes -> set `freeze_paths = 1`.
-        // 2. Upgrade legacy `verify` rows cleanly without weakening human invariants
-        //    (`human_decided`/`human_stated` -> `block`, `agent_*` -> `gate`).
+        // Acquire an exclusive `BEGIN IMMEDIATE` write transaction BEFORE checking the migration
+        // marker so concurrent first opens can never run the non-idempotent `block -> freeze_paths`
+        // + `verify -> block/gate` transformation twice. Also reconcile every persisted JSONL
+        // baseline and Markdown manifest `sqlite_state_sha256` inside the same transaction so
+        // unchanged legacy rows never trigger equal-timestamp conflicts after upgrade.
         if self.get_meta("guardrails_v2_migrated")?.as_deref() != Some("1") {
-            let tx = self.savepoint()?;
-            tx.execute_batch(
-                "UPDATE entries
-                 SET freeze_paths = 1
-                 WHERE rule_effect = 'block'
-                   AND freeze_paths = 0
-                   AND (
-                       anchors_json LIKE '%\"kind\":\"file\"%'
-                       OR anchors_json LIKE '%\"kind\":\"symbol\"%'
-                       OR links_json LIKE '%\"applies_to\"%'
-                   );
-                 UPDATE entries
-                 SET rule_effect = 'block'
-                 WHERE rule_effect = 'verify'
-                   AND authority IN ('human_decided', 'human_stated');
-                 UPDATE entries
-                 SET rule_effect = 'gate'
-                 WHERE rule_effect = 'verify'
-                   AND authority NOT IN ('human_decided', 'human_stated');",
-            )?;
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('guardrails_v2_migrated', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )?;
+            let tx = self.begin_immediate()?;
+            let already_migrated: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'guardrails_v2_migrated'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if already_migrated.as_deref() != Some("1") {
+                let mut rows_to_migrate: Vec<(Entry, String)> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, scope_kind, scope_id, kind, status, authority,
+                                title, body, source_quote, rule_effect, always_include,
+                                tags_json, anchors_json, links_json, supersedes_id,
+                                open_decision, created_at, updated_at, freeze_paths, release_when
+                         FROM entries",
+                    )?;
+                    let mapped = stmt.query_map([], |row| {
+                        let raw_effect: String = row.get(9)?;
+                        let entry = row_to_entry(row)?;
+                        Ok((entry, raw_effect))
+                    })?;
+                    for item in mapped {
+                        rows_to_migrate.push(item?);
+                    }
+                }
+
+                let mut migrated_hashes: std::collections::HashMap<String, (String, String)> =
+                    std::collections::HashMap::with_capacity(rows_to_migrate.len());
+                for (mut entry, raw_effect) in rows_to_migrate {
+                    let old_v1_sha =
+                        crate::projection::legacy_v1_entry_sha256(&entry, &raw_effect)?;
+                    let mut row_changed = false;
+                    if raw_effect.eq_ignore_ascii_case("block")
+                        && !entry.freeze_paths
+                        && entry.legacy_block_should_freeze()
+                    {
+                        entry.freeze_paths = true;
+                        row_changed = true;
+                    } else if raw_effect.eq_ignore_ascii_case("verify") {
+                        entry.rule_effect = if entry.authority.requires_source_quote() {
+                            RuleEffect::Block
+                        } else {
+                            RuleEffect::Gate
+                        };
+                        row_changed = true;
+                    }
+                    if row_changed {
+                        tx.execute(
+                            "UPDATE entries SET rule_effect = ?1, freeze_paths = ?2 WHERE id = ?3",
+                            params![
+                                entry.rule_effect.as_str(),
+                                i32::from(entry.freeze_paths),
+                                entry.id
+                            ],
+                        )?;
+                    }
+                    let new_v2_sha = crate::projection::canonical_entry_sha256(&entry)?;
+                    if old_v1_sha != new_v2_sha {
+                        migrated_hashes.insert(entry.id.clone(), (old_v1_sha, new_v2_sha));
+                    }
+                }
+
+                if !migrated_hashes.is_empty() {
+                    crate::projection::reconcile_projection_baselines_in_tx(&tx, &migrated_hashes)?;
+                }
+
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('guardrails_v2_migrated', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [],
+                )?;
+            }
             tx.commit()?;
         }
         Ok(())
@@ -369,6 +419,23 @@ impl KnowledgeStore {
         )?;
         Ok(())
     }
+}
+
+pub(super) fn detect_v2_guardrail_columns(conn: &Connection) -> bool {
+    let mut has_freeze = false;
+    let mut has_release = false;
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(entries)")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<String>(1))
+    {
+        for col in rows.flatten() {
+            if col == "freeze_paths" {
+                has_freeze = true;
+            } else if col == "release_when" {
+                has_release = true;
+            }
+        }
+    }
+    has_freeze && has_release
 }
 
 pub(super) fn row_to_entry(row: &DbRow) -> DbResult<Entry> {

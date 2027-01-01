@@ -15,6 +15,15 @@ fn run_fc(home: &Path, fc_home: &Path, cwd: &Path, args: &[&str]) -> (bool, Stri
         .env("HOME", home)
         .env("FIRECLICK_HOME", fc_home)
         .env("FIRECLICK_DETERMINISTIC_AI", "1")
+        .env_remove("FIRECLICK_SUBPROCESS")
+        .env_remove("FIRECLICK_HARNESS")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CODEX_SANDBOX")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("GROK_SESSION_ID")
+        .env_remove("PI_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .output()
         .expect("spawn fireclick");
     (

@@ -1,17 +1,25 @@
 use regex::Regex;
 
-/// Normalizes leading `./` and Windows path separators to `/` for deterministic matching.
+/// Normalizes Windows path separators, duplicate slashes, `.` and `..` segments, and leading/trailing
+/// `/` for deterministic repository-relative matching.
 pub fn normalize_rel_path(path: &str) -> String {
     let unified = path.replace('\\', "/");
-    let mut cur = unified.trim();
-    loop {
-        let next = cur.trim_start_matches('/');
-        let next = next.strip_prefix("./").unwrap_or(next);
-        if next == cur {
-            return cur.to_string();
+    let trimmed = unified.trim();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
         }
-        cur = next;
     }
+    parts.join("/")
 }
 
 /// Compiles a glob pattern (`*`, `**`, `?`, `{a,b}`) into an anchored regular expression.

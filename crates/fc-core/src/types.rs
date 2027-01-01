@@ -179,7 +179,7 @@ pub struct Entry {
     pub source_quote: Option<String>,
     #[serde(default = "default_rule_effect")]
     pub rule_effect: RuleEffect,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub freeze_paths: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_when: Option<String>,
@@ -523,6 +523,19 @@ impl Entry {
         matches!(self.rule_effect, RuleEffect::Block)
             || (matches!(self.rule_effect, RuleEffect::Gate)
                 && self.authority.requires_source_quote())
+    }
+
+    /// Returns `true` if a legacy pre-v0.15 `block` rule had file/symbol anchors or file-path
+    /// `applies_to` links (and therefore enforced an unconditional path freeze prior to the
+    /// Guardrails v2 `freeze_paths` split).
+    pub fn legacy_block_should_freeze(&self) -> bool {
+        self.anchors
+            .iter()
+            .any(|a| matches!(a.kind, AnchorKind::File | AnchorKind::Symbol))
+            || self
+                .links
+                .iter()
+                .any(|l| l.relation == LinkRelation::AppliesTo && l.target_kind == TargetKind::File)
     }
 }
 

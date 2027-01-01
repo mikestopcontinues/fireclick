@@ -461,6 +461,7 @@ pub struct KnowledgeStore {
     pub(crate) conn: Connection,
     db_path: Option<PathBuf>,
     configured_lenses: Vec<LensConfig>,
+    has_v2_guardrail_cols: bool,
 }
 
 impl KnowledgeStore {
@@ -475,6 +476,7 @@ impl KnowledgeStore {
             conn,
             db_path: Some(path.to_path_buf()),
             configured_lenses: Vec::new(),
+            has_v2_guardrail_cols: true,
         };
         store.init_schema()?;
         Ok(store)
@@ -482,13 +484,15 @@ impl KnowledgeStore {
 
     /// Opens an existing SQLite store strictly read-only without running schema DDL or creating
     /// WAL/file artifacts. Ideal for fast, lock-free reads of `stores/user/store.db` and sibling
-    /// project stores during federated cross-project peeks.
+    /// project stores during federated cross-project peeks, including legacy pre-v0.15 schemas.
     pub fn open_read_only(path: &Path) -> CoreResult<Self> {
         let conn = Connection::open_read_only(path)?;
+        let has_v2_guardrail_cols = schema::detect_v2_guardrail_columns(&conn);
         Ok(Self {
             conn,
             db_path: Some(path.to_path_buf()),
             configured_lenses: Vec::new(),
+            has_v2_guardrail_cols,
         })
     }
 
@@ -498,9 +502,36 @@ impl KnowledgeStore {
             conn,
             db_path: None,
             configured_lenses: Vec::new(),
+            has_v2_guardrail_cols: true,
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    pub(super) const fn entries_select_cols(&self) -> &'static str {
+        if self.has_v2_guardrail_cols {
+            "id, scope_kind, scope_id, kind, status, authority,
+             title, body, source_quote, rule_effect, always_include,
+             tags_json, anchors_json, links_json, supersedes_id,
+             open_decision, created_at, updated_at, freeze_paths, release_when"
+        } else {
+            "id, scope_kind, scope_id, kind, status, authority,
+             title, body, source_quote, rule_effect, always_include,
+             tags_json, anchors_json, links_json, supersedes_id,
+             open_decision, created_at, updated_at, 0 AS freeze_paths, NULL AS release_when"
+        }
+    }
+
+    pub(super) fn decode_entry_row(&self, row: &DbRow) -> DbResult<Entry> {
+        let mut entry = row_to_entry(row)?;
+        if !self.has_v2_guardrail_cols
+            && entry.rule_effect == RuleEffect::Block
+            && !entry.freeze_paths
+            && entry.legacy_block_should_freeze()
+        {
+            entry.freeze_paths = true;
+        }
+        Ok(entry)
     }
 
     pub fn enable_sql_tracing(&self) {
