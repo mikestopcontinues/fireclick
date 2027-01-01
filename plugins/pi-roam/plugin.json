@@ -1,9 +1,12 @@
 {
   "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
   "name": "fireclick.harness",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "title": "FireClick",
   "description": "Layered L0/L1/L2 knowledge, dependency-gated tasks, skill auto-injection, and edit guardrails for Pi Roam.",
   "icon": "memory",
-  "requires": ["pi.harness", "pi.environments"]
+  "requires": [
+    "pi.harness",
+    "pi.environments"
+  ]
 }

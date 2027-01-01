@@ -1,6 +1,6 @@
 {
   "name": "fireclick",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Layered knowledge, dependency-gated task graph, and away-human workflow skills for Grok: L0 brief delivery on first tool call, pre-edit guardrails, post-edit mid-session refresh and drift; L1 SQLite + Git JSONL store via MCP; L2 redacted session archive.",
   "author": {
     "name": "Fireclick",
