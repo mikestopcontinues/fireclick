@@ -568,19 +568,8 @@ impl KnowledgeStore {
     }
 
     /// Safely reads a Markdown document (or a specific heading section) inside `docs_root`,
-    /// resolving indexed tags, outgoing links, and incoming backlinks.
-    pub fn read_docs_note(
-        &self,
-        docs_root: &Path,
-        rel_path: &str,
-        heading: Option<&str>,
-        max_chars: Option<usize>,
-    ) -> CoreResult<DocsNoteView> {
-        self.read_docs_note_with_excludes(docs_root, rel_path, heading, max_chars, &[])
-    }
-
-    /// Safely reads a Markdown document while rejecting symlink components under `docs_root`
-    /// and ensuring the resolved relative path does not enter any excluded directory.
+    /// rejecting symlink components under `docs_root` and ensuring the resolved relative path
+    /// does not enter any excluded directory.
     pub fn read_docs_note_with_excludes(
         &self,
         docs_root: &Path,
@@ -1516,7 +1505,13 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].rel_path, "recipes/sweet-potato-cookies.md");
 
-        let nutrition = store.read_docs_note(root, "health/nutrition.md", None, None)?;
+        let nutrition = store.read_docs_note_with_excludes(
+            root,
+            "health/nutrition.md",
+            None,
+            None,
+            &cfg.exclude_dirs,
+        )?;
         assert_eq!(
             nutrition.backlinks,
             vec!["recipes/sweet-potato-cookies.md".to_string()]
@@ -1526,10 +1521,16 @@ mod tests {
         {
             let link_path = root.join("recipes/sneaky.md");
             std::os::unix::fs::symlink(root.join(".hidden/secret.md"), &link_path)?;
-            let symlink_res = store.read_docs_note(root, "recipes/sneaky.md", None, None);
+            let symlink_res = store.read_docs_note_with_excludes(
+                root,
+                "recipes/sneaky.md",
+                None,
+                None,
+                &cfg.exclude_dirs,
+            );
             assert!(
                 matches!(symlink_res, Err(CoreError::PermissionDenied(_))),
-                "read_docs_note must refuse symlinks pointing to hidden dirs"
+                "read_docs_note_with_excludes must refuse symlinks pointing to hidden dirs"
             );
         }
 

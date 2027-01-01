@@ -2759,18 +2759,24 @@ fn resolve_oidc_config(args: &ServeArgs) -> Result<Option<OidcUpstreamConfig>, C
     })?;
 
     let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-    let http_client = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(10));
-    let disc_req = http_client.get(&discovery_url);
-    let discovered: Option<OidcDiscoveryDoc> = fc_ai::block_on_io(async move {
-        let resp = disc_req
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| e.to_string())?;
-        let bytes = fc_ai::read_response_bytes_limited(resp, MAX_OIDC_RESPONSE_BYTES).await?;
-        serde_json::from_slice::<OidcDiscoveryDoc>(&bytes).map_err(|e| e.to_string())
-    })
-    .ok();
+    let discovered: Option<OidcDiscoveryDoc> =
+        match fc_ai::try_build_http_client(Duration::from_secs(5), Duration::from_secs(10)) {
+            Ok(http_client) => {
+                let disc_req = http_client.get(&discovery_url);
+                fc_ai::block_on_io(async move {
+                    let resp = disc_req
+                        .send()
+                        .await
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(|e| e.to_string())?;
+                    let bytes =
+                        fc_ai::read_response_bytes_limited(resp, MAX_OIDC_RESPONSE_BYTES).await?;
+                    serde_json::from_slice::<OidcDiscoveryDoc>(&bytes).map_err(|e| e.to_string())
+                })
+                .ok()
+            }
+            Err(_) => None,
+        };
 
     let (authorization_endpoint, token_endpoint, userinfo_endpoint) = match discovered {
         Some(doc) => (
@@ -2828,7 +2834,13 @@ async fn verify_upstream_oidc_code(
     let encoded_secret: String =
         url::form_urlencoded::byte_serialize(oidc.client_secret.as_bytes()).collect();
     let basic = BASE64_STD.encode(format!("{encoded_id}:{encoded_secret}"));
-    let client = fc_ai::build_http_client(Duration::from_secs(5), Duration::from_secs(15));
+    let client = fc_ai::try_build_http_client(Duration::from_secs(5), Duration::from_secs(15))
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to initialize upstream OIDC HTTP client".to_string(),
+            )
+        })?;
     let token_resp = client
         .post(&oidc.token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
