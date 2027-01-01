@@ -4641,8 +4641,9 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         ["pi-roam-run-end-46-e102-102", [{ type: "text", text: "new-102" }]],
       ],
     );
-    // Commit 70 other conversations before retrying Task 46 to prove incomplete task floor is never evicted!
-    for (let otherConv = 100; otherConv < 170; otherConv += 1) {
+    // Commit 4,100 other conversations (> MAX_TRACKED_WATERMARKS=4,096) before retrying Task 46
+    // to prove `#committedNumericEntryHighWater` eviction cannot drop the pinned incomplete floor!
+    for (let otherConv = 100; otherConv < 4_200; otherConv += 1) {
       await retryBridge.onRunEnd(
         { kind: "answered", taskId: 900 + otherConv, first: 1, last: 1 },
         {
