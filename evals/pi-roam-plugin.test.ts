@@ -28,9 +28,10 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -47,6 +48,7 @@ import {
   isFireclickSelfTool,
   isPureReadOnlyPreTool,
   isRecursiveFireclickShellCommand,
+  normalizeRoamIdKey,
   normalizeRoamModelKey,
   normalizeRoamThinkingLevel,
   replaceLoneSurrogates,
@@ -60,6 +62,7 @@ import {
   type RoamEntryRecord,
   type RoamExecutionEnv,
   type RoamHookApiLike,
+  type RoamId,
   type RoamMachineProcess,
   type RoamMachineProcessOptions,
   type RoamMachineProcessStarter,
@@ -109,14 +112,17 @@ interface RecordedProcessCall {
   readonly stdin: string;
 }
 
-function createMockHookApi(
-  taskId: string,
-  conversationId: string,
+function createMockHookApi<
+  TConversationId extends RoamId = RoamId,
+  TTaskId extends RoamId = RoamId,
+>(
+  taskId: TTaskId,
+  conversationId: TConversationId,
   model: { readonly provider: string; readonly modelId: string } = {
     provider: "anthropic",
     modelId: "claude-sonnet-5",
   },
-): RoamHookApiLike<undefined> {
+): RoamHookApiLike<undefined, TConversationId, TTaskId> {
   const memos = new Map<string, unknown>();
   return {
     taskId,
@@ -232,7 +238,12 @@ describe("plugins/pi-roam core classifiers & sanitizers", () => {
     assert.equal(toolOut.length, 1);
     const firstOut = toolOut[0];
     const clippedText =
-      firstOut !== undefined && typeof firstOut["text"] === "string" ? firstOut["text"] : "";
+      firstOut !== undefined &&
+      firstOut.type === "text" &&
+      "text" in firstOut &&
+      typeof firstOut.text === "string"
+        ? firstOut.text
+        : "";
     assert.equal(hasLoneSurrogate(clippedText), false);
     assert.ok(
       clippedText.length <= 16_384,
@@ -842,11 +853,11 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
 
     let throwOnPage3 = false;
     let insertEmptyContinuationPage = false;
-    const runEndApi: RoamRunEndApiLike<undefined> = {
+    const runEndApi: RoamRunEndApiLike<undefined, string, RoamId, string> = {
       conversationId: "conv-pages",
       entries: async (_query, limit, cursor) => {
         if (insertEmptyContinuationPage && cursor === "100") {
-          return { items: [], nextCursor: "100-real" };
+          return { items: [], next: "100-real" };
         }
         const start = cursor === "100-real" ? 100 : cursor !== undefined ? Number(cursor) : 0;
         if (throwOnPage3 && start >= 200) {
@@ -856,7 +867,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         const nextIdx = start + slice.length;
         return {
           items: slice,
-          nextCursor: nextIdx < allEntries.length ? String(nextIdx) : undefined,
+          next: nextIdx < allEntries.length ? String(nextIdx) : undefined,
         };
       },
     };
@@ -1542,7 +1553,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         }
       };
       let toggleReadOnlyBeforePage2 = true;
-      const threePageApi: RoamRunEndApiLike<undefined> = {
+      const threePageApi: RoamRunEndApiLike<undefined, string, RoamId, string> = {
         conversationId: "conv-ordered",
         entries: async (_query, _limit, cursor) => {
           const idx = cursor !== undefined ? Number(cursor) : 0;
@@ -1552,7 +1563,7 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
           }
           return {
             items: orderedEntries.slice(idx, idx + 1),
-            nextCursor: idx + 1 < orderedEntries.length ? String(idx + 1) : undefined,
+            next: idx + 1 < orderedEntries.length ? String(idx + 1) : undefined,
           };
         },
       };
@@ -1832,13 +1843,13 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
         undefined,
       );
       for (const convId of ["conv-thinking-fresh", "conv-thinking-cached"]) {
-        const thinkingApi: RoamRunEndApiLike<undefined> = {
+        const thinkingApi: RoamRunEndApiLike<undefined, string, RoamId, string> = {
           conversationId: convId,
           entries: async (_query, _limit, cursor) => {
             const idx = cursor !== undefined ? Number(cursor) : 0;
             return {
               items: thinkingPages[idx] ?? [],
-              nextCursor: idx + 1 < thinkingPages.length ? String(idx + 1) : undefined,
+              next: idx + 1 < thinkingPages.length ? String(idx + 1) : undefined,
             };
           },
         };
@@ -4257,5 +4268,673 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       { provider: "anthropic", modelId: "claude-opus-4" },
     );
     assert.equal(picked, null, "band0-apex route must never fall back to band3-micro/below-floor");
+  });
+
+  it("handles real numeric Durable IDs (ConversationId, TaskId, EntryId) and object Cursors across all lifecycle hooks", async () => {
+    assert.equal(normalizeRoamIdKey(1), "1");
+    assert.equal(normalizeRoamIdKey(0), "0");
+    assert.equal(normalizeRoamIdKey(Number.NaN), "");
+    assert.equal(normalizeRoamIdKey("  conv-7  "), "conv-7");
+    assert.equal(formatRoamSessionId("sess-num", 1), "pi-roam:sess-num:1");
+
+    const resolvedConvIds: Array<number | string> = [];
+    const seenEnvs: Array<Readonly<Record<string, string>> | undefined> = [];
+    const recordedPayloads: Array<Record<string, unknown>> = [];
+    let blockNextPreTool = false;
+
+    const env = createMockEnv("local:num", "/tmp/ws-num", "/usr/local/bin/fireclick");
+    const starter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        seenEnvs.push(options.env);
+        let stdinBuf = "";
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write(data) {
+            stdinBuf += typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+          closeStdin() {
+            const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
+            recordedPayloads.push(parsed);
+            const evName = parsed["hook_event_name"];
+            let reply: Record<string, unknown> = {};
+            if (evName === "SessionStart") {
+              reply = { hookSpecificOutput: { additionalContext: "[session-brief-num]" } };
+            } else if (evName === "before_agent_start") {
+              reply = { hookSpecificOutput: { additionalContext: "[turn-brief-num]" } };
+            } else if (evName === "tool_call") {
+              if (blockNextPreTool) {
+                blockNextPreTool = false;
+                reply = { block: true, reason: "Guardrail blocked destructive edit" };
+              } else {
+                reply = { hookSpecificOutput: { additionalContext: "[pre-tool-advisory]" } };
+              }
+            } else if (evName === "tool_result") {
+              reply = { hookSpecificOutput: { additionalContext: "[post-tool-advisory]" } };
+            } else if (evName === "agent_end") {
+              reply = { fireclick_archive_ack: "committed" };
+            }
+            options.onStdout(new TextEncoder().encode(JSON.stringify(reply)));
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+
+    const bridge = new FireclickRoamBridge<undefined, number, number, number>({
+      sessionId: "sess-num",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async (conversationId) => {
+        resolvedConvIds.push(conversationId);
+        return env;
+      },
+      getStarter: () => starter,
+    });
+
+    const api = createMockHookApi<number, number>(42, 1);
+
+    // 1. beforeRequest with numeric conversationId=1 & taskId=42
+    const reqOut = await bridge.beforeRequest(
+      { messages: [{ role: "user", content: "Run tests", timestamp: 1000 }] },
+      api,
+      undefined,
+    );
+    assert.ok(reqOut !== undefined);
+    assert.equal(typeof resolvedConvIds[0], "number");
+    assert.equal(resolvedConvIds[0], 1);
+    assert.equal(seenEnvs[0]?.["FIRECLICK_SESSION_ID"], "pi-roam:sess-num:1");
+    assert.equal(recordedPayloads[0]?.["session_id"], "pi-roam:sess-num:1");
+
+    // 2. beforeTool for every non-read-only tool (`bash`, `codemode`, `write`, `edit`) must succeed!
+    for (const toolName of ["bash", "codemode", "write", "edit"]) {
+      const beforeRes = await bridge.beforeTool(
+        {
+          id: `call-${toolName}`,
+          name: toolName,
+          arguments: toolName === "bash" ? { command: "echo ok" } : { path: "src/app.ts" },
+          parent: toolName === "edit" ? { taskId: 41, callId: "outer-codemode" } : undefined,
+        },
+        api,
+        undefined,
+      );
+      assert.equal(
+        beforeRes,
+        undefined,
+        `beforeTool(${toolName}) must not block or throw on numeric conversationId`,
+      );
+    }
+
+    // 3. Explicit guardrail deny still blocks cleanly with numeric IDs.
+    blockNextPreTool = true;
+    const blockedRes = await bridge.beforeTool(
+      { id: "call-blocked", name: "edit", arguments: { path: "src/danger.ts" } },
+      api,
+      undefined,
+    );
+    assert.deepEqual(blockedRes, { block: "Guardrail blocked destructive edit" });
+
+    // 4. afterTool with numeric parent.taskId bubbles staged notices up to outer call!
+    const innerAfter = await bridge.afterTool(
+      {
+        id: "call-edit",
+        name: "edit",
+        arguments: { path: "src/app.ts" },
+        parent: { taskId: 41, callId: "outer-codemode" },
+      },
+      { output: [{ type: "text", text: "ok" }] },
+      api,
+      undefined,
+    );
+    assert.equal(innerAfter, undefined);
+    const outerAfter = await bridge.afterTool(
+      { id: "outer-codemode", name: "codemode", arguments: {} },
+      { output: [{ type: "text", text: "script done" }] },
+      api,
+      undefined,
+    );
+    const outerText = (outerAfter?.output ?? [])
+      .filter((b): b is { readonly type: "text"; readonly text: string } => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+    assert.match(outerText, /\[pre-tool-advisory\]/);
+    assert.match(outerText, /\[post-tool-advisory\]/);
+
+    // 5. beforeCompact(1) bumps numeric conversation epoch and triggers source="compact"
+    bridge.beforeCompact(1);
+    const compactPayloadBefore = recordedPayloads.length;
+    await bridge.beforeRequest(
+      { messages: [{ role: "user", content: "After compact", timestamp: 2000 }] },
+      createMockHookApi<number, number>(43, 1),
+      undefined,
+    );
+    assert.equal(recordedPayloads[compactPayloadBefore]?.["source"], "compact");
+
+    // 6. onRunEnd passes raw numeric minEntryId/maxEntryId and paginates Durable object Cursors via `page.next`!
+    const seenQueries: Array<{
+      readonly minEntryId?: number | undefined;
+      readonly maxEntryId?: number | undefined;
+    }> = [];
+    const seenCursors: Array<{ readonly afterEntryId: number } | undefined> = [];
+    const numericEntries: RoamEntryRecord<number>[] = [
+      { id: 100, kind: "pi.user", model: [{ role: "user", content: "u1", timestamp: 1 }] },
+      {
+        id: 101,
+        kind: "pi.assistant",
+        model: [{ role: "assistant", content: [{ type: "text", text: "a1" }], timestamp: 2 }],
+      },
+      {
+        id: 102,
+        kind: "pi.assistant",
+        model: [{ role: "assistant", content: [{ type: "text", text: "a2-final" }], timestamp: 3 }],
+      },
+    ];
+    type ObjCursor = { readonly afterEntryId: number };
+    const runEndApi: RoamRunEndApiLike<undefined, number, number, ObjCursor> = {
+      conversationId: 1,
+      entries: async (query, _limit, cursor) => {
+        seenQueries.push({ minEntryId: query.minEntryId, maxEntryId: query.maxEntryId });
+        seenCursors.push(cursor);
+        if (cursor === undefined) {
+          return { items: [numericEntries[0]!], next: { afterEntryId: 100 } };
+        }
+        if (cursor.afterEntryId === 100) {
+          return { items: [numericEntries[1]!], next: { afterEntryId: 101 } };
+        }
+        return { items: [numericEntries[2]!], next: undefined };
+      },
+    };
+    const payloadsBeforeStop = recordedPayloads.length;
+    await bridge.onRunEnd(
+      { kind: "answered", taskId: 42, first: 100, last: 102 },
+      runEndApi,
+      undefined,
+    );
+    assert.equal(seenQueries.length, 3);
+    assert.equal(typeof seenQueries[0]?.minEntryId, "number");
+    assert.equal(typeof seenQueries[0]?.maxEntryId, "number");
+    assert.equal(seenQueries[0]?.minEntryId, 100);
+    assert.equal(seenQueries[0]?.maxEntryId, 102);
+    assert.deepEqual(seenCursors, [undefined, { afterEntryId: 100 }, { afterEntryId: 101 }]);
+    const stopPayloads = recordedPayloads.slice(payloadsBeforeStop);
+    assert.equal(stopPayloads.length, 3);
+    assert.equal(stopPayloads[0]?.["generation_id"], "42");
+    assert.equal(stopPayloads[0]?.["event_id"], "pi-roam-run-end-42");
+    assert.equal(stopPayloads[0]?.["archive_only"], true);
+    assert.equal(stopPayloads[1]?.["event_id"], "pi-roam-run-end-42-p1");
+    assert.equal(stopPayloads[1]?.["archive_only"], true);
+    assert.equal(stopPayloads[2]?.["event_id"], "pi-roam-run-end-42-p2");
+    assert.equal(stopPayloads[2]?.["archive_only"], undefined);
+    assert.equal(stopPayloads[2]?.["last_assistant_message"], "a2-final");
+
+    // 7. Cycle detection on repeated opaque object cursors terminates cleanly without hanging.
+    let loopPages = 0;
+    const cyclicApi: RoamRunEndApiLike<undefined, number, number, ObjCursor> = {
+      conversationId: 1,
+      entries: async () => {
+        loopPages += 1;
+        return { items: [numericEntries[0]!], next: { afterEntryId: 999 } };
+      },
+    };
+    await bridge.onRunEnd(
+      { kind: "answered", taskId: 44, first: 100, last: 102 },
+      cyclicApi,
+      undefined,
+    );
+    assert.equal(loopPages, 2, "repeated object cursor must terminate after first repeat");
+  });
+
+  it("fails open on unexpected internal exceptions in beforeTool and all other hooks without blocking tools", async () => {
+    const throwingBridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-fail-open",
+      memoKey: "fireclick.harness.turn-brief",
+      withCancel: () => {
+        throw new Error("simulated internal cancel-handle crash");
+      },
+      resolveEnv: async () => {
+        throw new Error("simulated resolveEnv crash");
+      },
+      getStarter: () => {
+        throw new Error("simulated getStarter crash");
+      },
+    });
+
+    const throwingApi: RoamHookApiLike<undefined> = {
+      taskId: 1,
+      get conversationId(): number {
+        throw new TypeError("simulated unexpected api.conversationId getter throw");
+      },
+      agent: async () => {
+        throw new Error("simulated agent crash");
+      },
+      memo: async () => {
+        throw new Error("simulated memo crash");
+      },
+    };
+
+    // beforeTool MUST resolve to undefined (never throw, never return { block })!
+    const beforeOut = await throwingBridge.beforeTool(
+      { id: "c1", name: "bash", arguments: { command: "ls" } },
+      throwingApi,
+      undefined,
+    );
+    assert.equal(beforeOut, undefined);
+
+    // Even a throwing call.arguments getter must fail open cleanly!
+    const throwingCall = {
+      id: "c2",
+      name: "write",
+      get arguments(): Readonly<Record<string, unknown>> {
+        throw new Error("simulated bad arguments getter");
+      },
+    };
+    const beforeBadCall = await throwingBridge.beforeTool(
+      throwingCall,
+      createMockHookApi(2, 1),
+      undefined,
+    );
+    assert.equal(beforeBadCall, undefined);
+
+    // beforeRequest, afterTool, beforeCompact, and onRunEnd must also fail open cleanly.
+    const reqOut = await throwingBridge.beforeRequest(
+      { messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+      throwingApi,
+      undefined,
+    );
+    assert.equal(reqOut, undefined);
+
+    const afterOut = await throwingBridge.afterTool(
+      { id: "c1", name: "bash", arguments: { command: "ls" } },
+      { output: [{ type: "text", text: "ok" }] },
+      throwingApi,
+      undefined,
+    );
+    assert.equal(afterOut, undefined);
+
+    assert.doesNotThrow(() => {
+      throwingBridge.beforeCompact({
+        toString() {
+          throw new Error("bad id");
+        },
+      } as unknown as RoamId);
+    });
+
+    const throwingRunEndApi: RoamRunEndApiLike<undefined> = {
+      get conversationId(): number {
+        throw new Error("simulated runEnd conversationId throw");
+      },
+      entries: async () => {
+        throw new Error("simulated entries throw");
+      },
+    };
+    await assert.doesNotReject(async () => {
+      await throwingBridge.onRunEnd(
+        { kind: "answered", taskId: 10, first: 1, last: 2 },
+        throwingRunEndApi,
+        undefined,
+      );
+    });
+  });
+
+  it("ignores unexpanded tilde paths from ExecutionEnv.absolutePath and accepts symlink fireclick binaries", async () => {
+    let unexpandedFileInfoCalls = 0;
+    const nonExpandingEnv: RoamExecutionEnv<undefined> = {
+      id: "env-no-tilde",
+      cwd: "/tmp/ws",
+      absolutePath: async (raw) => ({ ok: true, value: raw }),
+      fileInfo: async () => {
+        unexpandedFileInfoCalls += 1;
+        return { ok: true, value: { kind: "file" } };
+      },
+    };
+    const bridge = new FireclickRoamBridge<undefined>({
+      sessionId: "sess-bin",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => nonExpandingEnv,
+      getStarter: () => undefined,
+    });
+    const fallbackBin = await bridge.resolveFireclickBinary(nonExpandingEnv, undefined);
+    assert.equal(fallbackBin, "fireclick");
+    assert.equal(
+      unexpandedFileInfoCalls,
+      0,
+      "must not call fileInfo on an unexpanded leading tilde path",
+    );
+
+    const symlinkEnv: RoamExecutionEnv<undefined> = {
+      id: "env-symlink",
+      cwd: "/tmp/ws",
+      absolutePath: async () => ({ ok: true, value: "/opt/dev/.agents/fireclick/bin/fireclick" }),
+      fileInfo: async () => ({ ok: true, value: { kind: "symlink" } }),
+    };
+    const resolvedBin = await bridge.resolveFireclickBinary(symlinkEnv, undefined);
+    assert.equal(resolvedBin, "/opt/dev/.agents/fireclick/bin/fireclick");
+  });
+
+  it("executes live fireclick binary end-to-end with numeric Durable IDs across beforeRequest, beforeTool, afterTool, beforeCompact, and onRunEnd", async () => {
+    const binPath = resolveCompiledFireclickBinary();
+    const tmpRoot = mkdtempSync(join(tmpdir(), "fc-pi-roam-num-live-"));
+    const homeDir = join(tmpRoot, "fc-home");
+    const repoDir = join(tmpRoot, "repo");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    try {
+      spawnSync("git", ["init", "-q"], { cwd: repoDir });
+      spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      spawnSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "# Numeric ID live test\n", "utf8");
+      mkdirSync(join(repoDir, "src"), { recursive: true });
+      writeFileSync(join(repoDir, "src", "frozen.ts"), "export const v = 1;\n", "utf8");
+      spawnSync("git", ["add", "."], { cwd: repoDir });
+      spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+      const envVars = {
+        ...process.env,
+        FIRECLICK_HOME: homeDir,
+        FIRECLICK_NO_BG_WORKERS: "1",
+      };
+      const seedRes = spawnSync(
+        binPath,
+        [
+          "--cwd",
+          repoDir,
+          "kb",
+          "record",
+          "--kind",
+          "rule",
+          "--title",
+          "Freeze src/frozen.ts",
+          "--body",
+          "Never edit src/frozen.ts",
+          "--authority",
+          "human_decided",
+          "--rule-effect",
+          "block",
+          "--freeze-paths",
+          "--anchor",
+          "file:src/frozen.ts",
+          "--source-quote",
+          "Never edit src/frozen.ts",
+        ],
+        { cwd: repoDir, env: envVars, encoding: "utf8" },
+      );
+      assert.equal(seedRes.status, 0, seedRes.stderr);
+
+      const env = createMockEnv("local:num-live", repoDir, binPath);
+      const starter: RoamMachineProcessStarter<undefined> = {
+        start: async (_env, options) => {
+          const [cmd, ...args] = options.argv;
+          assert.ok(cmd !== undefined);
+          const child = spawn(cmd, args, {
+            cwd: repoDir,
+            env: {
+              ...envVars,
+              ...options.env,
+            },
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          child.stdout.on("data", (chunk: Buffer) => {
+            options.onStdout(new Uint8Array(chunk));
+          });
+          child.stderr.on("data", (chunk: Buffer) => {
+            options.onStderr?.(new Uint8Array(chunk));
+          });
+          const exited = new Promise<number>((res, rej) => {
+            child.on("error", rej);
+            child.on("close", (code) => res(code ?? 1));
+          });
+          return {
+            write(data) {
+              child.stdin.write(data);
+            },
+            closeStdin() {
+              child.stdin.end();
+            },
+            close() {
+              child.kill("SIGKILL");
+            },
+            exited,
+          };
+        },
+      };
+
+      const bridge = new FireclickRoamBridge<undefined, number, number, number>({
+        sessionId: "roam-num-live",
+        memoKey: "fireclick.harness.turn-brief",
+        resolveEnv: async () => env,
+        getStarter: () => starter,
+      });
+
+      const api = createMockHookApi<number, number>(99, 7);
+      await bridge.beforeRequest(
+        { messages: [{ role: "user", content: "Numeric live check", timestamp: 5000 }] },
+        api,
+        undefined,
+      );
+
+      // Non-frozen non-read-only tools must all succeed with numeric conversationId=7.
+      for (const toolName of ["bash", "codemode", "write", "edit"]) {
+        const pre = await bridge.beforeTool(
+          {
+            id: `live-${toolName}`,
+            name: toolName,
+            arguments: toolName === "bash" ? { command: "echo live" } : { path: "README.md" },
+          },
+          api,
+          undefined,
+        );
+        assert.equal(pre, undefined, `live beforeTool(${toolName}) with numeric ID must succeed`);
+        await bridge.afterTool(
+          {
+            id: `live-${toolName}`,
+            name: toolName,
+            arguments: toolName === "bash" ? { command: "echo live" } : { path: "README.md" },
+          },
+          { output: [{ type: "text", text: `${toolName} ok` }] },
+          api,
+          undefined,
+        );
+      }
+
+      // Positive control: real guardrail block on src/frozen.ts STILL blocks with numeric conversationId=7!
+      const blockedFrozen = await bridge.beforeTool(
+        {
+          id: "live-frozen-edit",
+          name: "edit",
+          arguments: { path: "src/frozen.ts", oldText: "1", newText: "2" },
+        },
+        api,
+        undefined,
+      );
+      assert.ok(
+        blockedFrozen !== undefined && typeof blockedFrozen.block === "string",
+        `expected frozen-path edit to be blocked by real fireclick guardrail, got: ${JSON.stringify(blockedFrozen)}`,
+      );
+
+      bridge.beforeCompact(7);
+      await bridge.onRunEnd(
+        { kind: "answered", taskId: 99, first: 500, last: 501 },
+        {
+          conversationId: 7,
+          entries: async (query) => {
+            assert.equal(query.minEntryId, 500);
+            assert.equal(query.maxEntryId, 501);
+            return {
+              items: [
+                {
+                  id: 500,
+                  kind: "pi.user",
+                  model: [{ role: "user", content: "numericLiveSentinelTurn", timestamp: 5001 }],
+                },
+                {
+                  id: 501,
+                  kind: "pi.assistant",
+                  model: [
+                    {
+                      role: "assistant",
+                      content: [{ type: "text", text: "numericLiveReply" }],
+                      timestamp: 5002,
+                    },
+                  ],
+                },
+              ],
+            };
+          },
+        },
+        undefined,
+      );
+
+      const searchRes = spawnSync(
+        binPath,
+        ["--cwd", repoDir, "sessions", "search", "numericLiveSentinelTurn", "--json"],
+        {
+          env: envVars,
+          encoding: "utf8",
+        },
+      );
+      assert.equal(searchRes.status, 0, searchRes.stderr);
+      const parsed = JSON.parse(searchRes.stdout) as { readonly hits?: readonly unknown[] };
+      assert.ok(
+        (parsed.hits?.length ?? 0) >= 1,
+        `expected numeric-ID onRunEnd turn in L2 sessions.db, got: ${searchRes.stdout}`,
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps worker.ts free of unsafe type casts and passes real Pi Roam plugin check + tsc when Pi Roam runtime is installed", () => {
+    const workerSrc = readFileSync(join(REPO_ROOT, "plugins/pi-roam/worker.ts"), "utf8");
+    assert.equal(
+      /\bas\s+unknown\s+as\b/.test(workerSrc),
+      false,
+      "worker.ts must never hide Durable type mismatches behind `as unknown as` casts",
+    );
+    assert.equal(
+      /\bas\s+[A-Z]/.test(workerSrc),
+      false,
+      "worker.ts must align structurally with @earendil-works/pi-roam types without unsafe casts",
+    );
+    for (const hookName of [
+      "beforeRequest",
+      "onRunEnd",
+      "beforeTool",
+      "afterTool",
+      "beforeCompact",
+    ]) {
+      assert.ok(workerSrc.includes(hookName), `worker.ts must register ${hookName}`);
+    }
+
+    // Discover an installed Pi Roam runtime dynamically (env override or standard user install dirs).
+    const candidateNodeModules: Array<{
+      readonly nodeModules: string;
+      readonly nodeBin?: string;
+    }> = [];
+    const envNm = process.env["PI_ROAM_NODE_MODULES"];
+    if (envNm !== undefined && envNm.trim().length > 0) {
+      candidateNodeModules.push({ nodeModules: envNm.trim() });
+    }
+    const home = homedir();
+    const macRuntimeBase = join(home, "Library", "Application Support", "Pi", "runtime");
+    try {
+      for (const entry of readdirSync(macRuntimeBase)) {
+        candidateNodeModules.push({
+          nodeModules: join(macRuntimeBase, entry, "pi-roam", "node_modules"),
+          nodeBin: join(macRuntimeBase, entry, "node", "bin", "node"),
+        });
+      }
+    } catch {
+      // Not installed at macOS runtime path.
+    }
+    const linuxInstallBase = join(home, ".local", "share", "pi", "install", "pi-roam");
+    try {
+      for (const entry of readdirSync(linuxInstallBase)) {
+        candidateNodeModules.push({
+          nodeModules: join(linuxInstallBase, entry, "node_modules"),
+          nodeBin: join(linuxInstallBase, entry, "node", "bin", "node"),
+        });
+      }
+    } catch {
+      // Not installed at Linux runtime path.
+    }
+
+    const parseSemver = (v: string): readonly [number, number, number] => {
+      const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
+      return m !== null ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const validCandidates = candidateNodeModules
+      .map((c) => {
+        try {
+          const pkgPath = join(c.nodeModules, "@earendil-works", "pi-roam", "package.json");
+          const cliPath = join(c.nodeModules, "@earendil-works", "pi-roam", "dist", "pi-roam.js");
+          if (!statSync(cliPath).isFile()) return null;
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { readonly version?: string };
+          return { ...c, semver: parseSemver(pkg.version ?? "0.0.0") };
+        } catch {
+          return null;
+        }
+      })
+      .filter((c): c is NonNullable<typeof c> => c !== null)
+      .sort(
+        (a, b) =>
+          b.semver[0] - a.semver[0] || b.semver[1] - a.semver[1] || b.semver[2] - a.semver[2],
+      );
+
+    const found = validCandidates[0];
+    if (found === undefined) {
+      // Clean-room CI without Pi Roam installed: static checks above still ran.
+      return;
+    }
+
+    const piRoamJs = join(found.nodeModules, "@earendil-works", "pi-roam", "dist", "pi-roam.js");
+    const nodeExe =
+      found.nodeBin !== undefined && isExecutable(found.nodeBin) ? found.nodeBin : process.execPath;
+    const checkRes = spawnSync(
+      nodeExe,
+      [piRoamJs, "plugin", "check", join(REPO_ROOT, "plugins/pi-roam")],
+      { encoding: "utf8" },
+    );
+    assert.equal(
+      checkRes.status,
+      0,
+      `pi-roam plugin check failed:\n${checkRes.stdout}\n${checkRes.stderr}`,
+    );
+
+    const tscCheck = spawnSync("tsc", ["--version"], { encoding: "utf8" });
+    if (tscCheck.status !== 0) {
+      return;
+    }
+    const tcDir = mkdtempSync(join(tmpdir(), "fc-pi-roam-tsc-"));
+    try {
+      symlinkSync(found.nodeModules, join(tcDir, "node_modules"), "dir");
+      symlinkSync(join(REPO_ROOT, "plugins/pi-roam"), join(tcDir, "plugin"), "dir");
+      writeFileSync(
+        join(tcDir, "tsconfig.json"),
+        JSON.stringify(
+          {
+            extends: "@earendil-works/pi-roam/tsconfig.plugin.json",
+            compilerOptions: { noEmit: true },
+            include: ["plugin/*.ts"],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const tscRes = spawnSync("tsc", ["-p", join(tcDir, "tsconfig.json")], { encoding: "utf8" });
+      assert.equal(
+        tscRes.status,
+        0,
+        `tsc against real @earendil-works/pi-roam types failed:\n${tscRes.stdout}\n${tscRes.stderr}`,
+      );
+    } finally {
+      rmSync(tcDir, { recursive: true, force: true });
+    }
   });
 });

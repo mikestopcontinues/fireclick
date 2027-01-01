@@ -6,24 +6,23 @@
 import { type Context, contribute, defineFacet, withCancel } from "@earendil-works/pi-roam/v1";
 import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
+  type Api,
   CompactionTask,
+  type ConversationId,
   clampThinkingLevel,
   defineExtension,
+  type EntryId,
+  type ExecutionEnv,
   GenerationTask,
   hook,
-  type JsonObject,
+  type Model,
+  type TaskId,
   ToolTask,
   WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
 import { MachineProcesses } from "@earendil-works/pi-roam/v1/worker/environments";
 import { HarnessPlugins, SessionHarness } from "@earendil-works/pi-roam/v1/worker/harness";
-import {
-  FireclickRoamBridge,
-  type RoamExecutionEnv,
-  type RoamMachineProcessStarter,
-  type RoamMessage,
-  type RoamToolExecutionResult,
-} from "./core.ts";
+import { FireclickRoamBridge } from "./core.ts";
 import { fireclickPlugin } from "./plugin.ts";
 
 const TURN_BRIEF_MEMO = fireclickPlugin.id("turn-brief");
@@ -34,22 +33,26 @@ export default defineFacet((host) => {
     const processes = part.registry(MachineProcesses);
     const sessionId = part.registry(WorkerRuntime).value.session;
 
-    const bridge = new FireclickRoamBridge<Context>({
+    const bridge = new FireclickRoamBridge<
+      Context,
+      ConversationId,
+      EntryId,
+      TaskId,
+      ExecutionEnv,
+      Model<Api>
+    >({
       sessionId,
       memoKey: TURN_BRIEF_MEMO,
       withCancel,
-      clampThinkingLevel: (model, level) =>
-        clampThinkingLevel(model as Parameters<typeof clampThinkingLevel>[0], level),
+      clampThinkingLevel,
       resolveEnv: async (conversationId, context) => {
         const open = harnesses.value;
         if (open === undefined || open.closing) return undefined;
         const location = await open.location(conversationKey(conversationId), context);
         if (location === undefined) return undefined;
-        const env = await open.env(location, context);
-        return env as unknown as RoamExecutionEnv<Context> | undefined;
+        return open.env(location, context);
       },
-      getStarter: () =>
-        processes.value as unknown as RoamMachineProcessStarter<Context> | undefined,
+      getStarter: () => processes.value,
     });
 
     part.contribute(HarnessPlugins, [
@@ -58,37 +61,44 @@ export default defineFacet((host) => {
         hooks: [
           hook(GenerationTask, {
             beforeRequest: async (request, api, context) => {
-              const updated = await bridge.beforeRequest(
-                { messages: request.messages as readonly RoamMessage[] },
-                api,
-                context,
-              );
-              if (updated === undefined) return undefined;
-              return { messages: updated.messages as typeof request.messages };
+              try {
+                return await bridge.beforeRequest(request, api, context);
+              } catch {
+                return undefined;
+              }
             },
             onRunEnd: async (end, api, context) => {
-              await bridge.onRunEnd(end, api, context);
+              try {
+                await bridge.onRunEnd(end, api, context);
+              } catch {
+                // Observe-only hook: never surface internal bridge errors to Durable.
+              }
             },
           }),
           hook(ToolTask, {
             beforeTool: async (call, api, context) => {
-              const res = await bridge.beforeTool(call, api, context);
-              if (res === undefined) return undefined;
-              return res as { readonly arguments?: JsonObject; readonly block?: string };
+              try {
+                return await bridge.beforeTool(call, api, context);
+              } catch {
+                // Durable treats any uncaught throw from `beforeTool` as a hard tool block: fail open.
+                return undefined;
+              }
             },
             afterTool: async (call, result, api, context) => {
-              const updated = await bridge.afterTool(
-                call,
-                result as RoamToolExecutionResult,
-                api,
-                context,
-              );
-              return updated as typeof result | undefined;
+              try {
+                return await bridge.afterTool(call, result, api, context);
+              } catch {
+                return undefined;
+              }
             },
           }),
           hook(CompactionTask, {
             beforeCompact: (_compaction, api) => {
-              bridge.beforeCompact(api.conversationId);
+              try {
+                bridge.beforeCompact(api.conversationId);
+              } catch {
+                // Fail open on unexpected compaction hook errors.
+              }
               return undefined;
             },
           }),

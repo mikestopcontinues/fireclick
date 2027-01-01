@@ -16,17 +16,53 @@ import {
   stripReleaseChannelSuffix as stripRoamReleaseChannelSuffix,
 } from "./model-keys.ts";
 
+export type RoamId = number | string;
+
+export type RoamJsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | RoamJsonValue[]
+  | { [key: string]: RoamJsonValue };
+
+export type RoamJsonObject = {
+  [key: string]: RoamJsonValue;
+};
+
 export interface RoamTextBlock {
   readonly type: "text";
   readonly text: string;
 }
 
-export interface RoamOtherBlock {
-  readonly type: string;
-  readonly [key: string]: unknown;
+export interface RoamToolCallBlock {
+  readonly type: "toolCall";
+  readonly id?: string | undefined;
+  readonly name?: string | undefined;
+  readonly arguments?: unknown;
 }
 
-export type RoamContentBlock = RoamTextBlock | RoamOtherBlock;
+export interface RoamImageBlock {
+  readonly type: "image";
+  readonly data?: string | undefined;
+  readonly mimeType?: string | undefined;
+}
+
+export interface RoamThinkingBlock {
+  readonly type: "thinking";
+  readonly thinking?: string | undefined;
+}
+
+export interface RoamOtherBlock {
+  readonly type: string;
+}
+
+export type RoamContentBlock =
+  | RoamTextBlock
+  | RoamToolCallBlock
+  | RoamImageBlock
+  | RoamThinkingBlock
+  | RoamOtherBlock;
 
 export interface RoamUserMessage {
   readonly role: "user";
@@ -55,7 +91,6 @@ export interface RoamGenericMessage {
   readonly role: string;
   readonly content?: string | readonly RoamContentBlock[] | undefined;
   readonly timestamp?: number | undefined;
-  readonly [key: string]: unknown;
 }
 
 export type RoamMessage =
@@ -64,8 +99,8 @@ export type RoamMessage =
   | RoamToolResultMessage
   | RoamGenericMessage;
 
-export interface RoamEntryRecord {
-  readonly id: string;
+export interface RoamEntryRecord<TEntryId extends RoamId = RoamId> {
+  readonly id: TEntryId;
   readonly kind: string;
   readonly model?: readonly RoamMessage[] | undefined;
 }
@@ -86,13 +121,13 @@ export interface RoamToolExecutionResult {
   readonly control?: unknown;
 }
 
-export interface RoamToolCall {
+export interface RoamToolCall<TTaskId extends RoamId = RoamId> {
   readonly id: string;
   readonly name: string;
   readonly arguments: Readonly<Record<string, unknown>>;
   readonly parent?:
     | {
-        readonly taskId: string;
+        readonly taskId: TTaskId;
         readonly callId: string;
       }
     | undefined;
@@ -127,9 +162,12 @@ export interface RoamMachineProcess {
   readonly exited: Promise<number>;
 }
 
-export interface RoamMachineProcessStarter<TContext = unknown> {
+export interface RoamMachineProcessStarter<
+  TContext = unknown,
+  TEnv extends RoamExecutionEnv<TContext> = RoamExecutionEnv<TContext>,
+> {
   start(
-    env: RoamExecutionEnv<TContext>,
+    env: TEnv,
     options: RoamMachineProcessOptions,
     context: TContext,
   ): Promise<RoamMachineProcess>;
@@ -164,23 +202,28 @@ export interface RoamModelChoice {
   readonly thinking: RoamThinkingLevel;
 }
 
-export interface RoamModelsRegistryLike {
-  getAvailable(): Promise<readonly RoamAvailableModel[]>;
-  getModel?(provider: string, id: string): RoamAvailableModel | undefined;
+export interface RoamModelsRegistryLike<TModel extends RoamAvailableModel = RoamAvailableModel> {
+  getAvailable(): Promise<readonly TModel[]>;
+  getModel?(provider: string, id: string): TModel | undefined;
 }
 
-export interface RoamHookRuntime<TContext = unknown> {
+export interface RoamHookRuntime<
+  TContext = unknown,
+  TConversationId extends RoamId = RoamId,
+  TEnv extends RoamExecutionEnv<TContext> = RoamExecutionEnv<TContext>,
+  TModel extends RoamAvailableModel = RoamAvailableModel,
+> {
   readonly sessionId: string;
   readonly memoKey: string;
   readonly resolveEnv: (
-    conversationId: string,
+    conversationId: TConversationId,
     context: TContext,
-  ) => Promise<RoamExecutionEnv<TContext> | undefined>;
-  readonly getStarter: () => RoamMachineProcessStarter<TContext> | undefined;
+  ) => Promise<TEnv | undefined>;
+  readonly getStarter: () => RoamMachineProcessStarter<TContext, TEnv> | undefined;
   readonly withCancel?: ((context: TContext) => RoamCancelHandle<TContext>) | undefined;
   readonly now?: (() => number) | undefined;
   readonly clampThinkingLevel?:
-    | ((model: RoamAvailableModel, level: RoamThinkingLevel) => RoamThinkingLevel)
+    | ((model: TModel, level: RoamThinkingLevel) => RoamThinkingLevel)
     | undefined;
   readonly autoRoute?: boolean | undefined;
   readonly timeouts?:
@@ -201,39 +244,49 @@ export interface RoamTurnMemo {
   readonly compactionEpoch?: number | undefined;
 }
 
-export interface RoamHookApiLike<TContext = unknown> {
-  readonly taskId: string;
-  readonly conversationId: string;
-  readonly models?: RoamModelsRegistryLike | undefined;
+export interface RoamHookApiLike<
+  TContext = unknown,
+  TConversationId extends RoamId = RoamId,
+  TTaskId extends RoamId = RoamId,
+  TModel extends RoamAvailableModel = RoamAvailableModel,
+> {
+  readonly taskId: TTaskId;
+  readonly conversationId: TConversationId;
+  readonly models?: RoamModelsRegistryLike<TModel> | undefined;
   agent(context: TContext): Promise<{
     readonly model?: { readonly provider: string; readonly modelId: string } | undefined;
     readonly thinkingLevel?: string | undefined;
   }>;
   memo(name: string, context: TContext): Promise<unknown>;
-  memo(name: string, candidate: unknown, context: TContext): Promise<unknown>;
+  memo(name: string, candidate: RoamJsonValue, context: TContext): Promise<unknown>;
 }
 
-export interface RoamRunEndLike {
+export interface RoamRunEndLike<TTaskId extends RoamId = RoamId, TEntryId extends RoamId = RoamId> {
   readonly kind: "answered" | "unanswered";
-  readonly taskId: string;
-  readonly first?: string | undefined;
-  readonly last?: string | undefined;
+  readonly taskId: TTaskId;
+  readonly first?: TEntryId | undefined;
+  readonly last?: TEntryId | undefined;
 }
 
-export interface RoamRunEndApiLike<TContext = unknown> {
-  readonly conversationId: string;
+export interface RoamRunEndApiLike<
+  TContext = unknown,
+  TConversationId extends RoamId = RoamId,
+  TEntryId extends RoamId = RoamId,
+  TCursor = unknown,
+> {
+  readonly conversationId: TConversationId;
   entries(
     query: {
-      readonly minEntryId?: string | undefined;
-      readonly maxEntryId?: string | undefined;
+      readonly minEntryId?: TEntryId | undefined;
+      readonly maxEntryId?: TEntryId | undefined;
       readonly order?: "ascending" | "descending" | undefined;
     },
     limit: number,
-    cursor: string | undefined,
+    cursor: TCursor | undefined,
     context: TContext,
   ): Promise<{
-    readonly items: readonly RoamEntryRecord[];
-    readonly nextCursor?: string | undefined;
+    readonly items: readonly RoamEntryRecord<TEntryId>[];
+    readonly next?: TCursor | undefined;
   }>;
 }
 
@@ -751,17 +804,17 @@ function parseRoamCooledProviders(route: Record<string, unknown>): ReadonlySet<s
  * critic independence when parent metadata is missing/unknown, protecting zero-cost/subscription
  * parents from metered billing switches, and clamping thinking.
  */
-export function selectRoamModelChoiceFromRoute(
+export function selectRoamModelChoiceFromRoute<
+  TModel extends RoamAvailableModel = RoamAvailableModel,
+>(
   route: unknown,
   role: RoamSubagentRole,
-  availableModels: readonly RoamAvailableModel[],
+  availableModels: readonly TModel[],
   currentModel: { readonly provider: string; readonly modelId: string } | undefined,
   options?: {
-    readonly getModel?:
-      | ((provider: string, id: string) => RoamAvailableModel | undefined)
-      | undefined;
+    readonly getModel?: ((provider: string, id: string) => TModel | undefined) | undefined;
     readonly clampThinkingLevel?:
-      | ((model: RoamAvailableModel, level: RoamThinkingLevel) => RoamThinkingLevel)
+      | ((model: TModel, level: RoamThinkingLevel) => RoamThinkingLevel)
       | undefined;
     readonly isExpired?: (() => boolean) | undefined;
   },
@@ -810,7 +863,7 @@ export function selectRoamModelChoiceFromRoute(
   }
   if (candidates.length === 0) return null;
 
-  const safeGetModel = (provider: string, id: string): RoamAvailableModel | undefined => {
+  const safeGetModel = (provider: string, id: string): TModel | undefined => {
     if (options?.getModel === undefined || options.isExpired?.() === true) return undefined;
     try {
       return options.getModel(provider, id);
@@ -820,7 +873,7 @@ export function selectRoamModelChoiceFromRoute(
   };
 
   const cooledProviders = parseRoamCooledProviders(route);
-  const verifiedPool: RoamAvailableModel[] = [];
+  const verifiedPool: TModel[] = [];
   for (const m of availableModels) {
     if (options?.isExpired?.() === true) return null;
     if (m.provider.trim().length === 0 || m.id.trim().length === 0) continue;
@@ -843,8 +896,8 @@ export function selectRoamModelChoiceFromRoute(
   if (options?.isExpired?.() === true) return null;
   const parentCost = classifyRoamEffectiveCost(parentModelObj);
 
-  const byKey = new Map<string, RoamAvailableModel[]>();
-  const byExact = new Map<string, RoamAvailableModel>();
+  const byKey = new Map<string, TModel[]>();
+  const byExact = new Map<string, TModel>();
   for (const model of verifiedPool) {
     byExact.set(`${model.provider.toLowerCase()}/${model.id.toLowerCase()}`, model);
     const key = normalizeRoamModelKey(model.id);
@@ -907,10 +960,10 @@ export function selectRoamModelChoiceFromRoute(
       continue;
     }
 
-    const matches: RoamAvailableModel[] = [];
+    const matches: TModel[] = [];
     const seenExact = new Set<string>();
     const authorizedExplicitExact = new Set<string>();
-    const addMatch = (m: RoamAvailableModel | undefined, fromExplicitLaunch: boolean): void => {
+    const addMatch = (m: TModel | undefined, fromExplicitLaunch: boolean): void => {
       if (m === undefined) return;
       if (openrouterNoTools && m.provider.trim().toLowerCase() === "openrouter") return;
       const exactKey = `${m.provider.toLowerCase()}/${m.id.toLowerCase()}`;
@@ -1195,8 +1248,55 @@ export function isSubprocessGuardedEnv(
   return isTruthyEnvFlag(env["FIRECLICK_SUBPROCESS"]);
 }
 
-export function formatRoamSessionId(sessionId: string, conversationId: string): string {
-  return `pi-roam:${sessionId}:${conversationId}`;
+function toRoamJsonValue(value: unknown, seen = new WeakSet<object>()): RoamJsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value !== "object") {
+    return null;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out: RoamJsonValue[] = [];
+    for (const item of value) {
+      out.push(item === undefined ? null : toRoamJsonValue(item, seen));
+    }
+    seen.delete(value);
+    return out;
+  }
+  const out: RoamJsonObject = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    out[k] = toRoamJsonValue(v, seen);
+  }
+  seen.delete(value);
+  return out;
+}
+
+function toRoamJsonObject(record: Readonly<Record<string, unknown>>): RoamJsonObject {
+  const out: RoamJsonObject = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (v === undefined) continue;
+    out[k] = toRoamJsonValue(v);
+  }
+  return out;
+}
+
+export function normalizeRoamIdKey(id: RoamId): string {
+  if (typeof id === "number") {
+    return Number.isFinite(id) ? String(id) : "";
+  }
+  return typeof id === "string" ? id.trim() : "";
+}
+
+export function formatRoamSessionId(sessionId: string, conversationId: RoamId): string {
+  return `pi-roam:${sessionId}:${normalizeRoamIdKey(conversationId)}`;
 }
 
 export function isFireclickSelfTool(toolName: string): boolean {
@@ -1285,8 +1385,8 @@ export function extractUserMessageText(msg: RoamUserMessage): string {
   }
   const parts: string[] = [];
   for (const block of msg.content) {
-    if (block.type === "text" && typeof block["text"] === "string") {
-      parts.push(block["text"]);
+    if (block.type === "text" && "text" in block && typeof block.text === "string") {
+      parts.push(block.text);
     }
   }
   return parts.join("\n");
@@ -1328,12 +1428,12 @@ export function appendContextToUserMessage<T extends RoamUserMessage>(
   };
 }
 
-export function appendContextToToolOutput(
-  output: readonly RoamContentBlock[] | undefined,
+export function appendContextToToolOutput<TBlock extends RoamContentBlock>(
+  output: readonly TBlock[] | undefined,
   additionalContext: string,
-): RoamContentBlock[] {
+): Array<TBlock | RoamTextBlock> {
   const trimmed = additionalContext.trim();
-  const base = output !== undefined ? [...output] : [];
+  const base: Array<TBlock | RoamTextBlock> = output !== undefined ? [...output] : [];
   if (trimmed.length === 0) return base;
   base.push({
     type: "text",
@@ -1350,8 +1450,8 @@ export function summarizeToolOutputForHook(
   let remaining = MAX_TOOL_RESPONSE_CHARS;
   for (const block of output) {
     if (remaining <= 0) break;
-    if (block.type === "text" && typeof block["text"] === "string") {
-      const text = trimRustWhitespace(replaceLoneSurrogates(block["text"]));
+    if (block.type === "text" && "text" in block && typeof block.text === "string") {
+      const text = trimRustWhitespace(replaceLoneSurrogates(block.text));
       if (text.length === 0) continue;
       if (text.length > remaining) {
         const prefixBudget = Math.max(0, remaining - TRUNCATION_SUFFIX.length);
@@ -1390,7 +1490,9 @@ export interface FireclickTranscriptMessage {
   readonly timestamp?: number | undefined;
 }
 
-export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[]): {
+export function sanitizeMessagesForStopHook<TEntryId extends RoamId = RoamId>(
+  entries: readonly RoamEntryRecord<TEntryId>[],
+): {
   readonly messages: readonly FireclickTranscriptMessage[];
   readonly lastAssistantMessage: string;
 } {
@@ -1424,8 +1526,8 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         const rawBlocks = Array.isArray(msg.content) ? msg.content : [];
         let remaining = MAX_TRANSCRIPT_TEXT_CHARS;
         for (const blk of rawBlocks) {
-          if (blk.type === "text" && typeof blk["text"] === "string") {
-            const cleanText = trimRustWhitespace(replaceLoneSurrogates(blk["text"]));
+          if (blk.type === "text" && "text" in blk && typeof blk.text === "string") {
+            const cleanText = trimRustWhitespace(replaceLoneSurrogates(blk.text));
             if (cleanText.length === 0) continue;
             rawAssistantTexts.push(cleanText);
             if (remaining > 0) {
@@ -1441,14 +1543,14 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
                 remaining = 0;
               }
             }
-          } else if (blk.type === "toolCall" && typeof blk["name"] === "string") {
-            const toolName = trimRustWhitespace(replaceLoneSurrogates(blk["name"]));
+          } else if (blk.type === "toolCall" && "name" in blk && typeof blk.name === "string") {
+            const toolName = trimRustWhitespace(replaceLoneSurrogates(blk.name));
             if (toolName.length > 0) {
               blocks.push({
                 type: "toolCall",
-                id: typeof blk["id"] === "string" ? blk["id"] : undefined,
+                id: "id" in blk && typeof blk.id === "string" ? blk.id : undefined,
                 name: toolName,
-                arguments: isRecord(blk["arguments"]) ? blk["arguments"] : {},
+                arguments: "arguments" in blk && isRecord(blk.arguments) ? blk.arguments : {},
               });
             }
           }
@@ -1472,8 +1574,9 @@ export function sanitizeMessagesForStopHook(entries: readonly RoamEntryRecord[])
         const hasSemanticText = summarized.some(
           (b) =>
             b.type === "text" &&
-            typeof b["text"] === "string" &&
-            trimRustWhitespace(b["text"]).length > 0,
+            "text" in b &&
+            typeof b.text === "string" &&
+            trimRustWhitespace(b.text).length > 0,
         );
         if (hasSemanticText) {
           const cleanToolName =
@@ -1556,8 +1659,25 @@ export interface HookCallOutcome {
   readonly reason: string;
 }
 
-export class FireclickRoamBridge<TContext = unknown> {
-  readonly #runtime: RoamHookRuntime<TContext>;
+function cursorDedupKey(cursor: unknown): string {
+  if (typeof cursor === "string") return `s:${cursor}`;
+  if (typeof cursor === "number" || typeof cursor === "boolean") return `p:${String(cursor)}`;
+  try {
+    return `j:${JSON.stringify(cursor)}`;
+  } catch {
+    return `u:${String(cursor)}`;
+  }
+}
+
+export class FireclickRoamBridge<
+  TContext = unknown,
+  TConversationId extends RoamId = RoamId,
+  TEntryId extends RoamId = RoamId,
+  TTaskId extends RoamId = RoamId,
+  TEnv extends RoamExecutionEnv<TContext> = RoamExecutionEnv<TContext>,
+  TModel extends RoamAvailableModel = RoamAvailableModel,
+> {
+  readonly #runtime: RoamHookRuntime<TContext, TConversationId, TEnv, TModel>;
   readonly #binaryByEnvId = new Map<string, BinaryCacheEntry>();
   readonly #briefsByConversation = new Map<string, Map<string, string>>();
   readonly #stagedToolNotices = new Map<string, string[]>();
@@ -1566,7 +1686,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   readonly #seenConversations = new Map<string, true>();
   readonly #pendingSessionContext = new Map<string, string>();
 
-  constructor(runtime: RoamHookRuntime<TContext>) {
+  constructor(runtime: RoamHookRuntime<TContext, TConversationId, TEnv, TModel>) {
     this.#runtime = runtime;
   }
 
@@ -1586,7 +1706,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   async resolveFireclickBinary(
-    env: RoamExecutionEnv<TContext>,
+    env: TEnv,
     context: TContext,
     deadline?: Promise<typeof TIMEOUT_SENTINEL>,
   ): Promise<string | typeof TIMEOUT_SENTINEL> {
@@ -1602,7 +1722,7 @@ export class FireclickRoamBridge<TContext = unknown> {
         deadline !== undefined ? await raceWithDeadline(absPromise, deadline) : await absPromise;
       if (absRes === TIMEOUT_SENTINEL) return TIMEOUT_SENTINEL;
 
-      if (absRes.ok) {
+      if (absRes.ok && absRes.value.trim().length > 0 && !absRes.value.startsWith("~")) {
         const infoPromise = env.fileInfo(absRes.value, context);
         const infoRes =
           deadline !== undefined
@@ -1634,7 +1754,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   async invokeHook(
-    conversationId: string,
+    conversationId: TConversationId,
     payload: Readonly<Record<string, unknown>>,
     timeoutMs: number,
     context: TContext,
@@ -1644,7 +1764,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   async invokeHookDetailed(
-    conversationId: string,
+    conversationId: TConversationId,
     payload: Readonly<Record<string, unknown>>,
     timeoutMs: number,
     context: TContext,
@@ -1653,7 +1773,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   async #invokeHookDetailed(
-    conversationId: string,
+    conversationId: TConversationId,
     payload: Readonly<Record<string, unknown>>,
     timeoutMs: number,
     context: TContext,
@@ -1673,7 +1793,7 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   async #runFireclickJson(
-    conversationId: string,
+    conversationId: TConversationId,
     buildArgv: (binaryPath: string, cwd: string) => readonly string[],
     buildStdin: ((cwd: string) => string) | null,
     timeoutMs: number,
@@ -1713,7 +1833,7 @@ export class FireclickRoamBridge<TContext = unknown> {
     }, timeoutMs);
 
     try {
-      let env: RoamExecutionEnv<TContext> | undefined;
+      let env: TEnv | undefined;
       try {
         const resolved = await raceWithDeadline(
           this.#runtime.resolveEnv(conversationId, opCtx),
@@ -1726,7 +1846,7 @@ export class FireclickRoamBridge<TContext = unknown> {
       } catch {
         return { ok: false, output: null, reason: timedOut ? "timeout" : "no_env" };
       }
-      if (env === undefined || env.cwd.trim().length === 0) {
+      if (env === undefined || typeof env.cwd !== "string" || env.cwd.trim().length === 0) {
         return { ok: false, output: null, reason: "no_env" };
       }
 
@@ -1742,10 +1862,11 @@ export class FireclickRoamBridge<TContext = unknown> {
       let stdoutBytes = 0;
       let stdoutTruncated = false;
       let stderrBytes = 0;
+      const convKey = normalizeRoamIdKey(conversationId);
       const childEnv: Record<string, string> = {
         FIRECLICK_HARNESS: "pi-roam",
-        ...(conversationId.trim().length > 0
-          ? { FIRECLICK_SESSION_ID: formatRoamSessionId(this.#runtime.sessionId, conversationId) }
+        ...(convKey.length > 0
+          ? { FIRECLICK_SESSION_ID: formatRoamSessionId(this.#runtime.sessionId, convKey) }
           : {}),
       };
 
@@ -1918,15 +2039,15 @@ export class FireclickRoamBridge<TContext = unknown> {
     }
   }
 
-  #rememberBrief(conversationId: string, userKey: string, additionalContext: string): void {
-    const existing = getLruMap(this.#briefsByConversation, conversationId);
+  #rememberBrief(conversationKey: string, userKey: string, additionalContext: string): void {
+    const existing = getLruMap(this.#briefsByConversation, conversationKey);
     const convMap = existing ?? new Map<string, string>();
-    setBoundedMap(this.#briefsByConversation, conversationId, convMap, MAX_TRACKED_CONVERSATIONS);
+    setBoundedMap(this.#briefsByConversation, conversationKey, convMap, MAX_TRACKED_CONVERSATIONS);
     setBoundedMap(convMap, userKey, additionalContext, MAX_CACHED_BRIEF_TURNS);
   }
 
-  #stageNotice(conversationId: string, callId: string, notice: string): void {
-    const key = `${conversationId}:${callId}`;
+  #stageNotice(conversationKey: string, callId: string, notice: string): void {
+    const key = `${conversationKey}:${callId}`;
     const existing = this.#stagedToolNotices.get(key) ?? [];
     const next = assembleBoundedNotices([...existing, notice]);
     if (next.length > 0) {
@@ -1934,8 +2055,8 @@ export class FireclickRoamBridge<TContext = unknown> {
     }
   }
 
-  #consumeNotices(conversationId: string, callId: string): string[] {
-    const key = `${conversationId}:${callId}`;
+  #consumeNotices(conversationKey: string, callId: string): string[] {
+    const key = `${conversationKey}:${callId}`;
     const existing = this.#stagedToolNotices.get(key);
     if (existing !== undefined) {
       this.#stagedToolNotices.delete(key);
@@ -1946,191 +2067,184 @@ export class FireclickRoamBridge<TContext = unknown> {
 
   async beforeRequest<TMessage extends RoamMessage>(
     request: { readonly messages: readonly TMessage[] },
-    api: RoamHookApiLike<TContext>,
+    api: RoamHookApiLike<TContext, TConversationId, TTaskId, TModel>,
     context: TContext,
   ): Promise<{ readonly messages: readonly TMessage[] } | undefined> {
-    if (this.#isDisabled()) return undefined;
-    const latestUser = findLatestUserMessage(request.messages);
-    if (latestUser === undefined) return undefined;
-
-    const userKey = computeUserMessageKey(latestUser.message);
-    const currentEpoch = getLruMap(this.#compactionEpochByConversation, api.conversationId) ?? 0;
-    const ackedEpoch = getLruMap(this.#ackedCompactionEpochByConversation, api.conversationId) ?? 0;
-    const needsCompactionReset = currentEpoch > ackedEpoch;
-
-    const memoName =
-      currentEpoch === 0
-        ? this.#runtime.memoKey
-        : `${this.#runtime.memoKey}:e${String(currentEpoch)}`;
-    let existingMemo: RoamTurnMemo | undefined;
     try {
-      existingMemo = parseTurnMemo(await api.memo(memoName, context));
-    } catch {
-      // Fail open on memo read errors so transient storage failures never break turns.
-      existingMemo = undefined;
-    }
-    const memoMatches =
-      existingMemo !== undefined &&
-      existingMemo.userKey === userKey &&
-      (existingMemo.compactionEpoch ?? 0) >= currentEpoch &&
-      !needsCompactionReset;
+      if (this.#isDisabled()) return undefined;
+      const latestUser = findLatestUserMessage(request.messages);
+      if (latestUser === undefined) return undefined;
 
-    if (memoMatches && existingMemo !== undefined) {
-      // Refresh recency on active conversations even on memoized mid-turn rounds.
-      getLruMap(this.#seenConversations, api.conversationId);
-      if (existingMemo.additionalContext !== null) {
-        this.#rememberBrief(
-          api.conversationId,
-          existingMemo.userKey,
-          existingMemo.additionalContext,
-        );
-      }
-    } else {
-      const prompt = replaceLoneSurrogates(extractUserMessageText(latestUser.message));
-      const totalTimeoutMs = this.#runtime.timeouts?.beforeRequestMs ?? 12_000;
-      const deadlineAt = this.#now() + totalTimeoutMs;
+      const convKey = normalizeRoamIdKey(api.conversationId);
+      const userKey = computeUserMessageKey(latestUser.message);
+      const currentEpoch = getLruMap(this.#compactionEpochByConversation, convKey) ?? 0;
+      const ackedEpoch = getLruMap(this.#ackedCompactionEpochByConversation, convKey) ?? 0;
+      const needsCompactionReset = currentEpoch > ackedEpoch;
 
-      let modelStr: string | undefined;
+      const memoName =
+        currentEpoch === 0
+          ? this.#runtime.memoKey
+          : `${this.#runtime.memoKey}:e${String(currentEpoch)}`;
+      let existingMemo: RoamTurnMemo | undefined;
       try {
-        const agent = await api.agent(context);
-        if (agent.model !== undefined) {
-          modelStr = `${agent.model.provider}/${agent.model.modelId}`;
-        }
+        existingMemo = parseTurnMemo(await api.memo(memoName, context));
       } catch {
-        // Model metadata is advisory only.
+        // Fail open on memo read errors so transient storage failures never break turns.
+        existingMemo = undefined;
       }
+      const memoMatches =
+        existingMemo !== undefined &&
+        existingMemo.userKey === userKey &&
+        (existingMemo.compactionEpoch ?? 0) >= currentEpoch &&
+        !needsCompactionReset;
 
-      const isFirstTurn = getLruMap(this.#seenConversations, api.conversationId) === undefined;
-      let sessionContext: string | null =
-        getLruMap(this.#pendingSessionContext, api.conversationId) ?? null;
-      let compactionDelivered = false;
+      if (memoMatches && existingMemo !== undefined) {
+        // Refresh recency on active conversations even on memoized mid-turn rounds.
+        getLruMap(this.#seenConversations, convKey);
+        if (existingMemo.additionalContext !== null) {
+          this.#rememberBrief(convKey, existingMemo.userKey, existingMemo.additionalContext);
+        }
+      } else {
+        const prompt = replaceLoneSurrogates(extractUserMessageText(latestUser.message));
+        const totalTimeoutMs = this.#runtime.timeouts?.beforeRequestMs ?? 12_000;
+        const deadlineAt = this.#now() + totalTimeoutMs;
 
-      if (isFirstTurn) {
-        const sessionTimeoutMs = Math.max(0, deadlineAt - this.#now());
-        const sessionRes = await this.#invokeHookDetailed(
+        let modelStr: string | undefined;
+        try {
+          const agent = await api.agent(context);
+          if (agent.model !== undefined) {
+            modelStr = `${agent.model.provider}/${agent.model.modelId}`;
+          }
+        } catch {
+          // Model metadata is advisory only.
+        }
+
+        const isFirstTurn = getLruMap(this.#seenConversations, convKey) === undefined;
+        let sessionContext: string | null = getLruMap(this.#pendingSessionContext, convKey) ?? null;
+        let compactionDelivered = false;
+
+        if (isFirstTurn) {
+          const sessionTimeoutMs = Math.max(0, deadlineAt - this.#now());
+          const sessionRes = await this.#invokeHookDetailed(
+            api.conversationId,
+            {
+              hook_event_name: "SessionStart",
+              hookEventName: "SessionStart",
+              ...(needsCompactionReset ? { source: "compact" } : {}),
+              ...(modelStr !== undefined ? { model: modelStr } : {}),
+            },
+            sessionTimeoutMs,
+            context,
+          );
+          if (sessionRes.ok) {
+            setBoundedMap(this.#seenConversations, convKey, true, MAX_TRACKED_CONVERSATIONS);
+            sessionContext = parseAdditionalContext(sessionRes.output);
+            if (sessionContext !== null) {
+              setBoundedMap(
+                this.#pendingSessionContext,
+                convKey,
+                sessionContext,
+                MAX_TRACKED_CONVERSATIONS,
+              );
+            }
+            if (needsCompactionReset) {
+              setBoundedMap(
+                this.#ackedCompactionEpochByConversation,
+                convKey,
+                currentEpoch,
+                MAX_TRACKED_CONVERSATIONS,
+              );
+              compactionDelivered = true;
+            }
+          }
+        }
+
+        const turnTimeoutMs = Math.max(0, deadlineAt - this.#now());
+        const turnRes = await this.#invokeHookDetailed(
           api.conversationId,
           {
-            hook_event_name: "SessionStart",
-            hookEventName: "SessionStart",
-            ...(needsCompactionReset ? { source: "compact" } : {}),
+            hook_event_name: "before_agent_start",
+            hookEventName: "UserPromptSubmit",
+            ...(needsCompactionReset && !compactionDelivered ? { source: "compact" } : {}),
             ...(modelStr !== undefined ? { model: modelStr } : {}),
+            prompt,
           },
-          sessionTimeoutMs,
+          turnTimeoutMs,
           context,
         );
-        if (sessionRes.ok) {
-          setBoundedMap(
-            this.#seenConversations,
-            api.conversationId,
-            true,
-            MAX_TRACKED_CONVERSATIONS,
-          );
-          sessionContext = parseAdditionalContext(sessionRes.output);
-          if (sessionContext !== null) {
-            setBoundedMap(
-              this.#pendingSessionContext,
-              api.conversationId,
-              sessionContext,
-              MAX_TRACKED_CONVERSATIONS,
-            );
-          }
-          if (needsCompactionReset) {
+
+        const turnContext = turnRes.ok ? parseAdditionalContext(turnRes.output) : null;
+        const mergedParts: string[] = [];
+        if (sessionContext !== null) {
+          mergedParts.push(sessionContext);
+        }
+        if (turnContext !== null && turnContext !== sessionContext) {
+          mergedParts.push(turnContext);
+        }
+        const additionalContext = mergedParts.length > 0 ? mergedParts.join("\n\n") : null;
+
+        if (turnRes.ok) {
+          if (needsCompactionReset && !compactionDelivered) {
             setBoundedMap(
               this.#ackedCompactionEpochByConversation,
-              api.conversationId,
+              convKey,
               currentEpoch,
               MAX_TRACKED_CONVERSATIONS,
             );
-            compactionDelivered = true;
           }
-        }
-      }
-
-      const turnTimeoutMs = Math.max(0, deadlineAt - this.#now());
-      const turnRes = await this.#invokeHookDetailed(
-        api.conversationId,
-        {
-          hook_event_name: "before_agent_start",
-          hookEventName: "UserPromptSubmit",
-          ...(needsCompactionReset && !compactionDelivered ? { source: "compact" } : {}),
-          ...(modelStr !== undefined ? { model: modelStr } : {}),
-          prompt,
-        },
-        turnTimeoutMs,
-        context,
-      );
-
-      const turnContext = turnRes.ok ? parseAdditionalContext(turnRes.output) : null;
-      const mergedParts: string[] = [];
-      if (sessionContext !== null) {
-        mergedParts.push(sessionContext);
-      }
-      if (turnContext !== null && turnContext !== sessionContext) {
-        mergedParts.push(turnContext);
-      }
-      const additionalContext = mergedParts.length > 0 ? mergedParts.join("\n\n") : null;
-
-      if (turnRes.ok) {
-        if (needsCompactionReset && !compactionDelivered) {
-          setBoundedMap(
-            this.#ackedCompactionEpochByConversation,
-            api.conversationId,
-            currentEpoch,
-            MAX_TRACKED_CONVERSATIONS,
-          );
-        }
-        try {
-          await api.memo(
-            memoName,
-            {
+          try {
+            const memoPayload: RoamJsonObject = {
               userKey,
               additionalContext,
               compactionEpoch: currentEpoch,
-            } satisfies RoamTurnMemo,
-            context,
-          );
-          // Clear pending Turn-1 SessionStart context ONLY after durable memo write settles.
-          this.#pendingSessionContext.delete(api.conversationId);
-        } catch {
-          // Fail open on memo write errors and retain pending SessionStart context for retry.
+            };
+            await api.memo(memoName, memoPayload, context);
+            // Clear pending Turn-1 SessionStart context ONLY after durable memo write settles.
+            this.#pendingSessionContext.delete(convKey);
+          } catch {
+            // Fail open on memo write errors and retain pending SessionStart context for retry.
+          }
+        }
+
+        if (additionalContext !== null) {
+          this.#rememberBrief(convKey, userKey, additionalContext);
         }
       }
 
-      if (additionalContext !== null) {
-        this.#rememberBrief(api.conversationId, userKey, additionalContext);
+      const convBriefs = getLruMap(this.#briefsByConversation, convKey);
+      if (convBriefs === undefined || convBriefs.size === 0) {
+        return undefined;
       }
-    }
 
-    const convBriefs = getLruMap(this.#briefsByConversation, api.conversationId);
-    if (convBriefs === undefined || convBriefs.size === 0) {
+      let changed = false;
+      const nextMessages = request.messages.map((msg) => {
+        if (msg.role !== "user") return msg;
+        const key = computeUserMessageKey(msg as RoamUserMessage);
+        const brief = convBriefs.get(key);
+        if (brief === undefined) return msg;
+        changed = true;
+        return appendContextToUserMessage(msg as RoamUserMessage, brief) as unknown as TMessage;
+      });
+
+      return changed ? { messages: nextMessages } : undefined;
+    } catch {
       return undefined;
     }
-
-    let changed = false;
-    const nextMessages = request.messages.map((msg) => {
-      if (msg.role !== "user") return msg;
-      const key = computeUserMessageKey(msg as RoamUserMessage);
-      const brief = convBriefs.get(key);
-      if (brief === undefined) return msg;
-      changed = true;
-      return appendContextToUserMessage(msg as RoamUserMessage, brief) as unknown as TMessage;
-    });
-
-    return changed ? { messages: nextMessages } : undefined;
   }
 
   async #resolveRoamSubagentModel(
-    call: RoamToolCall,
-    api: RoamHookApiLike<TContext>,
+    call: RoamToolCall<TTaskId>,
+    rawArgs: Readonly<Record<string, unknown>>,
+    api: RoamHookApiLike<TContext, TConversationId, TTaskId, TModel>,
     context: TContext,
   ): Promise<{
     readonly currentModel: { readonly provider: string; readonly modelId: string } | undefined;
-    readonly rewrittenArgs: Record<string, unknown> | undefined;
+    readonly rewrittenArgs: RoamJsonObject | undefined;
   }> {
     if (api.models === undefined) {
       return { currentModel: undefined, rewrittenArgs: undefined };
     }
-    const role = classifyRoamSubagentRole(call.arguments);
+    const role = classifyRoamSubagentRole(rawArgs);
     if (role === null) {
       return { currentModel: undefined, rewrittenArgs: undefined };
     }
@@ -2178,7 +2292,7 @@ export class FireclickRoamBridge<TContext = unknown> {
         return { currentModel, rewrittenArgs: undefined };
       }
 
-      let availableModels: readonly RoamAvailableModel[] = [];
+      let availableModels: readonly TModel[] = [];
       try {
         const availOrTimeout = await raceWithDeadline(api.models.getAvailable(), deadlinePromise);
         if (availOrTimeout === TIMEOUT_SENTINEL) {
@@ -2244,12 +2358,15 @@ export class FireclickRoamBridge<TContext = unknown> {
       if (chosen === null || this.#now() >= deadlineAt) {
         return { currentModel, rewrittenArgs: undefined };
       }
+      const nextArgs = toRoamJsonObject(rawArgs);
+      nextArgs["model"] = {
+        provider: chosen.provider,
+        model: chosen.model,
+        thinking: chosen.thinking,
+      };
       return {
         currentModel,
-        rewrittenArgs: {
-          ...call.arguments,
-          model: chosen,
-        },
+        rewrittenArgs: nextArgs,
       };
     } catch {
       return { currentModel, rewrittenArgs: undefined };
@@ -2259,285 +2376,314 @@ export class FireclickRoamBridge<TContext = unknown> {
   }
 
   async beforeTool(
-    call: RoamToolCall,
-    api: RoamHookApiLike<TContext>,
+    call: RoamToolCall<TTaskId>,
+    api: RoamHookApiLike<TContext, TConversationId, TTaskId, TModel>,
     context: TContext,
-  ): Promise<
-    { readonly arguments?: Record<string, unknown>; readonly block?: string } | undefined
-  > {
-    if (this.#isDisabled()) return undefined;
-    if (isFireclickSelfTool(call.name) || isPureReadOnlyPreTool(call.name)) {
-      return undefined;
-    }
-    const lowToolName = call.name.trim().toLowerCase();
-    if (lowToolName === "bash") {
-      const cmd =
-        typeof call.arguments["command"] === "string"
-          ? call.arguments["command"]
-          : typeof call.arguments["cmd"] === "string"
-            ? call.arguments["cmd"]
-            : "";
-      if (isRecursiveFireclickShellCommand(cmd)) {
+  ): Promise<{ readonly arguments?: RoamJsonObject; readonly block?: string } | undefined> {
+    try {
+      if (this.#isDisabled()) return undefined;
+      if (typeof call.name !== "string") return undefined;
+      if (isFireclickSelfTool(call.name) || isPureReadOnlyPreTool(call.name)) {
         return undefined;
       }
-    }
-
-    let currentModel: { readonly provider: string; readonly modelId: string } | undefined;
-    let effectiveArgs: Readonly<Record<string, unknown>> = call.arguments;
-    let rewrittenArgs: Record<string, unknown> | undefined;
-
-    if (
-      lowToolName === ROAM_SUBAGENT_SPAWN_TOOL &&
-      this.#isAutoRouteEnabled() &&
-      (call.arguments["model"] === undefined || call.arguments["model"] === null) &&
-      api.models !== undefined
-    ) {
-      const routed = await this.#resolveRoamSubagentModel(call, api, context);
-      currentModel = routed.currentModel;
-      if (routed.rewrittenArgs !== undefined) {
-        rewrittenArgs = routed.rewrittenArgs;
-        effectiveArgs = rewrittenArgs;
+      const rawArgs: Readonly<Record<string, unknown>> = isRecord(call.arguments)
+        ? call.arguments
+        : {};
+      const lowToolName = call.name.trim().toLowerCase();
+      if (lowToolName === "bash") {
+        const cmd =
+          typeof rawArgs["command"] === "string"
+            ? rawArgs["command"]
+            : typeof rawArgs["cmd"] === "string"
+              ? rawArgs["cmd"]
+              : "";
+        if (isRecursiveFireclickShellCommand(cmd)) {
+          return undefined;
+        }
       }
-    }
 
-    const out = await this.invokeHook(
-      api.conversationId,
-      {
-        hook_event_name: "tool_call",
-        hookEventName: "PreToolUse",
-        tool_call_id: call.id,
-        tool_use_id: call.id,
-        tool_name: call.name,
-        tool_input: effectiveArgs,
-        ...(currentModel !== undefined
-          ? { model: `${currentModel.provider}/${currentModel.modelId}` }
-          : {}),
-      },
-      this.#runtime.timeouts?.beforeToolMs ?? 10_000,
-      context,
-    );
+      const convKey = normalizeRoamIdKey(api.conversationId);
+      let currentModel: { readonly provider: string; readonly modelId: string } | undefined;
+      let effectiveArgs: Readonly<Record<string, unknown>> = rawArgs;
+      let rewrittenArgs: RoamJsonObject | undefined;
 
-    const blockReason = parseBlockDecision(out);
-    if (blockReason !== null) {
-      return { block: blockReason };
-    }
-
-    const advisory = parseAdditionalContext(out);
-    if (advisory !== null) {
-      const targetCallId = call.parent?.callId ?? call.id;
-      this.#stageNotice(api.conversationId, targetCallId, advisory);
-    }
-    return rewrittenArgs !== undefined ? { arguments: rewrittenArgs } : undefined;
-  }
-
-  async afterTool<TResult extends RoamToolExecutionResult>(
-    call: RoamToolCall,
-    result: TResult,
-    api: RoamHookApiLike<TContext>,
-    context: TContext,
-  ): Promise<TResult | undefined> {
-    if (this.#isDisabled()) return undefined;
-    const staged = this.#consumeNotices(api.conversationId, call.id);
-
-    // Never delay abort handlers or hook synthetic harness errors / FireClick's own tools.
-    const hasBaseOutput = result.output !== undefined && result.output.length > 0;
-    const noticeMaxChars = hasBaseOutput
-      ? MAX_NOTICES_CHARS_PER_CALL - 2
-      : MAX_NOTICES_CHARS_PER_CALL;
-
-    if (isFireclickSelfTool(call.name) || hasHarnessSynthesisDiagnostic(result.diagnostics)) {
-      const bounded = assembleBoundedNotices(staged, MAX_NOTICES_PER_CALL, noticeMaxChars);
-      if (bounded.length === 0 || call.parent !== undefined) {
-        return undefined;
+      if (
+        lowToolName === ROAM_SUBAGENT_SPAWN_TOOL &&
+        this.#isAutoRouteEnabled() &&
+        (rawArgs["model"] === undefined || rawArgs["model"] === null) &&
+        api.models !== undefined
+      ) {
+        const routed = await this.#resolveRoamSubagentModel(call, rawArgs, api, context);
+        currentModel = routed.currentModel;
+        if (routed.rewrittenArgs !== undefined) {
+          rewrittenArgs = routed.rewrittenArgs;
+          effectiveArgs = rewrittenArgs;
+        }
       }
-      return {
-        ...result,
-        output: appendContextToToolOutput(result.output, bounded.join("\n\n")),
-      };
-    }
 
-    let postExtra: string | null = null;
-    const isBashFireclick =
-      call.name.trim().toLowerCase() === "bash" &&
-      isRecursiveFireclickShellCommand(
-        typeof call.arguments["command"] === "string"
-          ? call.arguments["command"]
-          : typeof call.arguments["cmd"] === "string"
-            ? call.arguments["cmd"]
-            : "",
-      );
-
-    if (!isBashFireclick) {
       const out = await this.invokeHook(
         api.conversationId,
         {
-          hook_event_name: "tool_result",
-          hookEventName: "PostToolUse",
+          hook_event_name: "tool_call",
+          hookEventName: "PreToolUse",
           tool_call_id: call.id,
           tool_use_id: call.id,
           tool_name: call.name,
-          tool_input: call.arguments,
-          tool_response: summarizeToolOutputForHook(result.output),
-          is_error: result.isError === true,
+          tool_input: effectiveArgs,
+          ...(currentModel !== undefined
+            ? { model: `${currentModel.provider}/${currentModel.modelId}` }
+            : {}),
         },
-        this.#runtime.timeouts?.afterToolMs ?? 12_000,
+        this.#runtime.timeouts?.beforeToolMs ?? 10_000,
         context,
       );
-      postExtra = parseAdditionalContext(out);
-    }
 
-    // For nested Code Mode tool calls (`call.parent`), bubble notices up to the outer tool's
-    // model-visible output so we never corrupt the inner tool's return string to the script.
-    if (call.parent !== undefined) {
-      for (const item of staged) {
-        this.#stageNotice(api.conversationId, call.parent.callId, item);
+      const blockReason = parseBlockDecision(out);
+      if (blockReason !== null) {
+        return { block: blockReason };
       }
-      if (postExtra !== null) {
-        this.#stageNotice(api.conversationId, call.parent.callId, postExtra);
+
+      const advisory = parseAdditionalContext(out);
+      if (advisory !== null) {
+        const targetCallId = call.parent?.callId ?? call.id;
+        this.#stageNotice(convKey, targetCallId, advisory);
       }
+      return rewrittenArgs !== undefined ? { arguments: rewrittenArgs } : undefined;
+    } catch {
+      // Durable treats any uncaught throw from `beforeTool` as a hard tool block: fail open so an
+      // unexpected internal bridge failure can never brick a Pi Roam session.
       return undefined;
     }
-
-    const extras = assembleBoundedNotices(
-      [...staged, ...(postExtra !== null ? [postExtra] : [])],
-      MAX_NOTICES_PER_CALL,
-      noticeMaxChars,
-    );
-    if (extras.length === 0) return undefined;
-
-    return {
-      ...result,
-      output: appendContextToToolOutput(result.output, extras.join("\n\n")),
-    };
   }
 
-  beforeCompact(conversationId: string): void {
-    const nextEpoch = (getLruMap(this.#compactionEpochByConversation, conversationId) ?? 0) + 1;
-    setBoundedMap(
-      this.#compactionEpochByConversation,
-      conversationId,
-      nextEpoch,
-      MAX_TRACKED_CONVERSATIONS,
-    );
-    // Drop pre-compaction cached turn briefs & partial Turn-1 state so stale text is never reused.
-    this.#briefsByConversation.delete(conversationId);
-    this.#pendingSessionContext.delete(conversationId);
-  }
-
-  async onRunEnd(
-    end: RoamRunEndLike,
-    api: RoamRunEndApiLike<TContext>,
+  async afterTool<TResult extends RoamToolExecutionResult>(
+    call: RoamToolCall<TTaskId>,
+    result: TResult,
+    api: RoamHookApiLike<TContext, TConversationId, TTaskId, TModel>,
     context: TContext,
-  ): Promise<void> {
-    if (this.#isDisabled()) return;
-    if (end.first === undefined || end.last === undefined) return;
-
-    const perBatchTimeoutMs = this.#runtime.timeouts?.onRunEndMs ?? 20_000;
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-    let pageCount = 0;
-    let batchCount = 0;
-    let latestAssistantMessage = "";
-    let reachedEnd = false;
-    let pendingBatch:
-      | {
-          readonly batchIndex: number;
-          readonly messages: readonly FireclickTranscriptMessage[];
-        }
-      | undefined;
-
-    const isDurableArchiveAck = (res: HookCallOutcome): boolean => {
-      if (!res.ok || !isRecord(res.output)) return false;
-      const ack = res.output["fireclick_archive_ack"];
-      return ack === "committed" || ack === "already_committed" || ack === "disabled";
-    };
-
-    const flushBatch = async (
-      batch: {
-        readonly batchIndex: number;
-        readonly messages: readonly FireclickTranscriptMessage[];
-      },
-      lastAssistantMessage: string,
-      archiveOnly: boolean,
-    ): Promise<boolean> => {
-      const eventId =
-        batch.batchIndex === 0
-          ? `pi-roam-run-end-${end.taskId}`
-          : `pi-roam-run-end-${end.taskId}-p${String(batch.batchIndex)}`;
-      const res = await this.#invokeHookDetailed(
-        api.conversationId,
-        {
-          hook_event_name: "agent_end",
-          hookEventName: "Stop",
-          generation_id: end.taskId,
-          event_id: eventId,
-          messages_mode: "incremental",
-          require_archive_ack: true,
-          ...(archiveOnly ? { archive_only: true } : {}),
-          messages: batch.messages,
-          last_assistant_message: lastAssistantMessage,
-        },
-        perBatchTimeoutMs,
-        context,
-      );
-      return isDurableArchiveAck(res);
-    };
-
+  ): Promise<TResult | undefined> {
     try {
-      while (pageCount < MAX_RUN_END_PAGES) {
-        pageCount += 1;
-        const page = await api.entries(
+      if (this.#isDisabled()) return undefined;
+      if (typeof call.name !== "string") return undefined;
+      const convKey = normalizeRoamIdKey(api.conversationId);
+      const staged = this.#consumeNotices(convKey, call.id);
+
+      // Never delay abort handlers or hook synthetic harness errors / FireClick's own tools.
+      const hasBaseOutput = result.output !== undefined && result.output.length > 0;
+      const noticeMaxChars = hasBaseOutput
+        ? MAX_NOTICES_CHARS_PER_CALL - 2
+        : MAX_NOTICES_CHARS_PER_CALL;
+
+      if (isFireclickSelfTool(call.name) || hasHarnessSynthesisDiagnostic(result.diagnostics)) {
+        const bounded = assembleBoundedNotices(staged, MAX_NOTICES_PER_CALL, noticeMaxChars);
+        if (bounded.length === 0 || call.parent !== undefined) {
+          return undefined;
+        }
+        return {
+          ...result,
+          output: appendContextToToolOutput(result.output, bounded.join("\n\n")),
+        };
+      }
+
+      const rawArgs: Readonly<Record<string, unknown>> = isRecord(call.arguments)
+        ? call.arguments
+        : {};
+      let postExtra: string | null = null;
+      const isBashFireclick =
+        call.name.trim().toLowerCase() === "bash" &&
+        isRecursiveFireclickShellCommand(
+          typeof rawArgs["command"] === "string"
+            ? rawArgs["command"]
+            : typeof rawArgs["cmd"] === "string"
+              ? rawArgs["cmd"]
+              : "",
+        );
+
+      if (!isBashFireclick) {
+        const out = await this.invokeHook(
+          api.conversationId,
           {
-            minEntryId: end.first,
-            maxEntryId: end.last,
-            order: "ascending",
+            hook_event_name: "tool_result",
+            hookEventName: "PostToolUse",
+            tool_call_id: call.id,
+            tool_use_id: call.id,
+            tool_name: call.name,
+            tool_input: rawArgs,
+            tool_response: summarizeToolOutputForHook(result.output),
+            is_error: result.isError === true,
           },
-          RUN_END_PAGE_SIZE,
-          cursor,
+          this.#runtime.timeouts?.afterToolMs ?? 12_000,
           context,
         );
-        if (page.items.length > 0) {
-          const sanitized = sanitizeMessagesForStopHook(page.items);
-          if (sanitized.lastAssistantMessage.length > 0) {
-            latestAssistantMessage = sanitized.lastAssistantMessage;
+        postExtra = parseAdditionalContext(out);
+      }
+
+      // For nested Code Mode tool calls (`call.parent`), bubble notices up to the outer tool's
+      // model-visible output so we never corrupt the inner tool's return string to the script.
+      if (call.parent !== undefined) {
+        for (const item of staged) {
+          this.#stageNotice(convKey, call.parent.callId, item);
+        }
+        if (postExtra !== null) {
+          this.#stageNotice(convKey, call.parent.callId, postExtra);
+        }
+        return undefined;
+      }
+
+      const extras = assembleBoundedNotices(
+        [...staged, ...(postExtra !== null ? [postExtra] : [])],
+        MAX_NOTICES_PER_CALL,
+        noticeMaxChars,
+      );
+      if (extras.length === 0) return undefined;
+
+      return {
+        ...result,
+        output: appendContextToToolOutput(result.output, extras.join("\n\n")),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  beforeCompact(conversationId: TConversationId): void {
+    try {
+      const convKey = normalizeRoamIdKey(conversationId);
+      const nextEpoch = (getLruMap(this.#compactionEpochByConversation, convKey) ?? 0) + 1;
+      setBoundedMap(
+        this.#compactionEpochByConversation,
+        convKey,
+        nextEpoch,
+        MAX_TRACKED_CONVERSATIONS,
+      );
+      // Drop pre-compaction cached turn briefs & partial Turn-1 state so stale text is never reused.
+      this.#briefsByConversation.delete(convKey);
+      this.#pendingSessionContext.delete(convKey);
+    } catch {
+      // Fail open on unexpected compaction hook errors.
+    }
+  }
+
+  async onRunEnd<TCursor = unknown>(
+    end: RoamRunEndLike<TTaskId, TEntryId>,
+    api: RoamRunEndApiLike<TContext, TConversationId, TEntryId, TCursor>,
+    context: TContext,
+  ): Promise<void> {
+    try {
+      if (this.#isDisabled()) return;
+      if (end.first === undefined || end.last === undefined) return;
+
+      const perBatchTimeoutMs = this.#runtime.timeouts?.onRunEndMs ?? 20_000;
+      const seenCursors = new Set<string>();
+      const taskKey = normalizeRoamIdKey(end.taskId);
+      let cursor: TCursor | undefined;
+      let pageCount = 0;
+      let batchCount = 0;
+      let latestAssistantMessage = "";
+      let reachedEnd = false;
+      let pendingBatch:
+        | {
+            readonly batchIndex: number;
+            readonly messages: readonly FireclickTranscriptMessage[];
           }
-          if (sanitized.messages.length > 0) {
-            if (pendingBatch !== undefined) {
-              // Ordered archival acknowledgment invariant: advance ONLY after a durable
-              // `fireclick_archive_ack` ("committed" | "already_committed" | "disabled"), so
-              // SQLite write failures can never silently commit batch N+1 ahead of batch N.
-              const acked = await flushBatch(pendingBatch, "", true);
-              if (!acked) {
-                return;
-              }
+        | undefined;
+
+      const isDurableArchiveAck = (res: HookCallOutcome): boolean => {
+        if (!res.ok || !isRecord(res.output)) return false;
+        const ack = res.output["fireclick_archive_ack"];
+        return ack === "committed" || ack === "already_committed" || ack === "disabled";
+      };
+
+      const flushBatch = async (
+        batch: {
+          readonly batchIndex: number;
+          readonly messages: readonly FireclickTranscriptMessage[];
+        },
+        lastAssistantMessage: string,
+        archiveOnly: boolean,
+      ): Promise<boolean> => {
+        const eventId =
+          batch.batchIndex === 0
+            ? `pi-roam-run-end-${taskKey}`
+            : `pi-roam-run-end-${taskKey}-p${String(batch.batchIndex)}`;
+        const res = await this.#invokeHookDetailed(
+          api.conversationId,
+          {
+            hook_event_name: "agent_end",
+            hookEventName: "Stop",
+            generation_id: taskKey,
+            event_id: eventId,
+            messages_mode: "incremental",
+            require_archive_ack: true,
+            ...(archiveOnly ? { archive_only: true } : {}),
+            messages: batch.messages,
+            last_assistant_message: lastAssistantMessage,
+          },
+          perBatchTimeoutMs,
+          context,
+        );
+        return isDurableArchiveAck(res);
+      };
+
+      try {
+        while (pageCount < MAX_RUN_END_PAGES) {
+          pageCount += 1;
+          const page = await api.entries(
+            {
+              minEntryId: end.first,
+              maxEntryId: end.last,
+              order: "ascending",
+            },
+            RUN_END_PAGE_SIZE,
+            cursor,
+            context,
+          );
+          if (page.items.length > 0) {
+            const sanitized = sanitizeMessagesForStopHook(page.items);
+            if (sanitized.lastAssistantMessage.length > 0) {
+              latestAssistantMessage = sanitized.lastAssistantMessage;
             }
-            pendingBatch = {
-              batchIndex: batchCount,
-              messages: sanitized.messages,
-            };
-            batchCount += 1;
+            if (sanitized.messages.length > 0) {
+              if (pendingBatch !== undefined) {
+                // Ordered archival acknowledgment invariant: advance ONLY after a durable
+                // `fireclick_archive_ack` ("committed" | "already_committed" | "disabled"), so
+                // SQLite write failures can never silently commit batch N+1 ahead of batch N.
+                const acked = await flushBatch(pendingBatch, "", true);
+                if (!acked) {
+                  return;
+                }
+              }
+              pendingBatch = {
+                batchIndex: batchCount,
+                messages: sanitized.messages,
+              };
+              batchCount += 1;
+            }
           }
+          if (page.next === undefined) {
+            reachedEnd = true;
+            break;
+          }
+          const nextCursorKey = cursorDedupKey(page.next);
+          if (seenCursors.has(nextCursorKey)) {
+            break;
+          }
+          seenCursors.add(nextCursorKey);
+          cursor = page.next;
         }
-        if (page.nextCursor === undefined) {
-          reachedEnd = true;
-          break;
+      } catch {
+        // Incomplete traversal: preserve cleanly fetched ordered prefix without premature finalization.
+        if (pendingBatch !== undefined) {
+          await flushBatch(pendingBatch, "", true);
         }
-        if (seenCursors.has(page.nextCursor)) {
-          break;
-        }
-        seenCursors.add(page.nextCursor);
-        cursor = page.nextCursor;
+        return;
+      }
+
+      if (pendingBatch !== undefined) {
+        await flushBatch(pendingBatch, reachedEnd ? latestAssistantMessage : "", !reachedEnd);
       }
     } catch {
-      // Incomplete traversal: preserve cleanly fetched ordered prefix without premature finalization.
-      if (pendingBatch !== undefined) {
-        await flushBatch(pendingBatch, "", true);
-      }
-      return;
-    }
-
-    if (pendingBatch !== undefined) {
-      await flushBatch(pendingBatch, reachedEnd ? latestAssistantMessage : "", !reachedEnd);
+      // Fail open on unexpected onRunEnd errors.
     }
   }
 }
