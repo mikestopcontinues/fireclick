@@ -1,8 +1,17 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use boa_engine::{
     Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Script,
-    Source, js_string, object::FunctionObjectBuilder, property::Attribute, vm::RuntimeLimits,
+    Source,
+    context::ContextBuilder,
+    job::{GenericJob, Job, JobExecutor, PromiseJob},
+    js_string,
+    object::FunctionObjectBuilder,
+    property::Attribute,
+    vm::RuntimeLimits,
 };
 use fc_core::{
     ExternalEffectLedger, ExternalEffectOutcome, KnowledgeStore, Layer, LeaseFenceToken,
@@ -17,6 +26,125 @@ use crate::runtime::{AppRuntime, CliError};
 const DEFAULT_LOOP_ITERATION_LIMIT: u64 = 25_000;
 const DEFAULT_RECURSION_LIMIT: usize = 128;
 const DEFAULT_STACK_SIZE_LIMIT: usize = 10_240;
+const MAX_MICROTASK_JOBS: usize = 1_024;
+const MAX_HOST_CALLS: usize = 512;
+const MAX_SCRIPT_BYTES: usize = 128 * 1024;
+const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const EXEC_TIMEOUT_REMOTE: Duration = Duration::from_secs(15);
+const EXEC_TIMEOUT_LOCAL: Duration = Duration::from_secs(30);
+
+struct BoundedJobExecutor {
+    promise_jobs: RefCell<VecDeque<PromiseJob>>,
+    generic_jobs: RefCell<VecDeque<GenericJob>>,
+    enqueued: Cell<usize>,
+    executed: Cell<usize>,
+    limit_err: RefCell<Option<String>>,
+    max_jobs: usize,
+    deadline: Instant,
+}
+
+impl BoundedJobExecutor {
+    fn new(max_jobs: usize, deadline: Instant) -> Self {
+        Self {
+            promise_jobs: RefCell::new(VecDeque::new()),
+            generic_jobs: RefCell::new(VecDeque::new()),
+            enqueued: Cell::new(0),
+            executed: Cell::new(0),
+            limit_err: RefCell::new(None),
+            max_jobs,
+            deadline,
+        }
+    }
+
+    fn clear(&self) {
+        self.promise_jobs.borrow_mut().clear();
+        self.generic_jobs.borrow_mut().clear();
+    }
+
+    fn record_error(&self, msg: String) {
+        let mut slot = self.limit_err.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    }
+}
+
+impl JobExecutor for BoundedJobExecutor {
+    fn enqueue_job(self: Rc<Self>, job: Job, _context: &mut Context) {
+        if self.limit_err.borrow().is_some() {
+            return;
+        }
+        let count = self.enqueued.get().saturating_add(1);
+        self.enqueued.set(count);
+        if count > self.max_jobs {
+            self.record_error(format!(
+                "[fc_code_limit] Microtask job limit exceeded (max {MAX_MICROTASK_JOBS})"
+            ));
+            self.clear();
+            return;
+        }
+        match job {
+            Job::PromiseJob(p) => self.promise_jobs.borrow_mut().push_back(p),
+            Job::GenericJob(g) => self.generic_jobs.borrow_mut().push_back(g),
+            Job::TimeoutJob(_) | Job::IntervalJob(_) => {
+                self.record_error(
+                    "[fc_code_limit] Timer jobs are disabled in Code Mode sandbox".to_string(),
+                );
+                self.clear();
+            }
+            Job::AsyncJob(_) | Job::FinalizationRegistryCleanupJob(_) | _ => {}
+        }
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+        loop {
+            if let Some(err) = self.limit_err.borrow_mut().take() {
+                self.clear();
+                return Err(js_err(err));
+            }
+            if Instant::now() >= self.deadline {
+                self.clear();
+                return Err(js_err(
+                    "[fc_code_timeout] Code Mode execution exceeded wall-clock deadline",
+                ));
+            }
+
+            let next_promise = self.promise_jobs.borrow_mut().pop_front();
+            let next_generic = if next_promise.is_none() {
+                self.generic_jobs.borrow_mut().pop_front()
+            } else {
+                None
+            };
+            if next_promise.is_none() && next_generic.is_none() {
+                break;
+            }
+
+            let done = self.executed.get().saturating_add(1);
+            self.executed.set(done);
+            if done > self.max_jobs {
+                self.clear();
+                return Err(js_err(format!(
+                    "[fc_code_limit] Microtask job limit exceeded (max {MAX_MICROTASK_JOBS})"
+                )));
+            }
+
+            if let Some(job) = next_promise
+                && let Err(err) = job.call(context)
+            {
+                self.clear();
+                return Err(err);
+            }
+            if let Some(job) = next_generic
+                && let Err(err) = job.call(context)
+            {
+                self.clear();
+                return Err(err);
+            }
+            context.clear_kept_objects();
+        }
+        Ok(())
+    }
+}
 
 pub const CODE_MODE_CORE_DTS: &str = r#"// Global `fc` SDK in capability-isolated sandbox (no fs/net/env; atomic SQLite SAVEPOINT rollback on error).
 // Supports JS/TS, `await`, `console.log(...)`, `return value`, or trailing expression.
@@ -265,6 +393,8 @@ struct ActiveCodeState {
     logs: Vec<String>,
     mutated: bool,
     restricted_server_taint: Option<String>,
+    host_calls: usize,
+    deadline: Instant,
 }
 
 thread_local! {
@@ -311,6 +441,12 @@ impl<'a> RuntimeLeaseGuard<'a> {
         if ctx.single_workspace_only {
             live.suppress_global_memory = true;
         }
+        let deadline = Instant::now()
+            + if ctx.single_workspace_only || !ctx.allow_host_admin {
+                EXEC_TIMEOUT_REMOTE
+            } else {
+                EXEC_TIMEOUT_LOCAL
+            };
         let prev_ctx = ACTIVE_CODE_CTX.with(|cell| cell.replace(ctx));
         ACTIVE_CODE_STATE.with(|cell| {
             *cell.borrow_mut() = Some(ActiveCodeState {
@@ -318,6 +454,8 @@ impl<'a> RuntimeLeaseGuard<'a> {
                 logs: Vec::new(),
                 mutated: false,
                 restricted_server_taint: None,
+                host_calls: 0,
+                deadline,
             });
         });
         Ok(Self {
@@ -514,12 +652,27 @@ fn run_prepared_code_in_savepoint(
     ctx: ExecutionContext,
     prepared: &str,
 ) -> Result<CodeModeRunOk, CliError> {
+    if prepared.len() > MAX_SCRIPT_BYTES {
+        return Err(CliError::Usage(format!(
+            "[fc_code_limit] Prepared script size {} bytes exceeds {MAX_SCRIPT_BYTES} byte limit",
+            prepared.len()
+        )));
+    }
     let savepoint = runtime.store.begin_named_savepoint()?;
 
     let exec_outcome: Result<(Value, Vec<String>, bool), String> = (|| {
         let guard = RuntimeLeaseGuard::enter(runtime, ctx).map_err(|e| e.to_string())?;
+        let deadline = ACTIVE_CODE_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map_or_else(|| Instant::now() + EXEC_TIMEOUT_LOCAL, |st| st.deadline)
+        });
+        let job_executor = Rc::new(BoundedJobExecutor::new(MAX_MICROTASK_JOBS, deadline));
 
-        let mut context = Context::default();
+        let mut context = ContextBuilder::new()
+            .job_executor(job_executor)
+            .build()
+            .map_err(|e| e.to_string())?;
         let mut limits = RuntimeLimits::default();
         limits.set_loop_iteration_limit(DEFAULT_LOOP_ITERATION_LIMIT);
         limits.set_recursion_limit(DEFAULT_RECURSION_LIMIT);
@@ -561,6 +714,14 @@ fn run_prepared_code_in_savepoint(
                 .map_err(|e| format_js_error(&e, &mut context))?
                 .unwrap_or(Value::Null)
         };
+        let result_bytes = serde_json::to_vec(&result_json)
+            .map_err(|e| e.to_string())?
+            .len();
+        if result_bytes > MAX_RESULT_BYTES {
+            return Err(format!(
+                "[fc_code_limit] Result JSON size {result_bytes} bytes exceeds {MAX_RESULT_BYTES} byte limit"
+            ));
+        }
 
         let (logs, mutated) = guard.take_logs_and_mutated();
         drop(guard);
@@ -595,6 +756,12 @@ pub fn execute_code_mode_with_ctx(
     ctx: &ExecutionContext,
     raw_code: &str,
 ) -> Result<Value, CliError> {
+    if raw_code.len() > MAX_SCRIPT_BYTES {
+        return Err(CliError::Usage(format!(
+            "[fc_code_limit] Script size {} bytes exceeds {MAX_SCRIPT_BYTES} byte limit",
+            raw_code.len()
+        )));
+    }
     let prepared = prepare_user_script(raw_code);
     if prepared.trim().is_empty() {
         return Err(CliError::Usage("`code` cannot be empty".to_string()));
@@ -669,6 +836,17 @@ where
         let state = borrow
             .as_mut()
             .ok_or_else(|| "Code Mode runtime is not active".to_string())?;
+        if Instant::now() >= state.deadline {
+            return Err(
+                "[fc_code_timeout] Code Mode execution exceeded wall-clock deadline".to_string(),
+            );
+        }
+        if state.host_calls >= MAX_HOST_CALLS {
+            return Err(format!(
+                "[fc_code_limit] Code Mode exceeded max host calls ({MAX_HOST_CALLS})"
+            ));
+        }
+        state.host_calls += 1;
         if mutates
             && let Some(ref tainted_srv) = state.restricted_server_taint
         {
@@ -1029,6 +1207,7 @@ fn host_validations_record(
 ) -> JsResult<JsValue> {
     let payload = arg_to_json(args, 0, context)?;
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let run = rt.record_validation_run_from_json(&payload)?;
         Ok(serde_json::to_value(run).unwrap_or(Value::Null))
     })
@@ -1042,6 +1221,7 @@ fn host_validations_status(
     let arg = arg_to_json(args, 0, context)?;
     let task_id = arg.as_str().map(ToString::to_string);
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         Ok(rt.validation_status_json(task_id.as_deref()))
     })
 }
@@ -1062,6 +1242,7 @@ fn host_validations_list(
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(20);
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let runs = rt.store.list_validation_runs(task_id.as_deref(), limit)?;
         Ok(serde_json::to_value(runs).unwrap_or(Value::Null))
     })
@@ -1129,6 +1310,7 @@ fn host_kb_check(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 
 fn host_kb_consolidate(_: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     with_runtime_call(true, context, |rt| {
+        require_layer_in_code(rt, Layer::Knowledge)?;
         let rep = rt.consolidate_agent_entries()?;
         Ok(serde_json::to_value(rep)?)
     })
@@ -1357,7 +1539,9 @@ fn host_tasks_brief(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .get("lens")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    with_runtime_call(true, context, |rt| {
+    let is_readonly_lens = lens.as_deref().is_some_and(|s| !s.trim().is_empty());
+    with_runtime_call(!is_readonly_lens, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         rt.compile_task_briefs_command(&id, stream.as_deref(), holder.as_deref(), lens.as_deref())
     })
 }
@@ -1377,6 +1561,7 @@ fn host_tasks_validate_output(
     let first = arg_to_json(args, 0, context)?;
     let output_payload = arg_to_json(args, 1, context)?;
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Tasks)?;
         let contract = match first {
             Value::String(ref task_id) => {
                 let task = rt
@@ -1853,10 +2038,18 @@ fn host_catalog_search(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
             }
         }
 
+        if kind_filter
+            .as_deref()
+            .is_some_and(|k| matches!(k, "ref" | "refs" | "reference"))
+        {
+            require_layer_in_code(rt, Layer::Knowledge)?;
+        }
+
         if crate::runtime::exp_p5_anchor_refs_enabled()
             && kind_filter
                 .as_deref()
                 .is_none_or(|k| matches!(k, "ref" | "refs" | "reference"))
+            && require_layer_in_code(rt, Layer::Knowledge).is_ok()
         {
             for item in crate::references::list_reference_catalog(rt) {
                 let doc = item.get("doc").and_then(Value::as_str).unwrap_or("");
@@ -1975,7 +2168,8 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     if let Some(err_msg) = cross_server_err {
         return Err(js_err(err_msg));
     }
-    with_runtime_call(false, context, |rt| {
+    let mutates_sql = call_opts.get("fence").is_some();
+    with_runtime_call(mutates_sql, context, |rt| {
         let servers = rt.bridged_mcp_servers_config();
         let srv_cfg = servers.get(&server).ok_or_else(|| {
             CliError::Usage(format!(
@@ -2010,6 +2204,7 @@ fn host_mcp_call(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
                 ToString::to_string,
             );
         let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
+        let _ = ledger.recover_crashed_intents();
 
         if let Some(ref token) = fence {
             rt.store
@@ -2304,7 +2499,8 @@ fn host_mcp_parallel(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         return Err(js_err(err_msg));
     }
 
-    with_runtime_call(false, context, |rt| {
+    let has_fence = parsed_specs.iter().any(|s| s.fence.is_some());
+    with_runtime_call(has_fence, context, |rt| {
         let servers = rt.bridged_mcp_servers_config();
         let ledger = ExternalEffectLedger::new(&rt.config.workspace.store_dir);
         let _ = ledger.recover_crashed_intents();
@@ -2502,6 +2698,7 @@ fn host_skills_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 
     with_runtime_call(false, context, |rt| {
         if name.starts_with("ref:") || name.contains('#') {
+            require_layer_in_code(rt, Layer::Knowledge)?;
             return crate::references::resolve_reference_query(rt, &name, section_q.as_deref());
         }
         require_host_admin_in_code("fc.skills.read")?;
@@ -2535,6 +2732,9 @@ fn host_cas_read(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 }
 
 fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.rlm.ask") {
+        return Err(js_err(e.to_string()));
+    }
     let slice_text = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")
@@ -2544,6 +2744,7 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
         .unwrap_or("")
         .to_string();
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let engine = rt.resolve_decision_engine(false);
         let synthetic_rule = fc_core::Entry {
             id: "rlm-query".to_string(),
@@ -2581,12 +2782,16 @@ fn host_rlm_ask(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
 }
 
 fn host_rlm_decide(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if let Err(e) = require_host_admin_in_code("fc.rlm.decide") {
+        return Err(js_err(e.to_string()));
+    }
     let input_text = arg_to_json(args, 0, context)?
         .as_str()
         .unwrap_or("")
         .to_string();
     let questions_val = arg_to_json(args, 1, context)?;
     with_runtime_call(false, context, |rt| {
+        require_layer_in_code(rt, Layer::Workflow)?;
         let questions = crate::runtime::parse_decision_questions_json(&questions_val)?;
         let engine = rt.resolve_decision_engine(false);
         let (answers, stats) = engine.decide(&input_text, &questions)?;
@@ -5390,5 +5595,143 @@ rl.on("line", (line) => {
             execute_code_mode(&mut rt, r#"return /a<b>(c)/.test("ac");"#).expect("regex")["result"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn code_mode_dos_limits_stop_microtask_loop_host_calls_script_and_result_size() {
+        let (_tmp, mut rt) = temp_runtime();
+
+        // 1. Infinite Promise microtask chain terminates fast with [fc_code_limit].
+        let started = Instant::now();
+        let micro_err = execute_code_mode(
+            &mut rt,
+            "function f() { return Promise.resolve().then(f); } return f();",
+        )
+        .expect_err("infinite microtask chain must fail")
+        .to_string();
+        assert!(
+            micro_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on infinite microtask chain, got: {micro_err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "microtask limit must terminate fast, took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Host call limit stops runaway loops calling fc.*.
+        let host_err = execute_code_mode(
+            &mut rt,
+            "let n = 0; for (let i = 0; i < 600; i++) { fc.projects.list(); n++; } return n;",
+        )
+        .expect_err("excessive host calls must fail")
+        .to_string();
+        assert!(
+            host_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on excessive host calls, got: {host_err}"
+        );
+
+        // 3. Input script size limit rejects >128 KiB scripts.
+        let huge_script = format!("return '{}';", "a".repeat(MAX_SCRIPT_BYTES + 64));
+        let script_err = execute_code_mode(&mut rt, &huge_script)
+            .expect_err("oversized script must fail")
+            .to_string();
+        assert!(
+            script_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on oversized script, got: {script_err}"
+        );
+
+        // 4. Result JSON size limit rejects >4 MiB output.
+        let huge_result_err = execute_code_mode(
+            &mut rt,
+            "let s = 'x'.repeat(1024); for (let i = 0; i < 13; i++) { s = s + s; } return s;",
+        )
+        .expect_err("oversized result JSON must fail")
+        .to_string();
+        assert!(
+            huge_result_err.contains("[fc_code_limit]"),
+            "expected [fc_code_limit] on oversized result JSON, got: {huge_result_err}"
+        );
+    }
+
+    #[test]
+    fn code_mode_enforces_host_admin_and_layer_gates_on_all_bound_fns() {
+        let (_tmp, mut rt) = temp_runtime();
+
+        // 1. Non-admin /v1/space caller cannot invoke fc.rlm.ask or fc.classify.
+        let remote_ctx = ExecutionContext::space_rpc(false, crate::ops::CallerOrigin::Agent, true);
+        let rlm_err = execute_code_mode_with_ctx(
+            &mut rt,
+            &remote_ctx,
+            r#"return fc.rlm.ask("let x = 1;", "no globals");"#,
+        )
+        .expect_err("non-admin must not call fc.rlm.ask")
+        .to_string();
+        assert!(
+            rlm_err.contains("[fc_authz]"),
+            "expected [fc_authz] for fc.rlm.ask, got: {rlm_err}"
+        );
+        let classify_err = execute_code_mode_with_ctx(
+            &mut rt,
+            &remote_ctx,
+            r#"return fc.classify("hello", { ok: { kind: "noul", question: "ok?" } });"#,
+        )
+        .expect_err("non-admin must not call fc.classify")
+        .to_string();
+        assert!(
+            classify_err.contains("[fc_authz]"),
+            "expected [fc_authz] for fc.classify, got: {classify_err}"
+        );
+
+        // 2. Layer::Knowledge disabled blocks kb.consolidate, ref reads, and explicit ref catalog search.
+        rt.config.layers = vec![Layer::Tasks];
+        let consolidate_err = execute_code_mode(&mut rt, "return fc.kb.consolidate();")
+            .expect_err("kb.consolidate must require Knowledge layer")
+            .to_string();
+        assert!(consolidate_err.contains("Layer 'knowledge' is disabled"));
+        let ref_err = execute_code_mode(&mut rt, r#"return fc.skills.read("ref:plan#status");"#)
+            .expect_err("ref read must require Knowledge layer")
+            .to_string();
+        assert!(ref_err.contains("Layer 'knowledge' is disabled"));
+        let cat_ref_err = execute_code_mode(
+            &mut rt,
+            r#"return fc.catalog.search("plan", { kind: "ref" });"#,
+        )
+        .expect_err("catalog ref search must require Knowledge layer")
+        .to_string();
+        assert!(cat_ref_err.contains("Layer 'knowledge' is disabled"));
+
+        // 3. Layer::Tasks disabled blocks validations.* and tasks.brief / tasks.validateOutput.
+        rt.config.layers = vec![Layer::Knowledge];
+        for snippet in [
+            "return fc.validations.status();",
+            "return fc.validations.list();",
+            r#"return fc.validations.record({ kind: "code", verdict: "pass" });"#,
+            "return fc.tasks.brief();",
+            r#"return fc.tasks.validateOutput("t1", {});"#,
+        ] {
+            let err = execute_code_mode(&mut rt, snippet)
+                .expect_err("task-gated fn must fail when Tasks layer disabled")
+                .to_string();
+            assert!(
+                err.contains("Layer 'tasks' is disabled"),
+                "snippet `{snippet}` gave unexpected error: {err}"
+            );
+        }
+
+        // 4. Layer::Workflow disabled blocks fc.rlm.ask and fc.classify.
+        rt.config.layers = vec![Layer::Knowledge, Layer::Tasks];
+        let wf_ask_err =
+            execute_code_mode(&mut rt, r#"return fc.rlm.ask("let x = 1;", "no globals");"#)
+                .expect_err("rlm.ask must require Workflow layer")
+                .to_string();
+        assert!(wf_ask_err.contains("Layer 'workflow' is disabled"));
+        let wf_cls_err = execute_code_mode(
+            &mut rt,
+            r#"return fc.classify("hello", { ok: { kind: "noul", question: "ok?" } });"#,
+        )
+        .expect_err("classify must require Workflow layer")
+        .to_string();
+        assert!(wf_cls_err.contains("Layer 'workflow' is disabled"));
     }
 }

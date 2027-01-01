@@ -29,6 +29,7 @@ fn run_cli(
     cmd.current_dir(cwd)
         .args(args)
         .env("FIRECLICK_HOME", fc_home)
+        .env("HOME", fc_home)
         .env("FIRECLICK_OFFLINE", "1")
         .env("FIRECLICK_EMBED_PROVIDER", "deterministic")
         .env("FIRECLICK_LLM_MODE", "off")

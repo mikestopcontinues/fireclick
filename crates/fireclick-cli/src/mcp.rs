@@ -1039,6 +1039,12 @@ impl<'a> McpSessionState<'a> {
         }
         let canon_raw = std::fs::canonicalize(&pb).unwrap_or(pb);
         let canon = canonical_git_repo_root_if_worktree_container(&canon_raw).unwrap_or(canon_raw);
+        if is_plugin_install_dir_path(&canon) {
+            return Err(CliError::Usage(format!(
+                "`cwd` cannot point inside a Fireclick plugin install directory: {}",
+                canon.display()
+            )));
+        }
         if !self.default_is_plugin_dir && self.default_workspace_dir.as_deref() == Some(&canon) {
             return self.execute_default(ctx, op);
         }
