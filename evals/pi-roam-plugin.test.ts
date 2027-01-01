@@ -4541,6 +4541,123 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       ["assistant"],
       "continued run must skip entry 200 already committed by earlier task 44",
     );
+
+    // 9. Retrying a continued task after partial batch failure MUST preserve its taskStartFloor
+    //    so batch 0 keeps its exact event_id and entries from earlier tasks are never re-archived!
+    let failEventOnce: string | null = "pi-roam-run-end-46-p1";
+    const retryDispatched: Array<Record<string, unknown>> = [];
+    const retryStarter: RoamMachineProcessStarter<undefined> = {
+      start: async (_env, options) => {
+        let stdinBuf = "";
+        let resolveExit!: (code: number) => void;
+        const exited = new Promise<number>((res) => {
+          resolveExit = res;
+        });
+        return {
+          write(data) {
+            stdinBuf += typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+          closeStdin() {
+            const parsed = JSON.parse(stdinBuf) as Record<string, unknown>;
+            retryDispatched.push(parsed);
+            if (parsed["event_id"] === failEventOnce) {
+              failEventOnce = null;
+              options.onStdout(
+                new TextEncoder().encode(JSON.stringify({ fireclick_archive_ack: "failed" })),
+              );
+              resolveExit(0);
+              return;
+            }
+            options.onStdout(
+              new TextEncoder().encode(JSON.stringify({ fireclick_archive_ack: "committed" })),
+            );
+            resolveExit(0);
+          },
+          close() {
+            resolveExit(-1);
+          },
+          exited,
+        };
+      },
+    };
+    const retryBridge = new FireclickRoamBridge<undefined, number, number, number>({
+      sessionId: "sess-cont-retry",
+      memoKey: "fireclick.harness.turn-brief",
+      resolveEnv: async () => env,
+      getStarter: () => retryStarter,
+    });
+    await retryBridge.onRunEnd(
+      { kind: "answered", taskId: 45, first: 100, last: 100 },
+      {
+        conversationId: 1,
+        entries: async () => ({
+          items: [
+            {
+              id: 100,
+              kind: "pi.user",
+              model: [{ role: "user", content: "old-100", timestamp: 1 }],
+            },
+          ],
+        }),
+      },
+      undefined,
+    );
+    const contPages: RoamEntryRecord<number>[][] = [
+      [{ id: 100, kind: "pi.user", model: [{ role: "user", content: "old-100", timestamp: 1 }] }],
+      [{ id: 101, kind: "pi.user", model: [{ role: "user", content: "new-101", timestamp: 2 }] }],
+      [
+        {
+          id: 102,
+          kind: "pi.assistant",
+          model: [
+            { role: "assistant", content: [{ type: "text", text: "new-102" }], timestamp: 3 },
+          ],
+        },
+      ],
+    ];
+    const contRetryApi: RoamRunEndApiLike<undefined, number, number, { readonly page: number }> = {
+      conversationId: 1,
+      entries: async (_q, _l, cur) => {
+        const idx = cur?.page ?? 0;
+        return {
+          items: contPages[idx] ?? [],
+          next: idx + 1 < contPages.length ? { page: idx + 1 } : undefined,
+        };
+      },
+    };
+    retryDispatched.length = 0;
+    await retryBridge.onRunEnd(
+      { kind: "answered", taskId: 46, first: 100, last: 102 },
+      contRetryApi,
+      undefined,
+    );
+    assert.deepEqual(
+      retryDispatched.map((b) => [
+        b["event_id"],
+        (b["messages"] as readonly { content?: unknown }[])[0]?.content,
+      ]),
+      [
+        ["pi-roam-run-end-46", "new-101"],
+        ["pi-roam-run-end-46-p1", [{ type: "text", text: "new-102" }]],
+      ],
+    );
+    retryDispatched.length = 0;
+    await retryBridge.onRunEnd(
+      { kind: "answered", taskId: 46, first: 100, last: 102 },
+      contRetryApi,
+      undefined,
+    );
+    assert.deepEqual(
+      retryDispatched.map((b) => [
+        b["event_id"],
+        (b["messages"] as readonly { content?: unknown }[])[0]?.content,
+      ]),
+      [
+        ["pi-roam-run-end-46", "new-101"],
+        ["pi-roam-run-end-46-p1", [{ type: "text", text: "new-102" }]],
+      ],
+      "retrying a continued task must preserve its original taskStartFloor and event_ids",
+    );
   });
 
   it("serializes concurrent onRunEnd notifications per conversation in FIFO order while allowing parallel conversations", async () => {
@@ -4617,37 +4734,72 @@ describe("plugins/pi-roam FireclickRoamBridge (ExecutionEnv + MachineProcesses)"
       },
       undefined,
     );
-    // Independent conversation 2 must not be blocked behind stalled conversation 1!
-    const runC = bridge.onRunEnd(
-      { kind: "answered", taskId: 20, first: 1, last: 1 },
+    // Even when >64 other conversations run concurrently while conversation 1 is stalled,
+    // conversation 1's active FIFO tail must NEVER be evicted before settling!
+    const otherRuns: Promise<void>[] = [];
+    for (let conv = 2; conv <= 70; conv += 1) {
+      otherRuns.push(
+        bridge.onRunEnd(
+          { kind: "answered", taskId: 100 + conv, first: 1, last: 1 },
+          {
+            conversationId: conv,
+            entries: async () => {
+              order.push(`enter:conv${String(conv)}:${String(100 + conv)}`);
+              return {
+                items: [
+                  {
+                    id: 1,
+                    kind: "pi.user",
+                    model: [{ role: "user", content: `C-${String(conv)}`, timestamp: conv }],
+                  },
+                ],
+              };
+            },
+          },
+          undefined,
+        ),
+      );
+    }
+
+    await Promise.all(otherRuns);
+    assert.ok(order.includes("dispatch:pi-roam:sess-fifo:2:102"));
+    assert.ok(order.includes("dispatch:pi-roam:sess-fifo:70:170"));
+    const runD = bridge.onRunEnd(
+      { kind: "answered", taskId: 12, first: 3, last: 3 },
       {
-        conversationId: 2,
+        conversationId: 1,
         entries: async () => {
-          order.push("enter:conv2:20");
+          order.push("enter:conv1:12");
           return {
             items: [
-              { id: 1, kind: "pi.user", model: [{ role: "user", content: "C", timestamp: 1 }] },
+              { id: 3, kind: "pi.user", model: [{ role: "user", content: "D", timestamp: 3 }] },
             ],
           };
         },
       },
       undefined,
     );
-
-    await runC;
-    assert.ok(order.includes("dispatch:pi-roam:sess-fifo:2:20"));
     assert.equal(
       order.includes("enter:conv1:11"),
       false,
       "run B on conversation 1 must wait until run A finishes",
     );
+    assert.equal(
+      order.includes("enter:conv1:12"),
+      false,
+      "run D on conversation 1 must stay serialized even after >64 concurrent conversations",
+    );
 
     releaseRunA();
-    await Promise.all([runA, runB]);
+    await Promise.all([runA, runB, runD]);
 
     const idxA = order.indexOf("dispatch:pi-roam:sess-fifo:1:10");
     const idxB = order.indexOf("dispatch:pi-roam:sess-fifo:1:11");
-    assert.ok(idxA >= 0 && idxB > idxA, `expected A before B, got: ${JSON.stringify(order)}`);
+    const idxD = order.indexOf("dispatch:pi-roam:sess-fifo:1:12");
+    assert.ok(
+      idxA >= 0 && idxB > idxA && idxD > idxB,
+      `expected A < B < D, got: ${JSON.stringify(order)}`,
+    );
   });
 
   it("preserves own __proto__ properties and strips lone surrogates in rewritten spawn args, guards throwing cancel handles, and skips invalid_park", async () => {

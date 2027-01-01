@@ -1729,6 +1729,7 @@ function armHookDeadline<TContext>(
 interface CommittedEntryWatermark {
   readonly maxEntryId: number;
   readonly lastTaskKey: string;
+  readonly taskStartFloor: number | undefined;
 }
 
 export class FireclickRoamBridge<
@@ -2633,7 +2634,9 @@ export class FireclickRoamBridge<
       const current = prev
         .catch(() => {})
         .then(() => this.#runEndSerial(convKey, end, api, context));
-      setBoundedMap(this.#runEndTailByConversation, convKey, current, MAX_TRACKED_CONVERSATIONS);
+      // Never evict an active in-flight tail (eviction would allow a second run for the evicted
+      // conversation to overtake it); inactive entries are always removed in `finally` on settlement.
+      this.#runEndTailByConversation.set(convKey, current);
       try {
         await current;
       } finally {
@@ -2661,13 +2664,16 @@ export class FireclickRoamBridge<
       const seenEntryIds = new Set<string>();
       const taskKey = normalizeRoamIdKey(end.taskId);
       const priorWatermark = getLruMap(this.#committedNumericEntryHighWater, convKey);
-      // Skip numeric entries already durably committed by an earlier task in this conversation
-      // (e.g. a Durable `continue` run reusing a failed run's `first` entry), while allowing
-      // exact same-task retries to replay their deterministic `event_id` batches cleanly.
+      // Preserve each task's starting entry-ID floor verbatim across retries:
+      // - New/continued task (`lastTaskKey !== taskKey`) starts strictly above `priorWatermark.maxEntryId`.
+      // - Retry of the same task (`lastTaskKey === taskKey`) preserves `priorWatermark.taskStartFloor`
+      //   so batch boundaries and `event_id`s remain identical even when retrying a continued task!
       const skipThroughNumericId =
-        priorWatermark !== undefined && priorWatermark.lastTaskKey !== taskKey
-          ? priorWatermark.maxEntryId
-          : undefined;
+        priorWatermark === undefined
+          ? undefined
+          : priorWatermark.lastTaskKey !== taskKey
+            ? priorWatermark.maxEntryId
+            : priorWatermark.taskStartFloor;
       let maxSeenNumericEntryId: number | undefined;
       let cursor: TCursor | undefined;
       let pageCount = 0;
@@ -2698,7 +2704,7 @@ export class FireclickRoamBridge<
         setBoundedMap(
           this.#committedNumericEntryHighWater,
           convKey,
-          { maxEntryId: nextMax, lastTaskKey: taskKey },
+          { maxEntryId: nextMax, lastTaskKey: taskKey, taskStartFloor: skipThroughNumericId },
           MAX_TRACKED_CONVERSATIONS,
         );
       };
