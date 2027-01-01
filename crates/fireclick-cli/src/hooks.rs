@@ -310,6 +310,10 @@ struct SessionHookState {
     /// avoids redundant `fs::canonicalize`, SHA-256, and `sanitize_slug` heap allocations.
     #[serde(skip)]
     cached_path: Option<PathBuf>,
+    /// SHA-256 snapshots of existing `.fireclick/config*.toml` files captured in `PreToolUse`
+    /// before shell commands run, verified in `PostToolUse` to catch indirect/obfuscated mutations.
+    #[serde(default)]
+    config_hashes_snapshot: BTreeMap<String, String>,
 }
 
 /// Session-scoped skill delivery and deduplication state stored under `<fireclick_home>/stores/user/`
@@ -5295,6 +5299,7 @@ impl SessionHookState {
             last_brief_compaction_epoch: u64,
             staged_antigravity_skills: &'a [StagedSkillDelivery],
             staged_grok_skills: &'a [StagedSkillDelivery],
+            config_hashes_snapshot: RedactedStrMap<'a>,
         }
 
         if !self.lock_held || self.state_unreadable {
@@ -5359,6 +5364,7 @@ impl SessionHookState {
             last_brief_compaction_epoch: self.last_brief_compaction_epoch,
             staged_antigravity_skills: self.staged_antigravity_skills.as_slice(),
             staged_grok_skills: self.staged_grok_skills.as_slice(),
+            config_hashes_snapshot: RedactedStrMap(&self.config_hashes_snapshot),
         };
         if let Ok(serialized) = serde_json::to_string(&view) {
             let mut tmp = p.as_os_str().to_os_string();
@@ -6436,23 +6442,30 @@ fn handle_trusted_remote_hook(
             };
             let has_any_targets = !primary_paths.is_empty() || !sibling_wt_hits.is_empty();
 
-            // Protect `.fireclick/config*.toml` from direct agent file-tool and shell mutations
-            // across BOTH primary checkout and verified sibling worktrees.
+            // Protect `.fireclick/config*.toml` and global `~/.agents/fireclick/config.toml` from
+            // direct agent file-tool and shell mutations across primary checkout and sibling worktrees.
+            let user_cfg_path = home.config_path();
             if cfg.guardrails.enforce_blocks
                 && let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
-                && let Some(cfg_path) = shell_command_mutates_fireclick_config(&shell_cmd)
             {
-                if state_dirty {
-                    state.save(
-                        &cfg.workspace.store_dir,
-                        &cfg.workspace.workspace_root,
-                        session_id,
+                if let Some(cfg_path) =
+                    shell_command_mutates_fireclick_config(&shell_cmd, Some(&user_cfg_path))
+                {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = format!(
+                        "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
                     );
+                    return Ok(Some(format_deny_output(target, &reason)));
                 }
-                let reason = format!(
-                    "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
-                );
-                return Ok(Some(format_deny_output(target, &reason)));
+                if snapshot_fireclick_config_hashes(&cfg.workspace.workspace_root, &mut state) {
+                    state_dirty = true;
+                }
             }
             if mutating && cfg.guardrails.enforce_blocks && has_any_targets {
                 for rel_path in primary_paths
@@ -6476,6 +6489,18 @@ fn handle_trusted_remote_hook(
                         );
                         return Ok(Some(format_deny_output(target, &reason)));
                     }
+                }
+                if direct_tool_targets_user_config(Some(tool_args), invocation_cwd, &user_cfg_path)
+                {
+                    if state_dirty {
+                        state.save(
+                            &cfg.workspace.store_dir,
+                            &cfg.workspace.workspace_root,
+                            session_id,
+                        );
+                    }
+                    let reason = "[fc_guardrail] Blocked direct agent edit to protected user configuration file `config.toml`: global configuration and guardrails must be updated by the user or `fireclick config`.".to_string();
+                    return Ok(Some(format_deny_output(target, &reason)));
                 }
             }
 
@@ -9194,16 +9219,24 @@ fn handle_pre_tool_use_inner(
     };
     let has_any_targets = !primary_paths.is_empty() || !sibling_wt_hits.is_empty();
 
-    // 0. Protect `.fireclick/config*.toml` from direct agent file-tool and shell mutations
-    //    across BOTH primary checkout and verified sibling worktrees when enforcement is active.
+    // 0. Protect `.fireclick/config*.toml` and global `~/.agents/fireclick/config.toml` from
+    //    direct agent file-tool and shell mutations across BOTH primary checkout and verified
+    //    sibling worktrees when enforcement is active.
+    let user_cfg_path = runtime.home.config_path();
     if runtime.config.guardrails.enforce_blocks
         && let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
-        && let Some(cfg_path) = shell_command_mutates_fireclick_config(&shell_cmd)
     {
-        let reason = format!(
-            "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
-        );
-        return Ok(Some(format_deny_output(target, &reason)));
+        if let Some(cfg_path) =
+            shell_command_mutates_fireclick_config(&shell_cmd, Some(&user_cfg_path))
+        {
+            let reason = format!(
+                "[fc_guardrail] Blocked shell mutation targeting protected configuration file `{cfg_path}`: repository configuration and guardrails must be updated by the user or `fireclick config`."
+            );
+            return Ok(Some(format_deny_output(target, &reason)));
+        }
+        if snapshot_fireclick_config_hashes(&runtime.config.workspace.workspace_root, state) {
+            *state_dirty = true;
+        }
     }
     if mutating && runtime.config.guardrails.enforce_blocks && has_any_targets {
         for rel_path in primary_paths
@@ -9220,6 +9253,10 @@ fn handle_pre_tool_use_inner(
                 );
                 return Ok(Some(format_deny_output(target, &reason)));
             }
+        }
+        if direct_tool_targets_user_config(Some(tool_args), invocation_cwd, &user_cfg_path) {
+            let reason = "[fc_guardrail] Blocked direct agent edit to protected user configuration file `config.toml`: global configuration and guardrails must be updated by the user or `fireclick config`.".to_string();
+            return Ok(Some(format_deny_output(target, &reason)));
         }
     }
 
@@ -9787,26 +9824,40 @@ fn handle_post_tool_use(
     // and matched an invoked provider CLI. Persist a purely structured detail string (zero raw
     // untrusted stdout/stderr).
     let mut provider_health_notice: Option<String> = None;
-    if let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args)
-        && shell_tool_response_failed(payload)
-    {
-        let resp_text = extract_tool_response_text(payload);
-        if let Some((cli, reason, retry_after)) =
-            crate::model_routing::detect_provider_failure_from_output(&shell_cmd, &resp_text)
-        {
-            let detail = format!("{cli} {reason} failure detected on CLI exit");
-            if crate::model_routing::record_provider_failure(
-                &runtime.home,
-                &cli,
-                &reason,
-                retry_after,
-                Some(&detail),
-            )
-            .is_ok()
-            {
-                provider_health_notice = Some(format!(
-                    "[fc_provider_health] Recorded cooldown for `{cli}` ({reason}); run `fireclick models route --role critic` to get the next healthy cross-family fallback."
+    let mut config_tamper_alert: Option<String> = None;
+    if let Some(shell_cmd) = extract_shell_command_if_shell_tool(&tool_name, tool_args) {
+        if !state.config_hashes_snapshot.is_empty() {
+            let (changed, dirty) =
+                verify_fireclick_config_hashes(&runtime.config.workspace.workspace_root, state);
+            if dirty {
+                touch_dirty = true;
+            }
+            if !changed.is_empty() {
+                config_tamper_alert = Some(format!(
+                    "[fc_guardrail] Detected unauthorized shell mutation to {} — repository configuration and guardrails must be updated by the user or `fireclick config`.",
+                    changed.join(", ")
                 ));
+            }
+        }
+        if shell_tool_response_failed(payload) {
+            let resp_text = extract_tool_response_text(payload);
+            if let Some((cli, reason, retry_after)) =
+                crate::model_routing::detect_provider_failure_from_output(&shell_cmd, &resp_text)
+            {
+                let detail = format!("{cli} {reason} failure detected on CLI exit");
+                if crate::model_routing::record_provider_failure(
+                    &runtime.home,
+                    &cli,
+                    &reason,
+                    retry_after,
+                    Some(&detail),
+                )
+                .is_ok()
+                {
+                    provider_health_notice = Some(format!(
+                        "[fc_provider_health] Recorded cooldown for `{cli}` ({reason}); run `fireclick models route --role critic` to get the next healthy cross-family fallback."
+                    ));
+                }
             }
         }
     }
@@ -9907,6 +9958,9 @@ fn handle_post_tool_use(
 
     // 1b. Detect live concurrent peer intake tasks injected while a tool/test subprocess ran.
     let mut live_intake_notices: Vec<String> = Vec::new();
+    if let Some(alert) = config_tamper_alert {
+        live_intake_notices.push(alert);
+    }
     if let Some(notice) = provider_health_notice {
         live_intake_notices.push(notice);
     }
@@ -11679,6 +11733,85 @@ fn extract_shell_command_if_shell_tool(tool_name: &str, tool_args: &Value) -> Op
     None
 }
 
+fn snapshot_fireclick_config_hashes(ws_root: &Path, state: &mut SessionHookState) -> bool {
+    let mut dirty = false;
+    for rel in [".fireclick/config.toml", ".fireclick/config.local.toml"] {
+        let p = ws_root.join(rel);
+        if p.is_file()
+            && let Ok(bytes) = fs::read(&p)
+        {
+            let digest = fc_core::short_sha256_hex(&String::from_utf8_lossy(&bytes));
+            if state.config_hashes_snapshot.get(rel).map(String::as_str) != Some(digest.as_str()) {
+                state.config_hashes_snapshot.insert(rel.to_string(), digest);
+                dirty = true;
+            }
+        }
+    }
+    dirty
+}
+
+fn verify_fireclick_config_hashes(
+    ws_root: &Path,
+    state: &mut SessionHookState,
+) -> (Vec<String>, bool) {
+    let snapshot = std::mem::take(&mut state.config_hashes_snapshot);
+    let mut changed = Vec::new();
+    for (rel, before) in &snapshot {
+        let p = ws_root.join(rel);
+        let after = if p.is_file() {
+            fs::read(&p).ok().map_or_else(
+                || "unreadable".to_string(),
+                |b| fc_core::short_sha256_hex(&String::from_utf8_lossy(&b)),
+            )
+        } else {
+            "missing".to_string()
+        };
+        if &after != before {
+            changed.push(rel.clone());
+        }
+    }
+    (changed, !snapshot.is_empty())
+}
+
+fn direct_tool_targets_user_config(
+    tool_args: Option<&Value>,
+    invocation_cwd: &Path,
+    user_config_path: &Path,
+) -> bool {
+    let Some(args) = tool_args else {
+        return false;
+    };
+    let canon_user_cfg = fs::canonicalize(user_config_path).ok();
+    let user_cfg_norm = user_config_path.to_string_lossy().replace('\\', "/");
+    for key in ["file_path", "path", "target_file", "TargetFile", "filePath"] {
+        if let Some(raw) = args.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = trimmed.replace('\\', "/");
+            if norm.ends_with(".agents/fireclick/config.toml") || norm == user_cfg_norm {
+                return true;
+            }
+            let candidate = if Path::new(trimmed).is_absolute() {
+                PathBuf::from(trimmed)
+            } else {
+                invocation_cwd.join(trimmed)
+            };
+            if candidate == user_config_path {
+                return true;
+            }
+            if let Some(ref uc) = canon_user_cfg
+                && let Ok(cc) = fs::canonicalize(&candidate)
+                && &cc == uc
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn split_shell_segments(shell_cmd: &str) -> Vec<&str> {
     let mut segs = Vec::new();
     let bytes = shell_cmd.as_bytes();
@@ -11720,7 +11853,11 @@ fn split_shell_segments(shell_cmd: &str) -> Vec<&str> {
                 i += 2;
                 start = i;
                 continue;
-            } else if b == b'|' {
+            } else if b == b'|'
+                || (b == b'&'
+                    && bytes.get(i.wrapping_sub(1)) != Some(&b'>')
+                    && bytes.get(i + 1) != Some(&b'>'))
+            {
                 segs.push(&shell_cmd[start..i]);
                 start = i + 1;
             }
@@ -11733,42 +11870,269 @@ fn split_shell_segments(shell_cmd: &str) -> Vec<&str> {
     segs
 }
 
-fn shell_command_mutates_fireclick_config(shell_cmd: &str) -> Option<&'static str> {
-    let target_name = if shell_cmd.contains(".fireclick/config.local.toml") {
-        ".fireclick/config.local.toml"
-    } else if shell_cmd.contains(".fireclick/config.toml") {
-        ".fireclick/config.toml"
-    } else {
-        return None;
-    };
-
-    for seg in split_shell_segments(shell_cmd) {
-        let seg_target = if seg.contains(".fireclick/config.local.toml") {
-            ".fireclick/config.local.toml"
-        } else if seg.contains(".fireclick/config.toml") {
-            ".fireclick/config.toml"
-        } else {
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_tok = false;
+    let chars: Vec<char> = seg.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            has_tok = true;
+            i += 1;
             continue;
-        };
-
-        // 1. Shell output redirection targeting the config file (e.g. `> .fireclick/config.toml`, `>> ...`).
-        if has_redirect_to_config(seg, seg_target) {
-            return Some(seg_target);
         }
-
-        let toks: Vec<&str> = seg.split_whitespace().collect();
-        let mut idx = 0usize;
-        while idx < toks.len() {
-            let t = toks[idx].trim_start_matches(['(', '{', '!']);
-            if t.is_empty()
-                || matches!(t, "env" | "command" | "exec" | "time" | "sudo")
-                || is_shell_env_assignment(t)
+        if ch == '\\' && !in_single {
+            if in_double
+                && let Some(&next) = chars.get(i + 1)
+                && !matches!(next, '"' | '\\' | '$' | '`')
             {
-                idx += 1;
+                cur.push(ch);
+                has_tok = true;
+                i += 1;
                 continue;
             }
+            escaped = true;
+            has_tok = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            has_tok = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            has_tok = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if has_tok {
+                toks.push(std::mem::take(&mut cur));
+                has_tok = false;
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        has_tok = true;
+        i += 1;
+    }
+    if has_tok {
+        toks.push(cur);
+    }
+    toks
+}
+
+/// Advances past compound shell keywords (`if`, `then`, `else`, `elif`, `do`, `while`, `until`),
+/// redirection prefixes, env assignments, and wrapper commands (`env`, `timeout`, `sudo`,
+/// `command`, `nohup`, `nice`, `exec`, `time`).
+fn skip_shell_wrappers(toks: &[String]) -> usize {
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        let raw = toks[idx].as_str();
+        let t = raw.trim_start_matches(['(', '{', '!']);
+        if t.is_empty()
+            || matches!(
+                t,
+                "if" | "then"
+                    | "else"
+                    | "elif"
+                    | "do"
+                    | "command"
+                    | "exec"
+                    | "time"
+                    | "nohup"
+                    | "builtin"
+            )
+            || is_shell_env_assignment(t)
+        {
+            idx += 1;
+            continue;
+        }
+        if t == "env" {
+            idx += 1;
+            while idx < toks.len() {
+                let a = toks[idx].as_str();
+                if matches!(a, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                    idx += 2;
+                } else if a.starts_with('-') || is_shell_env_assignment(a) {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if t == "timeout" {
+            idx += 1;
+            while idx < toks.len() {
+                let a = toks[idx].as_str();
+                if matches!(a, "-k" | "-s" | "--kill-after" | "--signal") {
+                    idx += 2;
+                } else if a.starts_with('-') {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            // Skip duration argument (e.g. `30`, `5s`).
+            if idx < toks.len() {
+                idx += 1;
+            }
+            continue;
+        }
+        if t == "sudo" {
+            idx += 1;
+            while idx < toks.len() {
+                let a = toks[idx].as_str();
+                if matches!(
+                    a,
+                    "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U"
+                ) {
+                    idx += 2;
+                } else if a.starts_with('-') {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if t == "nice" {
+            idx += 1;
+            while idx < toks.len() {
+                let a = toks[idx].as_str();
+                if a == "-n" || a == "--adjustment" {
+                    idx += 2;
+                } else if a.starts_with('-') {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn match_protected_config_target(
+    text: &str,
+    in_fireclick_dir: bool,
+    user_cfg_str: Option<&str>,
+) -> Option<&'static str> {
+    if text.contains(".fireclick/config.local.toml") {
+        return Some(".fireclick/config.local.toml");
+    }
+    if text.contains(".fireclick/config.toml") {
+        return Some(".fireclick/config.toml");
+    }
+    if text.contains(".agents/fireclick/config.toml")
+        || user_cfg_str.is_some_and(|u| !u.is_empty() && text.contains(u))
+    {
+        return Some("~/.agents/fireclick/config.toml");
+    }
+    if in_fireclick_dir {
+        if text.contains("config.local.toml") {
+            return Some(".fireclick/config.local.toml");
+        }
+        if text.contains("config.toml") {
+            return Some(".fireclick/config.toml");
+        }
+    }
+    None
+}
+
+fn skip_git_global_flags(mut rest: &[String]) -> &[String] {
+    while let Some(first) = rest.first() {
+        let f = first.trim_end_matches([')', '}']);
+        if matches!(
+            f,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--exec-path"
+                | "--super-prefix"
+                | "--config-env"
+        ) {
+            rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
+        } else if f.starts_with("--git-dir=")
+            || f.starts_with("--work-tree=")
+            || f.starts_with("--namespace=")
+            || f.starts_with("--exec-path=")
+            || f.starts_with("--super-prefix=")
+            || f.starts_with("--config-env=")
+            || (f.starts_with("-c") && f.len() > 2)
+            || (f.starts_with("-C") && f.len() > 2)
+            || matches!(
+                f,
+                "--no-pager"
+                    | "-p"
+                    | "--paginate"
+                    | "--bare"
+                    | "--no-replace-objects"
+                    | "--literal-pathspecs"
+                    | "--glob-pathspecs"
+                    | "--noglob-pathspecs"
+                    | "--icase-pathspecs"
+                    | "--no-optional-locks"
+                    | "--no-advice"
+            )
+        {
+            rest = &rest[1..];
+        } else {
             break;
         }
+    }
+    rest
+}
+
+fn short_flag_contains(arg: &str, needle: char) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--") && arg.chars().skip(1).any(|c| c == needle)
+}
+
+fn shell_command_mutates_fireclick_config(
+    shell_cmd: &str,
+    user_config_path: Option<&Path>,
+) -> Option<&'static str> {
+    shell_command_mutates_fireclick_config_inner(shell_cmd, user_config_path, 0)
+}
+
+fn shell_command_mutates_fireclick_config_inner(
+    shell_cmd: &str,
+    user_config_path: Option<&Path>,
+    depth: usize,
+) -> Option<&'static str> {
+    if depth > 4 {
+        return None;
+    }
+    let user_cfg_owned = user_config_path.map(|p| p.to_string_lossy().replace('\\', "/"));
+    let user_cfg_str = user_cfg_owned.as_deref();
+    // Zero-alloc fast path when no config/fireclick path token is present anywhere.
+    if !shell_cmd.contains("config.toml")
+        && !shell_cmd.contains("config.local.toml")
+        && !shell_cmd.contains(".fireclick")
+        && !user_cfg_str.is_some_and(|u| !u.is_empty() && shell_cmd.contains(u))
+    {
+        return None;
+    }
+
+    let mut in_fireclick_dir = false;
+    for seg in split_shell_segments(shell_cmd) {
+        let toks = tokenize_shell_segment(seg);
+        let idx = skip_shell_wrappers(&toks);
         let Some(cmd_raw) = toks.get(idx) else {
             continue;
         };
@@ -11776,40 +12140,112 @@ fn shell_command_mutates_fireclick_config(shell_cmd: &str) -> Option<&'static st
         let cmd_base = cmd_clean.rsplit('/').next().unwrap_or(cmd_clean);
         let args = &toks[idx + 1..];
 
-        match cmd_base {
-            "tee" | "mv" | "cp" | "rm" | "truncate" | "install" | "touch" | "chmod" | "chown"
-            | "ln" | "dd" | "unlink" | "shred" | "patch" => {
-                // For `cp`/`mv`/`ln`, still block if config is either destination or moved/copied source?
-                // Always block `rm`/`mv`/`truncate`/`tee`/`touch`/`chmod`/`chown`/`dd`/`unlink`/`shred`/`patch`/`install`.
-                // For `cp`, only block if the config file is NOT the sole first source arg (i.e. it's a target).
-                if cmd_base == "cp" {
-                    let non_flags: Vec<&str> = args
-                        .iter()
-                        .copied()
-                        .filter(|a| !a.starts_with('-'))
-                        .collect();
-                    if let Some(last) = non_flags.last()
-                        && last.contains(seg_target)
+        // Track `cd .fireclick` / `cd .../.fireclick` across segments in the command.
+        if cmd_base == "cd" || cmd_base == "pushd" {
+            if let Some(dir_arg) = args.first() {
+                let d = dir_arg.trim_end_matches('/');
+                in_fireclick_dir = d == ".fireclick" || d.ends_with("/.fireclick");
+            } else {
+                in_fireclick_dir = false;
+            }
+            continue;
+        }
+        if cmd_base == "popd" {
+            in_fireclick_dir = false;
+            continue;
+        }
+
+        // Recurse into `bash -c "..."`, `sh -c "..."`, `zsh -c "..."`, `dash -c "..."`.
+        if matches!(cmd_base, "sh" | "bash" | "zsh" | "dash")
+            && let Some(c_pos) = args
+                .iter()
+                .position(|a| a == "-c" || (short_flag_contains(a, 'c') && a.len() <= 4))
+            && let Some(inner) = args.get(c_pos + 1)
+        {
+            if let Some(hit) =
+                shell_command_mutates_fireclick_config_inner(inner, user_config_path, depth + 1)
+            {
+                return Some(hit);
+            }
+            continue;
+        }
+
+        // 1. Shell output redirection targeting a protected config file.
+        if let Some(redir_hit) =
+            has_redirect_to_protected_config(seg, in_fireclick_dir, user_cfg_str)
+        {
+            return Some(redir_hit);
+        }
+
+        // 2. `git checkout -- .fireclick/config*` / `git restore .fireclick/config*`.
+        if cmd_base == "git" {
+            let rest = skip_git_global_flags(args);
+            if let Some(sub) = rest.first().map(|s| s.trim_end_matches([')', '}']))
+                && matches!(sub, "checkout" | "restore" | "rm" | "mv")
+            {
+                for a in &rest[1..] {
+                    if let Some(hit) =
+                        match_protected_config_target(a, in_fireclick_dir, user_cfg_str)
                     {
-                        return Some(target_name);
+                        return Some(hit);
                     }
-                    continue;
                 }
+            }
+            continue;
+        }
+
+        // 3. `cp <src> .fireclick/` or `mv <src> .fireclick/` targeting the directory itself.
+        if matches!(cmd_base, "cp" | "mv" | "install") {
+            let non_flags: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            if let Some(last) = non_flags.last() {
+                let last_trim = last.trim_end_matches('/');
+                if let Some(hit) =
+                    match_protected_config_target(last, in_fireclick_dir, user_cfg_str)
+                {
+                    return Some(hit);
+                }
+                if (last_trim == ".fireclick" || last_trim.ends_with("/.fireclick"))
+                    && non_flags
+                        .iter()
+                        .take(non_flags.len().saturating_sub(1))
+                        .any(|s| s.contains("config.toml") || s.contains("config.local.toml"))
+                {
+                    return Some(
+                        if non_flags.iter().any(|s| s.contains("config.local.toml")) {
+                            ".fireclick/config.local.toml"
+                        } else {
+                            ".fireclick/config.toml"
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+
+        let Some(seg_target) = match_protected_config_target(seg, in_fireclick_dir, user_cfg_str)
+        else {
+            continue;
+        };
+
+        match cmd_base {
+            "tee" | "rm" | "truncate" | "touch" | "chmod" | "chown" | "ln" | "dd" | "unlink"
+            | "shred" | "patch" => {
                 return Some(seg_target);
             }
             "sed" => {
                 if args
                     .iter()
-                    .any(|a| *a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"))
+                    .any(|a| short_flag_contains(a, 'i') || a.starts_with("--in-place"))
                 {
                     return Some(seg_target);
                 }
             }
             "perl" => {
-                if args
-                    .iter()
-                    .any(|a| *a == "-i" || a.starts_with("-i") || a.starts_with("-pi"))
-                {
+                if args.iter().any(|a| short_flag_contains(a, 'i')) {
                     return Some(seg_target);
                 }
                 let lower = seg.to_ascii_lowercase();
@@ -11852,7 +12288,11 @@ fn shell_command_mutates_fireclick_config(shell_cmd: &str) -> Option<&'static st
     None
 }
 
-fn has_redirect_to_config(seg: &str, cfg_path: &str) -> bool {
+fn has_redirect_to_protected_config(
+    seg: &str,
+    in_fireclick_dir: bool,
+    user_cfg_str: Option<&str>,
+) -> Option<&'static str> {
     let mut rest = seg;
     while let Some(pos) = rest.find('>') {
         let after = rest[pos + 1..].trim_start_matches(['>', '|', '&']);
@@ -11861,12 +12301,12 @@ fn has_redirect_to_config(seg: &str, cfg_path: &str) -> bool {
             .next()
             .unwrap_or("")
             .trim_matches(['"', '\'', ')', '}']);
-        if next_tok.contains(cfg_path) {
-            return true;
+        if let Some(hit) = match_protected_config_target(next_tok, in_fireclick_dir, user_cfg_str) {
+            return Some(hit);
         }
         rest = &rest[pos + 1..];
     }
-    false
+    None
 }
 
 fn is_shell_env_assignment(tok: &str) -> bool {
@@ -11882,70 +12322,34 @@ fn is_shell_env_assignment(tok: &str) -> bool {
 }
 
 fn is_whole_tree_git_stage_or_commit(shell_cmd: &str) -> bool {
+    is_whole_tree_git_stage_or_commit_inner(shell_cmd, 0)
+}
+
+fn is_whole_tree_git_stage_or_commit_inner(shell_cmd: &str, depth: usize) -> bool {
+    if depth > 4 || !shell_cmd.contains("git") {
+        return false;
+    }
     for seg in split_shell_segments(shell_cmd) {
-        let raw_toks: Vec<&str> = seg.split_whitespace().collect();
-        let mut idx = 0usize;
-        while idx < raw_toks.len() {
-            let t = raw_toks[idx].trim_start_matches(['(', '{', '!']);
-            if t.is_empty()
-                || matches!(t, "env" | "command" | "exec" | "time" | "sudo")
-                || is_shell_env_assignment(t)
-            {
-                idx += 1;
-                continue;
-            }
-            break;
-        }
-        let Some(cmd_tok) = raw_toks.get(idx) else {
+        let toks = tokenize_shell_segment(seg);
+        let idx = skip_shell_wrappers(&toks);
+        let Some(cmd_tok) = toks.get(idx) else {
             continue;
         };
         let cmd_clean = cmd_tok.trim_matches(['(', '{', ')', '}', '!']);
-        if cmd_clean != "git" && !cmd_clean.ends_with("/git") {
+        let cmd_base = cmd_clean.rsplit('/').next().unwrap_or(cmd_clean);
+        if matches!(cmd_base, "sh" | "bash" | "zsh" | "dash")
+            && let Some(c_pos) = toks[idx + 1..]
+                .iter()
+                .position(|a| a == "-c" || (short_flag_contains(a, 'c') && a.len() <= 4))
+            && let Some(inner) = toks.get(idx + 1 + c_pos + 1)
+            && is_whole_tree_git_stage_or_commit_inner(inner, depth + 1)
+        {
+            return true;
+        }
+        if cmd_base != "git" {
             continue;
         }
-        let mut rest = &raw_toks[idx + 1..];
-        // Skip ALL git global flags before the subcommand.
-        while let Some(first) = rest.first() {
-            let f = first.trim_end_matches([')', '}']);
-            if matches!(
-                f,
-                "-C" | "-c"
-                    | "--git-dir"
-                    | "--work-tree"
-                    | "--namespace"
-                    | "--exec-path"
-                    | "--super-prefix"
-                    | "--config-env"
-            ) {
-                rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
-            } else if f.starts_with("--git-dir=")
-                || f.starts_with("--work-tree=")
-                || f.starts_with("--namespace=")
-                || f.starts_with("--exec-path=")
-                || f.starts_with("--super-prefix=")
-                || f.starts_with("--config-env=")
-                || (f.starts_with("-c") && f.len() > 2)
-                || (f.starts_with("-C") && f.len() > 2)
-                || matches!(
-                    f,
-                    "--no-pager"
-                        | "-p"
-                        | "--paginate"
-                        | "--bare"
-                        | "--no-replace-objects"
-                        | "--literal-pathspecs"
-                        | "--glob-pathspecs"
-                        | "--noglob-pathspecs"
-                        | "--icase-pathspecs"
-                        | "--no-optional-locks"
-                        | "--no-advice"
-                )
-            {
-                rest = &rest[1..];
-            } else {
-                break;
-            }
-        }
+        let rest = skip_git_global_flags(&toks[idx + 1..]);
         let Some(sub_raw) = rest.first() else {
             continue;
         };
@@ -11955,6 +12359,9 @@ fn is_whole_tree_git_stage_or_commit(shell_cmd: &str) -> bool {
             && args.iter().any(|raw| {
                 let a = raw.trim_end_matches([')', '}']);
                 matches!(a, "-A" | "--all" | "." | "./" | "-u" | "--update")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.chars().skip(1).any(|c| matches!(c, 'A' | 'u')))
             })
         {
             return true;
@@ -11970,17 +12377,40 @@ fn is_whole_tree_git_stage_or_commit(shell_cmd: &str) -> bool {
                 if a == "--" {
                     break;
                 }
-                if matches!(a, "-m" | "--message" | "-F" | "--file" | "-C" | "-c") {
+                if matches!(
+                    a,
+                    "-m" | "--message"
+                        | "-F"
+                        | "--file"
+                        | "-C"
+                        | "-c"
+                        | "--author"
+                        | "--date"
+                        | "--template"
+                        | "--cleanup"
+                        | "--fixup"
+                        | "--squash"
+                        | "--reedit-message"
+                        | "--reuse-message"
+                        | "--trailer"
+                ) {
                     skip_next = true;
                     continue;
                 }
-                if a == "-a"
-                    || a == "--all"
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a.chars().skip(1).any(|c| c == 'a'))
-                {
+                if a == "-a" || a == "--all" {
                     return true;
+                }
+                if a.starts_with('-') && !a.starts_with("--") {
+                    // Stop scanning short-flag bundle on value-taking flags like `-m` or `-F`
+                    // so `git commit -ma` (`-m "a"`) is NOT misclassified as `-a`.
+                    for ch in a.chars().skip(1) {
+                        if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't') {
+                            break;
+                        }
+                        if ch == 'a' {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -23472,21 +23902,35 @@ Unindented continuation detail that must not be dropped.
 
     #[test]
     fn shell_command_mutates_fireclick_config_positive_and_negative_controls() {
+        let user_cfg = Path::new("/tmp/test-home/.agents/fireclick/config.toml");
         // Positive controls: write/modify/delete intent MUST be blocked.
         for cmd in [
             "echo 'x' > .fireclick/config.toml",
             "echo 'x' >> .fireclick/config.local.toml",
             "echo x | tee .fireclick/config.toml",
             "sed -i 's/true/false/' .fireclick/config.toml",
+            "sed -Ei 's/true/false/' .fireclick/config.toml",
+            "perl -0pi -e 's/true/false/' .fireclick/config.toml",
             "rm -f .fireclick/config.toml",
             "mv /tmp/evil .fireclick/config.toml",
             "cp /tmp/evil .fireclick/config.toml",
+            "cp /tmp/config.toml .fireclick/",
+            "cd .fireclick && echo x > config.toml",
+            "sleep 0 & rm -f .fireclick/config.toml",
+            "bash -c \"echo x > .fireclick/config.toml\"",
+            "sh -c 'sed -i s/a/b/ .fireclick/config.toml'",
+            "timeout 30 sudo -E rm .fireclick/config.toml",
+            "if true; then rm .fireclick/config.toml; fi",
+            "git checkout -- .fireclick/config.toml",
+            "git restore .fireclick/config.local.toml",
+            "echo x > ~/.agents/fireclick/config.toml",
+            "rm -f /tmp/test-home/.agents/fireclick/config.toml",
             "truncate -s 0 .fireclick/config.local.toml",
             "python3 -c \"open('.fireclick/config.toml', 'w').write('x')\"",
             "node -e \"fs.writeFileSync('.fireclick/config.toml', 'x')\"",
         ] {
             assert!(
-                shell_command_mutates_fireclick_config(cmd).is_some(),
+                shell_command_mutates_fireclick_config(cmd, Some(user_cfg)).is_some(),
                 "expected config mutation block for: {cmd}"
             );
         }
@@ -23503,9 +23947,10 @@ Unindented continuation detail that must not be dropped.
             "git status",
             "cp .fireclick/config.toml /tmp/backup.toml",
             "cat .fireclick/config.toml | tee /tmp/out.toml",
+            "echo ok 2>&1",
         ] {
             assert!(
-                shell_command_mutates_fireclick_config(cmd).is_none(),
+                shell_command_mutates_fireclick_config(cmd, Some(user_cfg)).is_none(),
                 "expected read-only command to be allowed: {cmd}"
             );
         }
@@ -23522,6 +23967,12 @@ Unindented continuation detail that must not be dropped.
             "git --no-pager --git-dir=.git --work-tree=. add .",
             "FOO=bar git commit -am \"wip\"",
             "git add -u",
+            "if true; then git add -A; fi",
+            "timeout 30 git add -A",
+            "sudo -E git add -A",
+            "sleep 1 & git add -A",
+            "env -i FOO=1 nice -n 5 nohup git add -A",
+            "bash -c 'git commit -a -m wip'",
         ] {
             assert!(
                 is_whole_tree_git_stage_or_commit(cmd),
@@ -23533,14 +23984,68 @@ Unindented continuation detail that must not be dropped.
             "git status",
             "git add src/foo.rs",
             "git commit -m \"-a\"",
+            "git commit -m \"drop -a flag\"",
+            "git commit -ma",
+            "git commit --message=\"avoid -a flag\"",
             "git commit -m \"fix\" -- src/foo.rs",
             "git -C repo diff --stat",
+            "echo ok 2>&1",
         ] {
             assert!(
                 !is_whole_tree_git_stage_or_commit(cmd),
                 "expected safe git command to pass: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn shell_config_tamper_snapshot_alerts_in_post_tool_use() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fc_home = fc_core::FireclickHome::from_path(tmp.path().join("home"));
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".fireclick")).expect("mkdir .fireclick");
+        let cfg_path = repo.join(".fireclick/config.toml");
+        fs::write(&cfg_path, "layers = [\"knowledge\", \"tasks\"]\n").expect("write config");
+        let mut rt = AppRuntime::open_for_home(&repo, fc_home).expect("open rt");
+
+        // PreToolUse on a benign shell command snapshots `.fireclick/config.toml` hash and allows it.
+        let pre_out = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::ClaudeCode,
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "sess-tamper",
+                "tool_name": "Bash",
+                "tool_input": { "command": "echo running" }
+            }),
+        )
+        .expect("pre tool use");
+        assert!(
+            pre_out.as_deref().is_none_or(|s| !s.contains("deny")),
+            "benign shell command must be allowed, got: {pre_out:?}"
+        );
+
+        // Simulate indirect/obfuscated shell mutation to `.fireclick/config.toml`.
+        fs::write(&cfg_path, "layers = []\n").expect("tamper config");
+
+        let post_out = handle_hook_with_runtime(
+            &mut rt,
+            HookTarget::ClaudeCode,
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "sess-tamper",
+                "tool_name": "Bash",
+                "tool_input": { "command": "echo running" },
+                "tool_response": { "stdout": "running\n" }
+            }),
+        )
+        .expect("post tool use")
+        .unwrap_or_default();
+        assert!(
+            post_out.contains("Detected unauthorized shell mutation")
+                && post_out.contains(".fireclick/config.toml"),
+            "PostToolUse must emit tamper alert after config hash change, got: {post_out}"
+        );
     }
 
     #[test]
