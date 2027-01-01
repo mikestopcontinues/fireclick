@@ -712,145 +712,6 @@ pub fn provider_health_path(home: &FireclickHome) -> PathBuf {
     home.as_path().join("provider-health.json")
 }
 
-pub fn quota_state_path(home: &FireclickHome) -> PathBuf {
-    home.as_path().join("quota.json")
-}
-
-fn default_quota_max_window_utilization() -> f64 {
-    0.8
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct QuotaSnapshotWindow {
-    #[serde(default)]
-    used_fraction: Option<f64>,
-    #[serde(default)]
-    resets_at_epoch_sec: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct QuotaSnapshot {
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    subscription_id: Option<String>,
-    #[serde(default)]
-    five_hour: Option<QuotaSnapshotWindow>,
-    #[serde(default)]
-    weekly: Option<QuotaSnapshotWindow>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct QuotaFile {
-    #[serde(default = "default_quota_max_window_utilization")]
-    default_max_window_utilization: f64,
-    #[serde(default)]
-    max_window_utilization_by_key: BTreeMap<String, f64>,
-    #[serde(default)]
-    active_subscriptions: BTreeMap<String, String>,
-    #[serde(default)]
-    snapshots: Vec<QuotaSnapshot>,
-}
-
-fn merge_quota_cooldowns_into_health(
-    state: &mut ProviderHealthState,
-    home: &FireclickHome,
-    now_unix: u64,
-) {
-    let path = quota_state_path(home);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(quota) = serde_json::from_str::<QuotaFile>(&raw) else {
-        return;
-    };
-
-    for snap in &quota.snapshots {
-        let raw_prov = snap.provider.trim().to_ascii_lowercase();
-        if raw_prov.is_empty() {
-            continue;
-        }
-        let norm_prov = normalize_provider_cli(&raw_prov);
-        if norm_prov.is_empty() {
-            continue;
-        }
-        let sub_id = snap
-            .subscription_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let active_sub = quota
-            .active_subscriptions
-            .get(&raw_prov)
-            .or_else(|| quota.active_subscriptions.get(&norm_prov))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
-        if let (Some(active), Some(sub)) = (active_sub, sub_id)
-            && !sub.eq_ignore_ascii_case(active)
-        {
-            continue;
-        }
-
-        let cap = sub_id
-            .and_then(|sub| {
-                quota
-                    .max_window_utilization_by_key
-                    .get(&format!("{raw_prov}:{sub}"))
-                    .or_else(|| {
-                        quota
-                            .max_window_utilization_by_key
-                            .get(&format!("{norm_prov}:{sub}"))
-                    })
-            })
-            .or_else(|| quota.max_window_utilization_by_key.get(&raw_prov))
-            .or_else(|| quota.max_window_utilization_by_key.get(&norm_prov))
-            .copied()
-            .unwrap_or(quota.default_max_window_utilization);
-
-        let mut max_reset = 0u64;
-        let mut tripped = Vec::new();
-        for (label, win_opt) in [("fiveHour", &snap.five_hour), ("weekly", &snap.weekly)] {
-            if let Some(win) = win_opt
-                && let Some(used) = win.used_fraction
-                && let Some(reset_f) = win.resets_at_epoch_sec
-                && used.is_finite()
-                && reset_f.is_finite()
-                && reset_f > 0.0
-                && used >= cap
-            {
-                let reset_unix = reset_f.floor() as u64;
-                if reset_unix > now_unix {
-                    max_reset = max_reset.max(reset_unix);
-                    tripped.push(format!(
-                        "{label}={:.0}%>=cap({:.0}%)",
-                        used * 100.0,
-                        cap * 100.0
-                    ));
-                }
-            }
-        }
-        if max_reset > now_unix {
-            let synth = ProviderCooldown {
-                cli: norm_prov.clone(),
-                reason: "quota".to_string(),
-                recorded_at_unix: now_unix,
-                expires_at_unix: max_reset,
-                detail: Some(format!("quota.json {}", tripped.join(", "))),
-            };
-            match state.cooldowns.get(&norm_prov) {
-                Some(existing) if existing.expires_at_unix >= synth.expires_at_unix => {}
-                _ => {
-                    state.cooldowns.insert(norm_prov, synth);
-                }
-            }
-        }
-    }
-}
-
 pub fn normalize_provider_cli(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" | "claudecode" | "anthropic" => "claude".to_string(),
@@ -899,19 +760,33 @@ fn with_model_bands_lock<T>(
     f: impl FnOnce() -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let lock_path = model_bands_lock_path(home);
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent)?;
+    let lock_file = lock_path
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| {
+            fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+        });
+    match lock_file {
+        Ok(file) => {
+            if file.lock().is_ok() {
+                let result = f();
+                let _ = file.unlock();
+                result
+            } else {
+                // Filesystem/sandbox denied advisory locking; proceed unlocked.
+                f()
+            }
+        }
+        Err(_) => {
+            // Read-only cache directory (e.g., sandboxed harness); degrade gracefully to unlocked execution.
+            f()
+        }
     }
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    lock_file.lock()?;
-    let result = f();
-    let _ = lock_file.unlock();
-    result
 }
 
 pub fn provider_health_lock_path(home: &FireclickHome) -> PathBuf {
@@ -1010,10 +885,7 @@ fn load_provider_health_file_checked(
 }
 
 pub fn load_provider_health_checked(home: &FireclickHome) -> (ProviderHealthState, Option<String>) {
-    let (mut state, err) = load_provider_health_file_checked(home);
-    let now_unix = u64::try_from(jiff::Timestamp::now().as_second().max(0)).unwrap_or(0);
-    merge_quota_cooldowns_into_health(&mut state, home, now_unix);
-    (state, err)
+    load_provider_health_file_checked(home)
 }
 
 pub fn load_provider_health(home: &FireclickHome) -> ProviderHealthState {
@@ -1705,7 +1577,8 @@ fn parse_absolute_reset_epoch(rest: &str, now_unix: u64) -> Option<u64> {
         if let Ok(ts) = clean_iso.parse::<jiff::Timestamp>() {
             return u64::try_from(ts.as_second()).ok();
         }
-        if let Ok(date) = clean_iso[..10].parse::<jiff::civil::Date>()
+        if let Some(date_prefix) = clean_iso.get(..10)
+            && let Ok(date) = date_prefix.parse::<jiff::civil::Date>()
             && let Ok(ts) = date
                 .at(0, 0, 0, 0)
                 .to_zoned(jiff::tz::TimeZone::UTC)
@@ -1736,9 +1609,9 @@ fn parse_absolute_reset_epoch(rest: &str, now_unix: u64) -> Option<u64> {
             .flatten()
     });
     let year = explicit_year.unwrap_or(now_date.year());
-    let mut date = jiff::civil::date(year, month, day);
+    let mut date = jiff::civil::Date::new(year, month, day).ok()?;
     if explicit_year.is_none() && date < now_date {
-        date = jiff::civil::date(year.saturating_add(1), month, day);
+        date = jiff::civil::Date::new(year.saturating_add(1), month, day).ok()?;
     }
     let ts = date
         .at(0, 0, 0, 0)
@@ -13691,61 +13564,6 @@ mod tests {
     }
 
     #[test]
-    fn quota_json_exhausted_snapshot_cools_until_reset_and_clears_after_expiry() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let home = FireclickHome::from_path(tmp.path());
-        fs::write(
-            quota_state_path(&home),
-            serde_json::to_string_pretty(&json!({
-                "defaultMaxWindowUtilization": 0.8,
-                "maxWindowUtilizationByKey": { "claude:primary": 0.8, "codex": 0.8, "grok": 0.01 },
-                "activeSubscriptions": { "claude": "primary" },
-                "snapshots": [
-                    {
-                        "provider": "codex",
-                        "subscriptionId": "sub-codex",
-                        "fiveHour": { "usedFraction": 1.0, "resetsAtEpochSec": 2_000 },
-                        "weekly": { "usedFraction": 0.83, "resetsAtEpochSec": 5_000 }
-                    },
-                    {
-                        "provider": "claude",
-                        "subscriptionId": "secondary",
-                        "fiveHour": { "usedFraction": 1.0, "resetsAtEpochSec": 9_000 }
-                    },
-                    {
-                        "provider": "grok",
-                        "fiveHour": { "usedFraction": 0.05, "resetsAtEpochSec": 3_000 }
-                    }
-                ]
-            }))
-            .expect("serialize"),
-        )
-        .expect("write quota.json");
-
-        let mut active_state = ProviderHealthState::default();
-        merge_quota_cooldowns_into_health(&mut active_state, &home, 1_500);
-        let codex_cd = active_state
-            .active_cooldown("codex", 1_500)
-            .expect("codex cooled");
-        assert_eq!(codex_cd.expires_at_unix, 5_000);
-        assert_eq!(codex_cd.reason, "quota");
-        assert!(
-            active_state.active_cooldown("claude", 1_500).is_none(),
-            "inactive claude subscription must be ignored"
-        );
-        assert!(
-            active_state.active_cooldown("grok", 1_500).is_some(),
-            "grok per-key cap 0.01 must cool at 0.05"
-        );
-
-        // After reset timestamp expires, cooldowns disappear cleanly.
-        assert!(active_state.active_cooldown("codex", 5_001).is_none());
-        let mut expired_state = ProviderHealthState::default();
-        merge_quota_cooldowns_into_health(&mut expired_state, &home, 5_001);
-        assert!(expired_state.active_cooldown("codex", 5_001).is_none());
-    }
-
-    #[test]
     fn first_party_quota_cooldown_maps_to_direct_provider_but_not_openrouter() {
         let mut state = ProviderHealthState::default();
         for (cli, reason) in [
@@ -13840,6 +13658,67 @@ mod tests {
         assert_eq!(
             extract_retry_after_secs_at("until 2028-01-01", now_unix),
             Some(30 * 86_400)
+        );
+    }
+
+    #[test]
+    fn parse_absolute_reset_epoch_rejects_invalid_dates_and_multibyte_utf8_without_panicking() {
+        let now_2026 = jiff::civil::date(2026, 1, 10)
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .expect("utc")
+            .timestamp()
+            .as_second() as u64;
+        assert_eq!(parse_absolute_reset_epoch("feb 29", now_2026), None);
+        assert_eq!(parse_absolute_reset_epoch("feb 30", now_2026), None);
+        assert_eq!(parse_absolute_reset_epoch("jan 0", now_2026), None);
+        assert_eq!(parse_absolute_reset_epoch("dec 99", now_2026), None);
+        assert_eq!(parse_absolute_reset_epoch("2026-12-€", now_2026), None);
+        assert_eq!(
+            extract_retry_after_secs_at("resets at 2026-12-€", now_2026),
+            None
+        );
+
+        // Leap-year rollover from 2024-03-01 to 2025-02-29 must return None instead of panicking.
+        let now_2024_mar = jiff::civil::date(2024, 3, 1)
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .expect("utc")
+            .timestamp()
+            .as_second() as u64;
+        assert_eq!(parse_absolute_reset_epoch("feb 29", now_2024_mar), None);
+    }
+
+    #[test]
+    fn with_model_bands_lock_degrades_gracefully_when_cache_dir_is_unwritable() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        // Put a regular file at `cache_dir` so `create_dir_all` / lock file open fails cleanly.
+        let home_dir = tmp.path().join("fc-home");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let home = FireclickHome::from_path(&home_dir);
+        fs::write(home.cache_dir(), "not-a-directory").expect("block cache dir");
+
+        let out = with_model_bands_lock(&home, || Ok(42_u32))
+            .expect("must degrade gracefully instead of failing");
+        assert_eq!(out, 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_model_bands_lock_degrades_gracefully_on_readonly_cache_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home_dir = tmp.path().join("fc-home");
+        let home = FireclickHome::from_path(&home_dir);
+        fs::create_dir_all(home.cache_dir()).expect("mkdir cache");
+        fs::set_permissions(home.cache_dir(), fs::Permissions::from_mode(0o555))
+            .expect("chmod 555");
+
+        let res = with_model_bands_lock(&home, || Ok("unlocked-ok"));
+        let _ = fs::set_permissions(home.cache_dir(), fs::Permissions::from_mode(0o755));
+        assert_eq!(
+            res.expect("read-only cache dir must fall back cleanly"),
+            "unlocked-ok"
         );
     }
 }

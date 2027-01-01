@@ -8,10 +8,12 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +21,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  buildCliArgsForTool,
   createFireclickPiExtension,
   normalizePiModelKey,
   type PiExtensionAPI,
@@ -568,6 +571,109 @@ exit 2
       const compressedText = compressedRes.content?.[0]?.text ?? "";
       assert.match(compressedText, /\[Pi Harness Output Compressed:/);
       assert.match(compressedText, /ERROR shard-137 drift detected/);
+
+      // Spill files remain readable across `agent_end`, while >24h stale files are pruned on init.
+      const spillPathMatch = /saved full output at ([^\]]+)\]/.exec(compressedText);
+      assert.ok(spillPathMatch?.[1], `expected spill file path in ${compressedText}`);
+      const spillPath = spillPathMatch[1];
+      assert.equal(existsSync(spillPath), true, "spill file must exist right after tool_result");
+      await bridgedHandlers.get("agent_end")!(
+        { type: "agent_end", messages: [] },
+        { cwd: sandbox },
+      );
+      assert.equal(existsSync(spillPath), true, "spill file must persist after agent_end");
+
+      const spillDir = join(tmpdir(), "as-pi-tool-spill");
+      const staleSpill = join(spillDir, `stale-test-${String(process.pid)}.txt`);
+      writeFileSync(staleSpill, "old spill payload\n", { mode: 0o600 });
+      const oldSec = (Date.now() - 25 * 60 * 60 * 1000) / 1000;
+      utimesSync(staleSpill, oldSec, oldSec);
+      createFireclickPiExtension({
+        launcherPath: mockLauncher,
+        cwd: sandbox,
+        env: { FIRECLICK_SUBPROCESS: "0" },
+      })({
+        on() {},
+        registerTool() {},
+      });
+      assert.equal(
+        existsSync(staleSpill),
+        false,
+        "spill file older than 24h must be pruned on init",
+      );
+      assert.equal(existsSync(spillPath), true, "fresh spill file must survive init pruning");
+      rmSync(spillPath, { force: true });
+
+      // Direct-CLI shortcuts must return null (routing via MCP fallback) when unforwarded fields are passed.
+      for (const [toolName, args] of [
+        ["fc_kb_brief", { files: ["src/a.ts"] }],
+        ["fc_kb_brief", { role: "critic" }],
+        ["fc_kb_query", { query: "foo", rerank: true }],
+        ["fc_kb_query", { mode: "ref", query: "dag-and-peers", include_drifted: true }],
+        ["fc_kb_record", { title: "T", body: "B", uses: ["task-1"] }],
+        ["fc_kb_record", { title: "T", body: "B", links: ["other-id"] }],
+        ["fc_kb_supersede", { id: "k1", title: "T", body: "B", tags: ["a"] }],
+        ["fc_kb_supersede", { id: "k1", title: "T", body: "B", new_id: "k2" }],
+        ["fc_decide", { action: "list", role: "critic" }],
+        ["fc_decide", { action: "answer", id: "d1", answer: "yes", authority: "human_decided" }],
+        ["fc_decide", { action: "open", title: "Q", body: "C", freeze_paths: true }],
+      ] as const) {
+        assert.equal(
+          buildCliArgsForTool(toolName, args),
+          null,
+          `${toolName} with unforwarded field ${JSON.stringify(args)} must return null for MCP fallback`,
+        );
+      }
+      assert.deepEqual(buildCliArgsForTool("fc_kb_brief", { query: "foo", max_tokens: 400 }), [
+        "kb",
+        "brief",
+        "--json",
+        "--query",
+        "foo",
+        "--max-tokens",
+        "400",
+      ]);
+      assert.deepEqual(buildCliArgsForTool("fc_kb_query", { query: "foo", kind: "rule" }), [
+        "kb",
+        "query",
+        "foo",
+        "--json",
+        "--kind",
+        "rule",
+      ]);
+      assert.deepEqual(
+        buildCliArgsForTool("fc_kb_record", {
+          kind: "rule",
+          title: "T",
+          body: "B",
+          tags: ["sec"],
+          authority: "human_stated",
+        }),
+        [
+          "kb",
+          "record",
+          "--json",
+          "--kind",
+          "rule",
+          "--title",
+          "T",
+          "--body",
+          "B",
+          "--authority",
+          "human_stated",
+          "--tag",
+          "sec",
+        ],
+      );
+      assert.deepEqual(
+        buildCliArgsForTool("fc_decide", {
+          action: "open",
+          title: "Q",
+          body: "C",
+          uses: ["fact-1"],
+        }),
+        ["decide", "open", "--title", "Q", "--body", "C", "--json", "--uses", "fact-1"],
+      );
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

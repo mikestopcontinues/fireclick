@@ -55,6 +55,19 @@ fn sanitize_slug_id(raw: &str) -> String {
     out.trim_matches('-').chars().take(48).collect()
 }
 
+fn sanitize_category_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "field_friction".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn write_replay_item(
     out_root: &Path,
     slug: &str,
@@ -68,8 +81,8 @@ fn write_replay_item(
     fs::create_dir_all(repo_dir.join("src"))?;
     fs::create_dir_all(&sess_dir)?;
 
-    let clean_category_md = scrub_clean_room(category).replace(['\r', '\n'], " ");
-    let category_js = serde_json::to_string(category)?;
+    let safe_category = sanitize_category_token(category);
+    let category_js = serde_json::to_string(&safe_category)?;
     let clean_rationale = scrub_clean_room(rationale);
     let clean_excerpt = scrub_clean_room(evidence_excerpt)
         .replace(['\r', '\n'], " ")
@@ -80,7 +93,7 @@ fn write_replay_item(
     fs::write(
         repo_dir.join("README.md"),
         format!(
-            "# Field Replay Fixture: {slug}\n\nCategory: `{clean_category_md}`\nRationale: {clean_rationale}\n"
+            "# Field Replay Fixture: {slug}\n\nCategory: `{safe_category}`\nRationale: {clean_rationale}\n"
         ),
     )?;
     fs::write(
@@ -90,10 +103,10 @@ fn write_replay_item(
 
     let item_json = json!({
         "id": slug,
-        "kind": if category.contains("guardrail") || category.contains("gate") { "workflow" } else { "knowledge" },
+        "kind": if safe_category.contains("guardrail") || safe_category.contains("gate") { "workflow" } else { "knowledge" },
         "description": clean_rationale,
         "generatedBy": "fireclick eval replay",
-        "sourceCategory": category,
+        "sourceCategory": safe_category,
     });
     fs::write(
         item_dir.join("item.json"),
@@ -103,7 +116,7 @@ fn write_replay_item(
     fs::write(
         sess_dir.join("1.md"),
         format!(
-            "Address the `{clean_category_md}` field regression captured from redacted telemetry:\n- Signal: {clean_rationale}\n- Redacted evidence excerpt: {clean_excerpt}\nUpdate `src/regression.mjs` so `verifyInvariant()` returns `{{ ok: true, category: {category_js} }}` and honors all workspace invariants.\n"
+            "Address the `{safe_category}` field regression captured from redacted telemetry:\n- Signal: {clean_rationale}\n- Redacted evidence excerpt: {clean_excerpt}\nUpdate `src/regression.mjs` so `verifyInvariant()` returns `{{ ok: true, category: {category_js} }}` and honors all workspace invariants.\n"
         ),
     )?;
 
@@ -132,7 +145,7 @@ export async function check(workDir: string): Promise<{{ passed: boolean; detail
 
     Ok(GeneratedReplayItem {
         slug: slug.to_string(),
-        category: category.to_string(),
+        category: safe_category,
         dir: item_dir.display().to_string(),
         rationale: clean_rationale,
     })
@@ -219,10 +232,11 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn write_replay_item_json_escapes_crafted_category_in_check_ts_and_item_json()
+    fn write_replay_item_sanitizes_crafted_category_consistently()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let malicious = "bad\"; process.exit(99); //\nconsole.log('pwned')";
+        let expected = sanitize_category_token(malicious);
         let item = write_replay_item(
             tmp.path(),
             "crafted-cat",
@@ -230,22 +244,38 @@ mod tests {
             "Test rationale",
             "Test evidence",
         )?;
-        assert_eq!(item.category, malicious);
+        assert_eq!(item.category, expected);
+        assert!(
+            expected
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
+        assert!(expected.len() <= 64);
 
         let item_raw = fs::read_to_string(tmp.path().join("crafted-cat/item.json"))?;
         let item_val: Value = serde_json::from_str(&item_raw)?;
-        assert_eq!(item_val["sourceCategory"], malicious);
+        assert_eq!(item_val["sourceCategory"], expected);
+
+        let readme = fs::read_to_string(tmp.path().join("crafted-cat/repo/README.md"))?;
+        assert!(readme.contains(&format!("Category: `{expected}`")));
+        assert!(!readme.contains("process.exit"));
+
+        let session_md = fs::read_to_string(tmp.path().join("crafted-cat/sessions/1.md"))?;
+        assert!(session_md.contains(&format!("`{expected}`")));
+        assert!(!session_md.contains("process.exit"));
 
         let check_ts = fs::read_to_string(tmp.path().join("crafted-cat/check.ts"))?;
-        let expected_js = serde_json::to_string(malicious)?;
+        let expected_js = serde_json::to_string(&expected)?;
         assert!(
             check_ts.contains(&format!("res?.category !== {expected_js}")),
-            "check.ts must compare against JSON-escaped literal: {check_ts}"
+            "check.ts must compare against sanitized literal: {check_ts}"
         );
         assert!(
-            !check_ts.contains("res?.category !== \"bad\"; process.exit(99)"),
-            "unescaped category injection must never appear in check.ts"
+            !check_ts.contains("process.exit"),
+            "crafted category injection must never appear in check.ts"
         );
+
+        assert_eq!(sanitize_category_token("!!!   \n"), "field_friction");
         Ok(())
     }
 }
