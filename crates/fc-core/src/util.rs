@@ -69,6 +69,13 @@ pub fn split_yaml_frontmatter(raw: &str) -> (Option<&str>, &str) {
         return (None, stripped);
     };
 
+    if let Some(body) = after_open.strip_prefix("---\n") {
+        return (Some(""), body);
+    }
+    if let Some(body) = after_open.strip_prefix("---\r\n") {
+        return (Some(""), body);
+    }
+
     let lf = after_open.find("\n---\n").map(|idx| (idx, 5usize));
     let crlf = after_open.find("\n---\r\n").map(|idx| (idx, 6usize));
     let earliest = match (lf, crlf) {

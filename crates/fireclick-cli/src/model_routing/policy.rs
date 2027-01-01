@@ -79,7 +79,10 @@ pub(super) fn launch_option_provider_qualified_id(
     let raw = cli_model_id.trim();
     if let Some(prov) = provider_prefix.map(str::trim).filter(|p| !p.is_empty()) {
         let prefix = format!("{prov}/");
-        if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if raw
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        {
             raw.to_string()
         } else {
             format!("{prov}/{raw}")

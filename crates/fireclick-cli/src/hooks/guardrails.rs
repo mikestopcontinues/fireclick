@@ -1408,8 +1408,9 @@ pub(super) fn visit_raw_tool_paths<F: FnMut(&str) -> bool>(val: &Value, f: &mut 
                     }
                 }
             }
-            if (s.starts_with('{') || s.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(s)
+            let trimmed = s.trim_start();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
                 && visit_raw_tool_paths(&parsed, f)
             {
                 return true;
