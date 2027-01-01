@@ -320,6 +320,63 @@ fn expand_trusted_absolute_path(
     Some(fs_err::canonicalize(&expanded).unwrap_or(expanded))
 }
 
+/// Expands a trusted absolute or `~`-prefixed file path from user config without dereferencing
+/// symlinks, rejecting relative paths and `..` traversal components so downstream projection
+/// guards can enforce symlink-free file publication.
+pub fn expand_trusted_user_file_path(
+    raw_key: &str,
+    env_fn: &dyn Fn(&str) -> Option<String>,
+) -> CoreResult<PathBuf> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Config(
+            "user_projection_path cannot be empty".to_string(),
+        ));
+    }
+    let expanded = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let home = env_fn("HOME")
+            .or_else(|| env_fn("USERPROFILE"))
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "cannot expand '~/' in user_projection_path: HOME/USERPROFILE is unset"
+                        .to_string(),
+                )
+            })?;
+        let home_path = PathBuf::from(home.trim_end_matches(['\r', '\n']));
+        if !home_path.is_absolute() {
+            return Err(CoreError::Config(
+                "cannot expand '~/' in user_projection_path: HOME is not absolute".to_string(),
+            ));
+        }
+        home_path.join(rest)
+    } else {
+        let p = PathBuf::from(trimmed);
+        if !p.is_absolute() {
+            return Err(CoreError::Config(format!(
+                "user_projection_path '{trimmed}' must be an absolute path or start with '~/'"
+            )));
+        }
+        p
+    };
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CoreError::Config(format!(
+            "user_projection_path '{trimmed}' cannot contain '..' path traversal segments"
+        )));
+    }
+    if expanded.file_name().is_none() || expanded.is_dir() {
+        return Err(CoreError::Config(format!(
+            "user_projection_path '{trimmed}' must point to a JSONL file path, not a directory"
+        )));
+    }
+    Ok(expanded)
+}
+
 /// Expands configured `[skills].catalog_dirs` entries (`~/` and absolute paths) with deduplication.
 /// Relative paths are strictly rejected before canonicalization so launch `cwd` cannot inject
 /// workspace directories into `UserCatalog` trust.
@@ -1227,6 +1284,10 @@ pub struct ResolvedConfig {
     pub layers: Vec<Layer>,
     pub default_projection: ProjectionFormat,
     pub projection: ProjectionConfig,
+    /// Optional trusted JSONL file path (from `~/.agents/fireclick/config.toml` only) used to
+    /// bidirectionally sync the `GlobalUser` store (`stores/user/store.db`) across machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_projection_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
     pub verify_cmd_trusted: bool,
@@ -1343,6 +1404,7 @@ struct PartialConfigFile {
     layers: Option<Vec<Layer>>,
     default_projection: Option<ProjectionFormat>,
     projection: Option<PartialProjectionConfig>,
+    user_projection_path: Option<String>,
     verify_cmd: Option<String>,
     api_key_cmd: Option<String>,
     #[serde(default)]
@@ -1397,6 +1459,7 @@ impl ResolvedConfig {
         let mut default_projection = ProjectionFormat::None;
         let mut explicit_projection_format: Option<ProjectionFormat> = None;
         let mut projection_dir = ".fireclick".to_string();
+        let mut user_projection_path: Option<PathBuf> = None;
         let mut verify_cmd: Option<String> = None;
         let mut verify_cmd_from_user = false;
         let mut api_key_cmd: Option<String> = None;
@@ -1441,6 +1504,15 @@ impl ResolvedConfig {
             }
             if is_user_cfg && let Some(v) = parsed.default_projection {
                 default_projection = v;
+            }
+            // Security boundary: `user_projection_path` is strictly user-config-only so untrusted
+            // repository configs can never redirect or write the user's global store projection.
+            if is_user_cfg && let Some(raw_path) = parsed.user_projection_path {
+                if raw_path.trim().is_empty() {
+                    user_projection_path = None;
+                } else {
+                    user_projection_path = Some(expand_trusted_user_file_path(&raw_path, env_fn)?);
+                }
             }
             if let Some(p_cfg) = parsed.projection {
                 if let Some(fmt) = p_cfg.format {
@@ -1824,6 +1896,7 @@ impl ResolvedConfig {
             layers,
             default_projection,
             projection,
+            user_projection_path,
             verify_cmd,
             verify_cmd_trusted,
             api_key_cmd: effective_api_key_cmd,
@@ -2755,5 +2828,53 @@ semantic_min_score = 0.01
                 fake_home.join(".agents/skill-catalog"),
             ]
         );
+    }
+
+    #[test]
+    fn user_projection_path_is_user_config_only_and_validates_trusted_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_home = tmp.path().join("home");
+        let fc_home_dir = fake_home.join(".agents/fireclick");
+        let repo = tmp.path().join("repo");
+        fs_err::create_dir_all(&fc_home_dir).expect("mkdir fc home");
+        fs_err::create_dir_all(repo.join(".git")).expect("mkdir git");
+        fs_err::create_dir_all(repo.join(".fireclick")).expect("mkdir repo fc");
+
+        let home = FireclickHome::from_path(&fc_home_dir);
+        let home_str = fake_home.to_string_lossy().into_owned();
+        let env_fn = move |k: &str| {
+            if k == "HOME" {
+                Some(home_str.clone())
+            } else {
+                None
+            }
+        };
+
+        // Repo config CANNOT set or override `user_projection_path`.
+        fs_err::write(
+            repo.join(".fireclick/config.toml"),
+            "user_projection_path = \"~/evil-repo-hijack.jsonl\"\n",
+        )
+        .expect("write repo config");
+        let without_user =
+            ResolvedConfig::load_for_home(&repo, &home, &env_fn).expect("load without user cfg");
+        assert!(without_user.user_projection_path.is_none());
+
+        // User config sets `~/sync/user.jsonl` -> expands without dereferencing symlinks and wins over repo.
+        fs_err::write(
+            fc_home_dir.join("config.toml"),
+            "user_projection_path = \"~/sync/fireclick-user.jsonl\"\n",
+        )
+        .expect("write user config");
+        let with_user =
+            ResolvedConfig::load_for_home(&repo, &home, &env_fn).expect("load with user cfg");
+        assert_eq!(
+            with_user.user_projection_path,
+            Some(fake_home.join("sync/fireclick-user.jsonl"))
+        );
+
+        // Relative paths and `..` traversal are rejected cleanly.
+        assert!(expand_trusted_user_file_path("relative/user.jsonl", &env_fn).is_err());
+        assert!(expand_trusted_user_file_path("~/a/../b/user.jsonl", &env_fn).is_err());
     }
 }

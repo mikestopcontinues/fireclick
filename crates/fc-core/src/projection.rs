@@ -1712,6 +1712,69 @@ enum JsonlWriteGuard<'a> {
 }
 
 /// Clobber-proof concurrent peer export: if `path` changed on disk since this destination's last
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonlScopeMode {
+    ProjectOnly,
+    UserOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserJsonlSyncReport {
+    pub path: String,
+    pub imported: JsonlSyncReport,
+    pub exported: JsonlExportReport,
+    pub file_changed: bool,
+}
+
+/// Atomically reconciles a `GlobalUser` store (`stores/user/store.db`) with an explicit JSONL
+/// file (`ScopeKind::User` entries only, zero tasks). Imports newer or cleanly-merged records
+/// first, then atomically exports the merged sorted `ScopeKind::User` entries guarded against the
+/// exact imported preimage SHA-256 (skipping disk rewrites when bytes are already identical).
+pub fn merge_and_export_user_jsonl(
+    store: &KnowledgeStore,
+    path: &Path,
+) -> CoreResult<UserJsonlSyncReport> {
+    let imported = sync_from_jsonl_with_mode(store, path, JsonlScopeMode::UserOnly)?;
+    let (exported, file_changed) = export_jsonl_with_preimage_and_mode(
+        store,
+        path,
+        JsonlWriteGuard::Guarded(imported.sha256.as_deref()),
+        JsonlScopeMode::UserOnly,
+        true,
+    )?;
+    Ok(UserJsonlSyncReport {
+        path: path.display().to_string(),
+        imported,
+        exported,
+        file_changed,
+    })
+}
+
+/// Exports all `ScopeKind::User` entries (active, superseded, and withdrawn) from `store` to
+/// `path` atomically, sorted deterministically by `(record_kind_order, id)`.
+pub fn export_user_jsonl(store: &KnowledgeStore, path: &Path) -> CoreResult<JsonlExportReport> {
+    export_jsonl_with_preimage_and_mode(
+        store,
+        path,
+        JsonlWriteGuard::Unguarded,
+        JsonlScopeMode::UserOnly,
+        false,
+    )
+    .map(|(report, _)| report)
+}
+
+/// Imports newer or cleanly-merged `ScopeKind::User` entries from `path` into `store` if `path`'s
+/// SHA-256 differs from this destination's last synced digest. Rejects any non-user entry or task.
+pub fn sync_user_from_jsonl_if_changed(
+    store: &KnowledgeStore,
+    path: &Path,
+) -> CoreResult<JsonlSyncReport> {
+    sync_from_jsonl_with_mode(store, path, JsonlScopeMode::UserOnly)
+}
+
+/// Atomically reconciles any unseen external changes in `path` before writing a merged snapshot.
+///
+/// If `path` exists and its SHA-256 differs from this destination's
 /// synced digest, merges any missing or non-older (`file.updated_at >= db.updated_at`) records
 /// into `store` inside one transaction before publishing the combined sorted `entries.jsonl`
 /// guarded against the EXACT SHA-256 actually imported by `sync_from_jsonl_if_changed` (R6-H3).
@@ -1797,17 +1860,46 @@ fn export_jsonl_with_preimage(
     path: &Path,
     write_guard: JsonlWriteGuard<'_>,
 ) -> CoreResult<JsonlExportReport> {
+    export_jsonl_with_preimage_and_mode(
+        store,
+        path,
+        write_guard,
+        JsonlScopeMode::ProjectOnly,
+        false,
+    )
+    .map(|(report, _)| report)
+}
+
+fn export_jsonl_with_preimage_and_mode(
+    store: &KnowledgeStore,
+    path: &Path,
+    write_guard: JsonlWriteGuard<'_>,
+    mode: JsonlScopeMode,
+    skip_write_if_unchanged: bool,
+) -> CoreResult<(JsonlExportReport, bool)> {
     ensure_no_symlink_ancestors_or_target(path)?;
-    let entries: Vec<Entry> = store
-        .list_all_entries()?
-        .into_iter()
-        .filter(|e| e.scope.kind != ScopeKind::User)
-        .collect();
-    let tasks: Vec<TaskRecord> = store
-        .list_all_tasks()?
-        .into_iter()
-        .filter(|t| t.scope.kind != ScopeKind::User)
-        .collect();
+    let (entries, tasks): (Vec<Entry>, Vec<TaskRecord>) = match mode {
+        JsonlScopeMode::ProjectOnly => (
+            store
+                .list_all_entries()?
+                .into_iter()
+                .filter(|e| e.scope.kind != ScopeKind::User)
+                .collect(),
+            store
+                .list_all_tasks()?
+                .into_iter()
+                .filter(|t| t.scope.kind != ScopeKind::User)
+                .collect(),
+        ),
+        JsonlScopeMode::UserOnly => (
+            store
+                .list_all_entries()?
+                .into_iter()
+                .filter(|e| e.scope.kind == ScopeKind::User)
+                .collect(),
+            Vec::new(),
+        ),
+    };
 
     let entries_written = entries.len();
     let tasks_written = tasks.len();
@@ -1837,16 +1929,24 @@ fn export_jsonl_with_preimage(
         payload.push(b'\n');
     }
 
-    match write_guard {
-        JsonlWriteGuard::Guarded(preimage) => {
-            publish_guarded_file(path, preimage, &payload, &path.display().to_string())?;
-        }
-        JsonlWriteGuard::Unguarded => {
-            write_atomic_bytes(path, &payload)?;
-        }
-    }
-
     let sha256 = sha256_hex(&payload);
+    let already_identical = skip_write_if_unchanged
+        && matches!(write_guard, JsonlWriteGuard::Guarded(Some(prev)) if prev == sha256);
+
+    let file_changed = if already_identical {
+        false
+    } else {
+        match write_guard {
+            JsonlWriteGuard::Guarded(preimage) => {
+                publish_guarded_file(path, preimage, &payload, &path.display().to_string())?;
+            }
+            JsonlWriteGuard::Unguarded => {
+                write_atomic_bytes(path, &payload)?;
+            }
+        }
+        true
+    };
+
     let dest_key = jsonl_digest_meta_key(path);
     let base_key = jsonl_baseline_meta_key(path);
     let baseline_json = serde_json::to_string(&baseline)?;
@@ -1855,11 +1955,14 @@ fn export_jsonl_with_preimage(
     store.set_meta(&base_key, &baseline_json)?;
     tx.commit()?;
 
-    Ok(JsonlExportReport {
-        entries_written,
-        tasks_written,
-        sha256,
-    })
+    Ok((
+        JsonlExportReport {
+            entries_written,
+            tasks_written,
+            sha256,
+        },
+        file_changed,
+    ))
 }
 
 /// If `path` exists and its SHA-256 differs from this destination's synced digest, idempotently
@@ -1869,6 +1972,14 @@ fn export_jsonl_with_preimage(
 pub fn sync_from_jsonl_if_changed(
     store: &KnowledgeStore,
     path: &Path,
+) -> CoreResult<JsonlSyncReport> {
+    sync_from_jsonl_with_mode(store, path, JsonlScopeMode::ProjectOnly)
+}
+
+fn sync_from_jsonl_with_mode(
+    store: &KnowledgeStore,
+    path: &Path,
+    mode: JsonlScopeMode,
 ) -> CoreResult<JsonlSyncReport> {
     ensure_no_symlink_ancestors_or_target(path)?;
     if !path.is_file() {
@@ -1909,10 +2020,38 @@ pub fn sync_from_jsonl_if_changed(
         let rec: JsonlRecord = serde_json::from_str(trimmed).map_err(|e| {
             CoreError::InvalidArgument(format!("invalid JSONL record at line {}: {e}", idx + 1))
         })?;
-        match rec {
-            JsonlRecord::Entry(e) if e.scope.kind != ScopeKind::User => parsed_entries.push(e),
-            JsonlRecord::Task(t) if t.scope.kind != ScopeKind::User => parsed_tasks.push(t),
-            JsonlRecord::Entry(_) | JsonlRecord::Task(_) => {}
+        match (mode, rec) {
+            (JsonlScopeMode::ProjectOnly, JsonlRecord::Entry(e))
+                if e.scope.kind != ScopeKind::User =>
+            {
+                parsed_entries.push(e);
+            }
+            (JsonlScopeMode::ProjectOnly, JsonlRecord::Task(t))
+                if t.scope.kind != ScopeKind::User =>
+            {
+                parsed_tasks.push(t);
+            }
+            (JsonlScopeMode::ProjectOnly, JsonlRecord::Entry(_) | JsonlRecord::Task(_)) => {}
+            (JsonlScopeMode::UserOnly, JsonlRecord::Entry(e))
+                if e.scope.kind == ScopeKind::User =>
+            {
+                parsed_entries.push(e);
+            }
+            (JsonlScopeMode::UserOnly, JsonlRecord::Entry(e)) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "user-store JSONL at line {} contains non-user entry '{}' (scope '{}'); refusing to import project data into GlobalUser store",
+                    idx + 1,
+                    e.id,
+                    e.scope.kind.as_str()
+                )));
+            }
+            (JsonlScopeMode::UserOnly, JsonlRecord::Task(t)) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "user-store JSONL at line {} contains task '{}'; GlobalUser store only syncs user-scoped entries",
+                    idx + 1,
+                    t.id
+                )));
+            }
         }
     }
 
@@ -4240,6 +4379,125 @@ mod tests {
             h2_bytes,
             "R7-H3: second concurrent edit H2 must survive byte-for-byte at reported recovery path"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn user_store_jsonl_bidirectional_merge_withdraw_conflict_and_scope_guards() -> CoreResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let shared_jsonl = tmp.path().join("fireclick-user.jsonl");
+
+        let host_a = KnowledgeStore::open(&tmp.path().join("host-a-user.db"))?;
+        let host_b = KnowledgeStore::open(&tmp.path().join("host-b-user.db"))?;
+
+        // Seed Host A with one user rule and one accidental project entry (must NOT be exported).
+        let rule_a = host_a.record_entry(crate::store::NewEntry {
+            id: Some("rule-user-a".into()),
+            scope: crate::types::ScopeRef::user(),
+            kind: crate::types::EntryKind::Rule,
+            authority: crate::types::Authority::HumanStated,
+            title: "Always run tests before push".into(),
+            body: "Run workspace checks before pushing to remote.".into(),
+            source_quote: Some("Always run tests before push".into()),
+            rule_effect: crate::types::RuleEffect::Guide,
+            always_include: true,
+            tags: vec!["workflow".into()],
+            anchors: vec![],
+            links: vec![],
+            open_decision: false,
+        })?;
+        let _ignored_project = host_a.record_entry(crate::store::NewEntry {
+            id: Some("fact-project-leak".into()),
+            scope: crate::types::ScopeRef::project("some-repo"),
+            kind: crate::types::EntryKind::Fact,
+            authority: crate::types::Authority::AgentObserved,
+            title: "Repo-only fact".into(),
+            body: "Must never export into user JSONL.".into(),
+            source_quote: None,
+            rule_effect: crate::types::RuleEffect::Guide,
+            always_include: false,
+            tags: vec![],
+            anchors: vec![],
+            links: vec![],
+            open_decision: false,
+        })?;
+
+        // 1. Host A exports -> file created with only `rule-user-a`.
+        let rep_a1 = merge_and_export_user_jsonl(&host_a, &shared_jsonl)?;
+        assert!(rep_a1.file_changed);
+        assert_eq!(rep_a1.exported.entries_written, 1);
+        assert_eq!(rep_a1.exported.tasks_written, 0);
+        let raw_a1 = fs::read_to_string(&shared_jsonl)?;
+        assert!(raw_a1.contains("rule-user-a"));
+        assert!(!raw_a1.contains("fact-project-leak"));
+
+        // 2. Immediate re-sync on Host A is a zero-churn no-op (`file_changed == false`).
+        let rep_a2 = merge_and_export_user_jsonl(&host_a, &shared_jsonl)?;
+        assert!(!rep_a2.file_changed);
+        assert!(!rep_a2.imported.changed);
+
+        // 3. Host B records a disjoint user decision, then syncs with shared JSONL -> both converge.
+        let _dec_b = host_b.record_entry(crate::store::NewEntry {
+            id: Some("decision-user-b".into()),
+            scope: crate::types::ScopeRef::user(),
+            kind: crate::types::EntryKind::Decision,
+            authority: crate::types::Authority::HumanDecided,
+            title: "Use metric units".into(),
+            body: "Default to SI metric units in engineering contexts.".into(),
+            source_quote: Some("Use metric units".into()),
+            rule_effect: crate::types::RuleEffect::Guide,
+            always_include: true,
+            tags: vec!["prefs".into()],
+            anchors: vec![],
+            links: vec![],
+            open_decision: false,
+        })?;
+        let rep_b1 = merge_and_export_user_jsonl(&host_b, &shared_jsonl)?;
+        assert!(rep_b1.imported.changed);
+        assert_eq!(rep_b1.imported.entries_upserted, 1);
+        assert!(rep_b1.file_changed);
+        assert_eq!(rep_b1.exported.entries_written, 2);
+        assert!(host_b.get_entry(&rule_a.id)?.is_some());
+
+        // 4. Host A pulls merged JSONL -> receives `decision-user-b` without rewriting identical bytes.
+        let rep_a3 = merge_and_export_user_jsonl(&host_a, &shared_jsonl)?;
+        assert!(rep_a3.imported.changed);
+        assert_eq!(rep_a3.imported.entries_upserted, 1);
+        assert!(!rep_a3.file_changed);
+        assert!(host_a.get_entry("decision-user-b")?.is_some());
+
+        // 5. Host A withdraws `rule-user-a` -> propagates to Host B as withdrawn (no resurrection).
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = host_a.withdraw_entry(&rule_a.id)?;
+        let rep_a4 = merge_and_export_user_jsonl(&host_a, &shared_jsonl)?;
+        assert!(rep_a4.file_changed);
+        let rep_b2 = merge_and_export_user_jsonl(&host_b, &shared_jsonl)?;
+        assert!(rep_b2.imported.changed);
+        assert_eq!(
+            host_b
+                .get_entry(&rule_a.id)?
+                .expect("withdrawn entry remains present")
+                .status,
+            EntryStatus::Withdrawn
+        );
+
+        // 6. Reject project-scoped records & tasks in user-store JSONL.
+        let bad_proj_jsonl = tmp.path().join("bad-project.jsonl");
+        let _ = export_jsonl(&host_a, &bad_proj_jsonl)?;
+        let err_proj = sync_user_from_jsonl_if_changed(&host_b, &bad_proj_jsonl)
+            .expect_err("must reject project-scoped records in user JSONL");
+        assert!(err_proj.to_string().contains("non-user entry"));
+
+        // 7. Reject symlink at user JSONL destination.
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("link-user.jsonl");
+            std::os::unix::fs::symlink(&shared_jsonl, &link_path)?;
+            let err_link = merge_and_export_user_jsonl(&host_a, &link_path)
+                .expect_err("must reject symlink target");
+            assert!(err_link.to_string().contains("symlink"));
+        }
 
         Ok(())
     }

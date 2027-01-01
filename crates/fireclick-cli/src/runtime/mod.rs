@@ -1059,8 +1059,11 @@ impl AppRuntime {
         if self.defer_projection_sync {
             return Ok(None);
         }
+        if self.config.workspace.is_global_user() {
+            return self.sync_user_projection_after_write(&self.store);
+        }
         self.refresh_project_registry();
-        if !self.config.projection.is_enabled() || self.config.workspace.is_global_user() {
+        if !self.config.projection.is_enabled() {
             return Ok(None);
         }
         let proj = projection_for_config(&self.config.projection);
@@ -1075,6 +1078,113 @@ impl AppRuntime {
                 Err(cli_err)
             }
         }
+    }
+
+    /// Exports `GlobalUser` entries to the configured `user_projection_path` (when set in user
+    /// config and its parent directory exists) without touching any workspace `.fireclick/` dir.
+    pub fn sync_user_projection_after_write(
+        &self,
+        user_store: &KnowledgeStore,
+    ) -> Result<Option<ProjectionExportReport>, CliError> {
+        if self.defer_projection_sync || self.suppress_global_memory {
+            return Ok(None);
+        }
+        let Some(target) = self.config.user_projection_path.as_deref() else {
+            return Ok(None);
+        };
+        if !target.parent().is_some_and(Path::is_dir) {
+            return Ok(None);
+        }
+        let rep = fc_core::merge_and_export_user_jsonl(user_store, target)?;
+        Ok(Some(ProjectionExportReport {
+            format: fc_core::ProjectionFormat::Jsonl,
+            dir: rep.path,
+            entries_written: rep.exported.entries_written,
+            tasks_written: 0,
+            files_pruned: 0,
+            sha256: Some(rep.exported.sha256),
+        }))
+    }
+
+    /// Runs post-commit user-store projection export without rolling back a committed SQLite
+    /// write. Returns an actionable warning string only when export fails.
+    pub fn sync_user_projection_committed_warning(
+        &self,
+        user_store: &KnowledgeStore,
+    ) -> Option<String> {
+        match self.sync_user_projection_after_write(user_store) {
+            Ok(_) => None,
+            Err(err) => Some(format!(
+                "[fc_user_projection_pending] GlobalUser SQLite write committed, but user_projection_path export is pending ({err}); run `fireclick sync --scope user` to reconcile."
+            )),
+        }
+    }
+
+    /// Bidirectionally syncs `~/.agents/fireclick/stores/user/store.db` against an explicit
+    /// JSONL file path (`explicit_file`) or the user config's `user_projection_path`.
+    pub fn sync_user_projection_command(
+        &mut self,
+        explicit_file: Option<&Path>,
+        allow_download: bool,
+    ) -> Result<Value, CliError> {
+        if self.suppress_global_memory && !self.config.workspace.is_global_user() {
+            return Err(CliError::Usage(
+                "[fc_authz] GlobalUser store sync is disabled in single-workspace mode".into(),
+            ));
+        }
+
+        let target = if let Some(raw) = explicit_file {
+            if raw
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(CliError::Usage(format!(
+                    "user projection file '{}' cannot contain '..' traversal segments",
+                    raw.display()
+                )));
+            }
+            if raw.file_name().is_none() || raw.is_dir() {
+                return Err(CliError::Usage(format!(
+                    "user projection file '{}' must point to a JSONL file, not a directory",
+                    raw.display()
+                )));
+            }
+            raw.to_path_buf()
+        } else if let Some(ref configured) = self.config.user_projection_path {
+            configured.clone()
+        } else {
+            return Err(CliError::Usage(
+                "no user projection path configured; pass `--file <path>` or set `user_projection_path` in ~/.agents/fireclick/config.toml"
+                    .into(),
+            ));
+        };
+
+        let owned_user_store;
+        let user_store = if self.config.workspace.is_global_user() {
+            &self.store
+        } else {
+            owned_user_store = self.open_user_store_rw()?;
+            &owned_user_store
+        };
+
+        let report = fc_core::merge_and_export_user_jsonl(user_store, &target)?;
+        let embedded = if report.imported.entries_upserted > 0 {
+            self.ensure_missing_embeddings_in_store(user_store, allow_download)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        Ok(json!({
+            "scope": "user",
+            "format": "jsonl",
+            "path": report.path,
+            "changed": report.imported.changed || report.file_changed,
+            "file_changed": report.file_changed,
+            "imported": report.imported,
+            "exported": report.exported,
+            "embedded": embedded,
+        }))
     }
 
     /// Runs post-commit workspace projection export without disguising an already-committed SQLite
@@ -2096,6 +2206,31 @@ impl AppRuntime {
             return Ok(0);
         };
         self.index_missing_with_embedder(embedder.as_ref())
+    }
+
+    pub fn ensure_missing_embeddings_in_store(
+        &self,
+        store: &KnowledgeStore,
+        allow_download: bool,
+    ) -> Result<usize, CliError> {
+        let Some(embedder) = self.resolve_embedder(allow_download) else {
+            return Ok(0);
+        };
+        let model_id = embedder.model_id().to_string();
+        let _ = store.set_active_embed_model(&model_id)?;
+        let missing = store.entries_missing_embeddings(&model_id)?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let texts: Vec<String> = missing.iter().map(format_entry_for_embedding).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let vectors = embedder.embed_batch(&refs)?;
+        let mut indexed = 0usize;
+        for (entry, vec) in missing.iter().zip(vectors.iter()) {
+            let _ = store.upsert_embedding(&entry.id, &model_id, vec)?;
+            indexed += 1;
+        }
+        Ok(indexed)
     }
 
     pub(super) fn index_missing_with_embedder(

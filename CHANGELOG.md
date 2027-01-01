@@ -2,6 +2,14 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.14.0]
+
+### Added
+- **Opt-In Global User Store JSONL Sync (`fc-core::{config,projection}`, `fireclick sync --scope user`):**
+  - Added user-config-only `user_projection_path` setting in `~/.agents/fireclick/config.toml` (`fireclick config set user_projection_path <path>`, strictly ignored in repository configs and validated against relative/`..` traversal without dereferencing symlinks) to support cross-machine Git/dotfile synchronization of `stores/user/store.db` while preserving `<10 µs` local read-only SQLite reads on hooks and briefs.
+  - Extended `fc-core::projection` with `merge_and_export_user_jsonl`, `sync_user_from_jsonl_if_changed`, and `export_user_jsonl`, reusing the existing guarded 3-way JSONL merge/baseline engine strictly for `ScopeKind::User` entries (propagating withdrawals/supersessions losslessly, rejecting project-scoped entries, tasks, and symlinks, and skipping disk rewrites when bytes are unchanged).
+  - Added `fireclick sync --scope user [--file <path>]` (and `fireclick kb sync --scope user [--file <path>]`) with automatic missing-embedding refresh on import, plus non-fatal post-commit write-through on global `record`/`supersede`/`withdraw` mutations when `user_projection_path` is configured.
+
 ## [0.13.3]
 
 ### Fixed

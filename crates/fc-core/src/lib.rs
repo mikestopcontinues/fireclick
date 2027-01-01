@@ -29,13 +29,14 @@ pub use config::{
     KEYCHAIN_SERVICE, LensConfig, LlmConfig, LlmMode, MemoryScopeConfig, ModelRoutingConfig,
     PortfolioConfig, ProjectionConfig, ProjectionFormat, ResolvedConfig, ResolvedSecret,
     SecretSource, SkillsConfig, WorkspaceKind, WorkspaceMountConfig, WorkspaceResolution,
-    expand_mount_roots, expand_skill_catalog_dirs, glob_matches_case_insensitive,
-    is_path_owned_by_workspace, is_repo_remote_url_trusted, is_verified_linked_worktree_of,
-    load_expanded_mount_roots, normalize_remote_base_url, paths_overlap_dir,
-    resolve_physical_workspace_root_fast, resolve_secret, resolve_secret_with_options,
-    resolve_verified_git_worktree_common_dir, sanitize_docs_dir_prefix, sanitize_docs_rel_path,
-    sanitize_projection_dir_prefix, sanitize_slug, short_sha256_hex, store_file_secret,
-    store_keychain_secret, store_secret_with_options,
+    expand_mount_roots, expand_skill_catalog_dirs, expand_trusted_user_file_path,
+    glob_matches_case_insensitive, is_path_owned_by_workspace, is_repo_remote_url_trusted,
+    is_verified_linked_worktree_of, load_expanded_mount_roots, normalize_remote_base_url,
+    paths_overlap_dir, resolve_physical_workspace_root_fast, resolve_secret,
+    resolve_secret_with_options, resolve_verified_git_worktree_common_dir,
+    sanitize_docs_dir_prefix, sanitize_docs_rel_path, sanitize_projection_dir_prefix,
+    sanitize_slug, short_sha256_hex, store_file_secret, store_keychain_secret,
+    store_secret_with_options,
 };
 pub use contracts::{
     ContractFieldKind, ContractFieldSpec, WORKER_OUTPUT_CONTRACT_SCHEMA_VERSION,
@@ -58,8 +59,9 @@ pub use import_claude::{
 pub use projection::{
     JsonlExportReport, JsonlProjection, JsonlRecord, JsonlSyncReport, META_LAST_JSONL_SHA256,
     META_LAST_MD_PROJECTION_SHA256, MarkdownProjection, NoopProjection, ProjectionAdapter,
-    ProjectionExportReport, ProjectionImportReport, ProjectionSyncReport, export_jsonl,
-    merge_and_export_jsonl, projection_for_config, sync_from_jsonl_if_changed,
+    ProjectionExportReport, ProjectionImportReport, ProjectionSyncReport, UserJsonlSyncReport,
+    export_jsonl, export_user_jsonl, merge_and_export_jsonl, merge_and_export_user_jsonl,
+    projection_for_config, sync_from_jsonl_if_changed, sync_user_from_jsonl_if_changed,
 };
 pub use redact::{redact_secrets, redact_secrets_cow};
 pub use registry::{

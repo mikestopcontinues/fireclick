@@ -168,8 +168,14 @@ enum Commands {
     /// Start the remote Streamable HTTP (`/mcp`) and Space Adapter (`/v1/space`) OAuth 2.1 daemon.
     Serve(ServeArgs),
 
-    /// Synchronize the workspace's configured projection (`jsonl` or `markdown`) with SQLite (bidirectional human-edit import + atomic export).
+    /// Synchronize the workspace's configured projection (`jsonl` or `markdown`) with SQLite (bidirectional human-edit import + atomic export), or sync the global user store (`--scope user`).
     Sync {
+        /// Scope to sync: `project` (default workspace projection) or `user` (`~/.agents/fireclick/stores/user` JSONL projection).
+        #[arg(long, default_value = "project")]
+        scope: String,
+        /// Explicit JSONL file path for `--scope user` (overrides `user_projection_path` in `~/.agents/fireclick/config.toml`).
+        #[arg(long)]
+        file: Option<PathBuf>,
         /// Download local embedding model weights if missing while embedding newly imported entries.
         #[arg(long)]
         pull_models: bool,
@@ -327,8 +333,15 @@ enum KbCommand {
     },
     /// Consolidate near-duplicate agent entries and flag contradictions (never modifies human_decided entries).
     Consolidate,
-    /// Synchronize the workspace's configured projection (`jsonl` or `markdown`) with SQLite.
-    Sync,
+    /// Synchronize the workspace's configured projection (`jsonl` or `markdown`) with SQLite, or sync the global user store (`--scope user`).
+    Sync {
+        /// Scope to sync: `project` (default) or `user` (`~/.agents/fireclick/stores/user` JSONL projection).
+        #[arg(long, default_value = "project")]
+        scope: String,
+        /// Explicit JSONL file path for `--scope user` (overrides `user_projection_path` in `~/.agents/fireclick/config.toml`).
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Export all entries and tasks to JSONL at `.fireclick/entries.jsonl` (or an explicit path).
     Export { path: Option<PathBuf> },
     /// Slice an `#anchor` section from a clean-room reference playbook (e.g. `empirical-analysis#false-zeros`).
@@ -1437,6 +1450,79 @@ fn present_skill_out(out: &SkillOut, as_json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+fn run_sync_command(
+    raw_scope: &str,
+    explicit_file: Option<&Path>,
+    pull_models: bool,
+    explicit_cwd: Option<&Path>,
+    overrides: &BackendSelectionOverrides,
+    as_json: bool,
+) -> Result<(), CliError> {
+    match raw_scope.trim().to_ascii_lowercase().as_str() {
+        "project" => {
+            if explicit_file.is_some() {
+                return Err(CliError::Usage(
+                    "`--file` is only supported with `--scope user`".into(),
+                ));
+            }
+            execute_and_present(
+                explicit_cwd,
+                overrides,
+                as_json,
+                SkillOp::Sync { pull_models },
+            )
+        }
+        "user" | "global" => {
+            ensure_local_backend("sync --scope user", explicit_cwd, overrides)?;
+            let cwd = resolve_effective_cwd(explicit_cwd, None);
+            let resolved_file = match explicit_file {
+                Some(p) => {
+                    let s = p.to_string_lossy();
+                    if s.starts_with("~/") || s.starts_with("~\\") {
+                        Some(fc_core::expand_trusted_user_file_path(&s, &|k| {
+                            std::env::var(k).ok()
+                        })?)
+                    } else if p.is_absolute() {
+                        Some(p.to_path_buf())
+                    } else {
+                        Some(cwd.join(p))
+                    }
+                }
+                None => None,
+            };
+            let mut rt = AppRuntime::open(&cwd)?;
+            let val = rt.sync_user_projection_command(resolved_file.as_deref(), pull_models)?;
+            if as_json {
+                print_json(&val)?;
+            } else {
+                let path = val
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unknown>");
+                let imported = val
+                    .pointer("/imported/entries_upserted")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let exported = val
+                    .pointer("/exported/entries_written")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let file_changed = val
+                    .get("file_changed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                println!(
+                    "Synced global user store with {path} (imported {imported}, exported {exported}, file_changed={file_changed})"
+                );
+            }
+            Ok(())
+        }
+        other => Err(CliError::Usage(format!(
+            "invalid --scope '{other}' (expected 'project' or 'user')"
+        ))),
+    }
+}
+
 fn run_command(
     cmd: Commands,
     explicit_cwd: Option<&Path>,
@@ -1459,11 +1545,17 @@ fn run_command(
         }
         Commands::Mcp => run_mcp_stdio_with_overrides(explicit_cwd, overrides),
         Commands::Serve(serve_args) => run_serve_command(explicit_cwd, &serve_args),
-        Commands::Sync { pull_models } => execute_and_present(
+        Commands::Sync {
+            scope,
+            file,
+            pull_models,
+        } => run_sync_command(
+            &scope,
+            file.as_deref(),
+            pull_models,
             explicit_cwd,
             overrides,
             as_json,
-            SkillOp::Sync { pull_models },
         ),
         Commands::Docs(docs_cmd) => run_docs_command(docs_cmd, explicit_cwd, overrides, as_json),
         Commands::Skills { command } => {
@@ -1937,11 +2029,13 @@ fn run_kb_command(
             }
             Ok(())
         }
-        KbCommand::Sync => execute_and_present(
+        KbCommand::Sync { scope, file } => run_sync_command(
+            &scope,
+            file.as_deref(),
+            false,
             explicit_cwd,
             overrides,
             as_json,
-            SkillOp::Sync { pull_models: false },
         ),
         KbCommand::Export { path } => {
             ensure_local_backend("kb export", explicit_cwd, overrides)?;
@@ -2491,6 +2585,13 @@ fn run_config_command(
             } else {
                 rt.config.workspace.user_config_path.clone()
             };
+
+            if (local || repo) && key.trim() == "user_projection_path" {
+                return Err(CliError::Usage(
+                    "`user_projection_path` is a user-only setting; set it in ~/.agents/fireclick/config.toml without --repo/--local"
+                        .into(),
+                ));
+            }
 
             set_config_key_in_toml(&target_path, &key, &value)?;
 
@@ -3471,6 +3572,19 @@ fn set_config_key_in_toml(path: &Path, raw_key: &str, raw_val: &str) -> Result<(
                 canonical_key.to_string(),
                 toml::Value::String(raw_val.to_string()),
             );
+        }
+        "user_projection_path" => {
+            let trimmed = raw_val.trim();
+            if trimmed.is_empty() {
+                root.remove("user_projection_path");
+            } else {
+                let _ =
+                    fc_core::expand_trusted_user_file_path(trimmed, &|k| std::env::var(k).ok())?;
+                root.insert(
+                    "user_projection_path".to_string(),
+                    toml::Value::String(trimmed.to_string()),
+                );
+            }
         }
         "backend.mode" => {
             let m = BackendMode::parse(raw_val).ok_or_else(|| {

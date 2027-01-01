@@ -1013,7 +1013,8 @@ fn execute_local_op_inner(
                 let user_store = runtime.open_user_store_rw()?;
                 let entry = user_store.record_entry_for_caller(new_entry, is_agent)?;
                 let _ = runtime.embed_entry_in_store(&user_store, &entry);
-                (entry, None)
+                let proj_warn = runtime.sync_user_projection_committed_warning(&user_store);
+                (entry, proj_warn)
             } else {
                 let entry = runtime.store.record_entry_for_caller(new_entry, is_agent)?;
                 let _ = runtime.embed_single_entry(&entry);
@@ -1433,7 +1434,8 @@ fn execute_local_op_inner(
                     authorized_ver,
                 )?;
                 let _ = runtime.embed_entry_in_store(&user_store, &entry);
-                (entry, None)
+                let proj_warn = runtime.sync_user_projection_committed_warning(&user_store);
+                (entry, proj_warn)
             } else {
                 runtime.supersede_command_for_caller(
                     &target_id,
@@ -1525,10 +1527,9 @@ fn execute_local_op_inner(
                     ));
                 }
                 let user_store = runtime.open_user_store_rw()?;
-                (
-                    user_store.withdraw_entry_for_caller(&id, is_agent, authorized_ver)?,
-                    None,
-                )
+                let entry = user_store.withdraw_entry_for_caller(&id, is_agent, authorized_ver)?;
+                let proj_warn = runtime.sync_user_projection_committed_warning(&user_store);
+                (entry, proj_warn)
             } else {
                 runtime.withdraw_command_for_caller(&id, is_agent, authorized_ver)?
             };
