@@ -35,6 +35,10 @@ impl Drop for TempFileGuard {
         }
     }
 }
+use crate::util::{
+    encode_hex_lower, sha256_hex_bytes as sha256_hex, split_yaml_frontmatter,
+    truncate_chars_ellipsis as truncate_chars,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -2513,13 +2517,7 @@ fn compute_markdown_entries_dir_sha256(entries_dir: &Path) -> CoreResult<String>
         hasher.update(&bytes);
         hasher.update([0xffu8]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
+    Ok(encode_hex_lower(&hasher.finalize()))
 }
 
 struct ProjectedEntryFrontmatter {
@@ -2553,13 +2551,7 @@ fn projected_content_sha256(title: &str, body: &str) -> String {
     hasher.update(title.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(norm_body.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    encode_hex_lower(&hasher.finalize())
 }
 
 fn format_projected_entry_markdown(entry: &Entry) -> String {
@@ -2647,48 +2639,6 @@ fn parse_projected_entry_frontmatter(raw: &str) -> Option<ProjectedEntryFrontmat
         h1_title,
         prose_body: normalize_projected_body(&body_lines.join("\n")),
     })
-}
-
-fn split_yaml_frontmatter(raw: &str) -> (Option<&str>, &str) {
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let after_open = if let Some(rest) = stripped.strip_prefix("---\n") {
-        rest
-    } else if let Some(rest) = stripped.strip_prefix("---\r\n") {
-        rest
-    } else {
-        return (None, stripped);
-    };
-
-    if let Some(idx) = after_open.find("\n---\n") {
-        return (Some(&after_open[..idx]), &after_open[idx + 5..]);
-    }
-    if let Some(idx) = after_open.find("\n---\r\n") {
-        return (Some(&after_open[..idx]), &after_open[idx + 6..]);
-    }
-    (None, stripped)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let slice = match s.char_indices().nth(max_chars.saturating_sub(1)) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
-    };
-    format!("{slice}…")
 }
 
 #[cfg(test)]

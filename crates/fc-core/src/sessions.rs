@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::db::{DbConn as Connection, DbResult, DbRow, OptionalRowExt as _};
 use crate::fc_params as params;
+use crate::util::sha256_hex_bytes as sha256_hex;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
 use crate::redact::redact_secrets;
@@ -2982,18 +2982,6 @@ fn gzip_decompress(gz: &[u8]) -> CoreResult<String> {
     let mut out = String::new();
     decoder.read_to_string(&mut out)?;
     Ok(out)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
 }
 
 struct TranscriptDelta {
