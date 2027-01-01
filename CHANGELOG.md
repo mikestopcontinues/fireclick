@@ -2,6 +2,32 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.13.2]
+
+### Architecture & Maintainability
+- **Acyclic Monolith Decomposition (`crates/fc-core/src/{util.rs,store/}`, `crates/fireclick-cli/src/{hooks/,runtime/,model_routing/,update/}`):**
+  - Consolidated duplicated `sha256_hex*`, `short_sha256_hex`, `encode_hex_lower`, `truncate_chars*`, and `split_yaml_frontmatter` helpers across 7 `fc-core` modules into `crates/fc-core/src/util.rs` (fixing `max_chars == 0` ellipsis bounds and mixed-line-ending / empty YAML frontmatter delimiters).
+  - Decomposed the five largest Rust monoliths into focused, strictly acyclic submodules with zero public API breaks:
+    - `crates/fc-core/src/store.rs` (19.9k LOC) → `store/{mod,schema,entries,auth,drift,retrieval,brief,validation,tests}.rs`
+    - `crates/fireclick-cli/src/hooks.rs` (24.4k LOC) → `hooks/{mod,compaction_spool,remote_bridge,guardrails,capture,stop_worker,tests}.rs`
+    - `crates/fireclick-cli/src/runtime.rs` (14.5k LOC) → `runtime/{mod,feature_flags,briefing,validation_nlp,tasks_ops,tests}.rs`
+    - `crates/fireclick-cli/src/model_routing.rs` (13.7k LOC) → `model_routing/{mod,policy,provider_health,failure_detect,model_key,catalog,recommend,commands,tests}.rs`
+    - `crates/fireclick-cli/src/update.rs` (3.4k LOC) → `update/{mod,archive,harness,mcp_recycle,tests}.rs`
+  - Pruned 6 dead/always-on `exp_*` experiment flags (`exp_decision_dag_roles_enabled`, `exp_p5_orient_batch_enabled`, `exp_w11_peer_presence_enabled`, `exp_w12_stop_decision_capture_enabled`, `exp_w12_correction_gate_enabled`, `exp_w13_subagent_route_hook_enabled`) while preserving every active eval and ablation switch.
+- **Single-Source Plugin Assets & Model-Key Deduplication (`plugins/shared/model-keys.ts`, `plugins/{pi,pi-roam}/model-keys.ts`, `scripts/release.ts`):**
+  - Deduplicated ~500 lines of mirrored model-key normalization, Bedrock/Vertex stripping, OpenRouter exclusion, and family inference between `plugins/pi/index.ts` and `plugins/pi-roam/core.ts` into canonical `plugins/shared/model-keys.ts`, synced byte-identically into standalone `plugins/pi/model-keys.ts` and `plugins/pi-roam/model-keys.ts` (preserving zero runtime dependencies and standalone plugin staging).
+  - Added fail-closed `node scripts/release.ts --sync [--dry-run] [--json]` with up-front canonical inventory validation, `lstatSync` symlink refusal, empty-`skills/` protection, atomic temp-file + `renameSync` writes, conflicting-flag rejection, and unconditional `Cargo.lock` / `skills/` / `model-keys.ts` / launcher-executability verification in `--check`.
+  - Enforced required runtime plugin files (`plugins/pi/{index,model-keys}.ts` and `plugins/pi-roam/{plugin,core,model-keys,worker}.ts`) across `fireclick update` bundle validation, staged health checks, and Pi harness reconciliation.
+
+### Fixed
+- **CI Reliability, Detached Hook Workers & SQLite WAL Sidecar Restoration (`.github/workflows/{ci,release}.yml`, `crates/fireclick-cli/src/hooks/`, `evals/pi-roam-plugin.test.ts`):**
+  - Guarded `spawn_detached_stop_worker` and `spawn_detached_remote_outbox_drain` behind shared `should_spawn_detached_worker()` (`!is_subprocess_guarded() && !env_flag_truthy("FIRECLICK_NO_BG_WORKERS")`) so tests and nested subprocesses never spawn racing detached workers.
+  - Fixed intermittent `SQLITE_READONLY` replay flakes in `evals/pi-roam-plugin.test.ts` and `crates/fireclick-cli/src/hooks/tests.rs` where temporary `chmod 0o444` on `sessions.db` caused SQLite to create a `0o444` `sessions.db-shm` sidecar that was not restored; all read-only WAL tests now snapshot and restore per-file modes across `["", "-wal", "-shm"]`.
+  - Pre-built `cargo build -p fireclick-cli` and exported `FIRECLICK_BIN` ahead of parallel `node --test` runs in both `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+- **Guardrails, Unicode Budgets & Eviction Coverage (`crates/fireclick-cli/src/{hooks,runtime,model_routing,serve}`):**
+  - Unified `collect_raw_paths` onto `visit_raw_tool_paths`, added `"*** Move to:"` patch header extraction, `"cmd"` nested traversal, and `trim_start()` before JSON string parsing so `apply_patch` moves and nested payloads cannot bypass config or workspace guards.
+  - Fixed UTF-8 byte-vs-char budget mismatches in `format_turns_excerpt`, `runtime/tasks_ops.rs` (`clip_utf8_bytes` enforcing `3,072` per-file / `9,216` aggregate byte ceilings), and shared `AppRuntime::is_eligible_validation_pass` (`.chars().count()`), replaced raw prefix slicing in `model_routing/policy.rs` with UTF-8-safe `.get(..prefix.len())`, narrowed `is_friction_source_echo` paths to `crates/.../` prefixes, and extended `serve.rs` static OAuth client eviction tests to the `MAX_TOTAL_OAUTH_CLIENTS` ceiling.
+
 ## [0.13.1]
 
 ### Security & Hardening
