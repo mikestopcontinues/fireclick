@@ -2987,8 +2987,146 @@ pub(super) fn has_full_pass_fraction(lower: &str) -> bool {
     parse_pass_fractions(lower).into_iter().any(|(a, b)| a == b)
 }
 
+/// Strips inline backtick spans so prose/markdown citations of markers (e.g. `` `[fc_guardrail]` ``)
+/// are not misclassified as live runtime bounces.
+fn strip_inline_backticks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tick = false;
+    for ch in text.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            out.push(' ');
+        } else if !in_tick {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Unwraps FTS5 `snippet(..., '[', ']')` highlight brackets around single identifier tokens
+/// while preserving real runtime tags like `[fc_guardrail]`.
+fn unwrap_fts_highlight_brackets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end > start && end < bytes.len() && bytes[end] == b']' {
+                let inner = &text[start..end];
+                let is_runtime_tag = inner.starts_with("fc_");
+                if is_runtime_tag {
+                    out.push('[');
+                    out.push_str(inner);
+                    out.push(']');
+                } else {
+                    out.push_str(inner);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn line_is_code_or_test_listing(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with("[PASS]")
+        || trimmed.contains(".contains(")
+        || trimmed.contains("assert!(")
+        || trimmed.contains("assert_eq!(")
+        || trimmed.contains("for (")
+        || trimmed.contains("const ")
+        || trimmed.contains("let ")
+        || trimmed.contains("crates/")
+    {
+        return true;
+    }
+    // Rust compiler error gutter (`3057 | ...`) or numbered source listing (`3080: ...`).
+    let digit_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len > 0 {
+        let after_digits = trimmed[digit_len..].trim_start();
+        if after_digits.starts_with('|') || after_digits.starts_with(':') {
+            return true;
+        }
+    }
+    // File:line grep match (`path/to/file.rs:123:...`).
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && std::path::Path::new(prefix).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("rs")
+                || ext.eq_ignore_ascii_case("ts")
+                || ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("py")
+                || ext.eq_ignore_ascii_case("md")
+        })
+        && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true only when an FTS5 session snippet represents an actual runtime guardrail or
+/// task-gate bounce rather than source code, test fixtures, FTS queries, or Markdown prose quoting
+/// FireClick markers.
+pub(super) fn is_real_guardrail_or_gate_bounce(snippet: &str) -> bool {
+    const RUNTIME_BOUNCE_MARKERS: &[&str] = &[
+        "[fc_guardrail]",
+        "[fc_monotonic_policy]",
+        "[fc_claim_overlap]",
+        "[fc_drain_check]",
+        "[fc_provenance]",
+        "[fc_persistence_gate]",
+        "[fc_stuck_loop]",
+        "cannot transition task",
+    ];
+    if is_friction_source_echo(snippet) {
+        return false;
+    }
+    let no_fences = fc_core::store::strip_fenced_code_blocks(snippet);
+    for raw_line in no_fences.lines() {
+        if line_is_code_or_test_listing(raw_line) {
+            continue;
+        }
+        let no_code = strip_inline_backticks(raw_line);
+        let unhighlighted = unwrap_fts_highlight_brackets(&no_code);
+        // Double-bracketed `[[fc_guardrail]]` occurs when FTS5 highlights `fc_guardrail` inside `[fc_guardrail]`.
+        let normalized = unhighlighted
+            .replace("[[", "[")
+            .replace("]]", "]")
+            .to_ascii_lowercase();
+        // Reject string-literal quotes of a marker (`"[fc_provenance]"`, `"[fc_guardrail]"`).
+        let unquoted_ok = RUNTIME_BOUNCE_MARKERS.iter().any(|marker| {
+            normalized.match_indices(marker).any(|(idx, _)| {
+                let prev = if idx > 0 {
+                    normalized.as_bytes()[idx - 1]
+                } else {
+                    b' '
+                };
+                prev != b'"' && prev != b'\'' && prev != b'\\'
+            })
+        });
+        if unquoted_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns true when an FTS5 session snippet is an echo of source code, FTS query literals,
-/// macro definitions, or injected prompt docs rather than a live runtime guardrail/gate bounce.
+/// macro definitions, JSON-RPC test fixtures, or injected prompt docs rather than a live runtime
+/// guardrail/gate bounce.
 pub(super) fn is_friction_source_echo(snippet: &str) -> bool {
     if snippet.contains("let reason = format!")
         || snippet.contains("gate_query =")
@@ -3000,14 +3138,24 @@ pub(super) fn is_friction_source_echo(snippet: &str) -> bool {
         || snippet.contains("{target:?}")
         || snippet.contains("preToolBlocks")
         || snippet.contains("s1CacheGroup")
+        || snippet.contains("\"method\": \"tools/call\"")
+        || snippet.contains("\"method\":\"tools/call\"")
+        || snippet.contains("run_cli(")
+        || snippet.contains("assert!(")
+        || snippet.contains("assert_eq!(")
+        || snippet.contains("json!(")
+        || snippet.contains(".contains(\"")
+        || snippet.contains(".unwrap_or(")
+        || snippet.contains("[PASS] ")
+        || snippet.contains("Expected [[fc_")
+        || snippet.contains("Expected [fc_")
+        || snippet.contains("Skill mu =")
+        || snippet.contains("PASS-PASS")
         || snippet.contains("hooks.rs")
-        || snippet.contains("crates/fireclick-cli/src/hooks/")
+        || snippet.contains("crates/fireclick-cli/src/")
+        || snippet.contains("crates/fc-core/src/")
         || snippet.contains("code_mode.rs")
         || snippet.contains("runtime.rs")
-        || snippet.contains("crates/fireclick-cli/src/runtime/")
-        || snippet.contains("crates/fc-core/src/store/")
-        || snippet.contains("crates/fireclick-cli/src/model_routing/")
-        || snippet.contains("crates/fireclick-cli/src/update/")
         || snippet.contains("docs/benchmarks.md")
         || snippet.contains("cacheWrite at")
         || snippet.contains("State & Status Contract")

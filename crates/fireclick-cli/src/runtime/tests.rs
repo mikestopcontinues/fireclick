@@ -136,23 +136,38 @@ fn parses_decision_question_json_and_cli_shorthands() {
 
 #[test]
 fn friction_source_echo_filter_skips_code_and_keeps_real_bounces() {
-    assert!(super::is_friction_source_echo(
+    assert!(super::validation_nlp::is_friction_source_echo(
         " ... query = \"\\\"[fc_guardrail]\\\" OR \\\"[fc_monotonic_policy]\\\" OR ...\";\n1563 ... "
     ));
-    assert!(super::is_friction_source_echo(
+    assert!(super::validation_nlp::is_friction_source_echo(
         " ... query = \\\"\\\\\\\"[[fc_guardrail]]\\\\\\\" OR \\\\\\\"[[fc_monotonic_policy]]\\\\\\\" ... "
     ));
-    assert!(super::is_friction_source_echo(
+    assert!(super::validation_nlp::is_friction_source_echo(
         " ... 54:     #[error(\n55:         \"[cannot] [transition] [task] '{[task]_id}' to {target:?}\"\n56:     )]\n57:     UnmetTaskDependency { ... "
     ));
-    assert!(super::is_friction_source_echo(
+    assert!(super::validation_nlp::is_friction_source_echo(
         "1570: let reason = format!(\"[fc_guardrail] blocked\");"
     ));
-    assert!(!super::is_friction_source_echo(
-        " ... err: [fc_code rolled back SAVEPOINT] [cannot] [transition] [task] 'task-stream-audit' to Done: task is stale ... "
+    // False positives observed in live dogfooding: markdown prose quoting backticked markers
+    // or JSON-RPC test fixtures with FTS-highlighted `fc_[task]_[transition]` must be rejected!
+    assert!(!super::is_real_guardrail_or_gate_bounce(
+        " ... Codex` `CODEX_THREAD_ID`, `Claude`, `Grok`, `Antigravity`) across `fc_batch`, `fc_code`, `fc_[task]_[transition]`, and `PreToolUse`. Finished #1 in Wave 8A paired skill (`Skill mu = +0.14 ... "
     ));
-    assert!(!super::is_friction_source_echo(
-        " ... [fc_guardrail] Blocked edit to src/auth.rs: never hardcode API keys ... "
+    assert!(!super::is_real_guardrail_or_gate_bounce(
+        " ... \"method\": \"tools/call\", \"params\": { \"name\": \"fc_[task]_[transition]\" } ... "
+    ));
+    assert!(!super::is_real_guardrail_or_gate_bounce(
+        "We fixed `[fc_claim_overlap]` bounces and added `[[fc_guardrail]]` docs."
+    ));
+    // Positive controls: real runtime bounces MUST be preserved!
+    assert!(super::is_real_guardrail_or_gate_bounce(
+        " ... err: [fc_code rolled back SAVEPOINT] [cannot] [transition] [task] '[task]-stream-audit' to Done: [task] is stale ... "
+    ));
+    assert!(super::is_real_guardrail_or_gate_bounce(
+        " ... [[fc_guardrail]] Blocked edit to src/auth.rs: never hardcode API keys ... "
+    ));
+    assert!(super::is_real_guardrail_or_gate_bounce(
+        " ... [fc_provenance] Refused withdrawing protected entry 'gate-live-launch' ... "
     ));
 }
 
@@ -2450,4 +2465,69 @@ fn r13_h5_answer_decision_command_versioned_rejects_stale_version() {
         .expect("R13-H5 positive control: matching cas_version_token must succeed");
     assert!(!answered.open_decision);
     assert_eq!(answered.authority, fc_core::Authority::HumanDecided);
+}
+
+#[test]
+fn post_compaction_capsule_surfaces_real_recent_failure_and_filters_echoes_and_ancient_episodes() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let repo = dir.path().join("repo");
+    let fc_home = dir.path().join("fc-home");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    std::fs::create_dir_all(&fc_home).expect("mkdir fc-home");
+    let _ = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "master"])
+        .current_dir(&repo)
+        .status();
+
+    let rt = super::AppRuntime::open_for_home(&repo, fc_core::FireclickHome::from_path(fc_home))
+        .expect("open runtime");
+    let project_id = rt.config.workspace.project_id.clone();
+
+    // 1. Real recent failure whose summary does NOT contain the literal word "failure"
+    //    (would have been missed before fixing swapped `list_episodes` arguments!).
+    let mut real_fail = fc_core::TurnInput::new("tool", "Error: sqlx migration checksum mismatch");
+    real_fail.tool_name = Some("bash".to_string());
+    rt.sessions
+        .ingest_session(
+            fc_core::NewSession::work("sess-recent-real", &project_id, "antigravity"),
+            &[real_fail],
+        )
+        .expect("ingest real failure");
+
+    // 2. Seed a legacy echoed episode and an ancient (>7d) episode directly into SQLite
+    //    to prove read-side filtering cleans existing stores too.
+    rt.sessions
+        .ingest_session(
+            fc_core::NewSession::work("sess-legacy", &project_id, "antigravity"),
+            &[fc_core::TurnInput::new("user", "old session")],
+        )
+        .expect("ingest legacy session");
+    let sessions_db = rt.config.workspace.sessions_db_path.clone();
+    let conn = fc_core::db::DbConn::open(&sessions_db).expect("open sessions db");
+    let now_iso = jiff::Timestamp::now().to_string();
+    conn.execute(
+        "INSERT INTO session_episodes (session_id, turn_index, kind, summary, file_paths_json, resolved, created_at)
+         VALUES
+           ('sess-recent-real', 99, 'failure', '[grep] [fc_l2_episode] Prior unresolved failure on foo.rs', '[]', 0, ?1),
+           ('sess-legacy', 1, 'failure', '[bash] Error: ancient 2020 failure', '[]', 0, '2020-01-01T00:00:00Z')",
+        &[fc_core::db::SqlParam::Text(now_iso.as_str())][..],
+    )
+    .expect("insert legacy/echo episodes");
+    drop(conn);
+
+    let capsule = rt
+        .render_post_compaction_resume_capsule(true)
+        .expect("capsule must render");
+    assert!(
+        capsule.contains("sqlx migration checksum mismatch"),
+        "expected recent real failure in capsule (even without literal word 'failure'): {capsule}"
+    );
+    assert!(
+        !capsule.contains("[fc_l2_episode]"),
+        "echoed [fc_l2_episode] row must be filtered out: {capsule}"
+    );
+    assert!(
+        !capsule.contains("ancient 2020 failure"),
+        "episodes older than 7 days must not pollute compaction capsule: {capsule}"
+    );
 }

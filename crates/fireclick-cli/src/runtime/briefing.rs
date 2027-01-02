@@ -1097,16 +1097,27 @@ impl AppRuntime {
 
         if symbol_rich {
             let sess_ctx = self.session_query_context(None, None);
+            let now_ts = jiff::Timestamp::now();
             if let Ok(eps) = self
                 .sessions
-                .list_episodes(&sess_ctx, Some("failure"), None, true, 2)
+                .list_episodes(&sess_ctx, None, Some("failure"), true, 8)
             {
+                let mut emitted = 0usize;
                 for ep in eps {
+                    if let Ok(ep_ts) = ep.created_at.parse::<jiff::Timestamp>()
+                        && now_ts.duration_since(ep_ts).as_secs() > 7 * 24 * 3600
+                    {
+                        continue;
+                    }
                     let safe_summary: String = fc_core::sanitize_brief_inline_field(&ep.summary)
                         .chars()
                         .take(120)
                         .collect();
                     lines.push(format!("- Unresolved L2 failure: {safe_summary}"));
+                    emitted += 1;
+                    if emitted >= 2 {
+                        break;
+                    }
                 }
             }
         }

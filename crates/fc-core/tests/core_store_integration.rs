@@ -2443,6 +2443,179 @@ fn phase3_decision_dag_leases_and_l2_episodes_work() -> Result<(), Box<dyn std::
     Ok(())
 }
 
+#[test]
+fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reopens_on_fact_drift_or_supersede()
+-> TestResult {
+    let store = KnowledgeStore::open_in_memory()?;
+    let scope = ScopeRef::project("proj-done-drift");
+
+    let mut rule = store.record_entry(NewEntry {
+        id: Some("rule-evergreen".to_string()),
+        scope: scope.clone(),
+        kind: EntryKind::Rule,
+        authority: Authority::HumanDecided,
+        title: "Keep repo clean-room MIT".to_string(),
+        body: "Never hardcode local paths.".to_string(),
+        source_quote: Some("MIT only".to_string()),
+        rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
+        always_include: true,
+        tags: Vec::new(),
+        anchors: vec![Anchor {
+            kind: AnchorKind::File,
+            path: "docs/plan.md".to_string(),
+            symbol: None,
+            commit_sha: Some("oldsha".to_string()),
+            drifted: true,
+        }],
+        links: Vec::new(),
+        open_decision: false,
+    })?;
+    let dec = store.record_entry(NewEntry {
+        id: Some("dec-evergreen".to_string()),
+        scope: scope.clone(),
+        kind: EntryKind::Decision,
+        authority: Authority::HumanDecided,
+        title: "Use Rust workspace".to_string(),
+        body: "Rust for CLI.".to_string(),
+        source_quote: Some("Use Rust".to_string()),
+        rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
+        always_include: false,
+        tags: Vec::new(),
+        anchors: vec![Anchor {
+            kind: AnchorKind::File,
+            path: "docs/architecture.md".to_string(),
+            symbol: None,
+            commit_sha: Some("oldsha".to_string()),
+            drifted: true,
+        }],
+        links: Vec::new(),
+        open_decision: false,
+    })?;
+    let fact = store.record_entry(NewEntry {
+        id: Some("fact-wire-ms".to_string()),
+        scope: scope.clone(),
+        kind: EntryKind::Fact,
+        authority: Authority::AgentObserved,
+        title: "Wire unit is ms".to_string(),
+        body: "stepUnits in ms.".to_string(),
+        source_quote: None,
+        rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
+        always_include: false,
+        tags: Vec::new(),
+        anchors: vec![Anchor {
+            kind: AnchorKind::File,
+            path: "src/tokenBucket.ts".to_string(),
+            symbol: None,
+            commit_sha: Some("oldsha".to_string()),
+            drifted: false,
+        }],
+        links: Vec::new(),
+        open_decision: false,
+    })?;
+
+    let done_on_policy = store.create_task(NewTask {
+        id: Some("task-done-policy".to_string()),
+        scope: scope.clone(),
+        title: "Historical shipped feature".to_string(),
+        spec: "Followed evergreen rule and decision.".to_string(),
+        done_when: "Tests pass".to_string(),
+        owner: Some("s1".to_string()),
+        soft_claim_paths: Vec::new(),
+        links: vec![
+            Link {
+                relation: LinkRelation::Uses,
+                target_kind: TargetKind::Entry,
+                target_ref: rule.id.clone(),
+            },
+            Link {
+                relation: LinkRelation::Uses,
+                target_kind: TargetKind::Entry,
+                target_ref: dec.id.clone(),
+            },
+        ],
+    })?;
+    store.transition_task(
+        &done_on_policy.id,
+        TaskStatus::Done,
+        TransitionOptions {
+            verified_by: Some("cargo test".to_string()),
+            recheck_note: Some("initial verification".to_string()),
+            ..TransitionOptions::default()
+        },
+    )?;
+
+    let done_on_fact = store.create_task(NewTask {
+        id: Some("task-done-fact".to_string()),
+        scope: scope.clone(),
+        title: "Serializer built on code fact".to_string(),
+        spec: "Uses tokenBucket ms contract.".to_string(),
+        done_when: "Tests pass".to_string(),
+        owner: Some("s1".to_string()),
+        soft_claim_paths: Vec::new(),
+        links: vec![Link {
+            relation: LinkRelation::Uses,
+            target_kind: TargetKind::Entry,
+            target_ref: fact.id.clone(),
+        }],
+    })?;
+    store.transition_task(
+        &done_on_fact.id,
+        TaskStatus::Done,
+        TransitionOptions {
+            verified_by: Some("node --test".to_string()),
+            ..TransitionOptions::default()
+        },
+    )?;
+
+    // 1. Negative control: mechanical anchor drift on still-Active Rule + Decision MUST NOT
+    //    reopen the already-Done task!
+    rule.updated_at = "2099-01-01T00:00:00Z".to_string();
+    store.put_entry(&rule)?;
+    let stale_after_policy_drift = store.materialize_stale_tasks()?;
+    assert!(
+        !stale_after_policy_drift.contains(&done_on_policy.id),
+        "Active Rule/Decision doc-anchor drift must not reopen Done task: {stale_after_policy_drift:?}"
+    );
+    assert_eq!(
+        store.get_task(&done_on_policy.id)?.ok_or("missing")?.status,
+        TaskStatus::Done
+    );
+
+    // 2. Positive control A: code Fact anchor drift MUST still reopen Done task!
+    let mut drifted_fact = fact;
+    drifted_fact.anchors[0].drifted = true;
+    drifted_fact.updated_at = "2099-01-02T00:00:00Z".to_string();
+    store.put_entry(&drifted_fact)?;
+    let stale_after_fact_drift = store.materialize_stale_tasks()?;
+    assert!(
+        stale_after_fact_drift.contains(&done_on_fact.id),
+        "Drifted Fact anchor must still reopen Done task: {stale_after_fact_drift:?}"
+    );
+
+    // 3. Positive control B: superseding an Active Rule MUST still reopen Done task!
+    let _ = store.supersede_entry(
+        &rule.id,
+        fc_core::SupersedeEntry {
+            title: "Switch license to Apache-2.0".to_string(),
+            body: "Policy changed.".to_string(),
+            ..fc_core::SupersedeEntry::default()
+        },
+    )?;
+    let stale_after_rule_supersede = store.materialize_stale_tasks()?;
+    assert!(
+        stale_after_rule_supersede.contains(&done_on_policy.id),
+        "Superseded Rule must still reopen Done task: {stale_after_rule_supersede:?}"
+    );
+
+    Ok(())
+}
+
 trait OpenDecisionExt {
     fn with_id_opt(self, id: Option<&str>) -> Self;
 }

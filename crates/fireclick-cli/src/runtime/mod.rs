@@ -48,7 +48,7 @@ pub use self::validation_nlp::{is_ephemeral_operational_noise, is_ephemeral_turn
 use self::briefing::resolve_bare_symbol_in_files;
 use self::validation_nlp::{
     entries_appear_contradictory, entries_have_conflicting_polarity,
-    entries_share_anchor_or_unanchored, entry_overlaps_path, is_friction_source_echo,
+    entries_share_anchor_or_unanchored, entry_overlaps_path, is_real_guardrail_or_gate_bounce,
     safe_markdown_code_fence, sanitize_clean_room_excerpt, scrub_local_paths,
     token_jaccard_similarity,
 };
@@ -2770,13 +2770,13 @@ impl AppRuntime {
             })
             .collect();
 
-        let gate_query = "\"fc_guardrail\" OR \"fc_monotonic_policy\" OR \"fc_claim_overlap\" OR \"fc_drain_check\" OR \"fc_persistence_gate\" OR \"fc_stuck_loop\" OR \"cannot transition task\"";
+        let gate_query = "\"fc_guardrail\" OR \"fc_monotonic_policy\" OR \"fc_claim_overlap\" OR \"fc_drain_check\" OR \"fc_provenance\" OR \"fc_persistence_gate\" OR \"fc_stuck_loop\" OR \"cannot transition task\"";
         let guardrail_and_gate_bounces: Vec<Value> = self
             .sessions
             .search_sessions(&sess_ctx, gate_query, limit.saturating_mul(8))
             .unwrap_or_default()
             .into_iter()
-            .filter(|hit| !is_friction_source_echo(&hit.snippet))
+            .filter(|hit| is_real_guardrail_or_gate_bounce(&hit.snippet))
             .take(limit)
             .map(|hit| {
                 json!({

@@ -2764,6 +2764,9 @@ impl SessionArchive {
             let resolved_int: i32 = row.get(6)?;
             let resolved = resolved_int != 0;
             let summary_raw: String = row.get(4)?;
+            if is_echoed_episode_summary(&summary_raw) {
+                continue;
+            }
             let paths_json: String = row.get(5)?;
             let raw_paths: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
             let clean_paths = filter_episode_file_paths(&raw_paths);
@@ -3600,6 +3603,48 @@ fn line_has_nonzero_exit_code(line: &str) -> bool {
     false
 }
 
+fn is_echoed_episode_summary(summary: &str) -> bool {
+    let trimmed = summary.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((tool, _)) = rest.split_once("] ")
+        && is_readonly_inspection_tool(Some(tool))
+    {
+        return true;
+    }
+    summary.contains("[fc_l2_episode]")
+        || summary.contains("[fc_guardrail]")
+        || summary.contains("[fc_anchor_drift]")
+        || summary.contains("# Knowledge Brief")
+        || summary.contains("## Post-Compaction Hot-Resume Capsule")
+        || summary.contains("<SYSTEM_MESSAGE>")
+}
+
+fn is_readonly_inspection_tool(tool_name: Option<&str>) -> bool {
+    let Some(raw) = tool_name.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let low = raw.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "grep"
+            | "grep_search"
+            | "rg"
+            | "find"
+            | "find_by_name"
+            | "glob"
+            | "ls"
+            | "list_dir"
+            | "list_files"
+            | "fc_search"
+            | "fc_status"
+    )
+}
+
 fn classify_turn_episode(
     role: &str,
     tool_name: Option<&str>,
@@ -3608,6 +3653,9 @@ fn classify_turn_episode(
 ) -> Option<(&'static str, String)> {
     let norm_role = role.trim().to_ascii_lowercase();
     if !matches!(norm_role.as_str(), "tool" | "assistant") {
+        return None;
+    }
+    if norm_role == "tool" && is_readonly_inspection_tool(tool_name) {
         return None;
     }
     let trimmed = content.trim();
@@ -3681,7 +3729,22 @@ fn classify_turn_episode(
         } else {
             legacy_exit_markers.iter().any(|m| l.contains(m))
         };
-        if exit_failed || failure_markers.iter().any(|m| l.contains(m)) {
+        if exit_failed
+            || failure_markers.iter().any(|m| {
+                if *m == "Error:" {
+                    // Require word boundary before `Error:` and exclude Rust `::` paths like `CliError::Usage(`.
+                    l.match_indices("Error:").any(|(idx, _)| {
+                        let before_ok = idx == 0
+                            || !l.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                                && l.as_bytes()[idx - 1] != b'_';
+                        let after_ok = !l[idx + "Error:".len()..].starts_with(':');
+                        before_ok && after_ok
+                    })
+                } else {
+                    l.contains(m)
+                }
+            })
+        {
             let prefix = tool_name
                 .filter(|t| !t.trim().is_empty())
                 .map_or_else(String::new, |t| format!("[{t}] "));
@@ -4573,20 +4636,62 @@ mod tests {
     }
 
     #[test]
-    fn classify_turn_episode_ignores_injected_fireclick_notices() {
+    fn classify_turn_episode_ignores_injected_fireclick_notices_and_readonly_tools() {
         let echo = "[fc_l2_episode] Prior unresolved failure on `main.rs` (@ s1#t3): Error: boom";
         assert!(
             classify_turn_episode("tool", Some("grep"), echo, false).is_none(),
             "injected [fc_l2_episode] reminders must never recurse into new failure episodes"
+        );
+        assert!(
+            classify_turn_episode(
+                "tool",
+                Some("grep"),
+                "src/foo.rs:42: Error: simulated fixture",
+                false
+            )
+            .is_none(),
+            "read-only grep output quoting error text must not create failure episodes"
+        );
+        assert!(
+            classify_turn_episode(
+                "tool",
+                Some("read_file"),
+                "assert!(err.contains(\"FAIL \"));",
+                false
+            )
+            .is_none(),
+            "read-only read_file output quoting FAIL text must not create failure episodes"
         );
         let guard = "[fc_guardrail] Blocked edit: Error: violation";
         assert!(classify_turn_episode("assistant", None, guard, false).is_none());
         let drift = "[fc_anchor_drift] Entry drifted: Error: mismatch";
         assert!(classify_turn_episode("assistant", None, drift, false).is_none());
         assert!(
+            classify_turn_episode(
+                "tool",
+                Some("bash"),
+                "return Err(CliError::Usage(\"bad\"));",
+                false
+            )
+            .is_none(),
+            "Rust path CliError:: must not false-match Error: failure marker"
+        );
+        assert!(
             classify_turn_episode("tool", Some("bash"), "Error: real build failure", false)
                 .is_some(),
             "positive control: genuine tool failure must still classify as an episode"
         );
+        assert!(is_echoed_episode_summary(
+            "[grep] update.rs-229- CliError::Usage("
+        ));
+        assert!(is_echoed_episode_summary(
+            "[read] let err = CliError::Usage("
+        ));
+        assert!(is_echoed_episode_summary(
+            "[grep] [fc_l2_episode] Prior unresolved failure on foo.rs"
+        ));
+        assert!(!is_echoed_episode_summary(
+            "[bash] Error: sqlx migration failed"
+        ));
     }
 }

@@ -487,7 +487,10 @@ impl KnowledgeStore {
     }
 
     /// Computes effective status: `Stale` if stored status is `Stale` OR any `Uses` target `Entry`
-    /// is `Superseded`, `Withdrawn`, or has any drifted anchor (unless rechecked for its current snapshot).
+    /// is `Superseded`, `Withdrawn`, or has a drifted anchor (excluding mechanical anchor drift
+    /// on still-`Active` `Rule`/`Decision` entries for already-`Done` tasks so evergreen process
+    /// rules do not spuriously reopen historical completed work, unless rechecked for its current
+    /// snapshot).
     pub fn effective_task_status(&self, task: &TaskRecord) -> CoreResult<TaskStatus> {
         let mut recheck = self
             .get_task_with_recheck_ts(&task.id)?
@@ -664,20 +667,35 @@ impl KnowledgeStore {
                             Some(format!("entry '{}' was withdrawn", entry.id))
                         }
                         EntryStatus::Active => {
-                            let drifted: Vec<String> = entry
-                                .anchors
-                                .iter()
-                                .filter(|a| a.drifted)
-                                .map(super::types::Anchor::display_spec)
-                                .collect();
-                            if drifted.is_empty() {
+                            // Mechanical file/doc anchor drift on an evergreen `Rule` or `Decision`
+                            // that remains `Active` (neither superseded nor withdrawn) should surface
+                            // for anchor refresh without reopening already-verified `Done` tasks.
+                            // Empirical `Fact` anchor drift (e.g. a mutated code contract) still
+                            // reopens `Done` tasks so downstream silent breakage is caught.
+                            if task.status == TaskStatus::Done
+                                && matches!(
+                                    entry.kind,
+                                    super::types::EntryKind::Rule
+                                        | super::types::EntryKind::Decision
+                                )
+                            {
                                 None
                             } else {
-                                Some(format!(
-                                    "entry '{}' has drifted anchor(s): {}",
-                                    entry.id,
-                                    drifted.join(", ")
-                                ))
+                                let drifted: Vec<String> = entry
+                                    .anchors
+                                    .iter()
+                                    .filter(|a| a.drifted)
+                                    .map(super::types::Anchor::display_spec)
+                                    .collect();
+                                if drifted.is_empty() {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "entry '{}' has drifted anchor(s): {}",
+                                        entry.id,
+                                        drifted.join(", ")
+                                    ))
+                                }
                             }
                         }
                     };
