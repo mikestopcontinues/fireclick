@@ -152,7 +152,7 @@ impl ExecutionContext {
 ///    hook-written `prompt_log` recency (`<= 10 min`) so stale sessions can never be replayed.
 /// 3. For shared stdio MCP servers (`ctx.resolve_recent_prompt_session == true`), the uniquely
 ///    active recent `prompt_log` session (`<= 10 min`), failing closed on `0` or `>= 2` sessions.
-pub(super) fn resolve_authenticated_session_id(
+fn resolve_authenticated_session_id(
     runtime: &AppRuntime,
     ctx: &ExecutionContext,
     explicit: Option<&str>,
@@ -193,7 +193,7 @@ pub(super) fn resolve_authenticated_session_id(
 /// strictly over **hook-authenticated, fence-stripped `prompt_log` rows** (never repo files or
 /// tool output). Automatically fails closed (`false`) if the latest prompt contains a retraction
 /// or if only `lexical-cosine` is configured.
-pub(super) fn verify_semantic_live_human_lift(
+fn verify_semantic_live_human_lift(
     runtime: &AppRuntime,
     session_id: &str,
     target: &Entry,

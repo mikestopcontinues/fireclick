@@ -2,6 +2,18 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.15.2]
+
+### Changed
+- **Core Rust Modularization (`fc-core`, `fireclick-cli`):** Split the six largest Rust modules (~36k lines combined) into cohesive domain submodules with zero behavioral change (verified 601/601 exact function conservation, full Rust/Node/Vite+ test suites, `hook_perf_canaries`, and 0 Critical / 0 High across a 3-family critic panel):
+  - `crates/fc-core/src/store/auth.rs` -> `store/auth/{mod,text_parse,operations,decisions}.rs` (strictly acyclic).
+  - `crates/fireclick-cli/src/backend.rs` -> `backend/{mod,local_ops,decisions,done_when,batch,remote,tests}.rs`.
+  - `crates/fireclick-cli/src/serve.rs` -> `serve/{mod,rate_limit,oauth,handlers,tests}.rs` (strictly acyclic).
+  - `crates/fireclick-cli/src/hooks/{mod,compaction_spool,guardrails}.rs` -> `hooks/{mod,session_flags,skill_delivery,workspace_routing}.rs`, `hooks/compaction_spool/{mod,fingerprint,spool}.rs`, and `hooks/guardrails/{mod,shell_parse,config_tamper,eval}.rs`.
+
+### Fixed
+- **Living Documentation Links:** Fixed all 7 broken relative module links across `docs/architecture.md`, `docs/benchmarks.md`, and `docs/logs.md` (plus updated `docs/plan.md` roadmap header); `fireclick validate` now reports 0 issues across 279 files.
+
 ## [0.15.1]
 
 ### Fixed
