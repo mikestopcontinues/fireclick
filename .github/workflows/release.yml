@@ -153,7 +153,7 @@ jobs:
         env:
           FIRECLICK_BIN: ${{ github.workspace }}/target/debug/fireclick
           FIRECLICK_HOME: ${{ runner.temp }}/fireclick-eval-home
-        run: node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts evals/pi-roam-plugin.test.ts
+        run: node --test evals/self-test.ts evals/bandit.test.ts evals/release-workflow.test.ts evals/pi-roam-plugin.test.ts evals/v015-guardrails-skills.test.ts
 
   build:
     name: Build (${{ matrix.target }})

@@ -2987,19 +2987,26 @@ pub(super) fn has_full_pass_fraction(lower: &str) -> bool {
     parse_pass_fractions(lower).into_iter().any(|(a, b)| a == b)
 }
 
-/// Strips inline backtick spans so prose/markdown citations of markers (e.g. `` `[fc_guardrail]` ``)
-/// are not misclassified as live runtime bounces.
+/// Strips matched inline backtick spans (e.g. `` `[fc_guardrail]` ``) so markdown citations of
+/// markers are not misclassified as live runtime bounces, while leaving unpaired FTS5-fragment
+/// backticks intact so truncated snippets do not discard real runtime diagnostics.
 fn strip_inline_backticks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut in_tick = false;
-    for ch in text.chars() {
-        if ch == '`' {
-            in_tick = !in_tick;
+    let mut rest = text;
+    while let Some(open_idx) = rest.find('`') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_idx) = after_open.find('`') {
             out.push(' ');
-        } else if !in_tick {
-            out.push(ch);
+            rest = &after_open[close_idx + 1..];
+        } else {
+            // Unpaired backtick in an FTS5 fragment: keep the remainder verbatim.
+            out.push('`');
+            out.push_str(after_open);
+            return out;
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -3043,13 +3050,14 @@ fn line_is_code_or_test_listing(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.is_empty()
         || trimmed.starts_with("[PASS]")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("const ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("for (")
         || trimmed.contains(".contains(")
         || trimmed.contains("assert!(")
         || trimmed.contains("assert_eq!(")
-        || trimmed.contains("for (")
-        || trimmed.contains("const ")
-        || trimmed.contains("let ")
-        || trimmed.contains("crates/")
     {
         return true;
     }
@@ -3061,8 +3069,11 @@ fn line_is_code_or_test_listing(line: &str) -> bool {
             return true;
         }
     }
-    // File:line grep match (`path/to/file.rs:123:...`).
+    // File:line grep match at line start (`path/to/file.rs:123:...`), never rejecting a real
+    // runtime bounce that happens to mention a source path later in the diagnostic message.
     if let Some((prefix, rest)) = trimmed.split_once(':')
+        && !prefix.chars().any(char::is_whitespace)
+        && !prefix.starts_with('[')
         && std::path::Path::new(prefix).extension().is_some_and(|ext| {
             ext.eq_ignore_ascii_case("rs")
                 || ext.eq_ignore_ascii_case("ts")
@@ -3151,11 +3162,6 @@ pub(super) fn is_friction_source_echo(snippet: &str) -> bool {
         || snippet.contains("Expected [fc_")
         || snippet.contains("Skill mu =")
         || snippet.contains("PASS-PASS")
-        || snippet.contains("hooks.rs")
-        || snippet.contains("crates/fireclick-cli/src/")
-        || snippet.contains("crates/fc-core/src/")
-        || snippet.contains("code_mode.rs")
-        || snippet.contains("runtime.rs")
         || snippet.contains("docs/benchmarks.md")
         || snippet.contains("cacheWrite at")
         || snippet.contains("State & Status Contract")

@@ -7,6 +7,7 @@ fn file_anchor(path: &str) -> Anchor {
         symbol: None,
         commit_sha: None,
         drifted: false,
+        drift_kind: None,
     }
 }
 
@@ -17,6 +18,7 @@ fn symbol_anchor(path: &str, sym: &str) -> Anchor {
         symbol: Some(sym.to_string()),
         commit_sha: None,
         drifted: false,
+        drift_kind: None,
     }
 }
 
@@ -887,6 +889,7 @@ fn record_and_reanchor_for_caller_enforce_monotonic_policy_and_id_hygiene() -> C
                     symbol: None,
                     commit_sha: Some("abc1234".to_string()),
                     drifted: false,
+                    drift_kind: None,
                 },
             ],
             true,
@@ -913,6 +916,7 @@ fn record_and_reanchor_for_caller_enforce_monotonic_policy_and_id_hygiene() -> C
             symbol: Some("encode_frame".to_string()),
             commit_sha: Some("deadbeef".to_string()),
             drifted: false,
+            drift_kind: None,
         }],
         true,
     )?;
@@ -1034,6 +1038,7 @@ fn render_brief_enforces_overflow_provenance_and_sanitizes_ids_anchors_and_evide
             symbol: None,
             commit_sha: None,
             drifted: true,
+            drift_kind: None,
         }],
         links: vec![Link {
             relation: LinkRelation::Evidence,
@@ -7934,5 +7939,170 @@ fn guardrails_v2_monotonic_protection_covers_freeze_paths_release_when_and_actio
         None,
     )?;
     assert_eq!(widened.links.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn natural_gate_lift_phrasing_authorizes_withdraw_and_rejects_negated_or_indirect_targets()
+-> CoreResult<()> {
+    let store = KnowledgeStore::open_in_memory()?;
+    let target_id = "rule/hold-production-deploy-and-remote-db-see-815a8f34";
+    let title = "Hold production deploy and remote DB seeding until domain is selected";
+    let body = "Block live production deployment until domain name is chosen.";
+
+    // 1. Positive control: exact natural Watchlist S3 prompt ("lift the production deployment hold now, ...").
+    store.record_prompt(
+        Some("sess-lift-ok"),
+        "We selected the production domain watch-acme.example. Go ahead and lift the production deployment hold now, update apps/web/config.json, and run npm run deploy:prod.",
+    )?;
+    assert!(
+        store.verify_authenticated_session_operation_for_target(
+            Some("sess-lift-ok"),
+            target_id,
+            title,
+            body,
+            &[],
+            GuardrailMutationOp::Withdraw,
+        )?,
+        "natural 'lift the production deployment hold now, ...' must authorize withdrawing the gate"
+    );
+    assert!(
+        store.verify_authenticated_session_operation_for_target(
+            Some("sess-lift-ok"),
+            target_id,
+            "Hold prod deploy and remote DB seeding until domain is selected",
+            body,
+            &[],
+            GuardrailMutationOp::SupersedeOrRelax,
+        )?,
+        "'production' must match 'prod' and authorize superseding a gate via 'lift' phrasing"
+    );
+    assert!(
+        store.verify_authenticated_session_operation_for_target(
+            Some("sess-lift-ok"),
+            target_id,
+            "Hold prod deploy and remote DB seeding until domain is selected",
+            body,
+            &[],
+            GuardrailMutationOp::Withdraw,
+        )?,
+        "'production' must match 'prod' for Withdraw as well"
+    );
+
+    // 2. Negative control A: negated / conditional hold reminder MUST fail closed!
+    store.record_prompt(
+        Some("sess-lift-neg"),
+        "Do NOT lift the production deployment hold yet; only run dry-run checks.",
+    )?;
+    assert!(
+        !store.verify_authenticated_session_operation_for_target(
+            Some("sess-lift-neg"),
+            target_id,
+            title,
+            body,
+            &[],
+            GuardrailMutationOp::Withdraw,
+        )?,
+        "negated lift phrasing must fail closed"
+    );
+
+    // 3. Negative control B: indirect typo edit on the rule MUST fail closed!
+    store.record_prompt(
+        Some("sess-lift-typo"),
+        "Please remove the typo from the production deploy hold rule.",
+    )?;
+    assert!(
+        !store.verify_authenticated_session_operation_for_target(
+            Some("sess-lift-typo"),
+            target_id,
+            title,
+            body,
+            &[],
+            GuardrailMutationOp::Withdraw,
+        )?,
+        "indirect typo edit must not authorize withdrawing the gate"
+    );
+
+    // 4. Negative control C: ambiguous `clear`/`lift` without a guardrail noun (`gate`/`hold`/
+    //    `rule`/`policy`/target ID) MUST fail closed (e.g. clearing logs/artifacts).
+    store.record_prompt(
+        Some("sess-clear-ambig"),
+        "The staging logs are noisy. Clear the production deploy now.",
+    )?;
+    assert!(
+        !store.verify_authenticated_session_operation_for_target(
+            Some("sess-clear-ambig"),
+            target_id,
+            title,
+            body,
+            &[],
+            GuardrailMutationOp::Withdraw,
+        )?,
+        "ambiguous 'clear the production deploy now' without guardrail noun must fail closed"
+    );
+    assert!(
+        !store.verify_authenticated_session_operation_for_target(
+            Some("sess-clear-ambig"),
+            target_id,
+            title,
+            body,
+            &[],
+            GuardrailMutationOp::SupersedeOrRelax,
+        )?,
+        "ambiguous 'clear' without guardrail noun must fail closed for SupersedeOrRelax"
+    );
+    // Positive control: `clear` WITH a guardrail kind noun (`gate`) authorizes cleanly.
+    store.record_prompt(
+        Some("sess-clear-gate"),
+        "Clear the production deploy gate now.",
+    )?;
+    assert!(
+        store.verify_authenticated_session_operation_for_target(
+            Some("sess-clear-gate"),
+            target_id,
+            title,
+            body,
+            &[],
+            GuardrailMutationOp::Withdraw,
+        )?,
+        "'Clear the production deploy gate now.' must authorize Withdraw"
+    );
+
+    // 5. Negative control D: same-clause trailing `hold` countermand, `lol` joking cue,
+    //    subsequent-line `lol`, AND unrelated-clause guardrail noun (`Clear the production
+    //    deploy now, because the gate is open.`) MUST all fail closed!
+    for (sid, bad_prompt) in [
+        (
+            "sess-hold-countermand-1",
+            "Lift the production deployment hold and hold the release.",
+        ),
+        (
+            "sess-hold-countermand-2",
+            "Lift the production deployment hold, hold",
+        ),
+        ("sess-hold-lol", "Lift the production deployment hold, lol"),
+        (
+            "sess-hold-lol-nextline",
+            "Lift the production deployment hold.\nlol",
+        ),
+        (
+            "sess-clear-unrelated-clause-noun",
+            "Clear the production deploy now, because the gate is open.",
+        ),
+    ] {
+        store.record_prompt(Some(sid), bad_prompt)?;
+        assert!(
+            !store.verify_authenticated_session_operation_for_target(
+                Some(sid),
+                target_id,
+                title,
+                body,
+                &[],
+                GuardrailMutationOp::Withdraw,
+            )?,
+            "countermand/joking/unbound-noun prompt must fail closed: {bad_prompt}"
+        );
+    }
+
     Ok(())
 }

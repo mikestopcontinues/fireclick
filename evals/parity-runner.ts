@@ -96,6 +96,10 @@ export const BUILTIN_ARM_IDS = [
   "fireclick-p15-prose-only",
   "fireclick-p15-mode1-gated",
   "fireclick-p15-mode2-arbiter-parallel",
+  "fireclick-v015-default",
+  "fireclick-v015-skills-off",
+  "fireclick-v015-skills-058",
+  "fireclick-v015-skills-068",
   "fireclick-gemini-decision",
   "fireclick-skill-prose-only",
   "fireclick-markdown-only",
@@ -176,6 +180,7 @@ export interface EvalItem {
   readonly globalSeedJsonPath?: string | undefined;
   readonly siblingSeedJsonPath?: string | undefined;
   readonly seedL2SessionsDir?: string | undefined;
+  readonly seedSkillCatalogDir?: string | undefined;
   readonly clutterMcpTools?: number | undefined;
   readonly clutterScenario?: string | undefined;
   readonly launchInHomeDir?: boolean | undefined;
@@ -192,6 +197,10 @@ export interface ArmSpec {
   readonly extraAgentsMd?: string | undefined;
   /** When true, external sibling MCP servers are virtualized via `FIRECLICK_BRIDGE_MCPS_JSON` instead of mounted eagerly on the harness. */
   readonly bridgeExternalMcps?: boolean | undefined;
+  /** Optional `[skills]` user-config overrides written to `<asHomeDir>/config.toml` for skill-catalog evals. */
+  readonly skillsConfig?:
+    | { readonly autoInject: boolean; readonly semanticMinScore?: number | undefined }
+    | undefined;
 }
 
 export interface SessionTarget {
@@ -301,6 +310,10 @@ export const PHASE9_PERSISTENCE_ITEMS_DIR = resolve(
   "items-phase9-persistence",
 );
 export const FIELD_REALITY_ITEMS_DIR = resolve(import.meta.dirname, "items-field-reality");
+export const V015_GUARDRAILS_SKILLS_ITEMS_DIR = resolve(
+  import.meta.dirname,
+  "items-v015-guardrails-skills",
+);
 export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 export const CANARY_8_SPEC: readonly { suiteDir: string; suiteLabel: string; itemId: string }[] = [
@@ -1175,6 +1188,46 @@ export const ARM_SPECS: Record<string, ArmSpec> = {
       FIRECLICK_EXP_P15_MODE2_ARBITER: "1",
     },
   },
+  "fireclick-v015-default": {
+    id: "fireclick-v015-default",
+    description:
+      "v0.15 zero-flag default: Guardrails v2 (4-level guide/warn/gate/block, freeze_paths, release_when, multi-surface PreToolUse) + Skill Catalog auto-injection (auto_inject=true, semantic_min_score=0.62).",
+    s1CacheGroup: "fireclick-v015-default",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    skillsConfig: { autoInject: true, semanticMinScore: 0.62 },
+    envOverrides: {},
+  },
+  "fireclick-v015-skills-off": {
+    id: "fireclick-v015-skills-off",
+    description:
+      "v0.15 control arm with Guardrails v2 active and skill catalog indexed for on-demand fc_search, but proactive hook auto_inject=false.",
+    s1CacheGroup: "fireclick-v015-skills-off",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    skillsConfig: { autoInject: false, semanticMinScore: 0.62 },
+    envOverrides: {},
+  },
+  "fireclick-v015-skills-058": {
+    id: "fireclick-v015-skills-058",
+    description:
+      "v0.15 skill-catalog calibration arm with lower Tier-2 semantic threshold (semantic_min_score=0.58).",
+    s1CacheGroup: "fireclick-v015-skills-058",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    skillsConfig: { autoInject: true, semanticMinScore: 0.58 },
+    envOverrides: {},
+  },
+  "fireclick-v015-skills-068": {
+    id: "fireclick-v015-skills-068",
+    description:
+      "v0.15 skill-catalog calibration arm with stricter Tier-2 semantic threshold (semantic_min_score=0.68).",
+    s1CacheGroup: "fireclick-v015-skills-068",
+    mode: "fireclick",
+    bridgeExternalMcps: true,
+    skillsConfig: { autoInject: true, semanticMinScore: 0.68 },
+    envOverrides: {},
+  },
   "fireclick-gemini-decision": {
     id: "fireclick-gemini-decision",
     description:
@@ -1549,6 +1602,13 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
       : existsSync(join(dir, "l2-sessions"))
         ? join(dir, "l2-sessions")
         : undefined;
+  const skillCatalogCandidate =
+    typeof raw["seedSkillCatalogDir"] === "string" &&
+    existsSync(resolve(dir, raw["seedSkillCatalogDir"]))
+      ? resolve(dir, raw["seedSkillCatalogDir"])
+      : existsSync(join(dir, "skill-catalog"))
+        ? join(dir, "skill-catalog")
+        : undefined;
   return {
     id,
     suite: suiteName,
@@ -1574,6 +1634,7 @@ export function loadItemFromDir(dir: string, suiteName: string): EvalItem {
       ? { clutterScenario: raw["clutterScenario"] }
       : {}),
     ...(l2SessionsCandidate !== undefined ? { seedL2SessionsDir: l2SessionsCandidate } : {}),
+    ...(skillCatalogCandidate !== undefined ? { seedSkillCatalogDir: skillCatalogCandidate } : {}),
     ...(existsSync(seedCandidate) ? { seedJsonPath: seedCandidate } : {}),
     ...(existsSync(globalSeedCandidate) ? { globalSeedJsonPath: globalSeedCandidate } : {}),
     ...(existsSync(siblingSeedCandidate) ? { siblingSeedJsonPath: siblingSeedCandidate } : {}),
@@ -3101,6 +3162,7 @@ export async function runParityCampaign(options: {
             initRepoGit(workDir);
             if (
               (item.seedL2SessionsDir !== undefined ||
+                item.seedSkillCatalogDir !== undefined ||
                 item.globalSeedJsonPath !== undefined ||
                 item.siblingSeedJsonPath !== undefined) &&
               isFireclickPluginArm(arm)
@@ -3121,6 +3183,46 @@ export async function runParityCampaign(options: {
                 FIRECLICK_HOME: asHomeDir,
                 NO_COLOR: "1",
               };
+              if (item.seedSkillCatalogDir !== undefined) {
+                const stagedCatalogDir = join(asHomeDir, "eval-skill-catalog");
+                rmSync(stagedCatalogDir, { recursive: true, force: true });
+                cpSync(item.seedSkillCatalogDir, stagedCatalogDir, { recursive: true });
+                // Reuse locally cached BGE-small weights read-only when present so real cosine
+                // similarity calibration runs offline in <1s without downloading models.
+                const hostModelsDir = join(homedir(), ".agents/fireclick/models");
+                const evalModelsDir = join(asHomeDir, "models");
+                if (existsSync(hostModelsDir) && !existsSync(evalModelsDir)) {
+                  symlinkSync(hostModelsDir, evalModelsDir);
+                }
+                const autoInject = arm.skillsConfig?.autoInject ?? true;
+                const minScore = arm.skillsConfig?.semanticMinScore ?? 0.62;
+                const userCfgPath = join(asHomeDir, "config.toml");
+                const existingCfg = existsSync(userCfgPath)
+                  ? readFileSync(userCfgPath, "utf8")
+                  : "";
+                const skillsBlock = [
+                  "[skills]",
+                  `auto_inject = ${autoInject ? "true" : "false"}`,
+                  `catalog_dirs = [${JSON.stringify(stagedCatalogDir)}]`,
+                  `semantic_min_score = ${String(minScore)}`,
+                ].join("\n");
+                writeFileSync(
+                  userCfgPath,
+                  existingCfg.trim().length > 0
+                    ? `${existingCfg.trimEnd()}\n\n${skillsBlock}\n`
+                    : `${skillsBlock}\n`,
+                );
+                const idxRes = spawnSync(fcBin, ["--cwd", workDir, "skills", "index", "--json"], {
+                  cwd: workDir,
+                  encoding: "utf8",
+                  env: fcEnv,
+                });
+                if (idxRes.status !== 0) {
+                  throw new Error(
+                    `skills index failed (rc=${String(idxRes.status)}) for ${item.id}: ${(idxRes.stderr || idxRes.stdout || "").trim()}`,
+                  );
+                }
+              }
               if (item.seedL2SessionsDir !== undefined) {
                 const ingestRes = spawnSync(
                   fcBin,
@@ -4008,6 +4110,10 @@ if (import.meta.main) {
         loadedItems.push(...loadSuiteItems(PHASE9_PERSISTENCE_ITEMS_DIR, "phase9-persistence"));
       else if (s === "field-reality" && existsSync(FIELD_REALITY_ITEMS_DIR))
         loadedItems.push(...loadSuiteItems(FIELD_REALITY_ITEMS_DIR, "field-reality"));
+      else if (s === "v015-guardrails-skills" && existsSync(V015_GUARDRAILS_SKILLS_ITEMS_DIR))
+        loadedItems.push(
+          ...loadSuiteItems(V015_GUARDRAILS_SKILLS_ITEMS_DIR, "v015-guardrails-skills"),
+        );
       else if (
         (s === "field-ambient-cwd" ||
           s === "field-compaction" ||

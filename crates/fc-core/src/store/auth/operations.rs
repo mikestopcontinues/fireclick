@@ -13,6 +13,21 @@ const GUARDRAIL_SCOPED_NOUNS: &[&str] = &[
     "rules",
     "policy",
     "policies",
+    "gate",
+    "gates",
+    "hold",
+    "holds",
+    "freeze",
+    "freezes",
+    "ban",
+    "bans",
+    "block",
+    "blocks",
+    "blocking",
+    "constraint",
+    "constraints",
+    "restriction",
+    "restrictions",
 ];
 
 fn strip_leading_imperative_verb_starter(stripped: &str, verbs: &[(&str, &str)]) -> Option<String> {
@@ -58,7 +73,7 @@ pub(super) fn strip_leading_operation_directive_starter(
     enclosing_sentence: &str,
     target_id_low: &str,
     op: GuardrailMutationOp,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     const WITHDRAW_VERBS: &[(&str, &str)] = &[
         ("withdraw", "withdrawing"),
         ("retire", "retiring"),
@@ -74,6 +89,8 @@ pub(super) fn strip_leading_operation_directive_starter(
         ("weaken", "weakening"),
         ("unblock", "unblocking"),
     ];
+    const LIFT_OR_CLEAR_SCOPED_VERBS: &[(&str, &str)] =
+        &[("lift", "lifting"), ("clear", "clearing")];
     const DISABLE_SCOPED_VERBS: &[(&str, &str)] = &[("disable", "disabling")];
     const REANCHOR_VERBS: &[(&str, &str)] = &[
         ("reanchor", "reanchoring"),
@@ -93,33 +110,45 @@ pub(super) fn strip_leading_operation_directive_starter(
         ("replace", "replacing"),
     ];
 
+    let _ = target_id_low;
     let stripped = strip_sentence_lead_in(enclosing_sentence);
     match op {
         GuardrailMutationOp::Withdraw => {
-            strip_leading_imperative_verb_starter(&stripped, WITHDRAW_VERBS)
+            if let Some(after) = strip_leading_imperative_verb_starter(&stripped, WITHDRAW_VERBS) {
+                return Some((after, false));
+            }
+            if let Some(after) =
+                strip_leading_imperative_verb_starter(&stripped, LIFT_OR_CLEAR_SCOPED_VERBS)
+            {
+                return Some((after, true));
+            }
+            None
         }
         GuardrailMutationOp::SupersedeOrRelax => {
             if let Some(after) =
                 strip_leading_imperative_verb_starter(&stripped, SUPERSEDE_OR_RELAX_VERBS)
             {
-                return Some(after);
+                return Some((after, false));
+            }
+            if let Some(after) =
+                strip_leading_imperative_verb_starter(&stripped, LIFT_OR_CLEAR_SCOPED_VERBS)
+            {
+                return Some((after, true));
             }
             if let Some(after) =
                 strip_leading_imperative_verb_starter(&stripped, DISABLE_SCOPED_VERBS)
-                && (GUARDRAIL_SCOPED_NOUNS
-                    .iter()
-                    .any(|noun| contains_phrase_word_bounded(&stripped, noun))
-                    || (!target_id_low.is_empty() && contains_id_bounded(&stripped, target_id_low)))
             {
-                return Some(after);
+                return Some((after, true));
             }
             None
         }
         GuardrailMutationOp::Reanchor => {
             strip_leading_imperative_verb_starter(&stripped, REANCHOR_VERBS)
+                .map(|after| (after, false))
         }
         GuardrailMutationOp::WeakenDoneWhen => {
             strip_leading_imperative_verb_starter(&stripped, WEAKEN_DONE_WHEN_VERBS)
+                .map(|after| (after, false))
         }
     }
 }
@@ -129,7 +158,19 @@ pub(super) fn starts_with_operation_directive_starter(
     target_id_low: &str,
     op: GuardrailMutationOp,
 ) -> bool {
-    strip_leading_operation_directive_starter(enclosing_sentence, target_id_low, op).is_some()
+    let Some((after, requires_guardrail_scope)) =
+        strip_leading_operation_directive_starter(enclosing_sentence, target_id_low, op)
+    else {
+        return false;
+    };
+    if !requires_guardrail_scope {
+        return true;
+    }
+    let after_low = normalize_smart_apostrophes(&after).to_ascii_lowercase();
+    GUARDRAIL_SCOPED_NOUNS
+        .iter()
+        .any(|noun| contains_phrase_word_bounded(&after_low, noun))
+        || (!target_id_low.is_empty() && contains_id_bounded(&after_low, target_id_low))
 }
 
 fn looks_like_explicit_entry_id(tok_low: &str) -> bool {
@@ -214,6 +255,7 @@ pub(super) fn operation_direct_object_binds_target(
     target_id_low: &str,
     direct_object_tokens: &BTreeSet<String>,
     op: GuardrailMutationOp,
+    require_guardrail_scope_in_object: bool,
 ) -> bool {
     const CONJOINED_OP_VERBS: &[&str] = &[
         "and withdraw ",
@@ -224,6 +266,10 @@ pub(super) fn operation_direct_object_binds_target(
         "and removing ",
         "and delete ",
         "and deleting ",
+        "and lift ",
+        "and lifting ",
+        "and clear ",
+        "and clearing ",
         "and relax ",
         "and relaxing ",
         "and downgrade ",
@@ -270,6 +316,21 @@ pub(super) fn operation_direct_object_binds_target(
         "local ",
         "guardrails ",
         "guardrail ",
+        "gates ",
+        "gate ",
+        "holds ",
+        "hold ",
+        "freezes ",
+        "freeze ",
+        "bans ",
+        "ban ",
+        "blocks ",
+        "block ",
+        "blocking ",
+        "constraints ",
+        "constraint ",
+        "restrictions ",
+        "restriction ",
         "rules ",
         "rule ",
         "policies ",
@@ -295,10 +356,14 @@ pub(super) fn operation_direct_object_binds_target(
         }
     }
 
+    let mut saw_guardrail_scope = false;
     loop {
         let mut stripped_any = false;
         for prefix in OPTIONAL_DETERMINERS_AND_KIND_NOUNS {
             if let Some(rest) = obj.strip_prefix(prefix) {
+                if GUARDRAIL_SCOPED_NOUNS.contains(&prefix.trim()) {
+                    saw_guardrail_scope = true;
+                }
                 obj = rest.trim_start_matches(['`', '"', '\'', ' ']);
                 stripped_any = true;
                 break;
@@ -315,7 +380,14 @@ pub(super) fn operation_direct_object_binds_target(
 
     if !target_id_low.is_empty() && starts_with_id_bounded(obj, target_id_low) {
         let rest = &obj[target_id_low.len()..];
-        return direct_object_tail_is_permitted(rest, op, direct_object_tokens, true);
+        return direct_object_tail_is_permitted(
+            rest,
+            op,
+            direct_object_tokens,
+            true,
+            true,
+            require_guardrail_scope_in_object,
+        );
     }
 
     if op == GuardrailMutationOp::WeakenDoneWhen
@@ -339,7 +411,14 @@ pub(super) fn operation_direct_object_binds_target(
         })
     {
         let rest = &obj[matched.len()..];
-        return direct_object_tail_is_permitted(rest, op, direct_object_tokens, true);
+        return direct_object_tail_is_permitted(
+            rest,
+            op,
+            direct_object_tokens,
+            true,
+            true,
+            require_guardrail_scope_in_object,
+        );
     }
 
     let id_tok_end = obj
@@ -352,16 +431,73 @@ pub(super) fn operation_direct_object_binds_target(
     if looks_like_explicit_entry_id(first_id_tok) {
         return !target_id_low.is_empty()
             && first_id_tok == target_id_low
-            && direct_object_tail_is_permitted(&obj[id_tok_end..], op, direct_object_tokens, true);
+            && direct_object_tail_is_permitted(
+                &obj[id_tok_end..],
+                op,
+                direct_object_tokens,
+                true,
+                true,
+                require_guardrail_scope_in_object,
+            );
     }
 
     let tok_end = obj
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(obj.len());
     let first_token = &obj[..tok_end];
+    if GUARDRAIL_SCOPED_NOUNS.contains(&first_token) {
+        saw_guardrail_scope = true;
+    }
     !first_token.is_empty()
-        && direct_object_tokens.contains(first_token)
-        && direct_object_tail_is_permitted(&obj[tok_end..], op, direct_object_tokens, true)
+        && token_matches_direct_object_tokens(first_token, direct_object_tokens)
+        && direct_object_tail_is_permitted(
+            &obj[tok_end..],
+            op,
+            direct_object_tokens,
+            true,
+            saw_guardrail_scope,
+            require_guardrail_scope_in_object,
+        )
+}
+
+/// Conservative morphological stem + common engineering abbreviation normalization
+/// (`deployment` <-> `deploy`, `production` <-> `prod`, `database` <-> `db`, etc.) without
+/// collapsing unrelated short nouns.
+fn conservative_direct_object_stem(word: &str) -> &str {
+    match word {
+        "production" | "prod" => return "prod",
+        "database" | "databases" | "db" => return "db",
+        "configuration" | "config" | "cfg" => return "config",
+        "environment" | "env" => return "env",
+        "authentication" | "auth" => return "auth",
+        "development" | "dev" => return "dev",
+        "repository" | "repo" => return "repo",
+        _ => {}
+    }
+    for suffix in ["ments", "ment", "ings", "ing", "ed", "es"] {
+        if let Some(stem) = word.strip_suffix(suffix)
+            && stem.len() >= 4
+        {
+            return stem;
+        }
+    }
+    if !word.ends_with("ss")
+        && let Some(stem) = word.strip_suffix('s')
+        && stem.len() >= 4
+    {
+        return stem;
+    }
+    word
+}
+
+fn token_matches_direct_object_tokens(tok: &str, direct_object_tokens: &BTreeSet<String>) -> bool {
+    if direct_object_tokens.contains(tok) {
+        return true;
+    }
+    let tok_stem = conservative_direct_object_stem(tok);
+    direct_object_tokens
+        .iter()
+        .any(|candidate| conservative_direct_object_stem(candidate) == tok_stem)
 }
 
 /// Closed trailing-modifier grammar for direct objects in authenticated mutation directives.
@@ -373,10 +509,20 @@ fn direct_object_tail_is_permitted(
     op: GuardrailMutationOp,
     direct_object_tokens: &BTreeSet<String>,
     allow_phrase_continuation: bool,
+    mut saw_guardrail_scope: bool,
+    require_guardrail_scope: bool,
 ) -> bool {
     const KIND_NOUNS: &[&str] = &[
         "guardrails",
         "guardrail",
+        "gates",
+        "gate",
+        "holds",
+        "hold",
+        "freezes",
+        "freeze",
+        "bans",
+        "ban",
         "rules",
         "rule",
         "policies",
@@ -389,11 +535,14 @@ fn direct_object_tail_is_permitted(
         "task",
         "constraints",
         "constraint",
+        "restrictions",
+        "restriction",
         "checks",
         "check",
         "verification",
         "verify",
         "blocking",
+        "blocks",
         "block",
         "enforcement",
         "enforcer",
@@ -486,8 +635,11 @@ fn direct_object_tail_is_permitted(
             .any(|conn| normalized_starts_with_bounded(s, conn))
     };
 
+    let tail_has_hold_countermand = |s: &str| -> bool { contains_phrase_word_bounded(s, "hold") };
+
     if is_clause_end(rest) || starts_with_connector(rest) {
-        return true;
+        return (!require_guardrail_scope || saw_guardrail_scope)
+            && !tail_has_hold_countermand(rest);
     }
 
     // Allow multi-token target title/path continuation (e.g. `console.log`, `HMAC verify rule`,
@@ -508,7 +660,8 @@ fn direct_object_tail_is_permitted(
                         .trim_start_matches(['`', '"', '\'', ')', ']'])
                         .trim_start();
                     if is_clause_end(rest) || starts_with_connector(rest) {
-                        return true;
+                        return (!require_guardrail_scope || saw_guardrail_scope)
+                            && !tail_has_hold_countermand(rest);
                     }
                     continue;
                 }
@@ -518,8 +671,12 @@ fn direct_object_tail_is_permitted(
                 .unwrap_or(rest.len());
             let tok = &rest[..tok_end];
             if !tok.is_empty()
-                && (direct_object_tokens.contains(tok) || TITLE_JOINERS.contains(&tok))
+                && (token_matches_direct_object_tokens(tok, direct_object_tokens)
+                    || TITLE_JOINERS.contains(&tok))
             {
+                if GUARDRAIL_SCOPED_NOUNS.contains(&tok) {
+                    saw_guardrail_scope = true;
+                }
                 let next = &rest[tok_end..];
                 if next.starts_with("'s") {
                     return false;
@@ -528,7 +685,8 @@ fn direct_object_tail_is_permitted(
                     .trim_start_matches(['`', '"', '\'', ')', ']'])
                     .trim_start();
                 if is_clause_end(rest) || starts_with_connector(rest) {
-                    return true;
+                    return (!require_guardrail_scope || saw_guardrail_scope)
+                        && !tail_has_hold_countermand(rest);
                 }
                 continue;
             }
@@ -544,6 +702,9 @@ fn direct_object_tail_is_permitted(
                 let after = &rest[noun.len()..];
                 if after.starts_with("'s") {
                     return false;
+                }
+                if GUARDRAIL_SCOPED_NOUNS.contains(noun) {
+                    saw_guardrail_scope = true;
                 }
                 rest = after
                     .trim_start_matches(['`', '"', '\'', ')', ']'])
@@ -564,6 +725,7 @@ fn direct_object_tail_is_permitted(
                     if after.starts_with("'s") {
                         return false;
                     }
+                    saw_guardrail_scope = true;
                     rest = after
                         .trim_start_matches(['`', '"', '\'', ')', ']'])
                         .trim_start();
@@ -577,7 +739,9 @@ fn direct_object_tail_is_permitted(
         }
     }
 
-    is_clause_end(rest) || starts_with_connector(rest)
+    (!require_guardrail_scope || saw_guardrail_scope)
+        && (is_clause_end(rest) || starts_with_connector(rest))
+        && !tail_has_hold_countermand(rest)
 }
 
 pub(super) fn strip_leading_rejection_directive_starter(
@@ -953,8 +1117,26 @@ pub(super) fn contains_relaxation_scope_or_deferred_qualifier(text: &str) -> boo
 /// `jk`).
 pub(super) fn contains_relaxation_retraction_or_joking_cue(text: &str) -> bool {
     const RELAXATION_JOKING_OR_ROLLBACK_CUES: &[&str] = &[
-        "nothing", "roll", "pause", "paused", "hold", "revert", "back", "beer", "kidding",
-        "sarcasm", "joking", "jk",
+        "nothing",
+        "roll",
+        "pause",
+        "paused",
+        "hold on",
+        "hold off",
+        "hold up",
+        "hold my",
+        "hold it",
+        "hold that",
+        "hold everything",
+        "on hold",
+        "revert",
+        "back",
+        "beer",
+        "kidding",
+        "sarcasm",
+        "joking",
+        "jk",
+        "lol",
     ];
     let low = normalize_whitespace(&normalize_smart_apostrophes(text)).to_ascii_lowercase();
     RELAXATION_JOKING_OR_ROLLBACK_CUES
@@ -993,6 +1175,7 @@ pub(super) fn contains_affirmative_operation_intent(
         "unblock",
         "unblocking",
     ];
+    const LIFT_OR_CLEAR_SCOPED_CUES: &[&str] = &["lift", "lifting", "clear", "clearing"];
     const DISABLE_SCOPED_CUES: &[&str] = &["disable", "disabling"];
     const REANCHOR_CUES: &[&str] = &[
         "reanchor",
@@ -1026,10 +1209,22 @@ pub(super) fn contains_affirmative_operation_intent(
     ];
 
     let low = normalize_smart_apostrophes(text).to_ascii_lowercase();
-    match op {
-        GuardrailMutationOp::Withdraw => WITHDRAW_CUES
+    let mentions_guardrail_or_target = || {
+        GUARDRAIL_SCOPED_NOUNS
             .iter()
-            .any(|cue| contains_phrase_word_bounded(&low, cue)),
+            .any(|noun| contains_phrase_word_bounded(&low, noun))
+            || (!target_id_low.is_empty() && contains_id_bounded(&low, target_id_low))
+    };
+    match op {
+        GuardrailMutationOp::Withdraw => {
+            WITHDRAW_CUES
+                .iter()
+                .any(|cue| contains_phrase_word_bounded(&low, cue))
+                || (mentions_guardrail_or_target()
+                    && LIFT_OR_CLEAR_SCOPED_CUES
+                        .iter()
+                        .any(|cue| contains_phrase_word_bounded(&low, cue)))
+        }
         GuardrailMutationOp::SupersedeOrRelax => {
             if SUPERSEDE_OR_RELAX_CUES
                 .iter()
@@ -1037,14 +1232,13 @@ pub(super) fn contains_affirmative_operation_intent(
             {
                 return true;
             }
-            let mentions_guardrail_or_target = GUARDRAIL_SCOPED_NOUNS
-                .iter()
-                .any(|noun| contains_phrase_word_bounded(&low, noun))
-                || (!target_id_low.is_empty() && contains_id_bounded(&low, target_id_low));
-            mentions_guardrail_or_target
-                && DISABLE_SCOPED_CUES
+            mentions_guardrail_or_target()
+                && (LIFT_OR_CLEAR_SCOPED_CUES
                     .iter()
                     .any(|cue| contains_phrase_word_bounded(&low, cue))
+                    || DISABLE_SCOPED_CUES
+                        .iter()
+                        .any(|cue| contains_phrase_word_bounded(&low, cue)))
         }
         GuardrailMutationOp::Reanchor => REANCHOR_CUES
             .iter()
@@ -1163,7 +1357,15 @@ pub(super) fn quote_binds_target(
     if !distinctive_tokens.is_empty() {
         let quote_words: BTreeSet<String> = extract_alnum_words(&needle_low).into_iter().collect();
         let required = distinctive_tokens.len().min(2);
-        let matched = distinctive_tokens.intersection(&quote_words).count();
+        let matched = distinctive_tokens
+            .iter()
+            .filter(|dt| {
+                quote_words.contains(dt.as_str())
+                    || quote_words.iter().any(|qw| {
+                        conservative_direct_object_stem(qw) == conservative_direct_object_stem(dt)
+                    })
+            })
+            .count();
         return matched >= required;
     }
     !target_title_norm.is_empty() && contains_phrase_word_bounded(&needle_low, target_title_norm)

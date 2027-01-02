@@ -1,0 +1,6 @@
+{
+  "id": "skill-catalog-tier1-glob-auto-injection",
+  "kind": "knowledge",
+  "seedSkillCatalogDir": "skill-catalog",
+  "description": "40-skill hidden catalog Tier-1 glob auto-injection benchmark: touching data/q4.ledger.json auto-injects acme-ledger-v4 without naming the skill in the prompt."
+}

@@ -413,6 +413,7 @@ fn batched_memoized_anchor_drift_handles_head_moves_uncommitted_deletes_and_path
         symbol: Some("a".to_string()),
         commit_sha: Some(git_head.clone()),
         drifted: false,
+        drift_kind: None,
     }];
     rt.store.record_entry(entry).expect("record entry");
 

@@ -507,8 +507,12 @@ impl KnowledgeStore {
             recheck.rechecked_at = Some(task.updated_at.clone());
         }
 
-        let reasons =
-            self.upstream_staleness_reasons(task, task.recheck_note.as_deref(), &recheck)?;
+        let reasons = self.upstream_staleness_reasons(
+            task,
+            task.status,
+            task.recheck_note.as_deref(),
+            &recheck,
+        )?;
 
         if task.status == TaskStatus::Canceled {
             return Ok(TaskStatus::Canceled);
@@ -534,7 +538,7 @@ impl KnowledgeStore {
         {
             recheck.rechecked_at = Some(task.updated_at.clone());
         }
-        self.upstream_staleness_reasons(task, task.recheck_note.as_deref(), &recheck)
+        self.upstream_staleness_reasons(task, task.status, task.recheck_note.as_deref(), &recheck)
     }
 
     /// Evaluates a conditional Horizon pre-answered decision (`open_decision == true` with tag `horizon:preanswered`).
@@ -630,6 +634,7 @@ impl KnowledgeStore {
     fn upstream_staleness_reasons(
         &self,
         task: &TaskRecord,
+        evaluated_status: TaskStatus,
         recheck_note: Option<&str>,
         recheck: &TaskRecheckState,
     ) -> CoreResult<Vec<String>> {
@@ -667,35 +672,37 @@ impl KnowledgeStore {
                             Some(format!("entry '{}' was withdrawn", entry.id))
                         }
                         EntryStatus::Active => {
-                            // Mechanical file/doc anchor drift on an evergreen `Rule` or `Decision`
-                            // that remains `Active` (neither superseded nor withdrawn) should surface
-                            // for anchor refresh without reopening already-verified `Done` tasks.
-                            // Empirical `Fact` anchor drift (e.g. a mutated code contract) still
-                            // reopens `Done` tasks so downstream silent breakage is caught.
-                            if task.status == TaskStatus::Done
-                                && matches!(
-                                    entry.kind,
-                                    super::types::EntryKind::Rule
-                                        | super::types::EntryKind::Decision
-                                )
-                            {
+                            // Mechanical edit drift (`ModifiedSinceCommit`) on documentation-only
+                            // `File` anchors of an evergreen `Rule`/`Decision` that remains `Active`
+                            // surfaces for anchor refresh without reopening an ALREADY-`Done` task.
+                            // First-time completion (`Open`/`InProgress` -> `Done`), reopening
+                            // (`Done` -> `InProgress`), code/config files, `Symbol`/`Commit` anchors,
+                            // missing/deleted/unverifiable targets (`FileMissing`/`SymbolMissing`/
+                            // `CommitMissing`/legacy `None`), and empirical `Fact` anchor drift
+                            // always fail closed so downstream `Requires` dependents never proceed
+                            // over broken or unreviewed premises.
+                            let preserve_historical_done = task.status == TaskStatus::Done
+                                && evaluated_status == TaskStatus::Done;
+                            let drifted: Vec<String> = entry
+                                .anchors
+                                .iter()
+                                .filter(|a| {
+                                    a.drifted
+                                        && !(preserve_historical_done
+                                            && anchor_drift_is_non_reopening_for_done_task(
+                                                entry.kind, a,
+                                            ))
+                                })
+                                .map(super::types::Anchor::display_spec)
+                                .collect();
+                            if drifted.is_empty() {
                                 None
                             } else {
-                                let drifted: Vec<String> = entry
-                                    .anchors
-                                    .iter()
-                                    .filter(|a| a.drifted)
-                                    .map(super::types::Anchor::display_spec)
-                                    .collect();
-                                if drifted.is_empty() {
-                                    None
-                                } else {
-                                    Some(format!(
-                                        "entry '{}' has drifted anchor(s): {}",
-                                        entry.id,
-                                        drifted.join(", ")
-                                    ))
-                                }
+                                Some(format!(
+                                    "entry '{}' has drifted anchor(s): {}",
+                                    entry.id,
+                                    drifted.join(", ")
+                                ))
                             }
                         }
                     };
@@ -770,8 +777,12 @@ impl KnowledgeStore {
             if matches!(task.status, TaskStatus::Canceled | TaskStatus::Stale) {
                 continue;
             }
-            let reasons =
-                self.upstream_staleness_reasons(&task, task.recheck_note.as_deref(), &recheck)?;
+            let reasons = self.upstream_staleness_reasons(
+                &task,
+                task.status,
+                task.recheck_note.as_deref(),
+                &recheck,
+            )?;
             if !reasons.is_empty() {
                 task.status = TaskStatus::Stale;
                 task.updated_at = next_timestamp_after([task.updated_at.as_str()]);
@@ -901,10 +912,11 @@ impl KnowledgeStore {
                     }
                 }
 
-                // 3. Task must not be effectively `Stale`.
+                // 3. Task must not be effectively `Stale` under its destination status.
                 let upstream_reasons = self
                     .upstream_staleness_reasons(
                         &task,
+                        to_status,
                         candidate_recheck_note.as_deref(),
                         &candidate_recheck,
                     )
@@ -2025,6 +2037,44 @@ fn row_to_task_with_recheck(row: &DbRow) -> DbResult<(TaskRecord, TaskRecheckSta
             premises,
         },
     ))
+}
+
+fn is_doc_anchor_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let norm = normalize_rel_path(trimmed);
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(file_name, "readme" | "changelog" | "license" | "notice") {
+        return true;
+    }
+    std::path::Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("mdx")
+                || ext.eq_ignore_ascii_case("rst")
+                || ext.eq_ignore_ascii_case("adoc")
+        })
+}
+
+/// Returns true only when an anchor drift on an `Active` `Rule` or `Decision` represents a
+/// mechanical edit to a documentation file (`ModifiedSinceCommit` on a doc `File` anchor).
+/// Code/config files, `Symbol`/`Commit` anchors, deletions (`FileMissing`/`SymbolMissing`/
+/// `CommitMissing`), legacy untyped drift (`drift_kind: None`), and empirical `Fact` entries
+/// always fail closed and reopen `Done` tasks.
+fn anchor_drift_is_non_reopening_for_done_task(
+    entry_kind: super::types::EntryKind,
+    anchor: &super::types::Anchor,
+) -> bool {
+    matches!(
+        entry_kind,
+        super::types::EntryKind::Rule | super::types::EntryKind::Decision
+    ) && anchor.kind == super::types::AnchorKind::File
+        && anchor.drift_kind == Some(super::types::AnchorDriftKind::ModifiedSinceCommit)
+        && is_doc_anchor_path(&anchor.path)
 }
 
 fn generate_task_id(title: &str, ts: &str) -> String {

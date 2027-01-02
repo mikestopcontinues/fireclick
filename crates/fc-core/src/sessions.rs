@@ -2707,6 +2707,23 @@ impl SessionArchive {
         unresolved_only: bool,
         limit: usize,
     ) -> CoreResult<Vec<SessionEpisode>> {
+        self.list_episodes_since(ctx, raw_query, kind_filter, unresolved_only, None, limit)
+    }
+
+    /// Lists structured episodes optionally filtered chronologically by `created_at >= since_utc`.
+    /// When `since_utc` is set, timestamps are parsed with `jiff::Timestamp` (supporting arbitrary
+    /// RFC 3339 offsets and fractional precision without lexicographic drift), malformed rows are
+    /// dropped, and eligible rows are sorted descending by `(parsed_ts, episode_id)` before `limit`
+    /// so imported historical records cannot starve genuinely recent failures.
+    pub fn list_episodes_since(
+        &self,
+        ctx: &SessionQueryContext,
+        raw_query: Option<&str>,
+        kind_filter: Option<&str>,
+        unresolved_only: bool,
+        since_utc: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<SessionEpisode>> {
         let allowed_ids = self.visible_session_ids(ctx)?;
         if allowed_ids.is_empty() {
             return Ok(Vec::new());
@@ -2716,6 +2733,10 @@ impl SessionArchive {
         let kind_norm = kind_filter
             .map(|k| k.trim().to_ascii_lowercase())
             .filter(|k| !k.is_empty());
+        let since_ts = since_utc
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok());
 
         let excluded_sid = if ctx.access_scope == AccessScope::SelfLineage {
             None
@@ -2755,11 +2776,24 @@ impl SessionArchive {
             stmt.query(params![kind_norm.as_deref(), unresolved_flag])?
         };
         let mut out = Vec::new();
+        let mut dated_out: Vec<(jiff::Timestamp, i64, SessionEpisode)> = Vec::new();
         while let Some(row) = rows.next()? {
             let sid: String = row.get(1)?;
             if !allowed_ids.contains(&sid) {
                 continue;
             }
+            let created_at: String = row.get(7)?;
+            let parsed_ts = if let Some(cutoff) = since_ts {
+                let Ok(ep_ts) = created_at.parse::<jiff::Timestamp>() else {
+                    continue;
+                };
+                if ep_ts < cutoff {
+                    continue;
+                }
+                Some(ep_ts)
+            } else {
+                None
+            };
             let kind: String = row.get(3)?;
             let resolved_int: i32 = row.get(6)?;
             let resolved = resolved_int != 0;
@@ -2782,9 +2816,10 @@ impl SessionArchive {
                 }
             }
 
+            let episode_id: i64 = row.get(0)?;
             let turn_i64: i64 = row.get(2)?;
-            out.push(SessionEpisode {
-                episode_id: row.get(0)?,
+            let ep = SessionEpisode {
+                episode_id,
                 session_id: sid,
                 turn_index: usize::try_from(turn_i64).unwrap_or(0),
                 kind,
@@ -2794,11 +2829,22 @@ impl SessionArchive {
                     .map(|p| redact_secrets(&p))
                     .collect(),
                 resolved,
-                created_at: row.get(7)?,
-            });
-            if out.len() >= cap {
-                break;
+                created_at,
+            };
+            if let Some(ep_ts) = parsed_ts {
+                dated_out.push((ep_ts, episode_id, ep));
+            } else {
+                out.push(ep);
+                if out.len() >= cap {
+                    break;
+                }
             }
+        }
+
+        if since_ts.is_some() {
+            dated_out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            dated_out.truncate(cap);
+            return Ok(dated_out.into_iter().map(|(_, _, ep)| ep).collect());
         }
 
         Ok(out)
@@ -3732,13 +3778,13 @@ fn classify_turn_episode(
         if exit_failed
             || failure_markers.iter().any(|m| {
                 if *m == "Error:" {
-                    // Require word boundary before `Error:` and exclude Rust `::` paths like `CliError::Usage(`.
+                    // Match standalone `Error:` and PascalCase/camelCase `*Error:` diagnostics
+                    // (`ValueError:`, `KeyError:`, `FileNotFoundError:`, `OSError:`, `SqlxError:`)
+                    // while excluding Rust namespace paths (`CliError::Usage(`, `std::io::Error::`).
                     l.match_indices("Error:").any(|(idx, _)| {
-                        let before_ok = idx == 0
-                            || !l.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                                && l.as_bytes()[idx - 1] != b'_';
-                        let after_ok = !l[idx + "Error:".len()..].starts_with(':');
-                        before_ok && after_ok
+                        let after = &l[idx + "Error:".len()..];
+                        !after.starts_with(':')
+                            && (after.is_empty() || after.starts_with(char::is_whitespace))
                     })
                 } else {
                     l.contains(m)
@@ -4666,6 +4712,32 @@ mod tests {
         assert!(classify_turn_episode("assistant", None, guard, false).is_none());
         let drift = "[fc_anchor_drift] Entry drifted: Error: mismatch";
         assert!(classify_turn_episode("assistant", None, drift, false).is_none());
+        // Rust `CliError::` namespace syntax must NOT create failure episodes.
+        assert!(
+            classify_turn_episode(
+                "tool",
+                Some("bash"),
+                "Err(CliError::Usage(\"bad flag\"))",
+                false
+            )
+            .is_none(),
+            "Rust CliError:: path must not create a failure episode"
+        );
+        // Real structured exception families (Python, JS, SQLx, OS) MUST still classify as failures!
+        for real_err in [
+            "Error: migration failed",
+            "ValueError: could not convert string to float: 'abc'",
+            "KeyError: 'session_id'",
+            "FileNotFoundError: [Errno 2] migrations/0042.sql",
+            "OSError: [Errno 28] No space left on device",
+            "SqlxError: pool timed out",
+        ] {
+            let classified = classify_turn_episode("tool", Some("bash"), real_err, false);
+            assert!(
+                matches!(classified, Some(("failure", _))),
+                "genuine exception `{real_err}` must classify as a failure episode"
+            );
+        }
         assert!(
             classify_turn_episode(
                 "tool",

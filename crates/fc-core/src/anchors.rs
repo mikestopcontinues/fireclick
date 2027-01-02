@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::glob::normalize_rel_path;
 use crate::redact::redact_secrets;
-use crate::types::{Anchor, AnchorKind, ValidationTier, WorkspaceDiffFingerprint};
+use crate::types::{Anchor, AnchorDriftKind, AnchorKind, ValidationTier, WorkspaceDiffFingerprint};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -27,6 +27,23 @@ pub enum DriftCheckResult {
 impl DriftCheckResult {
     pub const fn is_drifted(&self) -> bool {
         !matches!(self, Self::Valid)
+    }
+
+    pub fn to_drift_kind(&self) -> Option<AnchorDriftKind> {
+        match self {
+            Self::Valid => None,
+            Self::FileMissing => Some(AnchorDriftKind::FileMissing),
+            Self::SymbolMissing => Some(AnchorDriftKind::SymbolMissing),
+            Self::FileModifiedSinceCommit { diff_excerpt, .. } => {
+                if diff_excerpt == "<anchored commit missing>"
+                    || diff_excerpt == "<unable to compute git diff from anchored commit>"
+                {
+                    Some(AnchorDriftKind::CommitMissing)
+                } else {
+                    Some(AnchorDriftKind::ModifiedSinceCommit)
+                }
+            }
+        }
     }
 }
 

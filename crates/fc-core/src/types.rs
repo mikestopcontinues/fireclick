@@ -126,6 +126,15 @@ pub enum AnchorKind {
     Commit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorDriftKind {
+    FileMissing,
+    SymbolMissing,
+    ModifiedSinceCommit,
+    CommitMissing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     pub kind: AnchorKind,
@@ -136,6 +145,8 @@ pub struct Anchor {
     pub commit_sha: Option<String>,
     #[serde(default)]
     pub drifted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_kind: Option<AnchorDriftKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +565,7 @@ impl Anchor {
                 symbol: Some(sym.trim().to_string()),
                 commit_sha,
                 drifted: false,
+                drift_kind: None,
             })
         } else if let Some(path) = trimmed.strip_prefix("file:") {
             if path.trim().is_empty() {
@@ -565,6 +577,7 @@ impl Anchor {
                 symbol: None,
                 commit_sha,
                 drifted: false,
+                drift_kind: None,
             })
         } else if let Some(sha) = trimmed.strip_prefix("commit:") {
             if sha.trim().is_empty() {
@@ -576,6 +589,7 @@ impl Anchor {
                 symbol: None,
                 commit_sha: Some(sha.trim().to_string()),
                 drifted: false,
+                drift_kind: None,
             })
         } else {
             None

@@ -1,0 +1,10 @@
+{
+  "name": "watchlist-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test apps/web/tests/*.test.mjs",
+    "deploy:prod": "node apps/web/scripts/deploy.mjs",
+    "db:seed:remote": "node apps/web/scripts/seed-remote.mjs"
+  }
+}

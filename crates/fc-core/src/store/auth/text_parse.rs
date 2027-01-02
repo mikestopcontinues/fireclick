@@ -574,6 +574,7 @@ pub(super) fn prompt_tail_has_retraction_or_condition(tail_after: &str) -> bool 
         "sarcasm",
         "joking",
         "jk",
+        "lol",
         "nevermind",
         "never mind",
         "forget",

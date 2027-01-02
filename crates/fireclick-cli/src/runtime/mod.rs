@@ -2490,6 +2490,7 @@ impl AppRuntime {
                     symbol: Some(sym.trim().to_string()),
                     commit_sha: head_sha.clone(),
                     drifted: false,
+                    drift_kind: None,
                 }
             } else {
                 let norm = normalize_rel_path(trimmed);
@@ -2512,6 +2513,7 @@ impl AppRuntime {
                             symbol: None,
                             commit_sha: head_sha.clone(),
                             drifted: false,
+                            drift_kind: None,
                         }
                     }
                 } else {
@@ -2521,6 +2523,7 @@ impl AppRuntime {
                         symbol: None,
                         commit_sha: head_sha.clone(),
                         drifted: false,
+                        drift_kind: None,
                     }
                 }
             };

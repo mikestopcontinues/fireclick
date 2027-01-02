@@ -1685,11 +1685,62 @@ impl SkillCatalogStore {
             }
         }
 
+        let raw_word_count = query.split_whitespace().count();
         let mut scored: Vec<SkillSearchHit> = Vec::new();
         for (path, skill) in skills_by_path {
             let name_lower = skill.name.to_ascii_lowercase();
-            let exact_name_hit =
+            let raw_name_hit =
                 q_lower == name_lower || contains_identifier_token(&q_lower, &name_lower);
+            // Single plain lowercase alphabetic skill names (e.g., `verify`, `configure`, `review`,
+            // `document`) frequently collide with ordinary English verbs inside multi-word prompts
+            // ("Verify Stripe webhook signatures..." or "Please verify this for me"). Only grant
+            // the unconditional exact-name override when explicitly invoked (`/name`, `$name`,
+            // `` `name` ``, `<name> skill`, `skill <name>`, or short 1-2 word lookup), when the
+            // skill name is distinctive/compound (`rust-stack`, `svelte5`), or when semantically
+            // corroborated.
+            let is_single_plain_word =
+                !name_lower.is_empty() && name_lower.bytes().all(|b| b.is_ascii_lowercase());
+            let is_ident_b = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
+            let has_bounded_phrase = |phrase: &str| -> bool {
+                q_lower.match_indices(phrase).any(|(idx, _)| {
+                    let before_ok = idx == 0 || !is_ident_b(q_lower.as_bytes()[idx - 1]);
+                    let after_idx = idx + phrase.len();
+                    let after_ok =
+                        after_idx >= q_lower.len() || !is_ident_b(q_lower.as_bytes()[after_idx]);
+                    before_ok && after_ok
+                })
+            };
+            let has_prefixed_invocation = |prefix: char| -> bool {
+                let pat = format!("{prefix}{name_lower}");
+                q_lower.match_indices(&pat).any(|(idx, _)| {
+                    let before_ok = idx == 0 || q_lower.as_bytes()[idx - 1].is_ascii_whitespace();
+                    let after_idx = idx + pat.len();
+                    let after_ok =
+                        after_idx >= q_lower.len() || !is_ident_b(q_lower.as_bytes()[after_idx]);
+                    before_ok && after_ok
+                })
+            };
+            let explicit_skill_phrase = has_bounded_phrase(&format!("{name_lower} skill"))
+                || has_bounded_phrase(&format!("skill {name_lower}"))
+                || has_prefixed_invocation('/')
+                || has_prefixed_invocation('$')
+                || q_lower.contains(&format!("`{name_lower}`"));
+            let is_distinctive_or_explicit_name = (raw_word_count <= 2 && q_tokens.len() <= 2)
+                || q_lower == name_lower
+                || !is_single_plain_word
+                || explicit_skill_phrase;
+            let raw_vec = vec_sims.get(&path).copied();
+            let sem_cal_opt = raw_vec.map(|cos| {
+                if is_bge_model {
+                    // BGE-small v1.5 unrelated cosine sits ~0.45-0.55; relevant technical queries ~0.64-0.84.
+                    ((cos - 0.42) / 0.34).clamp(0.0, 1.0)
+                } else {
+                    cos.clamp(0.0, 1.0)
+                }
+            });
+            let exact_name_hit = raw_name_hit
+                && (is_distinctive_or_explicit_name
+                    || sem_cal_opt.is_some_and(|sem_cal| sem_cal >= 0.72));
             let body_for_lex = skill
                 .ephemeral_body
                 .as_deref()
@@ -1723,15 +1774,8 @@ impl SkillCatalogStore {
                 || (identity_hit
                     && (matched_count >= 2 || bm25_sat >= 0.45 || q_tokens.len() == 1));
 
-            let raw_vec = vec_sims.get(&path).copied();
-            let final_score = match raw_vec {
-                Some(cos) => {
-                    let sem_cal = if is_bge_model {
-                        // BGE-small v1.5 unrelated cosine sits ~0.45-0.55; relevant technical queries ~0.64-0.84.
-                        ((cos - 0.42) / 0.34).clamp(0.0, 1.0)
-                    } else {
-                        cos.clamp(0.0, 1.0)
-                    };
+            let final_score = match sem_cal_opt {
+                Some(sem_cal) => {
                     if exact_name_hit {
                         (0.86 + 0.14 * sem_cal).clamp(0.0, 1.0)
                     } else {
@@ -3260,6 +3304,120 @@ tags: [\"react,solid\", typescript]
 
         // Tiny budget (120 chars) cannot fit wrapper + meaningful body -> returns None.
         assert!(render_tier1_skill_context_with_budget(&rec, "Touched file", 200, 120).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn generic_single_word_skill_does_not_hijack_unrelated_multiword_prompt() -> CoreResult<()> {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cat = tmp.path().join("catalog");
+        fs::create_dir_all(&cat).expect("mkdir");
+        write_skill(
+            &cat,
+            "verify",
+            "---\nname: verify\ndescription: End-to-end verification discipline for live surfaces and diff-SHA validation.\ntags: [verification, testing]\n---\n# Verify\nRun live checks.\n",
+        );
+        write_skill(
+            &cat,
+            "stripe-webhooks",
+            "---\nname: stripe-webhooks\ndescription: Stripe webhook signature verification and subscription checkout idempotency.\ntags: [stripe, webhooks, payments]\n---\n# Stripe Webhooks\nCheck Stripe-Signature.\n",
+        );
+        let store = SkillCatalogStore::open_in_memory()?;
+        store.sync_trusted_dirs(&[(cat, SkillSourceKind::UserCatalog)], None)?;
+
+        // Multi-word Stripe prompt starting with the generic verb "Verify" must rank
+        // `stripe-webhooks` ahead of `verify`, NOT give `verify` a 0.96 exact-name hijack.
+        let hits = store.hybrid_search_in_roots(
+            "Verify Stripe webhook signatures and handle subscription checkout idempotency",
+            None,
+            None,
+            &[],
+            None,
+            5,
+        )?;
+        assert_eq!(
+            hits.first().map(|h| h.name.as_str()),
+            Some("stripe-webhooks"),
+            "domain skill must beat generic single-word verb skill: {hits:?}"
+        );
+        let verify_score = hits
+            .iter()
+            .find(|h| h.name == "verify")
+            .map_or(0.0, |h| h.score);
+        assert!(
+            verify_score < 0.70,
+            "generic single-word `verify` should not get 0.96 exact-name hijack on Stripe prompt: {verify_score}"
+        );
+
+        // Explicit short lookup or slash invocation MUST still match `verify` strongly!
+        let direct = store.hybrid_search_in_roots("verify", None, None, &[], None, 3)?;
+        assert_eq!(direct.first().map(|h| h.name.as_str()), Some("verify"));
+        assert!(direct[0].score >= 0.90);
+        let slash = store.hybrid_search_in_roots(
+            "Please run /verify on these payment changes",
+            None,
+            None,
+            &[],
+            None,
+            3,
+        )?;
+        assert_eq!(slash.first().map(|h| h.name.as_str()), Some("verify"));
+        assert!(slash[0].score >= 0.90);
+
+        // Stopword-heavy prompt ("Please verify this for me") and URL path ("https://api.example/verify")
+        // MUST NOT receive the unconditional 0.96 exact-name boost!
+        let stopword_prompt =
+            store.hybrid_search_in_roots("Please verify this for me", None, None, &[], None, 3)?;
+        let sw_score = stopword_prompt
+            .iter()
+            .find(|h| h.name == "verify")
+            .map_or(0.0, |h| h.score);
+        assert!(
+            sw_score < 0.70,
+            "stopword-heavy incidental prompt must not get 0.96 exact-name hijack: {sw_score}"
+        );
+        let url_prompt = store.hybrid_search_in_roots(
+            "Debug POST https://api.example/verify returning 500",
+            None,
+            None,
+            &[],
+            None,
+            3,
+        )?;
+        let url_score = url_prompt
+            .iter()
+            .find(|h| h.name == "verify")
+            .map_or(0.0, |h| h.score);
+        assert!(
+            url_score < 0.70,
+            "URL path segment `/verify` must not be mistaken for slash invocation: {url_score}"
+        );
+        // Explicit `"verify skill"` phrase MUST match even without embeddings (offline parity),
+        // whereas prefix collisions like `"Verify skills metadata"` or `"$verifyx"` MUST NOT!
+        let phrase = store.hybrid_search_in_roots(
+            "Please use the verify skill before finishing",
+            None,
+            None,
+            &[],
+            None,
+            3,
+        )?;
+        assert_eq!(phrase.first().map(|h| h.name.as_str()), Some("verify"));
+        assert!(phrase[0].score >= 0.90);
+        for non_explicit in [
+            "Verify skills metadata across workspace",
+            "Check $verifyx token handling in auth",
+        ] {
+            let res = store.hybrid_search_in_roots(non_explicit, None, None, &[], None, 3)?;
+            let score = res
+                .iter()
+                .find(|h| h.name == "verify")
+                .map_or(0.0, |h| h.score);
+            assert!(
+                score < 0.70,
+                "non-explicit phrase must not get 0.96 exact-name boost ({non_explicit}): {score}"
+            );
+        }
         Ok(())
     }
 }

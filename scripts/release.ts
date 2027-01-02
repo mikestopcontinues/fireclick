@@ -924,6 +924,7 @@ function main(): void {
         "evals/self-test.ts",
         "evals/release-workflow.test.ts",
         "evals/pi-roam-plugin.test.ts",
+        "evals/v015-guardrails-skills.test.ts",
       ],
       repoRoot,
     );

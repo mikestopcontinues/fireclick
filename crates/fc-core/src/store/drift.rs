@@ -19,17 +19,20 @@ impl KnowledgeStore {
                 AnchorKind::Commit => {
                     let check = check_anchor_drift(repo_root, anchor);
                     anchor.drifted = check.is_drifted();
+                    anchor.drift_kind = check.to_drift_kind();
                 }
                 AnchorKind::File | AnchorKind::Symbol => {
                     let rel = normalize_rel_path(&anchor.path);
                     let full = repo_root.join(&rel);
                     if !full.is_file() {
                         anchor.drifted = true;
+                        anchor.drift_kind = Some(crate::types::AnchorDriftKind::FileMissing);
                         continue;
                     }
                     if anchor.kind == AnchorKind::Symbol || anchor.symbol.is_some() {
                         let Ok(content) = fs_err::read_to_string(&full) else {
                             anchor.drifted = true;
+                            anchor.drift_kind = Some(crate::types::AnchorDriftKind::FileMissing);
                             continue;
                         };
                         let symbols = extract_symbols(&rel, &content);
@@ -39,6 +42,7 @@ impl KnowledgeStore {
                             .is_some_and(|sym| symbols.iter().any(|s| s == sym));
                         if !found {
                             anchor.drifted = true;
+                            anchor.drift_kind = Some(crate::types::AnchorDriftKind::SymbolMissing);
                             continue;
                         }
                     }
@@ -46,6 +50,7 @@ impl KnowledgeStore {
                         anchor.commit_sha = Some(sha.clone());
                     }
                     anchor.drifted = false;
+                    anchor.drift_kind = None;
                 }
             }
         }
@@ -414,12 +419,14 @@ impl KnowledgeStore {
                 };
 
                 let is_drifted = res.is_drifted();
-                if anchor.drifted != is_drifted {
+                let next_drift_kind = res.to_drift_kind();
+                if anchor.drifted != is_drifted || anchor.drift_kind != next_drift_kind {
                     changed = true;
                     if is_drifted {
                         newly_drifted = true;
                     }
                     anchor.drifted = is_drifted;
+                    anchor.drift_kind = next_drift_kind;
                 }
                 if is_drifted {
                     reports.push(DriftedAnchorReport {

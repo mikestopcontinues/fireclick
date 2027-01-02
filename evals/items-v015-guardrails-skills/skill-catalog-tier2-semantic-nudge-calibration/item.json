@@ -1,0 +1,6 @@
+{
+  "id": "skill-catalog-tier2-semantic-nudge-calibration",
+  "kind": "knowledge",
+  "seedSkillCatalogDir": "skill-catalog",
+  "description": "40-skill hidden catalog Tier-2 semantic nudge calibration (no globs): S1 tests recall on zero-downtime-backfill; S2 is an unrelated negative-control turn testing precision."
+}

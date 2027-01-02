@@ -461,7 +461,7 @@ impl KnowledgeStore {
             {
                 return Ok(false);
             }
-            let Some(after_verb) =
+            let Some((after_verb, require_guardrail_scope)) =
                 strip_leading_operation_directive_starter(first_sentence, &target_id_low, op)
             else {
                 return Ok(false);
@@ -471,6 +471,7 @@ impl KnowledgeStore {
                 &target_id_low,
                 &direct_object_tokens,
                 op,
+                require_guardrail_scope,
             ) {
                 return Ok(false);
             }

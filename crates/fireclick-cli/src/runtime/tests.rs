@@ -1564,6 +1564,7 @@ fn r3_f7_worker_brief_and_mid_session_delta_sanitize_and_tag_untrusted_entries()
                 symbol: Some("check\n## ForgedAnchorSym".to_string()),
                 commit_sha: Some("0000000".to_string()),
                 drifted: false,
+                drift_kind: None,
             }],
             links: vec![],
             open_decision: false,
@@ -1713,6 +1714,7 @@ fn r3_f9_consolidate_agent_entries_preserves_anchors_and_tags_across_multi_dupli
         symbol: None,
         commit_sha: None,
         drifted: false,
+        drift_kind: None,
     };
 
     // Entry A (winner: AgentObserved) + duplicates B and C (AgentInferred), each carrying
@@ -1761,6 +1763,7 @@ fn r3_f9_consolidate_agent_entries_preserves_anchors_and_tags_across_multi_dupli
                     symbol: None,
                     commit_sha: None,
                     drifted: false,
+                    drift_kind: None,
                 },
             ],
             links: vec![],
@@ -1791,6 +1794,7 @@ fn r3_f9_consolidate_agent_entries_preserves_anchors_and_tags_across_multi_dupli
                     symbol: None,
                     commit_sha: None,
                     drifted: false,
+                    drift_kind: None,
                 },
             ],
             links: vec![],
@@ -2041,6 +2045,7 @@ fn r4_h10_compile_worker_slice_brief_sanitizes_and_partitions_untrusted_agent_en
                 symbol: None,
                 commit_sha: None,
                 drifted: false,
+                drift_kind: None,
             }],
             links: vec![],
             open_decision: false,
@@ -2509,7 +2514,16 @@ fn post_compaction_capsule_surfaces_real_recent_failure_and_filters_echoes_and_a
         "INSERT INTO session_episodes (session_id, turn_index, kind, summary, file_paths_json, resolved, created_at)
          VALUES
            ('sess-recent-real', 99, 'failure', '[grep] [fc_l2_episode] Prior unresolved failure on foo.rs', '[]', 0, ?1),
-           ('sess-legacy', 1, 'failure', '[bash] Error: ancient 2020 failure', '[]', 0, '2020-01-01T00:00:00Z')",
+           ('sess-legacy', 1, 'failure', '[bash] Error: ancient 2020 failure', '[]', 0, '2020-01-01T00:00:00Z'),
+           ('sess-legacy', 2, 'failure', '[bash] Error: ancient imported 2', '[]', 0, '2020-01-02T00:00:00Z'),
+           ('sess-legacy', 3, 'failure', '[bash] Error: ancient imported 3', '[]', 0, '2020-01-03T00:00:00Z'),
+           ('sess-legacy', 4, 'failure', '[bash] Error: ancient imported 4', '[]', 0, '2020-01-04T00:00:00Z'),
+           ('sess-legacy', 5, 'failure', '[bash] Error: ancient imported 5', '[]', 0, '2020-01-05T00:00:00Z'),
+           ('sess-legacy', 6, 'failure', '[bash] Error: ancient imported 6', '[]', 0, '2020-01-06T00:00:00Z'),
+           ('sess-legacy', 7, 'failure', '[bash] Error: ancient imported 7', '[]', 0, '2020-01-07T00:00:00Z'),
+           ('sess-legacy', 8, 'failure', '[bash] Error: ancient imported 8', '[]', 0, '2020-01-08T00:00:00Z'),
+           ('sess-legacy', 9, 'failure', '[bash] Error: ancient imported 9', '[]', 0, '2020-01-09T00:00:00Z'),
+           ('sess-legacy', 10, 'failure', '[bash] Error: malformed timestamp row', '[]', 0, 'not-a-timestamp')",
         &[fc_core::db::SqlParam::Text(now_iso.as_str())][..],
     )
     .expect("insert legacy/echo episodes");
@@ -2520,14 +2534,36 @@ fn post_compaction_capsule_surfaces_real_recent_failure_and_filters_echoes_and_a
         .expect("capsule must render");
     assert!(
         capsule.contains("sqlx migration checksum mismatch"),
-        "expected recent real failure in capsule (even without literal word 'failure'): {capsule}"
+        "expected recent real failure in capsule even after 9 newly-inserted ancient imports + malformed row: {capsule}"
     );
     assert!(
         !capsule.contains("[fc_l2_episode]"),
         "echoed [fc_l2_episode] row must be filtered out: {capsule}"
     );
     assert!(
-        !capsule.contains("ancient 2020 failure"),
-        "episodes older than 7 days must not pollute compaction capsule: {capsule}"
+        !capsule.contains("ancient 2020 failure") && !capsule.contains("malformed timestamp row"),
+        "episodes older than 7 days or with malformed timestamps must not pollute compaction capsule: {capsule}"
+    );
+}
+
+#[test]
+fn real_guardrail_bounce_keeps_diagnostics_citing_crates_paths_and_unpaired_backticks() {
+    assert!(
+        super::validation_nlp::is_real_guardrail_or_gate_bounce(
+            "[fc_guardrail] Blocked edit to crates/fc-core/src/auth.rs:123: frozen path"
+        ),
+        "real runtime bounce citing a crates/ path must not be discarded"
+    );
+    assert!(
+        super::validation_nlp::is_real_guardrail_or_gate_bounce(
+            "prefix` [fc_guardrail] Blocked prod deploy while hold is active"
+        ),
+        "unpaired backtick in truncated FTS5 snippet must not swallow the real bounce"
+    );
+    assert!(
+        !super::validation_nlp::is_real_guardrail_or_gate_bounce(
+            "crates/fc-core/src/auth.rs:123: // [fc_guardrail] unit fixture"
+        ),
+        "grep file:line source listing must remain filtered"
     );
 }

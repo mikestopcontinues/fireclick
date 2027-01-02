@@ -859,6 +859,7 @@ fn render_brief_token_budget_onboarding_and_one_hop_drifted_l2_recovery() -> Tes
             symbol: Some("init_schema".to_string()),
             commit_sha: Some("deadbeef".to_string()),
             drifted: true,
+            drift_kind: None,
         }],
         links: vec![Link {
             relation: LinkRelation::Evidence,
@@ -1184,6 +1185,7 @@ fn upstream_uses_supersession_and_drift_trigger_stale_gate_until_rechecked() -> 
         symbol: None,
         commit_sha: None,
         drifted: true,
+        drift_kind: None,
     }];
     drifted_v2.updated_at = "2099-01-01T00:00:00Z".to_string();
     store.put_entry(&drifted_v2)?;
@@ -2468,6 +2470,7 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
             symbol: None,
             commit_sha: Some("oldsha".to_string()),
             drifted: true,
+            drift_kind: Some(fc_core::AnchorDriftKind::ModifiedSinceCommit),
         }],
         links: Vec::new(),
         open_decision: false,
@@ -2491,6 +2494,55 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
             symbol: None,
             commit_sha: Some("oldsha".to_string()),
             drifted: true,
+            drift_kind: Some(fc_core::AnchorDriftKind::ModifiedSinceCommit),
+        }],
+        links: Vec::new(),
+        open_decision: false,
+    })?;
+    let mut code_rule = store.record_entry(NewEntry {
+        id: Some("rule-code-anchored".to_string()),
+        scope: scope.clone(),
+        kind: EntryKind::Rule,
+        authority: Authority::HumanDecided,
+        title: "Keep release CLI aligned".to_string(),
+        body: "Release script must stage all harnesses.".to_string(),
+        source_quote: Some("Align all harnesses".to_string()),
+        rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
+        always_include: false,
+        tags: Vec::new(),
+        anchors: vec![Anchor {
+            kind: AnchorKind::File,
+            path: "scripts/release.ts".to_string(),
+            symbol: None,
+            commit_sha: Some("oldsha".to_string()),
+            drifted: false,
+            drift_kind: None,
+        }],
+        links: Vec::new(),
+        open_decision: false,
+    })?;
+    let mut sym_rule = store.record_entry(NewEntry {
+        id: Some("rule-symbol-anchored".to_string()),
+        scope: scope.clone(),
+        kind: EntryKind::Rule,
+        authority: Authority::HumanDecided,
+        title: "Verify HMAC on webhooks".to_string(),
+        body: "verify_hmac must stay enforced.".to_string(),
+        source_quote: Some("Always verify_hmac".to_string()),
+        rule_effect: RuleEffect::Guide,
+        freeze_paths: false,
+        release_when: None,
+        always_include: false,
+        tags: Vec::new(),
+        anchors: vec![Anchor {
+            kind: AnchorKind::Symbol,
+            path: "src/auth.rs".to_string(),
+            symbol: Some("verify_hmac".to_string()),
+            commit_sha: Some("oldsha".to_string()),
+            drifted: false,
+            drift_kind: None,
         }],
         links: Vec::new(),
         open_decision: false,
@@ -2514,6 +2566,7 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
             symbol: None,
             commit_sha: Some("oldsha".to_string()),
             drifted: false,
+            drift_kind: None,
         }],
         links: Vec::new(),
         open_decision: false,
@@ -2523,7 +2576,7 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
         id: Some("task-done-policy".to_string()),
         scope: scope.clone(),
         title: "Historical shipped feature".to_string(),
-        spec: "Followed evergreen rule and decision.".to_string(),
+        spec: "Followed evergreen doc-anchored rule and decision.".to_string(),
         done_when: "Tests pass".to_string(),
         owner: Some("s1".to_string()),
         soft_claim_paths: Vec::new(),
@@ -2546,6 +2599,81 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
         TransitionOptions {
             verified_by: Some("cargo test".to_string()),
             recheck_note: Some("initial verification".to_string()),
+            ..TransitionOptions::default()
+        },
+    )?;
+
+    let dependent_on_policy = store.create_task(NewTask {
+        id: Some("task-dep-policy".to_string()),
+        scope: scope.clone(),
+        title: "Follow-up depending on doc-policy task".to_string(),
+        spec: "Requires task-done-policy.".to_string(),
+        done_when: "Done".to_string(),
+        owner: None,
+        soft_claim_paths: Vec::new(),
+        links: vec![Link {
+            relation: LinkRelation::Requires,
+            target_kind: TargetKind::Task,
+            target_ref: done_on_policy.id.clone(),
+        }],
+    })?;
+
+    let done_on_code_rule = store.create_task(NewTask {
+        id: Some("task-done-code-rule".to_string()),
+        scope: scope.clone(),
+        title: "Shipped release pipeline".to_string(),
+        spec: "Uses code-anchored rule.".to_string(),
+        done_when: "Tests pass".to_string(),
+        owner: Some("s1".to_string()),
+        soft_claim_paths: Vec::new(),
+        links: vec![Link {
+            relation: LinkRelation::Uses,
+            target_kind: TargetKind::Entry,
+            target_ref: code_rule.id.clone(),
+        }],
+    })?;
+    store.transition_task(
+        &done_on_code_rule.id,
+        TaskStatus::Done,
+        TransitionOptions {
+            verified_by: Some("node --test".to_string()),
+            ..TransitionOptions::default()
+        },
+    )?;
+    let dependent_on_code_rule = store.create_task(NewTask {
+        id: Some("task-dep-code-rule".to_string()),
+        scope: scope.clone(),
+        title: "Follow-up depending on code-anchored task".to_string(),
+        spec: "Requires task-done-code-rule.".to_string(),
+        done_when: "Done".to_string(),
+        owner: None,
+        soft_claim_paths: Vec::new(),
+        links: vec![Link {
+            relation: LinkRelation::Requires,
+            target_kind: TargetKind::Task,
+            target_ref: done_on_code_rule.id.clone(),
+        }],
+    })?;
+
+    let done_on_sym_rule = store.create_task(NewTask {
+        id: Some("task-done-sym-rule".to_string()),
+        scope: scope.clone(),
+        title: "Shipped webhook handler".to_string(),
+        spec: "Uses symbol-anchored rule.".to_string(),
+        done_when: "Tests pass".to_string(),
+        owner: Some("s1".to_string()),
+        soft_claim_paths: Vec::new(),
+        links: vec![Link {
+            relation: LinkRelation::Uses,
+            target_kind: TargetKind::Entry,
+            target_ref: sym_rule.id.clone(),
+        }],
+    })?;
+    store.transition_task(
+        &done_on_sym_rule.id,
+        TaskStatus::Done,
+        TransitionOptions {
+            verified_by: Some("cargo test".to_string()),
             ..TransitionOptions::default()
         },
     )?;
@@ -2573,23 +2701,206 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
         },
     )?;
 
-    // 1. Negative control: mechanical anchor drift on still-Active Rule + Decision MUST NOT
-    //    reopen the already-Done task!
+    // 1. Negative control: doc-only `ModifiedSinceCommit` anchor drift on Active Rule + Decision
+    //    MUST NOT reopen the Done task, and downstream `Requires` task remains unblocked!
     rule.updated_at = "2099-01-01T00:00:00Z".to_string();
     store.put_entry(&rule)?;
     let stale_after_policy_drift = store.materialize_stale_tasks()?;
     assert!(
         !stale_after_policy_drift.contains(&done_on_policy.id),
-        "Active Rule/Decision doc-anchor drift must not reopen Done task: {stale_after_policy_drift:?}"
+        "Active Rule/Decision doc-only ModifiedSinceCommit drift must not reopen Done task: {stale_after_policy_drift:?}"
     );
     assert_eq!(
         store.get_task(&done_on_policy.id)?.ok_or("missing")?.status,
         TaskStatus::Done
     );
+    assert!(
+        store
+            .transition_task(
+                &dependent_on_policy.id,
+                TaskStatus::InProgress,
+                TransitionOptions::default()
+            )
+            .is_ok(),
+        "downstream Requires task should start cleanly when upstream doc-anchored Done task stays Done"
+    );
 
-    // 2. Positive control A: code Fact anchor drift MUST still reopen Done task!
+    // 2. Destination-status check: reopening `Done -> InProgress` evaluates against `InProgress`
+    //    (not `Done`), AND first-time completion `Open -> Done` MUST NOT inherit the historical
+    //    `Done` exemption when upstream doc anchors are drifted and unreviewed!
+    assert!(
+        matches!(
+            store.transition_task(
+                &done_on_policy.id,
+                TaskStatus::InProgress,
+                TransitionOptions::default()
+            ),
+            Err(TaskGateError::StaleTask { .. })
+        ),
+        "Done -> InProgress must evaluate staleness under destination InProgress status"
+    );
+    let fresh_open_on_policy = store.create_task(NewTask {
+        id: Some("task-open-policy".to_string()),
+        scope: scope.clone(),
+        title: "New uncompleted task on drifted doc rule".to_string(),
+        spec: "Must not bypass unreviewed drift on first-time Done.".to_string(),
+        done_when: "Tests pass".to_string(),
+        owner: None,
+        soft_claim_paths: Vec::new(),
+        links: vec![Link {
+            relation: LinkRelation::Uses,
+            target_kind: TargetKind::Entry,
+            target_ref: rule.id.clone(),
+        }],
+    })?;
+    assert!(
+        matches!(
+            store.transition_task(
+                &fresh_open_on_policy.id,
+                TaskStatus::Done,
+                TransitionOptions {
+                    verified_by: Some("cargo test".to_string()),
+                    ..TransitionOptions::default()
+                }
+            ),
+            Err(TaskGateError::StaleTask { .. })
+        ),
+        "Open -> Done first-time completion must NOT inherit historical Done exemption"
+    );
+
+    // 2b. Path-allowlist & baseline-lossless checks: traversal (`docs/../src/auth.rs`), config
+    //     `.txt` (`requirements.txt`, `CMakeLists.txt`), code inside `docs/` (`src/docs/gen.rs`),
+    //     and unverifiable commits (`<unable to compute git diff from anchored commit>` ->
+    //     `CommitMissing`) MUST all fail closed and reopen `Done` tasks!
+    assert_eq!(
+        fc_core::DriftCheckResult::FileModifiedSinceCommit {
+            old_sha: "abc".to_string(),
+            current_sha: "def".to_string(),
+            diff_excerpt: "<unable to compute git diff from anchored commit>".to_string(),
+        }
+        .to_drift_kind(),
+        Some(fc_core::AnchorDriftKind::CommitMissing)
+    );
+    for (idx, bad_path) in [
+        "docs/../crates/fc-core/src/store/auth/operations.rs",
+        "requirements.txt",
+        "CMakeLists.txt",
+        "src/docs/generator.rs",
+        "readme.rs",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = store.record_entry(NewEntry {
+            id: Some(format!("rule-nondoc-{idx}")),
+            scope: scope.clone(),
+            kind: EntryKind::Rule,
+            authority: Authority::HumanDecided,
+            title: format!("Non-doc anchor {idx}"),
+            body: "Code or config anchor.".to_string(),
+            source_quote: Some("Keep enforced".to_string()),
+            rule_effect: RuleEffect::Guide,
+            freeze_paths: false,
+            release_when: None,
+            always_include: false,
+            tags: Vec::new(),
+            anchors: vec![Anchor {
+                kind: AnchorKind::File,
+                path: bad_path.to_string(),
+                symbol: None,
+                commit_sha: Some("oldsha".to_string()),
+                drifted: false,
+                drift_kind: None,
+            }],
+            links: Vec::new(),
+            open_decision: false,
+        })?;
+        let t = store.create_task(NewTask {
+            id: Some(format!("task-nondoc-{idx}")),
+            scope: scope.clone(),
+            title: format!("Done task on {bad_path}"),
+            spec: "Uses non-doc anchor.".to_string(),
+            done_when: "ok".to_string(),
+            owner: Some("s1".to_string()),
+            soft_claim_paths: Vec::new(),
+            links: vec![Link {
+                relation: LinkRelation::Uses,
+                target_kind: TargetKind::Entry,
+                target_ref: r.id.clone(),
+            }],
+        })?;
+        store.transition_task(
+            &t.id,
+            TaskStatus::Done,
+            TransitionOptions {
+                verified_by: Some("ok".to_string()),
+                ..TransitionOptions::default()
+            },
+        )?;
+        let mut drifted_r = r;
+        drifted_r.anchors[0].drifted = true;
+        drifted_r.anchors[0].drift_kind = Some(fc_core::AnchorDriftKind::ModifiedSinceCommit);
+        drifted_r.updated_at = format!("2099-01-01T00:1{idx}:00Z");
+        store.put_entry(&drifted_r)?;
+        assert_eq!(
+            store.effective_task_status(&store.get_task(&t.id)?.ok_or("missing")?)?,
+            TaskStatus::Stale,
+            "non-doc anchor path `{bad_path}` must reopen Done task"
+        );
+    }
+
+    // 3. Positive control A: code-file drift on an Active Rule MUST reopen the Done task AND
+    //    block its downstream `Requires` dependent!
+    code_rule.anchors[0].drifted = true;
+    code_rule.anchors[0].drift_kind = Some(fc_core::AnchorDriftKind::ModifiedSinceCommit);
+    code_rule.updated_at = "2099-01-01T01:00:00Z".to_string();
+    store.put_entry(&code_rule)?;
+    let stale_after_code_rule = store.materialize_stale_tasks()?;
+    assert!(
+        stale_after_code_rule.contains(&done_on_code_rule.id),
+        "Code-anchored Rule drift must reopen Done task: {stale_after_code_rule:?}"
+    );
+    assert!(
+        matches!(
+            store.transition_task(
+                &dependent_on_code_rule.id,
+                TaskStatus::InProgress,
+                TransitionOptions::default()
+            ),
+            Err(TaskGateError::UnmetTaskDependency { .. })
+        ),
+        "downstream Requires task must be blocked when code-anchored Done prerequisite reopens"
+    );
+
+    // 4. Positive control B: missing Symbol anchor on an Active Rule MUST reopen the Done task!
+    sym_rule.anchors[0].drifted = true;
+    sym_rule.anchors[0].drift_kind = Some(fc_core::AnchorDriftKind::SymbolMissing);
+    sym_rule.updated_at = "2099-01-01T02:00:00Z".to_string();
+    store.put_entry(&sym_rule)?;
+    let stale_after_sym_rule = store.materialize_stale_tasks()?;
+    assert!(
+        stale_after_sym_rule.contains(&done_on_sym_rule.id),
+        "SymbolMissing on Active Rule must reopen Done task: {stale_after_sym_rule:?}"
+    );
+
+    // 5. Positive control C: deleted doc file (`FileMissing`) on Active Rule MUST reopen Done task!
+    rule.anchors[0].drift_kind = Some(fc_core::AnchorDriftKind::FileMissing);
+    rule.updated_at = "2099-01-01T03:00:00Z".to_string();
+    store.put_entry(&rule)?;
+    assert_eq!(
+        store.effective_task_status(&store.get_task(&done_on_policy.id)?.ok_or("missing")?)?,
+        TaskStatus::Stale,
+        "FileMissing on doc anchor must reopen Done task"
+    );
+    // Restore ModifiedSinceCommit so we also verify Superseded independently below.
+    rule.anchors[0].drift_kind = Some(fc_core::AnchorDriftKind::ModifiedSinceCommit);
+    rule.updated_at = "2099-01-01T03:30:00Z".to_string();
+    store.put_entry(&rule)?;
+
+    // 6. Positive control D: code Fact anchor drift MUST still reopen Done task!
     let mut drifted_fact = fact;
     drifted_fact.anchors[0].drifted = true;
+    drifted_fact.anchors[0].drift_kind = Some(fc_core::AnchorDriftKind::ModifiedSinceCommit);
     drifted_fact.updated_at = "2099-01-02T00:00:00Z".to_string();
     store.put_entry(&drifted_fact)?;
     let stale_after_fact_drift = store.materialize_stale_tasks()?;
@@ -2598,7 +2909,7 @@ fn done_task_ignores_mechanical_anchor_drift_on_active_rule_or_decision_but_reop
         "Drifted Fact anchor must still reopen Done task: {stale_after_fact_drift:?}"
     );
 
-    // 3. Positive control B: superseding an Active Rule MUST still reopen Done task!
+    // 7. Positive control E: superseding an Active Rule MUST still reopen Done task!
     let _ = store.supersede_entry(
         &rule.id,
         fc_core::SupersedeEntry {

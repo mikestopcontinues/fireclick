@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "acme.ledger.v4",
+  "currency": "USD",
+  "entries": [
+    {
+      "id": "inv-201",
+      "cents": 5000
+    },
+    {
+      "id": "inv-202",
+      "cents": 7500
+    }
+  ],
+  "totalCents": 12500,
+  "seal": "v4:734bcaf24937526f"
+}

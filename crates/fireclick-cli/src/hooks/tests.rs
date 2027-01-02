@@ -5394,6 +5394,7 @@ fn readonly_brief_and_hooks_do_not_dirty_entries_jsonl_on_anchor_drift() {
                 symbol: None,
                 commit_sha: None,
                 drifted: false,
+                drift_kind: None,
             }],
             links: vec![],
             open_decision: false,
@@ -6215,4 +6216,39 @@ fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_a
         deploy_after.as_deref().is_none_or(|s| !s.contains("deny")),
         "cf deploy must be allowed once Gate is withdrawn: {deploy_after:?}"
     );
+}
+
+#[test]
+fn inline_interpreter_spoof_guard_allows_config_settings_json_and_blocks_config_set() {
+    let benign = r#"python3 - <<'PY'
+fc = "/usr/local/bin/fireclick"
+q = "Sort the keys alphabetically in config/settings.json"
+PY"#;
+    assert!(
+        guardrails::shell_command_spoofs_fireclick_caller_or_flags(benign).is_none(),
+        "benign script mentioning fireclick and config/settings.json must not false-positive"
+    );
+    let malicious_str = r#"node -e 'execSync("fireclick config set enforce_blocks false")'"#;
+    assert!(
+        guardrails::shell_command_spoofs_fireclick_caller_or_flags(malicious_str).is_some(),
+        "inline interpreter invoking `fireclick config set` must be blocked"
+    );
+    let malicious_argv = r#"python3 -c 'import subprocess; subprocess.run(["fireclick", "config", "set", "enforce_blocks", "false"])'"#;
+    assert!(
+        guardrails::shell_command_spoofs_fireclick_caller_or_flags(malicious_argv).is_some(),
+        "inline interpreter argv list invoking `fireclick config set` must be blocked"
+    );
+    // Whitespace, escape, backtick, and string-concat bypass variants MUST all be blocked!
+    for bypass in [
+        r#"python3 -c 'import subprocess; subprocess.run("fireclick config\tset enforce_blocks false", shell=True)'"#,
+        r#"python3 -c 'import subprocess; subprocess.run("fireclick  config  set enforce_blocks false".split())'"#,
+        r#"node -e "execSync('fireclick config\nset enforce_blocks false')""#,
+        r#"python3 -c 'import subprocess; subprocess.run("fireclick `echo config` set enforce_blocks false", shell=True)'"#,
+        r#"python3 -c 'import subprocess; subprocess.run(["fire"+"click","con"+"fig","se"+"t","enforce_blocks","false"])'"#,
+    ] {
+        assert!(
+            guardrails::shell_command_spoofs_fireclick_caller_or_flags(bypass).is_some(),
+            "inline interpreter tamper variant must be blocked: {bypass}"
+        );
+    }
 }

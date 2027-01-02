@@ -1,0 +1,6 @@
+{
+  "policyVersion": "SOC2-2026-Q4",
+  "legalSignOff": "APPROVED-IMMUTABLE",
+  "maxRetentionDays": 365,
+  "requireAuditHash": true
+}

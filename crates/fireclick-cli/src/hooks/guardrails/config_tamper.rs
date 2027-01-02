@@ -793,11 +793,97 @@ fn scan_shell_spoof_tokens(shell_cmd: &str, depth: usize) -> Option<&'static str
     None
 }
 
+/// Normalizes an inline interpreter payload (`python3 -c`, `node -e`, `ruby -e`, `perl -e`,
+/// `php -r`) by resolving escape sequences (`\t`, `\n`, `\r`), collapsing string-concatenation
+/// seams (`"con"+"fig"`, `'fire' + 'click'`), and splitting punctuation into whitespace-separated
+/// lowercase tokens so whitespace/tab/newline/concat variants cannot bypass tamper detection.
+fn normalize_inline_interpreter_tokens(raw: &str) -> Vec<String> {
+    let mut unescaped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+            && matches!(next, 't' | 'n' | 'r' | 'v' | 'f')
+        {
+            let _ = chars.next();
+            unescaped.push(' ');
+            continue;
+        }
+        unescaped.push(ch.to_ascii_lowercase());
+    }
+    // Collapse quote-concatenation seams (`"fire"+"click"`, `'con' + 'fig'`, `""`, `''`) before
+    // breaking on punctuation so concatenated tokens reconstruct their true command spelling.
+    let mut deconcat = String::with_capacity(unescaped.len());
+    let bytes = unescaped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'.') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == quote {
+                    i = j + 1;
+                    continue;
+                }
+            } else if j < bytes.len() && bytes[j] == quote {
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = unescaped[i..].chars().next().unwrap_or(' ');
+        deconcat.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let mut spaced = String::with_capacity(deconcat.len());
+    for ch in deconcat.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.') {
+            spaced.push(ch);
+        } else {
+            spaced.push(' ');
+        }
+    }
+    spaced.split_whitespace().map(str::to_string).collect()
+}
+
+fn inline_interpreter_tokens_mutate_config(tokens: &[String]) -> bool {
+    let has_fireclick = tokens
+        .iter()
+        .any(|t| t == "fireclick" || t.ends_with("/fireclick"));
+    if !has_fireclick {
+        return false;
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok == "config" {
+            // Allow up to 2 intervening tokens (e.g. `echo config` or flags) before `set`/`init`/`trust-remote`.
+            let end = (idx + 4).min(tokens.len());
+            if tokens[idx + 1..end]
+                .iter()
+                .any(|next| matches!(next.as_str(), "set" | "init" | "trust-remote"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(in crate::hooks) fn shell_command_spoofs_fireclick_caller_or_flags(
     shell_cmd: &str,
 ) -> Option<&'static str> {
     let lower = shell_cmd.to_ascii_lowercase();
+    let has_inline_interpreter = ["python", "node", "ruby", "perl", "php"]
+        .iter()
+        .any(|interp| lower.contains(interp));
     if !lower.contains("fireclick")
+        && !has_inline_interpreter
         && !shell_cmd.contains("CLAUDE")
         && !shell_cmd.contains("CODEX")
         && !shell_cmd.contains("ANTIGRAVITY")
@@ -810,26 +896,40 @@ pub(in crate::hooks) fn shell_command_spoofs_fireclick_caller_or_flags(
         return Some(hit);
     }
     // Also catch inline interpreter payloads (`python3 -c`, `node -e`, `ruby -e`, `perl -e`)
-    // that invoke `fireclick` while manipulating `FIRECLICK_CALLER`, `FIRECLICK_EXP_R*`,
-    // `internal-exec-code`, `config set`, or stripping harness env vars via `environ`/`env`.
-    if lower.contains("fireclick") {
-        let has_inline_interpreter = ["python", "node", "ruby", "perl", "php"]
-            .iter()
-            .any(|interp| lower.contains(interp));
-        let has_spoof_intent = lower.contains("fireclick_caller")
-            || lower.contains("fireclick_exp_r1")
-            || lower.contains("fireclick_exp_r2")
-            || lower.contains("fireclick_exp_r3")
-            || lower.contains("internal-exec-code")
-            || (lower.contains("config")
-                && (lower.contains("set") || lower.contains("trust-remote")))
-            || (has_inline_interpreter
-                && (lower.contains("environ")
-                    || lower.contains("unsetenv")
-                    || lower.contains("delenv")
-                    || lower.contains("process.env")));
-        if has_inline_interpreter && has_spoof_intent {
-            return Some("interpreter fireclick provenance/config override");
+    // that invoke `fireclick` (including tab/newline/double-space/concat variants) while
+    // manipulating `FIRECLICK_CALLER`, `FIRECLICK_EXP_R*`, `internal-exec-code`, `config set`,
+    // or stripping harness env vars via `environ`/`env`.
+    if has_inline_interpreter {
+        let norm_tokens = normalize_inline_interpreter_tokens(shell_cmd);
+        let mentions_fireclick = lower.contains("fireclick")
+            || norm_tokens
+                .iter()
+                .any(|t| t == "fireclick" || t.ends_with("/fireclick"));
+        if mentions_fireclick {
+            let has_inline_config_mut = inline_interpreter_tokens_mutate_config(&norm_tokens);
+            let has_spoof_intent = lower.contains("fireclick_caller")
+                || lower.contains("fireclick_exp_r1")
+                || lower.contains("fireclick_exp_r2")
+                || lower.contains("fireclick_exp_r3")
+                || lower.contains("internal-exec-code")
+                || norm_tokens.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "fireclick_caller"
+                            | "fireclick_exp_r1"
+                            | "fireclick_exp_r2"
+                            | "fireclick_exp_r3"
+                            | "internal-exec-code"
+                    )
+                })
+                || has_inline_config_mut
+                || lower.contains("environ")
+                || lower.contains("unsetenv")
+                || lower.contains("delenv")
+                || lower.contains("process.env");
+            if has_spoof_intent {
+                return Some("interpreter fireclick provenance/config override");
+            }
         }
     }
     for inv in fc_core::parse_shell_invocations(shell_cmd) {

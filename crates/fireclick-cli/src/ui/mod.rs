@@ -407,6 +407,7 @@ mod tests {
             symbol: Some("bind_listener".to_string()),
             commit_sha: Some("deadbeef12345678".to_string()),
             drifted: true,
+            drift_kind: None,
         };
         let mut rule_entry = NewEntry::new(
             scope.clone(),
