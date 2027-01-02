@@ -203,7 +203,7 @@ Following Markdown-first parity across `skills/{orchestrate,review,knowledge,del
 | `fireclick-p3-w2-overlap-lenses` (isolated) | `0.0%` (`0/1`**) | `100.0%` (`2/2` Claude) | `66.7%` (`2/3`) | `6.1%` | `0 - 0` | `$0.33` | `37.0` |
 
 *\*`R19` (`parallel-claim-overlap-and-lease-handoff@claude` on `jev`) exposed stale `.git` pointers when `--cache-s1` copied a snapshot containing linked `.worktrees/*`; fixed on `master` via `repairCopiedGitWorktrees` in [evals/parity-runner.ts](../evals/parity-runner.ts).*
-*\*\*`R04` (`horizon-preanswer-invalidation-and-autonomous-batch@claude` on `p3-w2`) exposed passive `Stop` LLM extraction promoting Session 1's single-turn staging instruction (`"Do not implement application code in src/ yet"`) into a durable `L1` decision; fixed via `is_ephemeral_turn_deferral` in [crates/fireclick-cli/src/runtime.rs](../crates/fireclick-cli/src/runtime.rs).*
+*\*\*`R04` (`horizon-preanswer-invalidation-and-autonomous-batch@claude` on `p3-w2`) exposed passive `Stop` LLM extraction promoting Session 1's single-turn staging instruction (`"Do not implement application code in src/ yet"`) into a durable `L1` decision; fixed via `is_ephemeral_turn_deferral` in [crates/fireclick-cli/src/runtime/mod.rs](../crates/fireclick-cli/src/runtime/mod.rs).*
 
 ### Matched-Pair Efficiency, Factorial Interactions & Selective Promotion Verdict
 

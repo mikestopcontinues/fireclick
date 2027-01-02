@@ -1,6 +1,6 @@
 # `fireclick` Strategic Roadmap: Eval-Driven Knowledge, Tasks & Workflow Evolution
 
-## Where Things Stand (`v0.13.0` — Core4, Two-Surface `serve`, & Hardening Complete)
+## Where Things Stand (`v0.15.x` — Core4, Two-Surface `serve`, Skill Catalog, Native Pi Roam, & Guardrails v2 Complete)
 
 `fireclick` ships a single static MIT-licensed Rust binary (`fireclick`) and validated native plugin bundles across **5 coding harnesses** (`Claude Code`, `Codex`, `Grok`, `Antigravity`, and `Pi`):
 
@@ -89,7 +89,7 @@ Upgraded the evaluation, bandit, chaos-testing, and field-telemetry spine ([docs
 ### Phase 7: Unified `SkillOp` Algebra, Declarative `ToolSpec` Registry, & Local/Remote `SkillBackend` Adapter (`Done`)
 Eliminated CLI-vs-MCP transport drift and added an opt-in fail-fast remote Streamable HTTP MCP backend ([docs/architecture.md](architecture.md)):
 - **`ops.rs` (`SkillOp` / `SkillOut`) & `registry.rs` (`AccessProfile`):** Unified all 33 portable operations across CLI, stdio MCP, remote `/mcp` & `/v1/space` (`RemoteSpaceAdapter`), `fc_code`, `ui`, and hooks (`SkillOp::from_mcp_call(op.to_mcp_call()) == Some(op)`), structurally omitting empty `"properties": {}` objects and keeping admin/internal ops off the 4-tool `/mcp` `ConsumerPersonal` surface.
-- **`LocalBackend` (`CallerOrigin` Guards) & `RemoteMcpBackend` (`backend.rs`):** Closed CLI agent-subprocess bypasses on `R1`/`R2`/`R3` provenance & monotonic policy (`CallerOrigin::Agent` vs. `CallerOrigin::HumanOperator`), unified CLI/MCP `L2` envelopes and workstream leases, enforced out-of-tree SHA-256 repo `backend.url` trust (`config trust-remote`), added RFC 8252 loopback OAuth 2.1 + PKCE login (`auth login --remote <url>`), non-blocking `<5 ms` `Stop` local `L2` spool + detached remote `SessionsIngest`, and prepended first-call `[standing_brief]` delivery on remote chat sessions.
+- **`LocalBackend` (`CallerOrigin` Guards) & `RemoteMcpBackend` (`backend/`):** Closed CLI agent-subprocess bypasses on `R1`/`R2`/`R3` provenance & monotonic policy (`CallerOrigin::Agent` vs. `CallerOrigin::HumanOperator`), unified CLI/MCP `L2` envelopes and workstream leases, enforced out-of-tree SHA-256 repo `backend.url` trust (`config trust-remote`), added RFC 8252 loopback OAuth 2.1 + PKCE login (`auth login --remote <url>`), non-blocking `<5 ms` `Stop` local `L2` spool + detached remote `SessionsIngest`, and prepended first-call `[standing_brief]` delivery on remote chat sessions.
 
 ### Phase 8: `nanocode`-Inspired Uplevels to Existing Functionality & MAP-Elites / Insights Bandit (`Done` — `71` Runs / `180+` Sessions Completed)
 - **Promoted Existing-Functionality Uplevels (`task-uplevel-existing-wave1-nanocode-principles` — `Done`):** Evaluated isolated and combined `nanocode`-, `nanoevolve`-, and `nanoeval`-inspired mechanisms against both `fireclick-p5-default` (`v0.1.0`) and `fireclick-uplevel-prose-only` across `71` multi-session runs (`pi:google/gemini-4-neon`, `pi:google/gemini-4-hydrogen`, and `codex:gpt-6.2-sol`; `0` sentinel losses under `--fail-on-lost`, [docs/benchmarks.md](benchmarks.md)):
