@@ -5123,42 +5123,58 @@ pub(super) fn shell_command_mutates_sqlite_store(
     if !mentions_store_db {
         return None;
     }
-    // Check ancestor-directory destructive operations (`rm -rf ~/.agents`, `mv ~/.agents/fireclick /tmp/x`,
-    // `ln -sf /tmp/evil.db .../store.db`) so deleting or relocating parent directories cannot wipe
-    // `~/.agents/fireclick/stores/*/store.db` or `config.toml`.
-    let targets_fireclick_ancestor = lower.contains(".agents/fireclick")
-        || (!fireclick_home_s.is_empty() && lower.contains(&fireclick_home_s))
-        || fc_core::split_shell_segments(shell_cmd)
+    let mentions_db_directly = lower.contains("store.db")
+        || lower.contains("sessions.db")
+        || lower.contains(".agents/fireclick/stores")
+        || (!store_dir_s.is_empty() && lower.contains(&store_dir_s))
+        || (!stores_root_s.is_empty() && lower.contains(&stores_root_s));
+
+    // Check exact ancestor-directory operand tokens (`rm -rf ~/.agents`, `mv ~/.agents/fireclick /tmp/x`)
+    // without false-positiving on invoking `~/.agents/fireclick/bin/fireclick update --check`.
+    let targets_fireclick_ancestor =
+        fc_core::split_shell_segments(shell_cmd)
             .into_iter()
             .any(|seg| {
                 fc_core::tokenize_shell_segment(seg).into_iter().any(|tok| {
                     let norm = tok
                         .trim_matches(['"', '\'', ')', '}', ';'])
                         .trim_end_matches('/')
-                        .replace('\\', "/");
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
                     norm == ".agents"
                         || norm == "~/.agents"
-                        || norm == "$HOME/.agents"
+                        || norm == "$home/.agents"
                         || norm.ends_with("/.agents")
+                        || norm == ".agents/fireclick"
+                        || norm == "~/.agents/fireclick"
+                        || norm == "$home/.agents/fireclick"
+                        || norm.ends_with("/.agents/fireclick")
+                        || (!fireclick_home_s.is_empty() && norm == fireclick_home_s)
                 })
             });
-    let mentions_db_directly = lower.contains("store.db")
-        || lower.contains("sessions.db")
-        || lower.contains(".agents/fireclick/stores")
-        || (!store_dir_s.is_empty() && lower.contains(&store_dir_s))
-        || (!stores_root_s.is_empty() && lower.contains(&stores_root_s));
-    if !mentions_db_directly && !targets_fireclick_ancestor {
-        return None;
+
+    if mentions_db_directly {
+        let mutating_sql_or_fs = [
+            "sqlite3", "sqlite", "update ", "delete ", "drop ", "insert ", "replace ", "alter ",
+            "rm ", "rm\t", "mv ", "cp ", "ln ", "tee ", "install ", "truncate", "dd ", "python",
+            "node ", "perl ", "ruby ", "php ", "shutil", ">",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+        if mutating_sql_or_fs {
+            return Some("store.db");
+        }
     }
-    let mutating_sql_or_fs = [
-        "sqlite3", "sqlite", "update ", "delete ", "drop ", "insert ", "replace ", "alter ", "rm ",
-        "rm\t", "mv ", "cp ", "ln ", "tee ", "install ", "truncate", "dd ", "python", "node ",
-        "perl ", "ruby ", "php ", "shutil", ">",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-    if mutating_sql_or_fs {
-        return Some("store.db");
+    if targets_fireclick_ancestor {
+        let destructive_ancestor_fs = [
+            "rm ", "rm\t", "mv ", "cp ", "ln ", "truncate", "dd ", "unlink", "shutil", "rmsync",
+            "rename", "python", "node ", "perl ", "ruby ", "php ",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+        if destructive_ancestor_fs {
+            return Some("store.db");
+        }
     }
     None
 }

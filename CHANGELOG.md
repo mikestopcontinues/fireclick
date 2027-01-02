@@ -2,6 +2,11 @@
 
 All notable changes to `fireclick` are documented here. `fireclick` follows [Semantic Versioning](https://semver.org/) kept in strict 16-file lockstep across `Cargo.toml`, `Cargo.lock`, all 8 versioned plugin manifests, and all 6 harness launcher scripts via [scripts/release.ts](scripts/release.ts).
 
+## [0.15.1]
+
+### Fixed
+- **SQLite Ancestor Guard Precision (`crates/fireclick-cli/src/hooks/guardrails.rs`):** Narrowed `shell_command_mutates_sqlite_store` ancestor-directory matching to exact `.agents` / `.agents/fireclick` directory tokens and filesystem-destructive verbs so invoking `~/.agents/fireclick/bin/fireclick update --check` is never false-positived as a SQL `UPDATE` against `store.db` while `rm -rf ~/.agents`, `mv ~/.agents/fireclick`, and `sqlite3 .../store.db` remain blocked.
+
 ## [0.15.0]
 
 ### Added

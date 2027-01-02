@@ -6090,6 +6090,27 @@ fn guardrails_v2_enforces_watchlist_actions_frozen_shell_writes_tools_and_warn_a
             "Round 2 security regression `{label}` ({cmd_str}) MUST be denied, got: {out}"
         );
     }
+    // Negative control: running the installed `~/.agents/fireclick/bin/fireclick update --check --json`
+    // binary MUST NOT false-positive on the ancestor/SQLite store guard!
+    let update_check_out = handle_pre_tool_use(
+        &mut rt,
+        &repo,
+        &mut state,
+        HookTarget::ClaudeCode,
+        sid,
+        &json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "~/.agents/fireclick/bin/fireclick update --check --json" }
+        }),
+        None,
+    )
+    .expect("update check hook");
+    assert!(
+        update_check_out
+            .as_deref()
+            .is_none_or(|s| !s.contains("deny")),
+        "installed fireclick update --check must be allowed: {update_check_out:?}"
+    );
     let git_out_write = handle_pre_tool_use(
         &mut rt,
         &repo,
